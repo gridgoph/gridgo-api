@@ -1,3 +1,4 @@
+import { documentRequestSupported } from './document-capabilities.js';
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { sameReviewData, reportOrderAllowed } from './review-data.js';
 import { isQuoteListing } from "./quote-listings.js";
@@ -203,7 +204,7 @@ function approvedOpenSuppliers(store, at) {
   const blockersFor = supplierMatchBlockersFor(store, at);
   const profiles = new Map();
   for (const profile of (store.supplierProfiles || [])) {
-    if (blockersFor(profile.userId, profile).length) continue;
+    if (profile.homePrinter || blockersFor(profile.userId, profile).length) continue;
     profiles.set(profile.userId, {...profile, verified:supplierVerified(store,profile.userId)});
   }
   return profiles;
@@ -323,7 +324,8 @@ export function listingTiming(store, item, line = {}) {
 }
 
 export function projectExpressNightFinish(store, supplierId, hours, now, units = 1) {
-  const profile = store.supplierProfiles.find(p => p.userId === supplierId), window = nightWindow(profile, now);
+  const profile = store.supplierProfiles.find(p => p.userId === supplierId);
+  const window = profile?.homePrinter ? {startsAt:now,endsAt:new Date(Date.parse(now)+86400000).toISOString(),home:true} : nightWindow(profile, now);
   if (!window) return null;
   const queue = queueMinutesFor(store, supplierId, hours);
   const readyBy = new Date(Date.parse(now) + (queue.minutes + hours * 60) * 60000).toISOString();
@@ -368,6 +370,7 @@ function candidateRows(store, { subcategoryCode, supplierId: onlySupplierId, dro
     if (subcategoryCode ? item.subcategoryCode !== subcategoryCode : !activeSubcategories.has(item.subcategoryCode)) continue;
     if (onlySupplierId && item.supplierId !== onlySupplierId) continue;
     if (excluded.has(item.supplierId) || !shops.has(item.supplierId)) continue;
+    if(!documentRequestSupported(store,item,widthRequest||{}))continue;
     const held = itemsBySupplier.get(item.supplierId);
     if (held) held.push(item);
     else itemsBySupplier.set(item.supplierId, [item]);

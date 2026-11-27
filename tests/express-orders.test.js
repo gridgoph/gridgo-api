@@ -129,7 +129,7 @@ test('Express drafts cannot be edited through custom cart routes or previewed ag
 test('lifecycle sweep honors five-minute boundaries and cancels on the third consecutive timeout',async()=>{
  const {addShop}=await import('./fixtures/scheduling.js');
  const {expireShopAcceptances}=await import('../src/shop-recovery.js');
- const {store,client}=setup();addShop(store,'shop_c',{express:true,lat:7.11,lng:125.64});
+ const {store,client}=setup();addShop(store,'shop_c',{express:true,lat:7.10,lng:125.61});
  const item=store.catalogItems.at(-1);item.pricingUnit='per_page';item.subcategoryCode='document_printing';store.supplierServices.at(-1).categoryCode='document_publication';
  let n=0;const id=p=>`${p}_${++n}`;
  const order={id:'timed',orderType:'express',clientId:client.id,supplierId:'shop_a',state:'supplier_assigned',fulfillmentMode:'pickup',totalMinor:330,
@@ -159,7 +159,7 @@ test('standard catalogue choices follow print settings and cannot include paid c
  const {store}=setup();const item=store.catalogItems[0];
  store.catalogOptionGroups=[{id:'colour',catalogItemId:item.id,name:'Colour',kind:'spec',required:true},{id:'size',catalogItemId:item.id,name:'Paper size',kind:'spec',required:true},{id:'paper',catalogItemId:item.id,name:'Paper',kind:'spec',required:true},{id:'extra',catalogItemId:item.id,name:'Add-ons',kind:'addon',required:false}];
  store.catalogOptions=[['bw','colour','Black and white'],['colour_choice','colour','Colour'],['a4','size','A4'],['stock','paper','70gsm bond'],['binding','extra','Binding']].map(([id,optionGroupId,label])=>({id,optionGroupId,label,priceModifierMinor:200,active:true}));
- assert.deepEqual(expressCatalogOptions(store,item,{colour:'bw',paper:'a4'}),{optionIds:['bw','stock','a4'],paperStock:'70gsm bond'});
+ assert.deepEqual(expressCatalogOptions(store,item,{colour:'bw',paper:'a4'}),{optionIds:['bw','stock','a4'],paperStock:'70gsm bond',rateMinor:300});
  assert.throws(()=>expressCatalogOptions(store,item,{colour:'bw',paper:'long'}),e=>e.code==='express_listing_configuration_required');
 });
 test('Express status projection maps every client state without exposing credentials before ready',async()=>{
