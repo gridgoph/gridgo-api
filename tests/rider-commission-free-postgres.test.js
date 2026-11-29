@@ -168,3 +168,17 @@ test('the completed trip to the hub starts the period before client collection',
   assert.equal(ok(await api('rider', 'GET', '/me/rider-commission-free')).commissionFree.state, 'active');
   assert.equal((await db.query('SELECT count(*)::int n FROM rider_commission_periods')).rows[0].n, 1);
 });
+
+test('historical counter collection after a no-show does not consume a rider period', { skip }, async t => {
+  const { db } = await setup(t);
+  await db.transaction(async () => {
+    await db.query(`UPDATE orders SET data=data || $1::jsonb WHERE id='order'`, [JSON.stringify({
+      cashProgress: { noShowApprovedAt: FIRST }, timeline: [{ state: 'delivered', at: FIRST, by: 'ops' }],
+    })]);
+    let sql; commissionMigration({ sql: value => { sql = value; } });
+    const start = sql.indexOf('INSERT INTO rider_commission_periods');
+    const end = sql.indexOf('GROUP BY u.clerk_user_id;', start) + 'GROUP BY u.clerk_user_id;'.length;
+    await db.query(sql.slice(start, end));
+  });
+  assert.equal((await db.query('SELECT count(*)::int n FROM rider_commission_periods')).rows[0].n, 0);
+});

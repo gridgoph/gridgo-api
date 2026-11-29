@@ -25,6 +25,7 @@ export const up = pgm => pgm.sql(`
   WHERE (o.fulfillment_mode='delivery' OR (o.fulfillment_mode='pickup'
     AND COALESCE(o.data->>'orderType','')<>'express' AND o.payment_plan NOT IN ('pickup_full_online','pickup_downpayment_store')))
     AND c.at IS NOT NULL AND u.clerk_user_id IS NOT NULL
+    AND (o.data#>>'{cashProgress,noShowApprovedAt}' IS NULL OR o.data#>>'{deliveryEvidence,recordedAt}' IS NOT NULL)
     AND NOT u.review_data AND NOT o.review_data
   GROUP BY u.clerk_user_id;
 
