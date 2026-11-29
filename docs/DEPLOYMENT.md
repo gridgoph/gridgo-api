@@ -1,5 +1,13 @@
 # GRIDGO API production deployment
 
+Apply `1795812000000_rider_commission_free` before deploying the rider incentive
+API. It preserves historical payouts and records a permanent first-delivery
+period per Clerk identity. The Super Admin setting `riderCommissionFreeEnabled`
+defaults **off in production**; enable it only after the release owner approves
+giving up GRIDGO's delivery commission. Explicit development/test environments
+default on. Existing dates never restart when the setting changes. See
+[Rider commission-free period](RIDER_COMMISSION_FREE_API.md).
+
 Apply both shop-selection/invite migrations (`1795272000000` and
 `1795272100000`) before deploying the shared-account shop release. The second
 is required for older API processes to claim, revoke or replace newly issued

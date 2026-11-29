@@ -5,6 +5,8 @@ Gated shop onboarding, own tier prices, required payout QR and finish-to-live:
 
 Private rider document uploads, consent, Operations review and per-document re-upload: [Rider onboarding](docs/RIDER_ONBOARDING_API.md).
 
+First-delivery commission-free dates, completion snapshots, COD custody credits and read-only wallet/Admin state: [Rider commission-free period](docs/RIDER_COMMISSION_FREE_API.md). The production benefit defaults off pending release approval.
+
 Local shop rankings, monthly Top Shop awards and Operations sticker delivery: [Shop leaderboards](docs/SHOP_LEADERBOARDS_API.md).
 
 Structured review tags, private comments and client shop summaries: [Shop ratings](docs/SHOP_RATINGS_API.md).
