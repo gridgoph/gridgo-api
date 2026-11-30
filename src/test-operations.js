@@ -14,7 +14,7 @@ const ID = '[^/]+';
 const route = (methods, pattern) => ({ methods: methods.split(' '), pattern: new RegExp(`^${pattern}$`) });
 // Default deny. Every other route answers 403 test_operations_forbidden before routing:
 // finance, payouts, refund money, settings writes, privacy, issue reports, tracker, admin, audit,
-// exports, role and review-data changes, vouchers, credits and organization accounts.
+// exports, role and review-data changes, vouchers, credits and organization money writes.
 export const TEST_OPERATIONS_ROUTES = [
   // Identity, own devices, legal acceptance, reference data, public settings and the viewer-scoped catalogue.
   route('GET', '/auth/me(?:/ops)?'),
@@ -76,7 +76,7 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', `/ops/shops(?:/${ID})?/(?:hours|performance)`),
   // Shop and rider approval, service lines and listing review.
   route('GET', `/approval-cases(?:/${ID})?`),
-  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore)`),
+  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload)`),
   route('GET', `/users(?:/${ID}(?:/verification-documents|/production-lapses)?)?`),
   route('GET', `/supplier-services(?:/${ID})?`),
   route('POST', `/supplier-services/${ID}/(?:verify|suspend)`),
@@ -87,6 +87,11 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', '/ops/product-type-requests'),
   route('POST', `/ops/product-type-requests/${ID}/decision`),
   route('POST', `/catalog-items/${ID}/(?:suspend|restore)`),
+  // Organization desk: review accounts only; ordinary role restrictions still apply.
+  route('GET', `/ops/organizations(?:/${ID})?`),
+  route('POST', `/ops/organizations/${ID}/notice`),
+  route('GET', `/ops/organization-partners(?:/${ID})?`),
+  route('GET', '/ops/member-perk'),
   // Files: reads stay limited to files visible in the review view.
   route('POST', '/files'),
   route('POST', `/files/${ID}/attach`),
@@ -108,7 +113,7 @@ export function testOperationsRouteAllowed(method, pathname) {
 const REFERENCE = new Set(['catalog', 'seasonWindows', 'zones', 'acceptedFileFormats', 'listingStarters',
   'listingStarterGroups', 'listingStarterOptions', 'staffRoles', 'voucherCampaigns']);
 // Party references. A row is visible only when every reference it carries is.
-const USER_KEYS = ['userId', 'clientId', 'supplierId', 'riderId', 'ownerId', 'staffId', 'partyUserId', 'originalSupplierId', 'redeemedBy', 'createdBy'];
+const USER_KEYS = ['userId', 'clientId', 'supplierId', 'riderId', 'ownerId', 'staffId', 'partyUserId', 'originalSupplierId', 'redeemedBy', 'createdBy', 'organizationUserId'];
 const PARENT_KEYS = [['orderId', 'orders'], ['requestId', 'refundRequests'], ['approvalCaseId', 'approvalCases'],
   ['catalogItemId', 'catalogItems'], ['supplierServiceId', 'supplierServices'], ['cartId', 'carts'],
   ['orderLineItemId', 'orderLineItems'], ['optionGroupId', 'catalogOptionGroups'], ['claimId', 'claims']];
@@ -123,6 +128,11 @@ const views = new WeakMap();
  */
 export function testOperationsView(store, viewer) {
   const visible = { users: new Set((store.users || []).filter(row => isReviewData(row) || row.id === viewer.id).map(row => row.id)) };
+  // The organization account is its officer's identity. Hide the entire organization
+  // if any member is unmarked, including pending/expired historical memberships.
+  for (const row of store.organizationMemberships || []) {
+    if (!visible.users.has(row.clientId)) visible.users.delete(row.organizationUserId);
+  }
   visible.orders = new Set((store.orders || []).filter(isReviewData).map(row => row.id));
   const view = {};
   if (store[STAFF_LIST_PAGE]) view[STAFF_LIST_PAGE] = store[STAFF_LIST_PAGE];
@@ -131,6 +141,9 @@ export function testOperationsView(store, viewer) {
     if (key === 'users') return visible.users.has(row.id);
     if (key === 'orders') return visible.orders.has(row.id);
     if (key === 'userRoleMemberships') return visible.users.has(row.userId) || PRIVILEGED.has(row.role);
+    // Shared desk configuration is readable, but only Super Admin can write it.
+    if (key === 'memberPerkSettings' && row.id === 'standard') return true;
+    if (key === 'approvalCaseEvents' && row.actorUserId && !visible.users.has(row.actorUserId)) return false;
     if (key === 'baskets') return (row.orderIds || []).length > 0 && row.orderIds.every(id => visible.orders.has(id));
     if (key === 'notifications' && row.orderId) return visible.orders.has(row.orderId);
     // Staff inbox rows without a review order or case are about unmarked activity.
@@ -139,7 +152,11 @@ export function testOperationsView(store, viewer) {
       return visible.users.has(row.ownerId) || (row.references || []).some(ref => visible[FILE_REFERENCES[ref.type]]?.has(ref.id));
     }
     const refs = [];
-    for (const [field, parent] of PARENT_KEYS) if (row[field]) refs.push(Boolean(visible[parent]?.has(row[field])));
+    for (const [field, parent] of PARENT_KEYS) {
+      // Approval events use requestId as an idempotency key, not a refund FK.
+      if (key === 'approvalCaseEvents' && field === 'requestId') continue;
+      if (row[field]) refs.push(Boolean(visible[parent]?.has(row[field])));
+    }
     const orderIds = row.orderIds || row.data?.orderIds;
     if (Array.isArray(orderIds)) refs.push(orderIds.every(id => visible.orders.has(id)));
     for (const field of USER_KEYS) if (row[field]) refs.push(visible.users.has(row[field]));
@@ -152,7 +169,7 @@ export function testOperationsView(store, viewer) {
     originals.set(key, rows.slice());
   };
   // Parents first: child rows test membership in these sets.
-  for (const key of ['users', 'orders', 'approvalCases', 'catalogItems', 'supplierServices', 'carts', 'refundRequests',
+  for (const key of ['users', 'orders', 'approvalCases', 'supplierServices', 'catalogItems', 'carts', 'refundRequests',
     'orderLineItems', 'catalogOptionGroups', 'claims']) filter(key);
   for (const [key, value] of Object.entries(store)) {
     if (originals.has(key)) continue;

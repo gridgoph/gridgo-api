@@ -386,11 +386,13 @@ async function routeStaff({ req, path, store, user, input, database, at, id }) {
   const result = (body, status = 200, mutated = true) => ({ status, body, mutated });
   store.memberPerkSettings ||= []; store.organizationPartners ||= [];
   const standard = () => store.memberPerkSettings.find(row => row.id === 'standard');
+  // A review-only desk may read configuration without identifying its real editor.
+  const deskPerk = row => row && { ...publicPerk(row), updatedBy: store.users.some(person => person.id === row.updatedBy) ? row.updatedBy : null };
   const partnerView = async row => ({ userId: row.userId, organizationName: (store.organizationAccounts || []).find(account => account.userId === row.userId)?.name || null,
     label: row.label, status: row.status, live: Boolean(partnerFor(store, row.userId)), partnerSince: row.partnerSince, version: row.version,
     benefits: Object.fromEntries(BENEFITS.map(key => [key, row.data.benefits?.[key] === true])),
-    perkOverride: publicPerk(store.memberPerkSettings.find(perk => perk.organizationUserId === row.userId)) ?? null,
-    perk: publicPerk(activePerk(store, row.userId, at)) ?? null, budgetUsedMinor: perkSpentMinor(store, row.userId),
+    perkOverride: deskPerk(store.memberPerkSettings.find(perk => perk.organizationUserId === row.userId)) ?? null,
+    perk: deskPerk(activePerk(store, row.userId, at)) ?? null, budgetUsedMinor: perkSpentMinor(store, row.userId),
     budgetLeftMinor: perkSettingFor(store, row.userId) ? Math.max(0, perkSettingFor(store, row.userId).budgetCapMinor - perkSpentMinor(store, row.userId)) : null,
     results: await results(store, database, row.userId, at) });
   const setPerk = (key, organizationUserId, body) => {
@@ -404,7 +406,7 @@ async function routeStaff({ req, path, store, user, input, database, at, id }) {
       staffBody: organizationUserId ? 'A member perk override was set.' : 'The standard member perk was set.' });
     return row;
   };
-  if (path === '/ops/member-perk' && req.method === 'GET') return result({ standard: publicPerk(standard()) ?? null }, 200, false);
+  if (path === '/ops/member-perk' && req.method === 'GET') return result({ standard: deskPerk(standard()) ?? null }, 200, false);
   if (path === '/ops/member-perk' && req.method === 'PUT') return result({ standard: publicPerk(setPerk('standard', null, await input())) });
   if (path === '/ops/organization-partners' && req.method === 'GET') {
     return result({ partners: await Promise.all([...store.organizationPartners].sort((a, b) => a.label.localeCompare(b.label) || a.userId.localeCompare(b.userId)).map(partnerView)) }, 200, false);
