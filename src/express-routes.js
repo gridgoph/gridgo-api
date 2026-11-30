@@ -1,7 +1,9 @@
+import { setShopExtras, applyShopExtras } from './express-chat-extras.js';
 import { homeProfile, homePrinterStatus, recordHomeOffer, recordHomeGiveBack } from './home-printers.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { notifyAdmins } from './domain-events.js';
-import { queueInvalidate } from './notifications.js';
+import { queueInvalidate, queueOrderInvalidate, approvedRole } from './notifications.js';
+import { clientOnMyWay, riderOnMyWay, resetPickupPin, checkPinAttempt, pickupPinOrder } from './pickup-pin.js';
 import { actorUserId, isShopStaff } from './shop-team.js';
 import { createInviteCode, publicTesterInvites } from './tester-invites.js';
 import { timingSafeEqual } from 'node:crypto';
@@ -12,8 +14,12 @@ import { completeHandover } from './hub-handover.js';
 import { claimBlocksHandover } from './shop-handover.js';
 import { acknowledgeInstructions } from './special-instructions.js';
 import { isReviewData } from './review-data.js';
+import { routeAcceptFirst, acceptFirstAccepted, acceptFirstPickupPayment } from './express-accept-first.js';
+import { recordCounterCash } from './shop-money.js';
+import { confirmVoucher } from './vouchers.js';
+import {supplierMatchBlockersFor} from './supplier-eligibility.js';
 
-export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit}) {
+export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit,database}) {
  if(url.pathname==='/me/express-settings' && ['GET','PATCH'].includes(req.method)) {
    if(user?.role!=='supplier' || isShopStaff(user))fail(403,'shop_owner_required');
    const profile=store.supplierProfiles.find(profile=>profile.userId===user.id);
@@ -47,6 +53,34 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    return {status:200,body:{date,orderCount:orders.length,cancelledCount:orders.filter(o=>o.state==='cancelled').length,totalMinor:Number(totalMinor),
     lowRatings:(store.shopReviews||[]).filter(r=>r.qualityStars<=2&&orders.some(o=>o.id===r.orderId)).map(r=>({orderId:r.orderId,supplierId:r.supplierId,qualityStars:r.qualityStars,at:r.createdAt}))}};
  }
+ const extrasMatch=/^\/orders\/([^/]+)\/express\/extras$/.exec(url.pathname);
+ if(extrasMatch && req.method==='PATCH') {
+   const order=store.orders.find(o=>o.id===extrasMatch[1]);
+   if(!order)fail(404,'order_not_found');
+   if(user?.role!=='supplier'||order.supplierId!==user.id)fail(403,'forbidden');
+   if(!supplierCanWork(store,user.id))fail(403,'supplier_not_approved');
+   const extras=await setShopExtras(database,store,user,order,await readBody(req),{at:now(),id});
+   return {status:200,body:{orderId:order.id,shopExtras:extras},mutated:true};
+ }
+ const party=/^\/orders\/([^/]+)\/express\/(on-my-way|pickup-pin\/reset)$/.exec(url.pathname);
+ if(party&&req.method==='POST') {
+   const order=store.orders.find(o=>o.id===party[1]&&o.orderType==='express');
+   if(!order)fail(404,'order_not_found');
+   const at=now(),body=await readBody(req);
+   if(party[2]==='pickup-pin/reset') {
+     if(!['ops_admin','super_admin'].includes(user?.role)||!store.userRoleMemberships.some(m=>m.userId===user.id&&m.role===user.role))fail(403,'forbidden');
+     resetPickupPin(store,order,body,{at,id,audit,user});
+   } else if(user?.role==='client') {
+     if(order.clientId!==user.id)fail(403,'forbidden');
+     clientOnMyWay(store,order,body,{at,id,audit,user});
+   } else if(user?.role==='rider') {
+     if(!approvedRole(store,user.id,'rider'))fail(403,'forbidden');
+     riderOnMyWay(store,order,user,{at,id,audit});
+   } else fail(403,'forbidden');
+   return {status:200,body:{orderId:order.id,state:order.state,expressOrder:publicExpress(order,user)},mutated:true};
+ }
+ const clientAction=await routeAcceptFirst({req,url,store,user,readBody,id,now});
+ if(clientAction)return clientAction;
  const match=/^\/orders\/([^/]+)\/express\/(accept|decline|pickup|give-back)$/.exec(url.pathname);
  if(!match||req.method!=='POST')return null;
  if(user?.role!=='supplier')fail(403,'forbidden');
@@ -73,29 +107,61 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    return response();
  }
  if(action==='pickup') {
-   if(order.fulfillmentMode!=='pickup')fail(409,'express_pickup_required');
-   if(order.expressOrder.pickedUpAt)return response();
-   if(order.state!=='ready_for_dispatch')fail(409,'express_not_ready');
-   if(!paymentSettled(order.payments?.initial)||!paymentSettled(order.payments?.final_online))fail(409,'payment_required');
-   if(claimBlocksHandover(store,order))fail(409,'payout_held');
    const e=order.expressOrder;
-   if(Date.parse(e.retryAfter||'')>Date.parse(at))return {status:429,body:{error:'express_pickup_attempts_exceeded',retryAfter:e.retryAfter},mutated:false};
-   if(e.retryAfter){delete e.retryAfter;e.failedAttempts=0;}
-   const code=typeof body.code==='string'?body.code:'';
-   if(!/^\d{6}$/.test(code)||!timingSafeEqual(Buffer.from(code),Buffer.from(e.pickupCode))) {
-     e.failedAttempts=(e.failedAttempts||0)+1;
-     if(e.failedAttempts>=5)e.retryAfter=new Date(Date.parse(at)+15*60000).toISOString();
-     return {status:409,body:{error:'express_pickup_code_mismatch'},mutated:true};
+   if(order.fulfillmentMode==='delivery'&&e.riderPin) {
+     // Delivery: the shop checks the rider's PIN. It moves nothing; the rider's
+     // own pickup checks still hand the package over.
+     if(e.riderPin.riderId!==order.riderId||order.state!=='rider_assigned')fail(409,'express_rider_pin_unavailable');
+     if(e.riderPin.verifiedAt)return response();
+     const refused=checkPinAttempt(store,order,e.riderPin,body.code,{at,id,kind:'rider'});
+     if(refused)return refused;
+     e.riderPin.verifiedAt=at;e.riderPin.verifiedBy=actorUserId(user);order.updatedAt=at;
+     audit(store,{actor:user,action:'express.rider_pin_verified',entityType:'order',entityId:order.id,orderId:order.id});
+     queueOrderInvalidate(store,order,['orders','jobs','dispatch']);
+     return response();
+   }
+   if(order.fulfillmentMode!=='pickup')fail(409,'express_pickup_required');
+   if(e.pickedUpAt)return response();
+   if(order.state!=='ready_for_dispatch')fail(409,'express_not_ready');
+   // Accept-first: cash is confirmed by this PIN entry; a released QR receipt may still be in review.
+   // The cash confirmation is checked before the PIN, so a cash mistake is never a PIN guess.
+   const release=acceptFirstPickupPayment(order,body);
+   if(!release&&(!paymentSettled(order.payments?.initial)||!paymentSettled(order.payments?.final_online)))fail(409,'payment_required');
+   if(claimBlocksHandover(store,order))fail(409,'payout_held');
+   if(pickupPinOrder(order)) {
+     // Version 2: the PIN exists only after "I'm on my way"; wrong tries wait, then lock.
+     if(!e.pickupPin)fail(409,'express_pickup_pin_not_issued');
+     const refused=checkPinAttempt(store,order,e.pickupPin,body.code,{at,id,kind:'client'});
+     if(refused)return refused;
+   } else {
+     if(Date.parse(e.retryAfter||'')>Date.parse(at))return {status:429,body:{error:'express_pickup_attempts_exceeded',retryAfter:e.retryAfter},mutated:false};
+     if(e.retryAfter){delete e.retryAfter;e.failedAttempts=0;}
+     const code=typeof body.code==='string'?body.code:'';
+     if(!/^\d{6}$/.test(code)||!timingSafeEqual(Buffer.from(code),Buffer.from(e.pickupCode))) {
+       e.failedAttempts=(e.failedAttempts||0)+1;
+       if(e.failedAttempts>=5)e.retryAfter=new Date(Date.parse(at)+15*60000).toISOString();
+       return {status:409,body:{error:'express_pickup_code_mismatch'},mutated:true};
+     }
    }
    e.pickedUpAt=at;
-   completeHandover(store,order,{actor:{...user,id:actorUserId(user)},at,id,note:'Client collected Express order using the counter code.'});
+   if(release==='cash') {
+     Object.assign(order.payments.initial,{status:'confirmed',confirmedAt:at,confirmedBy:actorUserId(user),confirmationSource:'counter_cash',amountReceivedMinor:order.payments.initial.amountMinor});
+     order.paymentStatus='paid';
+     confirmVoucher(store,[order],{id,at,actorId:actorUserId(user)});
+     recordCounterCash(store,order,{amountMinor:order.totalMinor,reason:'Cash collected at Express pickup.'},{at,id,actor:user});
+   }
+   const pin=pickupPinOrder(order);
+   if(pin)e.pickupHandover={at,method:'pickup_pin',byUserId:actorUserId(user),cashReceived:release==='cash'};
+   completeHandover(store,order,{actor:{...user,id:actorUserId(user)},at,id,note:pin?'Client collected Express order with the pickup PIN.':'Client collected Express order using the counter code.'});
    for(const job of store.orderJobs||[])if(job.orderId===order.id){job.state='delivered';job.updatedAt=at;}
    expressEvent(store,order,'picked_up',{at,id,actorId:actorUserId(user)});
    return response();
  }
  if(action==='accept'&&order.shopAcceptance?.status==='accepted')return response();
+ if(action==='accept'&&supplierMatchBlockersFor(store,at)(user.id,store.supplierProfiles.find(p=>p.userId===user.id))
+   .some(code=>['shop_payment_overdue','shop_missed_jobs'].includes(code)))fail(409,'shop_new_jobs_paused');
  if(order.state!=='supplier_assigned')fail(409,'express_acceptance_not_pending');
- if(!order.shopAcceptance)startExpressAcceptance(order,at);
+ if(!order.shopAcceptance)startExpressAcceptance(order,at,store.settings);
  if(Date.parse(at)>=Date.parse(order.shopAcceptance.deadlineAt)) {
    declineExpress(store,order,{at,id,kind:'timed_out',actorId:actorUserId(user)});
    return {status:409,body:{error:'shop_acceptance_expired'},mutated:true};
@@ -110,8 +176,10 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
  acknowledgeInstructions(store,order,user,body,at,(_store,event)=>store.auditLog.push({id:id('aud'),at,actorId:actorUserId(user),actorRole:'supplier',...event,actor:undefined}));
  const home=homeProfile(store,user.id);
  if(home) {const status=homePrinterStatus(store,home,at);if(status.reason)fail(409,status.reason);recordHomeOffer(store,user.id,'accepted',at);}
+ applyShopExtras(store,order,at);
  order.shopAcceptance.status='accepted';order.shopAcceptance.acceptedAt=at;order.shopAcceptance.acceptedBy=actorUserId(user);
  if(payAfterAcceptance&&!paymentSettled(order.payments?.initial))order.expressOrder.payBy=new Date(Date.parse(at)+5*60000).toISOString();
  order.state=payAfterAcceptance&&!paymentSettled(order.payments?.initial)?'awaiting_initial_payment':'payment_authorized';order.timeline.push({at,state:order.state,by:actorUserId(user),note:'Shop accepted Express order.'});
+ acceptFirstAccepted(store,order,at);
  expressEvent(store,order,'accepted',{at,id,actorId:actorUserId(user)});return response();
 }

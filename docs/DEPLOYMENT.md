@@ -1,5 +1,13 @@
 # GRIDGO API production deployment
 
+Apply `1795812000000_rider_commission_free` before deploying the rider incentive
+API. It preserves historical payouts and records a permanent first-delivery
+period per Clerk identity. The Super Admin setting `riderCommissionFreeEnabled`
+defaults **off in production**; enable it only after the release owner approves
+giving up GRIDGO's delivery commission. Explicit development/test environments
+default on. Existing dates never restart when the setting changes. See
+[Rider commission-free period](RIDER_COMMISSION_FREE_API.md).
+
 Apply both shop-selection/invite migrations (`1795272000000` and
 `1795272100000`) before deploying the shared-account shop release. The second
 is required for older API processes to claim, revoke or replace newly issued
@@ -239,7 +247,7 @@ Identity onboarding is:
 
 1. create or invite the identity through Clerk;
 2. have a client call `/auth/clerk/activate`, or have a supplier/rider call the matching fixed enrollment route; an already-mapped identity keeps its existing memberships;
-3. have a rider attach a current driver's licence and explicitly submit the pending case;
+3. have a rider attach the five required documents, accept the document privacy consent and explicitly submit the pending case (apply `1795793000000_rider_document_review` before deploying the rider onboarding API; existing approved riders retain their work eligibility);
 4. Operations completes supplier/rider verification before matching or dispatch; apart from the first-administrator CLI bootstrap, Operations and administrator memberships still require audited assignment through `PATCH /users/:id/role`.
 
 `POST /auth/login` and `/auth/signup` are gone. Mobile/dashboard clients must send their Clerk JWT directly. `POST /auth/logout` only releases a named phone registration; the client terminates its Clerk session using the Clerk SDK.
@@ -774,3 +782,13 @@ without imposing a flaky shared-runner latency threshold. The existing shop-team
 fallback remains unchanged. Authenticated device **writes** retain their existing
 full-store transaction and `save()` maintenance boundary; they are not covered
 by this read-only optimization.
+
+## Weekly shop settlement release controls
+
+Apply `1795810000000_weekly_shop_settlement` before this API release. It adds
+receipt indexes and a scheduled-payout guard without rewriting orders, payout
+plans, settlement runs or transfers. Existing reserved amounts are retained.
+`shopMoney.weeklyNettingEnabled` and `shopMoney.overduePauseEnabled` default OFF
+in production; activation requires the release decision. Development/test
+NODE_ENV defaults them ON. Review the [API contract](SHOP_WEEKLY_SETTLEMENT_API.md)
+before enabling either control through Super Admin settings.

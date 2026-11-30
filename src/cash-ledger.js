@@ -102,7 +102,10 @@ export async function reconcileCash(db, { orderId = null, riderId = null } = {})
       deliveryFeeMinor:row.delivery_fee_minor,riderCommissionBps:row.rider_commission_bps,totalMinor:row.total_minor};
     order.payoutMilestones=(await db.query('SELECT code,amount_minor,production_deduction_minor FROM payout_milestones WHERE order_id=$1',[row.id])).rows
       .map(s=>({code:s.code,amountMinor:s.amount_minor,productionDeductionMinor:s.production_deduction_minor}));
-    const a=cashAmounts(order),p=order.cashProgress||{},leg=p.redelivery,related=journals.filter(j=>j.order_id===row.id),errors=[];
+    const finalAmounts=cashAmounts(order);
+    const a=order.riderCommissionFree ? cashAmounts({...order,riderCommissionBps:order.riderCommissionFree.previousRateBps}) : finalAmounts;
+    const commissionCreditMinor=a.gridgoMinor-finalAmounts.gridgoMinor;
+    const p=order.cashProgress||{},leg=p.redelivery,related=journals.filter(j=>j.order_id===row.id),errors=[];
     const totals=new Map();
     const cases=(await db.query('SELECT data FROM issues WHERE order_id=$1',[row.id])).rows.flatMap(i=>[i.data.faultDecision,...(i.data.faultDecisionHistory||[])]).filter(Boolean);
     for (const j of related) {
@@ -115,6 +118,10 @@ export async function reconcileCash(db, { orderId = null, riderId = null } = {})
         case 'wallet_reserved': expected=[[`wallet:${r}`,a.gridgoMinor],[`held:${row.id}`,-a.gridgoMinor]];break;
         case 'wallet_released': expected=[[`held:${row.id}`,a.gridgoMinor],[`wallet:${r}`,-a.gridgoMinor]];break;
         case 'gridgo_share_debited': expected=[[`held:${row.id}`,a.gridgoMinor],['gridgo_revenue',-a.gridgoMinor]];break;
+        case 'commission_free_credit':
+          if (!order.riderCommissionFree || !p.collectedAt || e.amountMinor!==commissionCreditMinor || commissionCreditMinor<=0
+            || e.completedAt!==order.riderCommissionFree.completedAt || e.previousRateBps!==order.riderCommissionFree.previousRateBps) errors.push(`${j.id}:invalid_commission_credit`);
+          expected=[['gridgo_revenue',commissionCreditMinor],[`wallet:${r}`,-commissionCreditMinor]];break;
         case 'voucher_funded': expected=[['voucher_expense',a.voucherMinor||0],[`wallet:${r}`,-(a.voucherMinor||0)]];break;
         case 'no_show_returned': expected=[[`client_receivable:${row.id}`,a.shopMinor],[`wallet:${r}`,-a.shopMinor]];break;
         case 'no_show_repaid': expected=[['gridgo_bank',a.collectMinor],[`client_receivable:${row.id}`,-a.shopMinor],['gridgo_revenue',-a.gridgoMinor],
@@ -140,7 +147,7 @@ export async function reconcileCash(db, { orderId = null, riderId = null } = {})
       if (!expected || expected.some(([,v])=>!Number.isSafeInteger(v)) || vector(expected)!==vector(actual)) errors.push(`${j.id}:amount_mismatch`);
     }
     const count=kind=>related.filter(j=>j.kind===kind).length;
-    for (const kind of ['shop_paid','cash_collected','wallet_reserved','wallet_released','gridgo_share_debited','voucher_funded','no_show_returned','no_show_repaid','redelivery_paid','redelivery_settled']) {
+    for (const kind of ['commission_free_credit','shop_paid','cash_collected','wallet_reserved','wallet_released','gridgo_share_debited','voucher_funded','no_show_returned','no_show_repaid','redelivery_paid','redelivery_settled']) {
       if (count(kind)>1) errors.push(`${kind}:duplicate`);
     }
     if (count('cash_collected') && count('no_show_returned')) errors.push('collection_and_no_show');
@@ -159,6 +166,7 @@ export async function reconcileCash(db, { orderId = null, riderId = null } = {})
       if (count('cash_collected') || count('no_show_returned')) errors.push('incident_conflicts_with_client_collection');
     }
     if (!riderId) {
+      if (Boolean(commissionCreditMinor)!==Boolean(count('commission_free_credit'))) errors.push('commission_credit_state_mismatch');
       if (Boolean(p.shopPaidAt)!==Boolean(count('shop_paid'))) errors.push('shop_payment_state_mismatch');
       if (Boolean(p.collectedAt)!==Boolean(count('cash_collected'))) errors.push('collection_state_mismatch');
       if (Boolean(p.noShowApprovedAt)!==Boolean(count('no_show_returned'))) errors.push('no_show_state_mismatch');
