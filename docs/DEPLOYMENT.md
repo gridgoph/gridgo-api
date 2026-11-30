@@ -50,6 +50,17 @@ The database files live only on the explicitly named volume `gridgo_postgres_dat
 
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
 
+The API image carries Alpine `fontconfig`, `font-urw-base35` and `font-dejavu`.
+Poppler uses these to substitute the standard 14 PDF fonts (including Helvetica,
+Times, Courier, Symbol and ZapfDingbats) and provide broader fallback coverage
+for PDFs with non-embedded fonts. Without installed substitutes, text can silently
+disappear from artwork previews and prepared print PDFs while shapes remain.
+Embedded fonts continue to use the document's own glyphs. CI installs the Ubuntu
+equivalents (`fontconfig`, `fonts-urw-base35`, `fonts-dejavu-core`) and checks text
+pixels in source pages, previews and prepared print pages inside the built image
+as uid 1001 before publication. It also verifies embedded-font raster pixels are
+independent of installed substitutes.
+
 ## 2. Required environment and secret files
 
 Install four files beside the production compose file and set mode `0600`. Values below are placeholders, not deployable secrets.
