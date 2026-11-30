@@ -49,3 +49,8 @@ AGENTS.md
 CLAUDE.md
 PRD.md
 README.md
+
+# The production fontconfig override is an image input, not deployment tooling.
+!deploy/
+deploy/*
+!deploy/99-gridgo-pdf-fonts.conf

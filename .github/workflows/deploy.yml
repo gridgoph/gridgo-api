@@ -114,8 +114,8 @@ jobs:
       - name: Render PDF and refuse Word previews in the production image as uid 1001
         run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" "${{ steps.meta.outputs.primary }}" node --test tests/artwork-preview-renderer.test.js
 
-      - name: Preserve non-embedded and embedded PDF text in the production image as uid 1001
-        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" "${{ steps.meta.outputs.primary }}" node --test tests/pdf-font-renderers.test.js
+      - name: Assert URW font matches and preserve PDF text in the production image as uid 1001
+        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" -e GRIDGO_ASSERT_PDF_FONT_ALIASES=1 "${{ steps.meta.outputs.primary }}" node --test tests/pdf-font-renderers.test.js
 
       # Every ref logs in: the smoke test pulls GRIDGO's private MinIO/mc images
       # (docs/STORAGE_API.md#minio-images). Only default-branch builds push.
