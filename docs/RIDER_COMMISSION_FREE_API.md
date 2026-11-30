@@ -15,6 +15,28 @@ Dates are recorded on the first successful delivery even when the benefit is off
 Enabling or disabling the setting never resets, pauses or extends those dates,
 and never changes an already completed delivery's payout.
 
+## Signed-out Welcome screen
+
+`GET /rider-commission-free` requires no session and returns only the effective
+release switch, with `Cache-Control: no-store`:
+
+```json
+{ "riderCommissionFreeEnabled": false }
+```
+
+The rider app's Welcome screen should read `riderCommissionFreeEnabled` from
+this route and show the first-delivery benefit copy only when it is `true`.
+On a failed request or an older API without this route, hide the offer. The
+switch uses the same saved value and environment defaults as authenticated
+commission-free state. It is read on every request, so Super Admin changes take
+effect without an API restart. Missing settings default off in production or
+when `NODE_ENV` is unset. This read never creates settings or starts a period.
+
+The seven-day display length is fixed by the existing period policy, not a
+setting. This public response contains no other settings, rider dates, identity,
+rates or money. `GET /settings` stays authenticated; writes stay Super Admin only.
+After sign-in, continue using the private routes below for each rider's state.
+
 ## Dates and identity
 
 Sign-up, document submission and approval do not start the period. The first

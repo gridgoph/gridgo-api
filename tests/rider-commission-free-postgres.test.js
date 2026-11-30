@@ -4,7 +4,8 @@ import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, id } from './fixtures/reschedule.js';
-import { parityApiForTest } from './fixtures/read-parity.js';
+import { parityApiForTest, readParityEnv } from './fixtures/read-parity.js';
+import { apiForTest } from './fixtures/reschedule-http.js';
 import { readCommissionFree, commissionReminderDue, queueCommissionReminders } from '../src/rider-commission-free.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { up as commissionMigration } from '../migrations/1795812000000_rider_commission_free.js';
@@ -43,6 +44,47 @@ async function addDelivery(db, store, name, riderCommissionBps = 8500, fulfillme
 }
 const deliver = (api, name = 'order', extra = {}) => api('rider', 'POST', `/dispatch/${name}/delivery`,
   { evidenceType: 'photo', evidenceFileId: `drop_${name}`, ...extra });
+
+test('signed-out commission-free read exposes only the current switch and follows Super Admin changes', { skip }, async t => {
+  const { db, api } = await setup(t, false);
+  const read = async enabled => {
+    const response = await api(null, 'GET', '/rider-commission-free?includeSettings=true');
+    assert.deepEqual(ok(response), { riderCommissionFreeEnabled: enabled });
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  };
+  await read(false);
+  for (const enabled of [true, false]) {
+    const settings = ok(await api('admin', 'GET', '/settings'));
+    const body = { expectedVersion: settings.version, reason: 'Incentive release test', riderCommissionFreeEnabled: enabled };
+    assert.equal((await api(null, 'PATCH', '/settings', body)).status, 401);
+    assert.equal((await api('ops', 'PATCH', '/settings', body)).status, 403);
+    ok(await api('admin', 'PATCH', '/settings', body));
+    await read(enabled);
+  }
+  for (const path of ['/settings', '/me/rider-commission-free', '/ops/riders/rider/commission-free']) {
+    assert.equal((await api(null, 'GET', path)).status, 401);
+  }
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    assert.equal((await api(null, method, '/rider-commission-free', { riderCommissionFreeEnabled: true })).status, 401);
+  }
+  await read(false);
+  assert.equal((await db.query('SELECT count(*)::int n FROM rider_commission_periods')).rows[0].n, 0);
+});
+
+test('public commission-free read uses release defaults for missing settings and never seeds them', { skip }, async t => {
+  const { db } = await setup(t, false);
+  const { rows: [row] } = await db.query("SELECT version, settings-'riderCommissionFreeEnabled' AS settings FROM platform_settings WHERE singleton");
+  for (const [NODE_ENV, enabled] of [['production', false], ['', false], ['development', true], ['test', true]]) {
+    await db.transaction(() => db.query(`INSERT INTO platform_settings(singleton,version,settings) VALUES(true,$1,$2)
+      ON CONFLICT(singleton) DO UPDATE SET settings=EXCLUDED.settings`, [row.version, row.settings]));
+    const api = await apiForTest(t, { ...readParityEnv(false, Date.parse(FIRST), { stableFixture: true }), NODE_ENV,
+      CORS_ALLOWED_ORIGINS: 'https://app.example.invalid', MINIO_PUBLIC_URL: 'https://storage.example.invalid' });
+    assert.deepEqual(ok(await api(null, 'GET', '/rider-commission-free')), { riderCommissionFreeEnabled: enabled });
+    await db.transaction(() => db.query('DELETE FROM platform_settings'));
+    assert.deepEqual(ok(await api(null, 'GET', '/rider-commission-free')), { riderCommissionFreeEnabled: enabled });
+    assert.equal((await db.query('SELECT count(*)::int n FROM platform_settings')).rows[0].n, 0);
+  }
+});
 
 test('approved rider starts only on successful delivery; order/job snapshots and role-safe reads persist', { skip }, async t => {
   const { db, api } = await setup(t);
