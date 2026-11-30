@@ -18,7 +18,7 @@ import { AvailabilityError, defaultShopSchedule, fitsDeadline, projectFinish } f
 import { listingExpress } from "./express.js";
 import { supplierMatchBlockersFor } from "./supplier-eligibility.js";
 import { nightWindow } from './shop-availability.js';
-import { shopRating, publicShopRating, MIN_REVIEWS_FOR_RATING } from "./shop-rating.js";
+import { shopRating, publicShopRating, minimumReviewsForRating } from "./shop-rating.js";
 export { shopRating, MIN_REVIEWS_FOR_RATING } from "./shop-rating.js";
 
 /**
@@ -138,7 +138,7 @@ export function onTimeRate(store, supplierId) {
 
 function capabilityScore(store, supplierId, listings) {
   const rating = shopRating(store, supplierId);
-  if (rating && rating.count >= MIN_REVIEWS_FOR_RATING) return Math.min(100, rating.average * 20);
+  if (rating && rating.count >= minimumReviewsForRating(store.settings)) return Math.min(100, rating.average * 20);
   return Math.max(...listings.map(listingCompleteness));
 }
 
@@ -536,7 +536,7 @@ export function rankQuoteChoices(store, choices, ranking = MATCH_FACTORS, now = 
     const listings = (view.catalogItems || []).filter(item => item.supplierId === choice.supplierId && !isQuoteListing(item))
       .map(item => publicCatalogItem(view, item, { at: now })).filter(Boolean);
     const rating = shopRating(view, choice.supplierId);
-    const base = rating && rating.count >= MIN_REVIEWS_FOR_RATING ? Math.min(100, rating.average * 20)
+    const base = rating && rating.count >= minimumReviewsForRating(store.settings) ? Math.min(100, rating.average * 20)
       : listings.length ? capabilityScore(view, choice.supplierId, listings) : 50;
     return { ...choice, verified:supplierVerified(store,choice.supplierId), projection: { promiseBy: choice.promiseBy },
       quality: Math.max(0, base - recentLapseQualityPenalty(view, choice.supplierId, now)) };

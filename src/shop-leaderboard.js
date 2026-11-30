@@ -1,10 +1,11 @@
 import { expressOfferOutcomes, expressAcceptRate } from './express-checkout-rules.js';
+import { MIN_REVIEWS_FOR_RATING } from './shop-rating-settings.js';
 import { homeDistance } from './home-printers.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const WEIGHTS = Object.freeze({ stars: 40, acceptance: 30, onTime: 20, answerSpeed: 10 });
-const DEFAULTS = Object.freeze({ minimumOrders: 5, radiusKm: 5, monthlyTopCount: 3 });
+const DEFAULTS = Object.freeze({ minimumOrders: 5, radiusKm: 5, monthlyTopCount: 3, minimumReviewsForStars: MIN_REVIEWS_FOR_RATING });
 const fail = (code, status = 400) => { throw Object.assign(new Error(code), { code, status }); };
 const round = value => Math.round((value + Number.EPSILON) * 100) / 100;
 const mean = values => values.length ? values.reduce((a,b) => a+b, 0) / values.length : null;
@@ -21,6 +22,7 @@ export function nextLeaderboardSettings(settings, patch) {
   const next = { ...current, ...patch, weights: { ...current.weights, ...patch.weights } };
   const weights = Object.values(next.weights);
   if (weights.some(value => !Number.isInteger(value) || value < 0 || value > 100) || weights.reduce((a,b) => a+b,0) !== 100
+    || !Number.isInteger(next.minimumReviewsForStars) || next.minimumReviewsForStars < 1 || next.minimumReviewsForStars > 10000
     || !Number.isInteger(next.minimumOrders) || next.minimumOrders < 1 || next.minimumOrders > 10000
     || typeof next.radiusKm !== 'number' || !Number.isFinite(next.radiusKm) || next.radiusKm <= 0 || next.radiusKm > 500
     || !Number.isInteger(next.monthlyTopCount) || next.monthlyTopCount < 1 || next.monthlyTopCount > 100) fail('invalid_shop_leaderboard_settings');

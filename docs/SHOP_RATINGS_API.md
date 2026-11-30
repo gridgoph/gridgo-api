@@ -49,7 +49,8 @@ commit in one domain transaction. No new notification flow is introduced.
 approved catalogue. It applies the same visibility rules to home printers.
 Responses use `Cache-Control: private, no-store`.
 
-With fewer than five valid quality reviews, the response is exactly
+With fewer than `shopLeaderboard.minimumReviewsForStars` valid quality reviews
+(default five), the response is exactly
 `{"summary":null}`. Show no stars, count, review preview or replacement badge.
 The existing catalogue, match and printer-card rating gates remain unchanged.
 From the fifth review:

@@ -4,12 +4,13 @@ import { shopMoneyPolicy } from './shop-money-policy.js';
 
 /** Super Admin rules for accept-first Express. Defaults need no seed or migration. */
 export const EXPRESS_CHECKOUT_DEFAULTS = Object.freeze({
-  feeMinimumMinor: 500, feeRateBps: 2000,
+  feeMinimumMinor: 500, feeRateBps: 2000, roundTotalUpTo50Centavos: true,
+  shopsPerRound: 3, keepTryingNearbyMinutes: 5,
   paymentConfirmation: 'manual',
   manualQrInstantMaxMinor: 30000, manualQrReviewMinutes: 3,
   manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00',
 });
-/** Fixed product timings; they are part of the flow contract, not settings. */
+/** Legacy request defaults and fixed client decision/payment timings. */
 export const EXPRESS_ACCEPT_FIRST_MS = 60_000;
 export const EXPRESS_PAY_WINDOW_MS = 5 * 60_000;
 export const EXPRESS_SHOPS_PER_ROUND = 3;
@@ -30,6 +31,9 @@ export function nextExpressCheckoutSettings(settings, patch, { gatewayConnected 
   const next = { ...expressCheckoutSettings(settings), ...patch };
   const money = value => Number.isSafeInteger(value) && value >= 0;
   if (!money(next.feeMinimumMinor) || !Number.isInteger(next.feeRateBps) || next.feeRateBps < 0 || next.feeRateBps > 10000
+    || typeof next.roundTotalUpTo50Centavos !== 'boolean'
+    || !Number.isInteger(next.shopsPerRound) || next.shopsPerRound < 1 || next.shopsPerRound > 20
+    || !Number.isInteger(next.keepTryingNearbyMinutes) || next.keepTryingNearbyMinutes < 1 || next.keepTryingNearbyMinutes > 60
     || !['manual', 'gateway'].includes(next.paymentConfirmation) || !money(next.manualQrInstantMaxMinor)
     || !Number.isInteger(next.manualQrReviewMinutes) || next.manualQrReviewMinutes < 1 || next.manualQrReviewMinutes > 60
     || !clock(next.manualQrReviewOpens) || !clock(next.manualQrReviewCloses)
@@ -38,9 +42,15 @@ export function nextExpressCheckoutSettings(settings, patch, { gatewayConnected 
   return next;
 }
 
+/** A request keeps its original routing rules across every shop attempt. */
+export function expressRoutingRules(order) {
+  return { shopsPerRound: order?.expressOrder?.routing?.shopsPerRound ?? EXPRESS_SHOPS_PER_ROUND,
+    keepTryingNearbyMinutes: order?.expressOrder?.routing?.keepTryingNearbyMinutes ?? EXPRESS_KEEP_TRYING_MS / 60000 };
+}
+
 export function expressCheckoutFeeSchedule(settings) {
   const rules = expressCheckoutSettings(settings);
-  return expressFeeSchedule({ minimumMinor: rules.feeMinimumMinor, rateBps: rules.feeRateBps });
+  return expressFeeSchedule({ minimumMinor: rules.feeMinimumMinor, rateBps: rules.feeRateBps, roundTotalUpToMinor: rules.roundTotalUpTo50Centavos ? 50 : 1 });
 }
 
 /** Asia/Manila has no daylight saving: UTC+8 all year. */
@@ -96,7 +106,7 @@ export function expressPaymentOptions(store, order, client, at) {
 
 /** Canonical resolved accept-first offers shared by rankings and performance.
  * Periods use assignment time; outcomes must already have happened at the cutoff.
- * An unswept one-minute expiry is a miss, never an open offer forever. */
+ * An unswept offer expiry is a miss, never an open offer forever. */
 export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse(at) - 30 * 86400000, until = Date.parse(at) + 1 } = {}) {
   const cutoff = Date.parse(at);
   const rows = [];

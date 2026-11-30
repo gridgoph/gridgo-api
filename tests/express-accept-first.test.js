@@ -62,7 +62,7 @@ test('GRIDGO Express fee: the higher of the minimum and the rate, total rounded 
 });
 
 test('Super Admin settings: defaults, partial patches, validation, the gateway switch and staff-only reads', () => {
-  assert.deepEqual(expressCheckoutSettings({}), { feeMinimumMinor: 500, feeRateBps: 2000, paymentConfirmation: 'manual',
+  assert.deepEqual(expressCheckoutSettings({}), { feeMinimumMinor: 500, feeRateBps: 2000, shopsPerRound: 3, keepTryingNearbyMinutes: 5, roundTotalUpTo50Centavos: true, paymentConfirmation: 'manual',
     manualQrInstantMaxMinor: 30000, manualQrReviewMinutes: 3, manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00' });
   const next = nextExpressCheckoutSettings({}, { feeMinimumMinor: 700 });
   assert.equal(next.feeMinimumMinor, 700); assert.equal(next.feeRateBps, 2000);
@@ -405,4 +405,76 @@ test('a new-job pause refuses an outstanding offer but leaves an already accepte
   await ctx.express('accept',ctx.shop('shop_a'),order.id,{},later(20));pause();
   assert.equal((await ctx.express('accept',ctx.shop('shop_a'),order.id,{},later(25))).status,200);
  }
+});
+
+test('configured accept window reaches client, owner, manager and staff offers and stays on the order', async () => {
+  const ctx = setup();
+  ctx.store.settings.shopMoney = { acceptanceSeconds: 120 };
+  const { order } = await send(ctx);
+  assert.equal(order.shopAcceptance.deadlineAt, later(120));
+  ctx.store.settings.shopMoney.acceptanceSeconds = 30;
+  for (const user of [ctx.client, ctx.shop('shop_a'), { ...ctx.shop('shop_a'), shopRole: 'manager' }, { ...ctx.shop('shop_a'), shopRole: 'staff' }]) {
+    const view = publicExpress(order, user);
+    assert.equal(view.acceptFlow, 2);
+    assert.equal(view.acceptWindowSeconds, 120);
+    assert.equal(view.acceptBy, later(120));
+  }
+  assert.equal(sweepAcceptFirst(ctx.store, { at: later(61), id: ctx.id }), false);
+});
+
+test('configured routing limits and Nearby retry duration are locked for the request', async () => {
+  const ctx = setup();
+  ctx.store.settings.expressCheckout = { shopsPerRound: 1, keepTryingNearbyMinutes: 2 };
+  const { order } = await send(ctx);
+  ctx.store.settings.expressCheckout = { shopsPerRound: 4, keepTryingNearbyMinutes: 9 };
+  await ctx.express('decline', ctx.shop('shop_a'), order.id, { reason: 'No capacity' });
+  assert.equal(order.expressOrder.reroute.status, 'exhausted');
+  assert.equal(publicExpress(order, ctx.client).request.shopsPerRound, 1);
+  for (const profile of ctx.store.supplierProfiles) profile.isClosed = true;
+  await ctx.express('reroute', ctx.client, order.id, { action: 'keep_trying' });
+  assert.equal(order.expressOrder.reroute.retryUntil, later(120));
+  assert.equal(sweepAcceptFirst(ctx.store, { at: later(120), id: ctx.id }), true);
+  assert.equal(order.expressOrder.reroute.status, 'exhausted');
+});
+
+test('rounding can be disabled for new Express fees while prior fee snapshots stay rounded', async () => {
+  const ctx = setup({ prices: { shop_a: 301 } });
+  const rounded = await send(ctx);
+  assert.equal(rounded.order.totalMinor, 4350);
+  ctx.store.settings.expressCheckout = { roundTotalUpTo50Centavos: false };
+  const plain = await send(ctx);
+  assert.equal(plain.order.totalMinor, 4335);
+  assert.equal(plain.order.serviceFeeSchedule.roundTotalUpToMinor, 1);
+  assert.equal(rounded.order.serviceFeeSchedule.roundTotalUpToMinor, 50);
+  assert.equal(serviceFeeMoney(3612, rounded.order.serviceFeeSchedule).grossServiceFeeMinor, 738);
+});
+
+test('new routing and rounding settings validate partial patches', () => {
+  const next = nextExpressCheckoutSettings({}, { shopsPerRound: 4, keepTryingNearbyMinutes: 7, roundTotalUpTo50Centavos: false });
+  assert.equal(next.shopsPerRound, 4);
+  assert.equal(next.keepTryingNearbyMinutes, 7);
+  assert.equal(next.roundTotalUpTo50Centavos, false);
+  for (const patch of [{ shopsPerRound: 0 }, { shopsPerRound: 21 }, { shopsPerRound: 1.5 }, { keepTryingNearbyMinutes: 0 },
+    { keepTryingNearbyMinutes: 61 }, { keepTryingNearbyMinutes: '5' }, { roundTotalUpTo50Centavos: 0 }, { roundTotalUpTo50Centavos: null }]) {
+    assert.throws(() => nextExpressCheckoutSettings({}, patch), error => error.code === 'invalid_express_checkout_settings');
+  }
+});
+
+
+test('four-shop rounds keep the configured limit across moves and notifications', async () => {
+  const ctx = setup();
+  ctx.store.settings.expressCheckout = { shopsPerRound: 4 };
+  const { order } = await send(ctx);
+  ctx.store.settings.expressCheckout.shopsPerRound = 1;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const active = current(ctx.store, order);
+    await ctx.express('decline', ctx.shop(active.supplierId), active.id, { reason: 'No capacity' });
+    const next = current(ctx.store, order);
+    assert.equal(next.expressOrder.routing.roundAsked, attempt + 1);
+    assert.equal(publicExpress(next, ctx.client).request.shopsPerRound, 4);
+    assert.ok(ctx.store.notifications.some(n => n.orderId === next.id && n.body === `Shop ${attempt + 1} of 4 is checking your print.`));
+  }
+  const fourth = current(ctx.store, order);
+  await ctx.express('decline', ctx.shop(fourth.supplierId), fourth.id, { reason: 'No capacity' });
+  assert.equal(fourth.expressOrder.reroute.status, 'exhausted');
 });

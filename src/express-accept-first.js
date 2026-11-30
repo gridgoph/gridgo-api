@@ -11,17 +11,17 @@ import { releaseMemberPerk } from './member-perks.js';
 import { clientPaymentSnapshot } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { paymentSettled } from './operational-model.js';
-import { EXPRESS_PAY_WINDOW_MS, EXPRESS_SHOPS_PER_ROUND, EXPRESS_KEEP_TRYING_MS, EXPRESS_CLIENT_DECISION_MS,
+import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
   expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
 
 /*
  * Accept-first Express (expressOrder.acceptFlow 2). The client sends, the shop has
- * one minute, and the client pays only after it accepts. Each shop attempt is its
- * own order because order lines and prices are immutable once committed; attempts
+ * the configured window, and the client pays only after it accepts. Each attempt
+ * is its own order because order lines and prices are immutable once committed; attempts
  * share expressOrder.requestId and link previousOrderId / reroute.nextOrderId.
  * A refused attempt is cancelled without charge and the next shop is asked in the
  * client's own sort order: same or lower price moves automatically, anything
- * higher waits for the client. At most three shops are asked per round.
+ * higher waits for the client. The request snapshots how many shops are asked per round.
  */
 const ZONES = ['A', 'B', 'C'];
 const HELD = ['price_check', 'exhausted', 'retrying'];
@@ -32,6 +32,9 @@ export function beginAcceptFirst(store, order, { at, createId }) {
   const e = order.expressOrder;
   e.requestId ||= order.id;
   e.attempt ||= 1;
+  const rules = expressCheckoutSettings(store.settings);
+  e.routing.shopsPerRound ??= rules.shopsPerRound;
+  e.routing.keepTryingNearbyMinutes ??= rules.keepTryingNearbyMinutes;
   e.answerTime = expressAnswerTime(store, order.supplierId, at);
   e.routing.triedSupplierIds = [...new Set([...(e.routing.triedSupplierIds || []), order.supplierId])];
   // Uploads are checked automatically at upload and checkout; nobody reviews Express files by hand.
@@ -185,11 +188,11 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     reroute: { status: 'moved', at, nextOrderId: next.id, consent } });
   audit(store, order, 'rerouted', { ...ctx, detail: { from: order.supplierId, to: supplierId, nextOrderId: next.id, consent } });
   notifyClient(store, next, 'express_rerouted', 'Asking another shop',
-    `Shop ${n.routing.roundAsked} of ${EXPRESS_SHOPS_PER_ROUND} is checking your print.`, ctx);
+    `Shop ${n.routing.roundAsked} of ${expressRoutingRules(next).shopsPerRound} is checking your print.`, ctx);
   return next;
 }
 
-/** Ask the next shop, hold for the client, or offer the after-three options. */
+/** Ask the next shop, hold for the client, or offer the end-of-round options. */
 function advance(store, order, ctx) {
   const e = order.expressOrder, r = e.routing;
   if (Object.values(order.payments || {}).some(p => p.status === 'confirmed')) {
@@ -206,7 +209,7 @@ function advance(store, order, ctx) {
     const away = fresh.filter(item => inScope(item, { ...r, scope: 'away' })), row = away[0];
     return { deliveryFeeMinor: row ? row.quote.deliveryFeeMinor || 0 : null, available: away.length > 0, shopCount: away.length };
   };
-  if ((r.roundAsked ?? 1) >= EXPRESS_SHOPS_PER_ROUND) { hold(store, order, 'exhausted', ctx, { searchAway: awayPreview() }); return null; }
+  if ((r.roundAsked ?? 1) >= expressRoutingRules(order).shopsPerRound) { hold(store, order, 'exhausted', ctx, { searchAway: awayPreview() }); return null; }
   for (const row of fresh.filter(item => inScope(item, r))) {
     if (!withinAgreedPrice(row, order) || approvalPolicy(store.settings).required) {
       hold(store, order, 'price_check', ctx, { candidate: candidateView(row, order), approvalRequired: approvalPolicy(store.settings).required });
@@ -263,7 +266,7 @@ function rerouteAction(store, user, order, body, ctx) {
       Object.assign(r, { scope: 'away', roundAsked: 0, round: (r.round || 1) + 1, deliveryAllowanceMinor: e.reroute.searchAway.deliveryFeeMinor });
     } else {
       Object.assign(r, { scope: 'nearby', roundAsked: 0, round: (r.round || 1) + 1 });
-      e.reroute = { status: 'retrying', at: ctx.at, retryUntil: iso(Date.parse(ctx.at) + EXPRESS_KEEP_TRYING_MS), nextTryAt: iso(Date.parse(ctx.at) + RETRY_EVERY_MS) };
+      e.reroute = { status: 'retrying', at: ctx.at, retryUntil: iso(Date.parse(ctx.at) + expressRoutingRules(order).keepTryingNearbyMinutes * 60000), nextTryAt: iso(Date.parse(ctx.at) + RETRY_EVERY_MS) };
     }
     audit(store, order, `reroute_${action}`, { ...ctx, actorId: user.id });
     return advance(store, order, ctx) || order;

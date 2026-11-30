@@ -82,7 +82,7 @@ test('expired unswept offers count as missed; pending and withdrawn offers never
 });
 
 test('settings merge partial weights and validate totals, bounds and types', () => {
-  assert.deepEqual(board.leaderboardSettings({}),{weights:{stars:40,acceptance:30,onTime:20,answerSpeed:10},minimumOrders:5,radiusKm:5,monthlyTopCount:3});
+  assert.deepEqual(board.leaderboardSettings({}),{weights:{stars:40,acceptance:30,onTime:20,answerSpeed:10},minimumOrders:5,radiusKm:5,monthlyTopCount:3,minimumReviewsForStars:5});
   assert.equal(board.nextLeaderboardSettings({}, {weights:{stars:30,acceptance:40}}).weights.acceptance,40);
   for(const patch of [{weights:{stars:99}},{weights:{stars:'40'}},{weights:{bogus:0}},{minimumOrders:0},{radiusKm:0},{radiusKm:501},{monthlyTopCount:0},{monthlyTopCount:1.5},null,[],{unknown:true}]) {
     assert.throws(()=>board.nextLeaderboardSettings({},patch),error=>error.code==='invalid_shop_leaderboard_settings');

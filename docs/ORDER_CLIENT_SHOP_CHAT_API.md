@@ -240,3 +240,14 @@ The sender and shop receive only:
 ```
 
 The shop's GET has the same masked body, `mine:false`, its own attempt count and unread count. A shop reply has `senderLabel:"Print shop"`; a staff reply has `senderLabel:"GRIDGO"`. Staff evidence reads add the original body and `contactAttempt:true`; those properties never appear in party responses.
+
+### Shop app accept-first capability
+
+Order and job projections for active shop staff/managers include
+`expressOrder.acceptFlow: 2` for accept-first jobs and the offer's configured
+`acceptWindowSeconds`. Apps can use that flag to show the existing
+`PATCH /orders/:id/express/extras` action before acceptance. This additive
+projection does not grant any new permission or expose order money. Legacy
+pay-first jobs omit `acceptFlow`; existing agreement evidence, version checks,
+shop scope and membership revocation continue to apply. Extras use the order's
+snapshotted fee increment even if Super Admin changes rounding after send.

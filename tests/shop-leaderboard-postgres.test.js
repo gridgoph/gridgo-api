@@ -84,7 +84,7 @@ test('only Super Admin reads or changes validated leaderboard settings with vers
   const loaded=await db.transaction(()=>loadStore(db));
   assert.equal(loaded.settings.expressLightColourMaxBps,1800);
   assert.equal(changed.body.version,version+1);
-  assert.deepEqual(loaded.settings.shopLeaderboard,{weights:{stars:30,acceptance:40,onTime:20,answerSpeed:10},minimumOrders:6,radiusKm:3,monthlyTopCount:2});
+  assert.deepEqual(loaded.settings.shopLeaderboard,{weights:{stars:30,acceptance:40,onTime:20,answerSpeed:10},minimumOrders:6,radiusKm:3,monthlyTopCount:2,minimumReviewsForStars:5});
   assert.ok(loaded.auditLog.some(row=>row.action==='settings.operational_update'));
   const colourOnly=await api('admin','PATCH','/settings',{expectedVersion:version+1,reason:'Adjust print detection',expressLightColourMaxBps:2200});
   assert.equal(colourOnly.status,200);
