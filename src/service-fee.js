@@ -10,8 +10,8 @@ const bps = n => Number.isInteger(n) && n >= 0 && n <= 10000;
 /** Express accept-first only: the higher of a minimum and a rate of the printing,
  * with printing + fee rounded UP to a fixed increment. The shop keeps its price. */
 export const EXPRESS_FEE_ROUNDING_MINOR = 50;
-export function expressFeeSchedule({ minimumMinor, rateBps }) {
-  return validateFeeSchedule({ version: 3, rule: 'express_minimum_or_rate', minimumMinor, rateBps, roundTotalUpToMinor: EXPRESS_FEE_ROUNDING_MINOR });
+export function expressFeeSchedule({ minimumMinor, rateBps, roundTotalUpToMinor = EXPRESS_FEE_ROUNDING_MINOR }) {
+  return validateFeeSchedule({ version: 3, rule: 'express_minimum_or_rate', minimumMinor, rateBps, roundTotalUpToMinor });
 }
 /** Brackets and the Express rule are both charged once per shop delivery group. */
 export const groupLevelFee = schedule => schedule?.version === 2 || schedule?.version === 3;
@@ -19,7 +19,7 @@ export function validateFeeSchedule(schedule) {
   if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) fail('invalid_service_fee_schedule');
   if (schedule.version === 3) {
     if (schedule.rule !== 'express_minimum_or_rate' || !bps(schedule.rateBps) || !Number.isSafeInteger(schedule.minimumMinor)
-      || schedule.minimumMinor < 0 || schedule.roundTotalUpToMinor !== EXPRESS_FEE_ROUNDING_MINOR) fail('invalid_service_fee_schedule');
+      || schedule.minimumMinor < 0 || ![1, EXPRESS_FEE_ROUNDING_MINOR].includes(schedule.roundTotalUpToMinor)) fail('invalid_service_fee_schedule');
     return schedule;
   }
   if (schedule.version === 1) {

@@ -23,7 +23,7 @@ import { projectExpressNightFinish, projectShopFinish, projectListingGroup } fro
 import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
-import { EXPRESS_ACCEPT_FIRST_MS, EXPRESS_SHOPS_PER_ROUND, expressAnswerTime } from './express-checkout-rules.js';
+import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 
 export const EXPRESS_ACCEPT_MS = 5 * 60_000;
@@ -149,9 +149,9 @@ const HELD_REROUTE=['price_check','exhausted','retrying'];
 /** Accept-first facts. The client sees its own price breakdown (shop price, GRIDGO
  * fee, delivery, discounts) but never payout stages; shops see only their offer. */
 function acceptFirstProjection(order,{own,staff,shop}) {
-  const e=order.expressOrder,status=expressStatus(order),out={acceptFlow:2,acceptWindowSeconds:EXPRESS_ACCEPT_FIRST_MS/1000};
+  const e=order.expressOrder,status=expressStatus(order),out={acceptFlow:2,acceptWindowSeconds:order.shopAcceptance?.windowSeconds ?? EXPRESS_ACCEPT_FIRST_MS/1000};
   out.request={requestId:e.requestId||order.id,attempt:e.attempt||1,previousOrderId:e.previousOrderId||null,nextOrderId:e.reroute?.nextOrderId||null,
-    shopInRound:e.routing?.roundAsked||1,shopsPerRound:EXPRESS_SHOPS_PER_ROUND};
+    shopInRound:e.routing?.roundAsked||1,shopsPerRound:expressRoutingRules(order).shopsPerRound};
   if(!own&&!staff)return shop?{request:{attempt:out.request.attempt},acceptFlow:2,acceptWindowSeconds:out.acceptWindowSeconds,
     ...(e.shopExtras?{shopExtras:publicShopExtras(order)}:{})}:out;
   Object.assign(out, e.answerTime || {averageAnswerSeconds:null,answerTimeSampleCount:0,answerTimeWindowDays:30});

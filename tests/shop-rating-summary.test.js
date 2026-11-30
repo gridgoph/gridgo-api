@@ -90,3 +90,15 @@ test('summaries isolate shops, count repeated legacy selections once and use saf
   assert.equal(result.latestReview.reviewer,'Mira');
   assert.equal(shopRatingsSummary(store,'other',AT),null);
 });
+
+test('configured review minimum controls public stars and summaries', async () => {
+  const { publicShopRating, shopRatingsSummary } = await import('../src/shop-rating.js');
+  const store = { settings: { shopLeaderboard: { minimumReviewsForStars: 2 } },
+    orders: [{ id: 'review_order' }], shopReviews: [{ id: 'review_1', orderId: 'review_order', supplierId: 'shop', qualityStars: 4 }] };
+  assert.equal(publicShopRating(store, 'shop'), null);
+  store.shopReviews.push({ id: 'review_2', orderId: 'review_order', supplierId: 'shop', qualityStars: 5 });
+  assert.deepEqual(publicShopRating(store, 'shop'), { average: 4.5, count: 2 });
+  assert.equal(shopRatingsSummary(store, 'shop', '2026-11-01T00:00:00Z').count, 2);
+  store.settings.shopLeaderboard.minimumReviewsForStars = 3;
+  assert.equal(shopRatingsSummary(store, 'shop', '2026-11-01T00:00:00Z'), null);
+});

@@ -797,3 +797,13 @@ plans, settlement runs or transfers. Existing reserved amounts are retained.
 in production; activation requires the release decision. Development/test
 NODE_ENV defaults them ON. Review the [API contract](SHOP_WEEKLY_SETTLEMENT_API.md)
 before enabling either control through Super Admin settings.
+
+## Configurable Express rules
+
+Apply `1796034000000_express_configurable_rules` before deploying this release.
+It adds default-preserving routing/rounding/review controls to platform settings
+and extends the SQL fee and agreed-extras guards for an optional one-centavo
+increment. Existing orders, fee snapshots, active timers, payout plans and
+production switches remain unchanged. The defaults stay 3 shops, 5 Nearby
+minutes, 5 reviews and rounding up to PHP 0.50. Settings and companion-app
+projection contracts are in [Express](EXPRESS_API.md#super-admin-settings).

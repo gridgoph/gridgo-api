@@ -1036,8 +1036,8 @@ with the original page range or layout reapplied.
 ## Accept-first Express: send, accept, then pay
 
 Accept-first is the Express flow for issue reports DCF1099B and 1A336F51. The
-client sends the request, the shop has **60 seconds** to accept, and the client
-pays only after the shop accepts. Nobody reviews Express files by hand: uploads
+client sends the request, the shop has **60 seconds by default** to accept, and
+the client pays only after the shop accepts. Nobody reviews Express files by hand: uploads
 pass the automatic checks at upload and checkout, and the order is released to
 the shop at once.
 
@@ -1074,8 +1074,8 @@ over the instant QR limit outside review hours while cash is switched off).
 
 Accept-first prices each page at the shop's own listing price, for documents as
 well as A3 and plans. The GRIDGO fee is the **higher of a minimum and a rate of
-the printing**, and printing plus fee is **rounded up to the next PHP 0.50**. The
-shop keeps its full price: `supplierPlatformPayoutMinor` equals the printing
+the printing**, and printing plus fee is **rounded up to the next PHP 0.50 by
+default**. The shop keeps its full price: `supplierPlatformPayoutMinor` equals the printing
 subtotal. Defaults are PHP 5 (`500`) and 20% (`2000` basis points):
 
 | Printing | GRIDGO fee | Total |
@@ -1087,8 +1087,12 @@ subtotal. Defaults are PHP 5 (`500`) and 20% (`2000` basis points):
 
 The rule is snapshotted on the order as service fee schedule version 3
 (`{version:3, rule:"express_minimum_or_rate", minimumMinor, rateBps,
-roundTotalUpToMinor:50}`), computed with exact integer arithmetic. The database
-function `gridgo_service_fee` and the committed-order guard use the same rule.
+roundTotalUpToMinor:50}`), computed with exact integer arithmetic. When
+`expressCheckout.roundTotalUpTo50Centavos` is false, new schedules use
+`roundTotalUpToMinor:1`: ceil to one centavo, with no PHP 0.50 increment.
+For example, PHP 36.12 plus 20% totals PHP 43.35 instead of PHP 43.50.
+Existing schedules retain their stored increment, including extras accepted
+later. The database function `gridgo_service_fee` and the committed-order guard use the same rule.
 Delivery is added after rounding, so a delivery total may end anywhere; pickup has
 no minimum order. Non-Express orders keep the progressive brackets in
 [Service fees](SERVICE_FEE_API.md); the Express rule never applies to them.
@@ -1125,7 +1129,7 @@ return `null` and zero samples.
 
 Both shop-list routes also return `awayShopCount`: selectable printers in zones
 B/C after the caller's type/verification filters, before nearby-list expansion.
-The after-three option uses the request-specific `reroute.searchAway.shopCount`
+The end-of-round option uses the request-specific `reroute.searchAway.shopCount`
 described below. A printer may be a shop or a home printer; closed, incapable or
 below-minimum choices do not count.
 
@@ -1171,18 +1175,27 @@ How the rule meets other money:
 - **A3 and plans** sent with `acceptFirst` use this flow and this fee. Without
   it they keep the existing A3 extension below.
 
-### Waiting for the shop (60 seconds)
+### Waiting for the shop (configured accept window)
 
 `expressOrder` adds, for the owning client and staff:
 
 - `acceptFlow: 2`
-- `acceptWindowSeconds: 60`
+- `acceptWindowSeconds`: the offer's snapshotted `shopAcceptance.windowSeconds` (default `60`)
 - `averageAnswerSeconds`, `answerTimeSampleCount`, `answerTimeWindowDays`
 - `request`: `{ requestId, attempt, previousOrderId, nextOrderId, shopInRound, shopsPerRound: 3 }`
 - `reroute`, `money`, `payment` and `pickupPoint`
 
-`order.shopAcceptance.deadlineAt` is the send time plus 60 seconds. The server
-checks deadlines every second.
+`shopMoney.acceptanceSeconds` configures each new offer's real deadline and
+`expressOrder.acceptWindowSeconds`; both come from the same offer snapshot.
+Changing settings does not change an existing deadline. Client, shop owner,
+manager and staff projections all carry the configured window, including order
+and job list/detail responses. Older offers without a window snapshot retain
+the 60-second fallback. The server checks deadlines every second.
+
+Shop staff and managers also receive `expressOrder.acceptFlow: 2` so their
+existing permitted extras actions can distinguish accept-first work. Legacy
+pay-first projections do not gain an accept-first flag; money/privacy and shop
+membership permissions are unchanged.
 
 The shop answers with the existing `POST /orders/:id/express/accept` and
 `/decline` routes. A decline or a missed window gives the shop **no warning**. It
@@ -1213,7 +1226,7 @@ now, in the client's sort order, within the original printer's zone or closer:
   `distanceMeters`, `readyAt`, `printingMinor`, `gridgoFeeMinor`,
   `deliveryFeeMinor`, `totalMinor` and `previousTotalMinor`. When signed approval
   proof is required, every move waits here so the client can sign.
-- **Three shops asked in the round**: `reroute.status = "exhausted"` with
+- **Configured number of shops asked in the round (default three)**: `reroute.status = "exhausted"` with
   `searchAway: { available, deliveryFeeMinor, shopCount }`. `shopCount` counts
   currently eligible, untried printers beyond this request's nearby zone, using
   the same exact-file quotes and filters as rerouting (zero when none remain).
@@ -1229,7 +1242,7 @@ now, in the client's sort order, within the original printer's zone or closer:
 | `accept` | `price_check` | `expectedTotalMinor`, optional `approval` | Sends to the candidate. A different total returns `409 express_price_changed` and changes nothing. |
 | `pick` | any wait | `supplierId`, `expectedTotalMinor`, optional `approval` | Sends to a shop from `POST /express/shops` and starts a new round. A shop that already refused returns `409 express_shop_already_asked`. |
 | `search_away` | `exhausted` | — | Starts a new round beyond the nearby zone. The away delivery fee shown on the button is accepted by this tap. |
-| `keep_trying` | `exhausted` | — | `status: "retrying"` for 5 minutes (`retryUntil`), checking nearby shops every 30 seconds. Then `exhausted` again, and the client is notified. |
+| `keep_trying` | `exhausted` | — | `status: "retrying"` for the request's configured Nearby minutes (default 5, `retryUntil`), checking nearby shops every 30 seconds. Then `exhausted` again, and the client is notified. |
 | `cancel` | any wait | — | Same as `/express/cancel`. |
 
 Unanswered `price_check` and `exhausted` waits close after **10 minutes**
@@ -1313,13 +1326,35 @@ omitted values). Operations and Super Admin read the effective values from
 |---|---|---|
 | `feeMinimumMinor` | `500` | GRIDGO fee minimum |
 | `feeRateBps` | `2000` | GRIDGO fee rate of printing (0–10000) |
+| `roundTotalUpTo50Centavos` | `true` | Boolean; false ceils new fee totals to one centavo instead of PHP 0.50 |
+| `shopsPerRound` | `3` | Whole number of shops to try before asking the client (1–20) |
+| `keepTryingNearbyMinutes` | `5` | Whole minutes of Nearby retry (1–60) |
 | `paymentConfirmation` | `manual` | `manual` or `gateway`. `gateway` returns `409 payment_gateway_not_configured` until a payment gateway is connected. |
 | `manualQrInstantMaxMinor` | `30000` | QR at or under this releases the shop on the receipt; also the home-printer order cap |
 | `manualQrReviewMinutes` | `3` | Review time for larger QR payments (1–60) |
 | `manualQrReviewOpens` / `manualQrReviewCloses` | `08:00` / `17:00` | Manila review hours; QR over the limit is hidden outside them |
 
-Invalid values return `400 invalid_express_checkout_settings`. New sends snapshot
-the fee on their order; a sent order never changes when the settings change.
+All settings writes require `expectedVersion` and a nonempty `reason`. Stale
+versions return `409 settings_version_conflict`; missing reasons return
+`400 settings_reason_required`. Invalid values return
+`400 invalid_express_checkout_settings`. The existing
+`settings.operational_update` audit/change log records actor, time, reason and
+previous/current values. Partial patches keep omitted values.
+
+New sends snapshot the fee on their order and the routing controls as
+`expressOrder.routing.shopsPerRound` / `keepTryingNearbyMinutes`. All subsequent
+attempts and rounds in that request preserve those routing controls; old requests
+without them keep 3 shops / 5 minutes. Responses use the request snapshot for
+`request.shopsPerRound`. A settings save does not rewrite orders, active timers,
+prices or retry deadlines. The review threshold is separately configured through
+`shopLeaderboard.minimumReviewsForStars` (default 5; integer 1–10000), documented
+in [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
+
+Apply migration `1796034000000_express_configurable_rules` before this release.
+It adds the four defaults without overwriting configured keys, validates their
+stored types/ranges, and extends the SQL Express fee/extras guards to accept
+increments 50 and 1. It rewrites no order or operational record. Omitted settings
+retain today's behavior on fresh installs and old deployments.
 
 ### Home printers
 

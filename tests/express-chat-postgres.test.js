@@ -27,10 +27,12 @@ test('position migration preserves existing chronological history and read marke
   });
 });
 
-async function sentOrder(t) {
+async function sentOrder(t, { rounding = true, acceptanceSeconds = 60 } = {}) {
   const db = createDatabase(process.env); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
+  store.settings.expressCheckout = { roundTotalUpTo50Centavos: rounding };
+  store.settings.shopMoney = { ...store.settings.shopMoney, acceptanceSeconds };
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) Object.assign(item, { subcategoryCode: 'document_printing', express: true,
@@ -241,4 +243,43 @@ test('failed acceptance notice rolls back extras money, ownership and the system
     assert.equal((await db.query("SELECT count(*)::int n FROM client_shop_chat_messages WHERE order_id=$1 AND system_event='accepted'", [orderId])).rows[0].n, 0);
     assert.equal((await db.query('SELECT owner_worker_key FROM client_shop_chat_threads WHERE order_id=$1', [orderId])).rows[0].owner_worker_key, null);
   } finally { await db.query('DROP TRIGGER chat452_fail_notice ON notifications; DROP FUNCTION chat452_fail_notice()'); }
+});
+
+test('staff read accept-first flags and configured windows on job/order lists and can agree extras with rounding disabled', { skip }, async t => {
+  const { db, api, orderId, getOutput } = await sentOrder(t, { rounding: false, acceptanceSeconds: 120 });
+  const detail = await api('other', 'GET', `/orders/${orderId}`, null, shop);
+  assert.equal(detail.status, 200, JSON.stringify(detail.body));
+  const orders = await api('other', 'GET', '/orders', null, shop);
+  assert.equal(orders.status, 200, JSON.stringify(orders.body));
+  const jobs = await api('other', 'GET', '/jobs', null, shop);
+  assert.equal(jobs.status, 200, JSON.stringify(jobs.body));
+  const listedOrder = orders.body.orders.find(o => o.id === orderId);
+  const listedJob = jobs.body.jobs.find(j => j.id === orderId);
+  assert.ok(listedOrder); assert.ok(listedJob);
+  for (const record of [detail.body.order, listedOrder, listedJob]) {
+    assert.equal(record.expressOrder.acceptFlow, 2);
+    assert.equal(record.expressOrder.acceptWindowSeconds, 120);
+    assert.equal(record.expressOrder.money, undefined);
+    assert.equal(record.supplierSubtotalMinor, undefined);
+    assert.equal(record.payoutMilestones, undefined);
+  }
+  const thread = `/orders/${orderId}/client-shop-chat`;
+  const message = await api('client', 'POST', `${thread}/messages`, { body: 'Please staple 3 sets for PHP 1.01 per set.' });
+  const extra = await api('other', 'PATCH', `/orders/${orderId}/express/extras`, { expectedVersion: 0,
+    items: [{ label: 'Staple by set', quantity: 3, unitPriceMinor: 101, agreedMessageId: message.body.message.id }] }, shop);
+  assert.equal(extra.status, 200, JSON.stringify(extra.body));
+  const accepted = await api('other', 'POST', `/orders/${orderId}/express/accept`, {}, shop);
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body) + getOutput());
+  const loaded = await loadStore(db), order = loaded.orders.find(o => o.id === orderId);
+  assert.equal(order.serviceFeeSchedule.roundTotalUpToMinor, 1);
+  assert.equal(order.totalMinor, 13324);
+  assert.equal(order.supplierSubtotalMinor, 11103);
+  assert.equal(order.serviceFeeMinor, 2221);
+  await assert.rejects(db.query('UPDATE orders SET total_minor=total_minor+1 WHERE id=$1', [orderId]), /immutable|inconsistent/);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.shopMemberships.find(m => m.userId === 'other').status = 'removed';
+    await saveStore(db, store);
+  });
+  assert.equal((await api('other', 'GET', `/orders/${orderId}`, null, shop)).status, 403);
 });
