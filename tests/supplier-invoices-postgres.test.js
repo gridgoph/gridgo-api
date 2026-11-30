@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { fixture, AT } from './fixtures/reschedule.js';
-import { apiForTest } from './fixtures/reschedule-http.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const finance = '/ops/finance/supplier-invoices';
@@ -215,7 +215,10 @@ test('database membership and approval govern Finance and shop intake, ignoring 
 });
 
 test('a failed database write rolls back invoice details, audit and administrator notifications together', { skip: !DATABASE_URL }, async t => {
-  const { db, api } = await setup(t);
+  const { db } = await setup(t, false);
+  // Keep the fixture's production promise in the future so the startup sweep
+  // cannot independently append late-production audit rows between snapshots.
+  const api = await apiForTest(t, domainClockEnv(AT));
   await ready(api); await attach(api);
   // Fail the final audit insertion after the invoice row has been written.
   await db.query(`CREATE FUNCTION gg62_reject_invoice_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN

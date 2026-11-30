@@ -51,15 +51,18 @@ The database files live only on the explicitly named volume `gridgo_postgres_dat
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
 
 The API image carries Alpine `fontconfig`, `font-urw-base35` and `font-dejavu`.
-Poppler uses these to substitute the standard 14 PDF fonts (including Helvetica,
-Times, Courier, Symbol and ZapfDingbats) and provide broader fallback coverage
-for PDFs with non-embedded fonts. Without installed substitutes, text can silently
+The image installs `deploy/99-gridgo-pdf-fonts.conf` so Helvetica/Arial resolve
+to Nimbus Sans, Times to Nimbus Roman, Courier to Nimbus Mono PS, Symbol to
+Standard Symbols PS and ZapfDingbats to D050000L. These URW substitutes preserve
+standard PDF metrics, including bold/italic selection; DejaVu remains the
+fallback for other families. Without installed substitutes, text can silently
 disappear from artwork previews and prepared print PDFs while shapes remain.
 Embedded fonts continue to use the document's own glyphs. CI installs the Ubuntu
 equivalents (`fontconfig`, `fonts-urw-base35`, `fonts-dejavu-core`) and checks text
 pixels in source pages, previews and prepared print pages inside the built image
-as uid 1001 before publication. It also verifies embedded-font raster pixels are
-independent of installed substitutes.
+as uid 1001 before publication. The image check asserts the family/style matches
+and compares the non-embedded Helvetica fixture against an isolated URW-only
+render, while embedded-font raster pixels remain independent of substitutes.
 
 ## 2. Required environment and secret files
 
@@ -652,7 +655,11 @@ WHERE n.nspname = 'public' AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 ) ORDER BY c.relname;
 
 SELECT format('REINDEX INDEX CONCURRENTLY %I.%I;', n.nspname, c.relname)
@@ -713,7 +720,11 @@ WHERE n.nspname = 'public' AND NOT i.indisvalid AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 )
 \gexec
 SQL
@@ -824,3 +835,61 @@ increment. Existing orders, fee snapshots, active timers, payout plans and
 production switches remain unchanged. The defaults stay 3 shops, 5 Nearby
 minutes, 5 reviews and rounding up to PHP 0.50. Settings and companion-app
 projection contracts are in [Express](EXPRESS_API.md#super-admin-settings).
+
+
+## Call timer read scope
+
+Migration `1796067000000_call_sweep_reads` builds `order_calls_active_sweep_idx`
+concurrently, indexing only ringing/accepted calls by UUID for the one-second
+seek scan. Check its `indisvalid`/`indisready` flags with the index validation
+query above. The same recovery query includes this index; an interrupted build
+is repaired with `REINDEX INDEX CONCURRENTLY`, never by changing migration rows.
+
+The call timer reads current order assignment/window and party membership/approval
+facts in one read-only snapshot. A valid call takes no domain lock and reads no
+notification, audit or location history. A due transition still acquires the
+original domain lock, reloads the complete writable graph and repeats the policy
+before using the existing save/outbox/audit boundary. Call-history cleanup retains
+its domain transaction, reads 200 calls at a time through the primary key, and
+loads only each batch's policy facts; retention windows and deletion rules stay
+the same. Actual due transitions still use a full load and remain a follow-up.
+
+Run `scripts/benchmark-call-sweeps.mjs` only against a private migrated test
+database. It resets synthetic fixtures, compares old and scoped idle-call/history
+reads at 1x and 10x notification/audit/location row counts, checks equal outcomes,
+and reports median/p95 timings plus query/row budgets and the active-call plan.
+`PERF_HISTORY_COUNTS` supplies the three baseline counts, and `PERF_SAMPLES`
+controls measured repetitions after a warm-up. Production request-log acceptance
+and rollout remain separate release checks; no production statistics settings
+are changed by this slice.
+
+
+## Express-group timer read scope
+
+Migration `1796071000000_express_group_sweep_reads` builds five indexes
+concurrently: pending group pushes, cross-group user cooldowns (including
+inactive memberships), linked group orders, and per-order supplement/refund
+facts. Validate their `indisvalid`/`indisready` flags with the query above;
+interrupted builds use the same `REINDEX INDEX CONCURRENTLY` recovery.
+Existing group state/deadline and primary-key indexes support active candidates
+and 200-group seek batches.
+
+Idle Express-group ticks now decide work in one read-only repeatable-read
+snapshot. They retain the old trigger and run the unchanged group policy on
+disposable scoped graphs, including terminal groups' pending order/refund work
+and all visible memberships needed for per-user push cooldowns. Group notices,
+refunds and invalidates from a probe are discarded. A positive decision still
+acquires the original domain lock, reloads the complete writable graph and
+repeats the policy before the existing atomic save/audit/inbox/outbox boundary.
+Dispatch, accept-first Express and group positive-work saves, and checkout,
+remain full-store follow-ups; this release does not move their maintenance.
+
+Run `scripts/benchmark-express-group-sweeps.mjs` only against a private migrated
+test database. It resets synthetic fixtures, compares full-load and scoped
+open-group, unchanged ordered-group and throttled-push decisions at 1x and
+10x notification/audit/location counts, asserts flat scoped query/row budgets,
+and prints default-planner and index-validity evidence. `PERF_HISTORY_COUNTS`
+sets the three baseline counts; `PERF_SAMPLES` defaults to seven measured
+samples after warm-up. These local worker timings do not establish production
+request-log acceptance; release and production checks remain with the release
+authority.

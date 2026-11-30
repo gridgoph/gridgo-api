@@ -351,7 +351,7 @@ import { isPickupChatRoute, pickupChatUnread, pickupChatUnreadCounts, purgeClose
 import { routeClientShopChat, isClientShopChatRoute } from './client-shop-chat-routes.js';
 import { sanitizeChatUpload } from './chat-image-sanitizer.js';
 import { purgeClosedDeliveryChats, routeDeliveryChat } from "./delivery-chat.js";
-import { isOrderCallRoute, routeOrderCalls, reconcileCalls, purgeClosedCalls, callParty } from "./order-calls.js";
+import { isOrderCallRoute, routeOrderCalls, reconcileCalls, callParty } from "./order-calls.js";
 import {
   isFirstmateIssueReportsRoute,
   isStaffIssueReportsRoute,
@@ -388,6 +388,8 @@ import {
   saveDeviceTokenStore,
   saveStore,
 } from "./postgres-store.js";
+import { sweepCallLifecycle, purgeCallHistory } from './call-sweeps.js';
+import { sweepExpressGroups } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
 
@@ -2112,8 +2114,7 @@ async function sweepOrderCallHistory() {
   const candidate = await database.query('SELECT 1 FROM order_calls LIMIT 1');
   if (!candidate.rowCount) return;
   await enqueueMutation(async () => {
-    const store = await load();
-    await purgeClosedCalls(database, store, now());
+    await purgeCallHistory(database, now());
   });
 }
 
@@ -8700,11 +8701,7 @@ async function sweepCalls() {
   if (callsBusy) return;
   callsBusy = true;
   try {
-    const active = await database.query(`SELECT 1 FROM order_calls WHERE ${activeOrderSql('order_calls.order_id')} AND state IN ('ringing','accepted') LIMIT 1`);
-    if (active.rowCount) await enqueueMutation(async () => {
-      const store = await load();
-      if (await reconcileCalls(database, store, { createId: id, at: now() })) await save(store);
-    });
+    await sweepCallLifecycle({ database, load, save, createId: id, now });
   } catch { console.warn("call lifecycle sweep failed"); }
   finally { callsBusy = false; }
 }
@@ -8767,8 +8764,7 @@ async function runLifecycleWork() {
         if(candidate.rowCount)await enqueueMutation(async()=>{const store=await load();if(expireExpressPayments(store,{at:now(),id}))await save(store);});
       },
       async () => {
-        const due=await database.query(`SELECT 1 FROM express_groups WHERE state IN ('open','checkout_open','ordered') AND ${activeOrderSql("(data->>'orderId')")} UNION ALL SELECT 1 FROM express_group_members m JOIN express_groups g ON g.id=m.group_id WHERE jsonb_array_length(COALESCE(m.data->'pushPending','[]'))>0 AND ${activeOrderSql("(g.data->>'orderId')")} LIMIT 1`);
-        if(due.rowCount)await enqueueMutation(async()=>{const s=await load();if(sweepGroups(s,{id,at:now()}))await save(s);});
+        await sweepExpressGroups({ database, load, save, id, now });
       },
       () => sweepDispatchOffers(true),
       async () => {
