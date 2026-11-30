@@ -12,7 +12,7 @@ import {awardExpressFriendPass} from '../src/express-rewards.js';
 test('Express checkout, reassignment and dynamic reward survive PostgreSQL round trips', {skip:!process.env.DATABASE_URL},async t=>{
  const db=createDatabase({DATABASE_URL:process.env.DATABASE_URL});t.after(()=>db.close());
  await resetDatabase(db,'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
- const store=fixture();store.orders=[];store.orderJobs=[];store.orderLineItems=[];store.orderLineItemOptions=[];store.orderInvoices=[];
+ const store=fixture();store.settings.expressDeliveryMinimumMinor=0;store.orders=[];store.orderJobs=[];store.orderLineItems=[];store.orderLineItemOptions=[];store.orderInvoices=[];
  store.taxonomy=defaultTaxonomy();
  for(const service of store.supplierServices)service.categoryCode='document_publication';
  for(const item of store.catalogItems)Object.assign(item,{subcategoryCode:'document_printing',express:true,pricingUnit:'per_page',printLayouts:['fit_to_paper']});

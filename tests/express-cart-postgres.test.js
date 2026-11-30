@@ -14,6 +14,7 @@ async function setup(t) {
   t.after(() => database.close());
   await resetDatabase(database, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
+  store.settings.expressDeliveryMinimumMinor = 0;
   for (const key of ['orders', 'orderJobs', 'orderLineItems', 'orderLineItemOptions', 'orderInvoices']) store[key] = [];
   store.taxonomy = defaultTaxonomy();
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
@@ -47,7 +48,7 @@ for (const fulfillmentMode of ['pickup', 'delivery']) {
     });
     assert.equal(drafted.status, 201, JSON.stringify(drafted.body));
     const cartId = drafted.body.cartId;
-    const print = { colour: 'colour', paper: 'a4', paperStock: null, sides: 'two', rateMinor: 500,
+    const print = { deliveryMinimumMinor: 0, colour: 'colour', paper: 'a4', paperStock: null, sides: 'two', rateMinor: 500,
       acceptedWarnings: ['paper_size_mismatch', 'rgb_colour'] };
     // Both full mutation loads and the lazy CART_READ graph must retain the same facts.
     for (const loaded of [await loadStore(database), await loadHotReadStore(database, 'clerk_client', `/me/carts/${cartId}`)]) {

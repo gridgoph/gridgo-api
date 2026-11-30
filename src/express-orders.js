@@ -3,7 +3,7 @@ import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js'
 import { publicExpressPrint } from './express-shop-pricing.js';
 import {recordMissedOffer} from './shop-job-policy.js';
 import {shopMoneySettings} from './shop-money-settings.js';
-import { homePrinterStatus, recordHomeOffer, snapshotHomePrinter, homeDistance } from './home-printers.js';
+import { homePrinterStatus, recordHomeOffer, snapshotHomePrinter, homeDistance, homePrinterNameVisible } from './home-printers.js';
 import { groupExpressMoved, cancelGroupExpressOrder } from './group-express-recovery.js';
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { staffExpressProjection } from './shop-staff-order.js';
@@ -23,7 +23,7 @@ import { projectExpressNightFinish, projectShopFinish, projectListingGroup } fro
 import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
-import { EXPRESS_ACCEPT_FIRST_MS, EXPRESS_SHOPS_PER_ROUND } from './express-checkout-rules.js';
+import { EXPRESS_ACCEPT_FIRST_MS, EXPRESS_SHOPS_PER_ROUND, expressAnswerTime } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 
 export const EXPRESS_ACCEPT_MS = 5 * 60_000;
@@ -105,7 +105,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       deliveryFeeMinor:fulfillmentMode==='delivery'?deliveryFeeForDistance(distance,store.settings):null,
       walkingTimeMinutes:fulfillmentMode==='pickup'?Math.ceil((home?Math.max(500,Math.ceil(distance/500)*500):distance)/80):null,walkingEstimateSource:fulfillmentMode==='pickup'?'straight_line_80m_per_minute':null,
       isOpenNow:!!shopAvailability,selectable:!!availability,openStatus:shopAvailability?(shopAvailability.nightWindow&&!shopAvailability.nightWindow.home?'night':'open'):'closed',
-      rating:publicShopRating(store,supplierId),jobsAhead,
+      rating:publicShopRating(store,supplierId),jobsAhead,...expressAnswerTime(store,supplierId,at),
       logo:expressShopLogo(store,supplierId,home),services:expressShopServices(store,supplierId,at),
       paymentMethods:expressPaymentMethods(store,user,{home,verified,fulfillmentMode}),
       readyAt:availability?projection.promiseBy:null,deliveryAvailable:availability?.deliveryAvailable||false,nightWindow:availability?.nightWindow||null,busy:jobsAhead>=3,isNew:Number.isFinite(age)&&age>=0&&age<7*86400000});
@@ -154,6 +154,8 @@ function acceptFirstProjection(order,{own,staff,shop}) {
     shopInRound:e.routing?.roundAsked||1,shopsPerRound:EXPRESS_SHOPS_PER_ROUND};
   if(!own&&!staff)return shop?{request:{attempt:out.request.attempt},acceptFlow:2,acceptWindowSeconds:out.acceptWindowSeconds,
     ...(e.shopExtras?{shopExtras:publicShopExtras(order)}:{})}:out;
+  Object.assign(out, e.answerTime || {averageAnswerSeconds:null,answerTimeSampleCount:0,answerTimeWindowDays:30});
+  if(own&&homePrinterNameVisible(order,{id:order.clientId,role:'client'}))out.homePrinterFirstName=order.homePrinter.firstName||null;
   const r=e.reroute;
   out.reroute=r?{status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
     candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
@@ -242,6 +244,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
 export function createExpressSnapshot(cart,lines,at,{pickupPin=false}={}) {
  const routing=lines[0].expressPrint?.routing;
  return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
+  ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
   ...(routing?{acceptFlow:2,routing:structuredClone(routing)}:{}),
   // Version 2 has no counter code until the client taps "I'm on my way" (src/pickup-pin.js).
   ...(pickupPin?{handoverVersion:PICKUP_PIN_VERSION}:{pickupCode:String(randomInt(1000000)).padStart(6,'0')}),events:[{state:'sending',at,supplierId:lines[0].supplierId}],

@@ -14,7 +14,7 @@ const ok=r=>{assert.ok(r.status>=200&&r.status<300,JSON.stringify(r.body));retur
 async function setup(t) {
  const db=createDatabase(process.env);t.after(()=>db.close());
  await resetDatabase(db,'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
- const store=fixture();store.taxonomy=defaultTaxonomy();
+ const store=fixture();store.settings.expressDeliveryMinimumMinor=0;store.taxonomy=defaultTaxonomy();
  for(const key of ['orders','orderJobs','orderLineItems','orderLineItemOptions','orderInvoices','catalogOptionGroups','catalogOptions'])store[key]=[];
  for(const item of store.catalogItems)Object.assign(item,{subcategoryCode:'document_printing',express:true,pricingUnit:'per_page',printLayouts:['fit_to_paper'],basePriceMinor:300});
  for(const service of store.supplierServices)Object.assign(service,{categoryCode:'document_publication',turnaroundHours:1,standardTurnaroundHours:1});

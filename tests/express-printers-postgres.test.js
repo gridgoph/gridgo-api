@@ -13,7 +13,7 @@ const ok=response=>{assert.ok(response.status>=200&&response.status<300,JSON.str
 async function setup(t,productType) {
  const db=createDatabase(process.env);t.after(()=>db.close());
  await resetDatabase(db,'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
- const store=fixture();store.taxonomy=defaultTaxonomy();
+ const store=fixture();store.settings.expressDeliveryMinimumMinor=0;store.taxonomy=defaultTaxonomy();
  for(const key of ['orders','orderJobs','orderLineItems','orderLineItemOptions','orderInvoices','catalogOptionGroups','catalogOptions'])store[key]=[];
  for(const item of store.catalogItems) {
   Object.assign(item,{subcategoryCode:productType==='plans'?'blueprint_cad_plotting':'document_printing',express:true,

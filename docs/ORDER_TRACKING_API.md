@@ -24,7 +24,7 @@ anyone else get no tracker. Orders with no shop yet omit it.
     { "key": "accepted", "status": "done", "at": "2026-11-27T06:41:00.000Z", "byFirstName": "Tomas" },
     { "key": "printing", "status": "current", "at": "2026-11-27T06:50:00.000Z", "byFirstName": "Tomas",
       "progress": { "done": 60, "total": 100, "unit": "pages", "updatedAt": "2026-11-27T07:02:00.000Z" } },
-    { "key": "ready", "status": "upcoming", "at": null, "expectedAt": "2026-11-27T07:30:00.000Z" },
+    { "key": "ready", "status": "upcoming", "at": null, "expectedAt": "2026-11-27T07:30:00.000Z", "byFirstName": null },
     { "key": "picked_up", "status": "upcoming", "at": null }
   ],
   "notifiesEveryStep": true,
@@ -40,8 +40,11 @@ anyone else get no tracker. Orders with no shop yet omit it.
   Delivery and hub details stay on their existing fields (`deliveryMilestones`,
   rider location); a delivery stays on `ready` until it is handed over.
 - `sent` is when the current shop received the order (after an Express move, the
-  move). `accepted` and `printing` carry the first name of the person who did
+  move). `accepted`, `printing` and `ready` carry the first name of the person who did
   it: the Staff member when Staff acted, otherwise the account holder.
+  `ready.byFirstName` uses the ready transition's actor, including on scoped
+  order/job reads. It is `null` before readiness or when historical actor
+  evidence is unavailable; the API never substitutes the accepting person.
 - `readyBy` is the client's promised time (`promiseBy`); the shop sees its own
   `readyBy`. While printing with a reported count, it becomes the pace estimate
   (`readyBySource: "progress"`), never earlier than now.

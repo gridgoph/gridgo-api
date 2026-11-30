@@ -131,3 +131,11 @@ export function expressAcceptRate(store, supplierId, at, period) {
   if (row.offered) row.rate = Number((row.accepted / row.offered).toFixed(4));
   return row;
 }
+
+/** Actual answers in the last 30 days; a timeout is not an answer. */
+export function expressAnswerTime(store, supplierId, at) {
+  const samples = expressOfferOutcomes(store, supplierId, at)
+    .filter(offer => offer.status !== 'timed_out' && Number.isFinite(offer.answerSeconds));
+  return { averageAnswerSeconds: samples.length ? Math.round(samples.reduce((sum, offer) => sum + offer.answerSeconds, 0) / samples.length) : null,
+    answerTimeSampleCount: samples.length, answerTimeWindowDays: 30 };
+}

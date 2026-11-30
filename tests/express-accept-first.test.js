@@ -182,6 +182,8 @@ test('after three shops the client chooses: search away, keep trying nearby for 
   assert.equal(row.expressOrder.reroute.status, 'exhausted');
   assert.deepEqual(publicExpress(row, ctx.client).reroute.options, ['search_away', 'keep_trying', 'pick', 'cancel']);
   assert.equal(row.expressOrder.reroute.searchAway.available, true);
+  assert.equal(row.expressOrder.reroute.searchAway.shopCount, 1);
+  assert.equal(publicExpress(row, ctx.client).reroute.searchAway.shopCount, 1);
   // Keep trying: nobody new nearby, so after five minutes the client is asked again.
   await ctx.express('reroute', ctx.client, row.id, { action: 'keep_trying' }, later(5));
   assert.equal(row.expressOrder.reroute.status, 'retrying');
