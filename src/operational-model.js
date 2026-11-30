@@ -1,4 +1,5 @@
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
+import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
@@ -287,6 +288,8 @@ export function defaultOperationalSettings() {
     testerSignupFormUrlTemplate: null,
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
+    expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
+    paymentGatewayDisplayName: paymentGatewayDisplayName(),
     expressLightColourMaxBps: 2500,
     orderChatCloseAfterPickupHours: 24,
     groupPaymentTimeoutMinutes: 10,
@@ -358,6 +361,7 @@ export function defaultOperationalSettings() {
 }
 
 export function validateOperationalSettings(settings) {
+  validateExpressDisplaySettings(settings, fail);
   validateSupplierOnboardingSettings(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);

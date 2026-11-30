@@ -13,6 +13,7 @@ import { supplierMatchBlockersFor } from '../src/supplier-eligibility.js';
 const at = time => `2026-11-23T${time}:00+08:00`;
 function setup() {
   const {store,client} = fixture({express:true});
+  store.settings.expressDeliveryMinimumMinor=0; // Low-value availability fixtures.
   for (const item of store.catalogItems) Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',turnaroundMode:'override',turnaroundMinutes:15,turnaroundHours:0.25,printLayouts:['fit_to_paper']});
   for (const service of store.supplierServices) service.categoryCode='document_publication';
   for (const profile of store.supplierProfiles) profile.availability={nightJobs:'all_night',printerDemandPings:true};

@@ -2,6 +2,7 @@ import { nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { homeDistance } from './home-printers.js';
 import { expressFail, expressShopList } from './express-orders.js';
 import { expressFilterData } from './express-shop-facts.js';
+import { expressDeliveryMinimumMinor } from './express-display-settings.js';
 
 export const EXPRESS_PRINTER_SORTS=['nearby','nearest','all_davao','fastest','ready_soonest','top_rated','lowest_price','cheapest','fewest_jobs'];
 
@@ -43,6 +44,8 @@ export function expressPrinterChoices(store,user,options,at,quotedRows=null) {
  if(sort==='lowest_price'&&!options.files?.some(file=>file.paper==='a3'||file.productType==='plans')&&options.productType!=='plans')expressFail(400,'express_shop_pricing_required');
  rows.sort(expressPrinterOrder(store,location,sort));
  return {shops:rows,sort,expandedZones,expanded:expandedZones.length>0,
+  expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
+  awayShopCount:all.filter(row=>row.selectable&&['B','C'].includes(row.zone?.code)&&(!shopsOnly||row.printerType==='shop')&&(!verifiedOnly||row.verified)).length,
   expansionReason:expandedZones.length?'fewer_than_three_open_printers':null,
   // Same zones as the list, before the type/verified filters, so the Filters panel can count every choice.
   filterData:expressFilterData(zones?all.filter(row=>zones.includes(row.zone.code)):all),
@@ -55,6 +58,6 @@ export function fastestPermittedPrinter(choices,fareLimit) {
   &&(fareLimit==='any'||fareLimit==='nearby'&&shop.zone.code==='A'
    ||fareLimit==='up_to_149'&&shop.deliveryFareMinor<=14900));
  rows.sort((a,b)=>Date.parse(a.readyAt)-Date.parse(b.readyAt)||a.distanceMeters-b.distanceMeters||a.supplierId.localeCompare(b.supplierId));
- if(!rows.length)expressFail(409,'express_shop_unavailable');
+ if(!rows.length)expressFail(409,choices.shops.some(shop=>shop.unavailabilityReason==='express_delivery_minimum_not_met')?'express_delivery_minimum_not_met':'express_shop_unavailable');
  return rows[0];
 }

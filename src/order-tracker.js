@@ -67,7 +67,8 @@ export function orderTracker(store, order, user, at = new Date().toISOString()) 
   const acceptedAt = acceptance?.acceptedAt || acceptedEntry?.at || null;
   const acceptedBy = acceptance?.acceptedBy || acceptedEntry?.by || null;
   const printingEntry = firstTimeline(order, new Set(['production']), acceptedAt) || firstTimeline(order, PRINTING, acceptedAt);
-  const readyAt = order.readyAt || order.awaitingCollectionAt || firstTimeline(order, READY)?.at || null;
+  const readyEntry = firstTimeline(order, READY, acceptedAt);
+  const readyAt = order.readyAt || order.awaitingCollectionAt || readyEntry?.at || null;
   const finishedAt = order.expressOrder?.pickedUpAt || order.issueWindowOpenedAt || firstTimeline(order, DONE)?.at || null;
   const status = index => order.state === 'cancelled' ? (index < current ? 'done' : 'cancelled') : index < current || (index === 4 && current === 4) ? 'done' : index === current ? 'current' : 'upcoming';
   const count = order.productionCount;
@@ -79,7 +80,8 @@ export function orderTracker(store, order, user, at = new Date().toISOString()) 
     { key: 'printing', status: status(2), at: current >= 2 ? printingEntry?.at || null : null,
       byFirstName: current >= 2 ? firstName(store, printingEntry?.by) : null,
       progress: current === 2 && count ? { done: count.done, total: count.total, unit: count.unit, updatedAt: count.updatedAt } : null },
-    { key: 'ready', status: status(3), at: current >= 3 ? readyAt : null, expectedAt: current < 3 ? estimate.readyBy : null },
+    { key: 'ready', status: status(3), at: current >= 3 ? readyAt : null, expectedAt: current < 3 ? estimate.readyBy : null,
+      byFirstName: current >= 3 ? firstName(store, readyEntry?.by) : null },
     { key: delivery ? 'delivered' : 'picked_up', status: status(4), at: current >= 4 ? finishedAt : null },
   ];
   const e = order.expressOrder;

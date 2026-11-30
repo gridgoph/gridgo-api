@@ -9,6 +9,8 @@ const AT = '2026-09-23T01:00:00.000Z';
 const location = {lat:7.064,lng:125.6085};
 function setup() {
   const {store,client}=fixture({express:true});
+  // These low-value fixtures exercise pricing; the minimum has separate boundary coverage.
+  store.settings.expressDeliveryMinimumMinor=0;
   client.accountType='individual';
   addShop(store,'shop_c',{lat:7.08,lng:125.6085});
   for(const item of store.catalogItems) Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
