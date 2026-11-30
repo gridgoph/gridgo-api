@@ -921,5 +921,5 @@ with the targeted graphs at the configured `PERF_HISTORY_COUNTS` and ten times
 those counts. It prints graph-load medians/p95 and query/row budgets, local HTTP
 medians/p95 for four representative routes, and the new index's flags.
 `PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
-synthetic Clerk-signed test sessions and isolated API processes; these measurements
+locally signed session JWTs and isolated API processes; these measurements
 do not establish hosted-production request-log acceptance.
