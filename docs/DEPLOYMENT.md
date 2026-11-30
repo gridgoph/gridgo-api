@@ -653,7 +653,10 @@ WHERE n.nspname = 'public' AND c.relname IN (
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
   'ranking_finished_orders_idx',
-  'order_calls_active_sweep_idx'
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 ) ORDER BY c.relname;
 
 SELECT format('REINDEX INDEX CONCURRENTLY %I.%I;', n.nspname, c.relname)
@@ -715,7 +718,10 @@ WHERE n.nspname = 'public' AND NOT i.indisvalid AND c.relname IN (
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
   'ranking_finished_orders_idx',
-  'order_calls_active_sweep_idx'
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 )
 \gexec
 SQL
@@ -853,3 +859,34 @@ and reports median/p95 timings plus query/row budgets and the active-call plan.
 controls measured repetitions after a warm-up. Production request-log acceptance
 and rollout remain separate release checks; no production statistics settings
 are changed by this slice.
+
+
+## Express-group timer read scope
+
+Migration `1796071000000_express_group_sweep_reads` builds five indexes
+concurrently: pending group pushes, cross-group user cooldowns (including
+inactive memberships), linked group orders, and per-order supplement/refund
+facts. Validate their `indisvalid`/`indisready` flags with the query above;
+interrupted builds use the same `REINDEX INDEX CONCURRENTLY` recovery.
+Existing group state/deadline and primary-key indexes support active candidates
+and 200-group seek batches.
+
+Idle Express-group ticks now decide work in one read-only repeatable-read
+snapshot. They retain the old trigger and run the unchanged group policy on
+disposable scoped graphs, including terminal groups' pending order/refund work
+and all visible memberships needed for per-user push cooldowns. Group notices,
+refunds and invalidates from a probe are discarded. A positive decision still
+acquires the original domain lock, reloads the complete writable graph and
+repeats the policy before the existing atomic save/audit/inbox/outbox boundary.
+Dispatch, accept-first Express and group positive-work saves, and checkout,
+remain full-store follow-ups; this release does not move their maintenance.
+
+Run `scripts/benchmark-express-group-sweeps.mjs` only against a private migrated
+test database. It resets synthetic fixtures, compares full-load and scoped
+open-group, unchanged ordered-group and throttled-push decisions at 1x and
+10x notification/audit/location counts, asserts flat scoped query/row budgets,
+and prints default-planner and index-validity evidence. `PERF_HISTORY_COUNTS`
+sets the three baseline counts; `PERF_SAMPLES` defaults to seven measured
+samples after warm-up. These local worker timings do not establish production
+request-log acceptance; release and production checks remain with the release
+authority.

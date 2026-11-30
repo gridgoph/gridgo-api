@@ -389,6 +389,7 @@ import {
   saveStore,
 } from "./postgres-store.js";
 import { sweepCallLifecycle, purgeCallHistory } from './call-sweeps.js';
+import { sweepExpressGroups } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
 
@@ -8763,8 +8764,7 @@ async function runLifecycleWork() {
         if(candidate.rowCount)await enqueueMutation(async()=>{const store=await load();if(expireExpressPayments(store,{at:now(),id}))await save(store);});
       },
       async () => {
-        const due=await database.query(`SELECT 1 FROM express_groups WHERE state IN ('open','checkout_open','ordered') AND ${activeOrderSql("(data->>'orderId')")} UNION ALL SELECT 1 FROM express_group_members m JOIN express_groups g ON g.id=m.group_id WHERE jsonb_array_length(COALESCE(m.data->'pushPending','[]'))>0 AND ${activeOrderSql("(g.data->>'orderId')")} LIMIT 1`);
-        if(due.rowCount)await enqueueMutation(async()=>{const s=await load();if(sweepGroups(s,{id,at:now()}))await save(s);});
+        await sweepExpressGroups({ database, load, save, id, now });
       },
       () => sweepDispatchOffers(true),
       async () => {

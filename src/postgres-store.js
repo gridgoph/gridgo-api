@@ -1142,6 +1142,57 @@ export async function loadCallPolicyStore(database, calls) {
   });
 }
 
+/** Group timer policy only. All selections inherit the compatibility decoder's
+ * removed-order/basket visibility. Terminal groups can still have order-state,
+ * replacement, refund or push work, so they are not filtered by group state.
+ */
+export async function loadExpressGroupSweepStore(database, cursor = null) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    const after = column => cursor === null ? '' : `AND ${column} > $1`;
+    const values = cursor === null ? [] : [cursor];
+    await read('express_groups', `WHERE id IN (
+      SELECT id FROM express_groups WHERE state IN ('open','checkout_open') ${after('id')}
+      UNION SELECT group_id FROM express_group_members
+        WHERE jsonb_array_length(COALESCE(data->'pushPending','[]'))>0 ${after('group_id')}
+      UNION SELECT g.id FROM express_groups g JOIN orders o ON o.id=g.data->>'orderId'
+        WHERE g.data->>'orderId' IS NOT NULL ${after('g.id')} AND (
+          o.state IS DISTINCT FROM g.data->>'lastOrderState'
+          OR o.data#>>'{groupOrder,shopDecision,status}'='pending'
+          OR o.state='cancelled')
+      ) ORDER BY id LIMIT 200`, values);
+    if (!loaded.express_groups.length) return graph.finish();
+    const groups = loaded.express_groups, groupIds = groups.map(row => row.id);
+    const memberTable = TABLES.find(table => table.name === 'express_group_members');
+    const readMembers = async (column, ids) => (await database.query(
+      `SELECT ${memberTable.columns.join(', ')} FROM express_group_members WHERE ${column}=ANY($1::text[])`, [ids])).rows;
+    const members = await readMembers('group_id', groupIds);
+    // Cooldowns are per user across all groups, including inactive memberships.
+    // Context members outside this batch influence the clock but have no parent
+    // group here, so flushGroupPushes cannot produce work for them in this batch.
+    loaded.express_group_members = members;
+    const userIds = [...new Set(members.filter(row => row.data?.pushPending?.length).map(row => row.user_id))];
+    // Apply the same visibility policy through selected parent IDs. The generic
+    // member anti-join can choose a scan of every retained group even when its
+    // user filter selects only a few memberships. Parents exist by the member FK.
+    if (userIds.length) {
+      const contextMembers = await readMembers('user_id', userIds);
+      await read('express_groups', 'WHERE id=ANY($1::text[])', [[...new Set(contextMembers.map(row => row.group_id))]], { select: ['id'] });
+      const visible = new Set(loaded.express_groups.map(row => row.id));
+      loaded.express_group_members = [...new Map([...members, ...contextMembers.filter(row => visible.has(row.group_id))]
+        .map(row => [rowKey(row, memberTable.keys), row])).values()];
+      loaded.express_groups = groups;
+    }
+    const orderIds = [...new Set(groups.map(row => row.data?.orderId).filter(Boolean))];
+    await read('orders', 'WHERE id=ANY($1::text[])', [orderIds]);
+    for (const name of ['order_payments', 'order_payment_allocations', 'order_change_payments', 'refund_requests', 'refund_settlements']) {
+      await read(name, 'WHERE order_id=ANY($1::text[])', [orderIds]);
+    }
+    await read('platform_settings', 'WHERE singleton');
+    return graph.finish();
+  });
+}
+
 /** Bounded outbox batch; token ownership is rechecked after the lease claim. */
 export async function loadPushDeliveryStore(database, rows) {
   return database.snapshot(async () => {
