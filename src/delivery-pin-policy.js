@@ -10,6 +10,8 @@ export function effectiveDeliveryFeeMinor(order) {
 }
 export function adjustedDeliverySplit(order, split) {
   const change = appliedPinChange(order);
+  if (order.riderCommissionFree) return { ...split,
+    riderPayoutMinor: (order.deliveryFeeMinor || 0) + (change?.feeDifferenceMinor || 0), platformDeliveryShareMinor: 0 };
   return { ...split, riderPayoutMinor: split.riderPayoutMinor + (change?.riderDifferenceMinor || 0),
     platformDeliveryShareMinor: split.platformDeliveryShareMinor + (change?.platformDifferenceMinor || 0) };
 }

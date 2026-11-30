@@ -6,7 +6,7 @@ export async function resetDatabase(database, sql) {
   // A full domain reset also owns independent configuration tables. They have
   // no user FK, so CASCADE alone leaves the previous desk fixture behind.
   if (/\busers\b/.test(sql) && /\bplatform_settings\b/.test(sql)) {
-    for (const table of ['shop_leaderboard_months', 'supplier_signups', 'staff_roles', 'season_windows', 'tester_program_settings']) {
+    for (const table of ['rider_commission_periods', 'shop_leaderboard_months', 'supplier_signups', 'staff_roles', 'season_windows', 'tester_program_settings']) {
       if (!new RegExp(`\\b${table}\\b`).test(sql)) sql = sql.replace(/TRUNCATE\s+/i, `TRUNCATE ${table}, `);
     }
   }
@@ -14,10 +14,12 @@ export async function resetDatabase(database, sql) {
   await database.transaction(async () => {
     for (const table of ['cash_journals','cash_entries','cash_accounts','cash_requests','cash_reservations','cash_incidents','cash_incident_resolutions']) await database.query(`ALTER TABLE ${table} DISABLE TRIGGER cash_no_truncate`);
     await database.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate');
+    await database.query('ALTER TABLE rider_commission_periods DISABLE TRIGGER rider_commission_period_no_truncate');
     await database.query('ALTER TABLE acknowledgement_receipts DISABLE TRIGGER acknowledgement_receipts_no_truncate');
     await database.query(sql);
     for (const table of ['cash_journals','cash_entries','cash_accounts','cash_requests','cash_reservations','cash_incidents','cash_incident_resolutions']) await database.query(`ALTER TABLE ${table} ENABLE ALWAYS TRIGGER cash_no_truncate`);
     await database.query('ALTER TABLE acknowledgement_receipts ENABLE ALWAYS TRIGGER acknowledgement_receipts_no_truncate');
     await database.query('ALTER TABLE audit_log ENABLE ALWAYS TRIGGER audit_log_no_truncate');
+    await database.query('ALTER TABLE rider_commission_periods ENABLE ALWAYS TRIGGER rider_commission_period_no_truncate');
   });
 }

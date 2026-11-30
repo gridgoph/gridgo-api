@@ -957,9 +957,15 @@ The opt-in pre-match request and read-only checkout contract, including compatib
 
 ### Rider delivery split
 
+The gated first-delivery incentive makes a one-time 100% rider-share snapshot
+on successful completion inside the fixed Manila period. Normal configured rate
+snapshots resume after expiry; past payouts stay fixed. Release defaults, COD
+custody credits, read-only Admin dates, wallet states and the reminder contract
+are in [Rider commission-free period](RIDER_COMMISSION_FREE_API.md).
+
 `riderCommissionBps` means **the share the rider keeps**, default `8000` (80% rider, 20% GRIDGO). Only Super Admin edits it through `PATCH /settings`, e.g. `{ "expectedVersion": 4, "riderCommissionBps": 8000, "reason": "Delivery split update" }`. Other roles receive `403 forbidden`. Null, strings, fractional and out-of-range values return `400 invalid_rider_commission_rate` with `field: "riderCommissionBps"`; stale versions return `409 settings_version_conflict`. Omitting the field keeps the current setting. The change is audited with previous/current settings.
 
-Quote acceptance and cart checkout snapshot the setting when the delivery fee is set. Each order and its checkout job store the rate; later settings, assignment, or state changes do not reprice it. Migration `1786978800000` preserves all pre-existing orders/jobs at `10000` (their original full rider pass-through), while seeding `8500` for new commitments. Migration `1795320000000` sets the new-commitment policy to `8000` without editing any existing order/job snapshots. A permitted quote supersession creates a new commercial commitment with the then-current rate. Zero-fee pickup jobs have zero rider payout and zero GRIDGO delivery share.
+Quote acceptance and cart checkout snapshot the setting when the delivery fee is set. Each order and its checkout job store the rate; later settings and assignment do not reprice it. The gated first-delivery benefit above permits one uplift to 100% at successful completion; completed snapshots then stay fixed. Migration `1786978800000` preserves all pre-existing orders/jobs at `10000` (their original full rider pass-through), while seeding `8500` for new commitments. Migration `1795320000000` sets the new-commitment policy to `8000` without editing any existing order/job snapshots. A permitted quote supersession creates a new commercial commitment with the then-current rate. Zero-fee pickup jobs have zero rider payout and zero GRIDGO delivery share.
 
 The following top-level fields are on rider and Operations/Super Admin order projections, including `GET /dispatch/offers` (`offers[]`), dispatch mutation responses (`order`), and `GET /orders` / `GET /orders/:id`. The rider app should sum `riderPayoutMinor` for its completed-delivery earnings view; `deliveryFeeMinor` remains the gross client charge. These amounts describe entitlement, not a recorded bank transfer; this contract adds no rider withdrawal or payout-release endpoint.
 

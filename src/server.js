@@ -4,6 +4,8 @@ import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview } from './rider-onboarding.js';
+import { completeRiderCommission, routeRiderCommissionFree, commissionReminderDue, queueCommissionReminders } from './rider-commission-free.js';
+import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { homePrinterResponse, homePrinterStatus, homeSettings, homeProfile, snapshotHomePrinter } from './home-printers.js';
 import { routeHomePrinters } from './home-printer-routes.js';
 import { routeExpressGroups } from './express-group-routes.js';
@@ -1022,6 +1024,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     homePrinter: homeSettings(settings),
     shopMoney: shopMoneySettings(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
+    riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
     riderOfferTimeoutSeconds: offerTimeoutSeconds(rest),
     shopTeamJoinQrRefreshSeconds: rest.shopTeamJoinQrRefreshSeconds ?? 60,
     shopEarlyAccessEnabled: rest.shopEarlyAccessEnabled === true,
@@ -3586,6 +3589,11 @@ async function handleAuditedRequest(req, res) {
     if (pathname.startsWith("/issues") || /\/(issues|cancellation-quote)$/.test(pathname) || pathname.startsWith("/refund-requests") || /\/refund-requests$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
+    const commissionResponse = await routeRiderCommissionFree({ req, url, db: database, store, user, now });
+    if (commissionResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return send(res, commissionResponse.status, commissionResponse.body);
+    }
     const cashResponse = await routeCash({req,url,db:database,store,user,readBody,now,id,audit,storage:objectStorage});
     if (cashResponse) {
       res.setHeader('Cache-Control','private, no-store, max-age=0');
@@ -4728,6 +4736,8 @@ async function handleAuditedRequest(req, res) {
         productionPenalty: Object.hasOwn(body, "productionPenalty") ? body.productionPenalty : productionPenaltySettings(store.settings),
         riderCommissionBps: Object.hasOwn(body, "riderCommissionBps")
           ? body.riderCommissionBps : (store.settings.riderCommissionBps ?? 8_000),
+        riderCommissionFreeEnabled: Object.hasOwn(body, 'riderCommissionFreeEnabled')
+          ? body.riderCommissionFreeEnabled : riderCommissionFreeEnabled(store.settings),
         // New checkouts only: every order keeps the split it was placed under.
         downpaymentPercent: Object.hasOwn(body, "downpaymentPercent")
           ? body.downpaymentPercent : downpaymentPercentSetting(store.settings),
@@ -8308,6 +8318,7 @@ async function handleAuditedRequest(req, res) {
       }
       recordDeliveryProof(order, evidenceFileId, store.files);
       if (carriedToOffice(order)) {
+        await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
         order.state = "awaiting_collection";
         order.awaitingCollectionAt = deliveredAt;
         order.updatedAt = deliveredAt;
@@ -8327,12 +8338,13 @@ async function handleAuditedRequest(req, res) {
       // Older rider builds have no preparation call; still issue atomically before handover.
       if (order.cash) {
         if (body.receiptMode!=='digital' || !body.acknowledgementSignature?.fileId) cashFail('cash_client_signature_required',400);
-        if (order.cashProgress?.redelivery?.paidAt) await settleCashRedelivery({db:database,store,order,user,at:deliveredAt,id,audit});
-        else if (!order.cashProgress?.collectedAt) await collectCash({db:database,store,order,user,body,at:deliveredAt,id,audit});
+        if (!order.cashProgress?.redelivery?.paidAt && !order.cashProgress?.collectedAt) await collectCash({db:database,store,order,user,body,at:deliveredAt,id,audit});
       }
       const { receipt } = await issueAcknowledgement({ database, store, order, user, now: () => deliveredAt, id, audit });
       recordAcknowledgementSignature({ store, order, user, receipt, signature: body.acknowledgementSignature,
         at: deliveredAt, id, audit, digitalRequired: body.receiptMode === 'digital' });
+      await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
+      if (order.cashProgress?.redelivery?.paidAt) await settleCashRedelivery({db:database,store,order,user,at:deliveredAt,id,audit});
       completeHandover(store, order, { actor: user, at: deliveredAt, id,
         note: body.evidenceType === 'photo' ? 'Delivery completed with photo evidence' : 'Delivery completed with signature evidence', fileId: evidenceFileId,
         mark: outsideHoursMark(order, store.settings, deliveredAt) });
@@ -8720,6 +8732,13 @@ async function runLifecycleWork() {
   lifecycleBusy = true;
   try {
     await continueAfterStepFailure([
+      async () => {
+        if (!await commissionReminderDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          if (await queueCommissionReminders(database, store, { at: now(), id })) await save(store);
+        });
+      },
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
       async () => {if(await shopMoneyWorkDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(sweepShopMoney(s,{at:now(),id}))await save(s);});},

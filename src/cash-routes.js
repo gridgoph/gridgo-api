@@ -3,6 +3,8 @@ import { assertSupplierPayoutAllowed } from './supplier-payout-policy.js';
 import { assertOnboardingCashShop } from './supplier-verification.js';
 import { randomUUID } from 'node:crypto';
 import { cashAmounts, cashSettings, cashFail as fail } from './cash-policy.js';
+import { readCommissionFree } from './rider-commission-free.js';
+import { adjustedDeliverySplit, effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { cashFingerprint, cashWallet, postCash, reconcileCash, releaseCash } from './cash-ledger.js';
 import { privilegedAdminMemberships, approvedRole, queueOrderInvalidate } from './notifications.js';
 import { basketForOrder } from './baskets.js';
@@ -129,11 +131,25 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
       if (status && !['outstanding','resolved'].includes(status)) fail('cash_incident_status_invalid',400);
       return {status:200,body:{incidents:(await db.query('SELECT * FROM cash_incidents WHERE ($1::text IS NULL OR status=$1) ORDER BY created_at DESC,id DESC LIMIT 100',[status])).rows.map(r=>({...publicCashIncident(r),reason:r.reason,evidenceFileId:r.evidence_file_id}))}};
     }
-    if (walletPath) return {status:200,body:{wallet:await cashWallet(db,user.id),incidents:(await db.query("SELECT * FROM cash_incidents WHERE rider_id=$1 AND status='outstanding' ORDER BY created_at DESC LIMIT 100",[user.id])).rows.map(publicCashIncident),activity:(await db.query(`SELECT j.*,
+    if (walletPath) return {status:200,body:{wallet:{...await cashWallet(db,user.id),commissionFree:await readCommissionFree(db,user,store.settings,now())},
+      deliveries:store.orders.filter(o=>o.riderId===user.id && o.deliveryEvidence?.riderId===user.id && o.deliveryEvidence?.recordedAt)
+        .sort((a,b)=>b.deliveryEvidence.recordedAt.localeCompare(a.deliveryEvidence.recordedAt)).slice(0,100).map(o=>{
+          const leg=o.cashProgress?.redelivery;
+          if(leg?.deliveredAt) return {orderId:o.id,redeliveryId:leg.id,completedAt:leg.deliveredAt,deliveryFeeMinor:leg.feeMinor,
+            riderCommissionBps:leg.riderCommissionBps,riderPayoutMinor:leg.riderPayoutMinor,
+            gridgoDeliveryShareMinor:leg.platformDeliveryShareMinor,commissionFree:Boolean(leg.riderCommissionFree),
+            serviceFeeCustodyMinor:0,shopDeductionCustodyMinor:0};
+          const split=adjustedDeliverySplit(o,deliverySplit(o.deliveryFeeMinor,o.riderCommissionBps??10000));
+          return {orderId:o.id,completedAt:o.deliveryEvidence.recordedAt,deliveryFeeMinor:effectiveDeliveryFeeMinor(o),
+            riderCommissionBps:o.riderCommissionBps??10000,riderPayoutMinor:split.riderPayoutMinor,
+            gridgoDeliveryShareMinor:split.platformDeliveryShareMinor,commissionFree:Boolean(o.riderCommissionFree),
+            serviceFeeCustodyMinor:o.cash?o.serviceFeeMinor:0,
+            shopDeductionCustodyMinor:o.cash?(cashAmounts(o).productionDeductionMinor||0):0};
+        }),incidents:(await db.query("SELECT * FROM cash_incidents WHERE rider_id=$1 AND status='outstanding' ORDER BY created_at DESC LIMIT 100",[user.id])).rows.map(publicCashIncident),activity:(await db.query(`SELECT j.*,
       COALESCE(sum(-e.amount_minor) FILTER(WHERE a.wallet AND a.rider_id=j.rider_id),0)::bigint AS balance_delta,
       COALESCE(sum(-e.amount_minor) FILTER(WHERE a.id='wallet:'||j.rider_id),0)::bigint AS available_delta
       FROM cash_journals j LEFT JOIN cash_entries e ON e.journal_id=j.id LEFT JOIN cash_accounts a ON a.id=e.account_id WHERE j.rider_id=$1
-      AND j.kind IN('topup_pending','topup_confirmed','topup_rejected','wallet_reserved','wallet_released','gridgo_share_debited','shop_paid','cash_collected','no_show_returned','no_show_repaid','voucher_funded','redelivery_settled','cash_incident_opened','cash_incident_resolution')
+      AND j.kind IN('topup_pending','topup_confirmed','topup_rejected','wallet_reserved','wallet_released','gridgo_share_debited','commission_free_credit','shop_paid','cash_collected','no_show_returned','no_show_repaid','voucher_funded','redelivery_settled','cash_incident_opened','cash_incident_resolution')
       GROUP BY j.id ORDER BY j.sequence DESC LIMIT 100`,[user.id])).rows.map(j=>({id:j.id,type:j.kind,orderId:j.order_id,at:j.created_at,
         balanceDeltaMinor:j.balance_delta,availableDeltaMinor:j.available_delta,reservedDeltaMinor:j.balance_delta-j.available_delta,
         amountMinor:j.evidence.amountMinor??Math.abs(j.balance_delta||j.available_delta),...(j.kind.startsWith('topup_')?{reference:j.evidence.reference}:{})}))}};

@@ -1,4 +1,5 @@
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
+import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
@@ -292,6 +293,7 @@ export function defaultOperationalSettings() {
     serviceFeeRateBps: 1_000,
     organizationDiscountRateBps: 500,
     riderCommissionBps: 8_000,
+    riderCommissionFreeEnabled: riderCommissionFreeEnabled(),
     shopMoney: {...shopMoneySettings(),launchedAt:new Date().toISOString()},
     riderOfferTimeoutSeconds: 30,
     shopTeamJoinQrRefreshSeconds: 60,
@@ -460,6 +462,9 @@ export function validateOperationalSettings(settings) {
     fail(400, "invalid_quote_validity_days", "quoteValidityDays must be a whole number of days from 1 to 90.", { field: "quoteValidityDays" });
   }
   const riderCommissionBps = settings?.riderCommissionBps;
+  if (settings?.riderCommissionFreeEnabled !== undefined && typeof settings.riderCommissionFreeEnabled !== 'boolean') {
+    fail(400, 'invalid_rider_commission_free_enabled', 'riderCommissionFreeEnabled must be a JSON boolean.', { field: 'riderCommissionFreeEnabled' });
+  }
   if (riderCommissionBps !== undefined && (!Number.isInteger(riderCommissionBps)
       || riderCommissionBps < 0 || riderCommissionBps > 10_000)) {
     fail(400, "invalid_rider_commission_rate",
@@ -1524,6 +1529,7 @@ export function publicOrderFor(order, user, store = null) {
   const assignedSupplier = user?.role === "supplier" && order.supplierId === user.id;
   const owningClient = user?.role === "client" && order.clientId === user.id;
   const rider = user?.role === "rider";
+  if (!ops && !(rider && order.riderId === user.id)) delete publicRecord.riderCommissionFree;
   delete publicRecord.cashProgress;
   delete publicRecord.cashAmounts;
   delete publicRecord.cashRedelivery;

@@ -15,10 +15,11 @@ import { authorizeFileRead } from '../src/attachments.js';
 import { assessProductionLapses } from '../src/production-penalties.js';
 import { routeIssueDecisions } from '../src/issue-decisions.js';
 
-async function setup(db,{shopMinor=10000,feeMinor=1000,fareMinor=1000,deductionMinor=0,cashEnabled=true}={}) {
+async function setup(db,{shopMinor=10000,feeMinor=1000,fareMinor=1000,deductionMinor=0,cashEnabled=true,commissionFree=false}={}) {
   await resetDatabase(db,'TRUNCATE users, platform_settings RESTART IDENTITY CASCADE');
   const store=fixture(), order=store.orders[0];
   store.settings.cash.enabled=cashEnabled;
+  store.settings.riderCommissionFreeEnabled=commissionFree;
   Object.assign(order,{cash:{version:1,limitMinor:150000,noShowWaitSeconds:600},paymentPlan:'cash_delivery',riderCommissionBps:8000,
     payoutPlanVersion:3,onlineDueMinor:0,state:'rider_assigned',riderId:'rider',riderAssignedAt:AT,paymentStatus:'cash_due',shopHandoverVersion:2});
   order.payments.initial.method='cash'; order.payments.initial.status='not_submitted';
@@ -298,10 +299,10 @@ test('client repayment projection is owner scoped and leaves rider, staff and on
   } finally {await db.close();}
 });
 
-test('no-show enforces contact and server wait, returns exact shop principal once, and reconciles online debt repayment', {skip:!process.env.DATABASE_URL},async t=>{
+for (const commissionFree of [false,true]) test(`no-show and prepaid redelivery reconcile with commission-free ${commissionFree}`, {skip:!process.env.DATABASE_URL},async t=>{
   const db=createDatabase(process.env);
   try {
-    await setup(db);await fund(db);await payShop(db);await pickedUp(db);
+    await setup(db,{commissionFree});await fund(db);await payShop(db);await pickedUp(db);
     await call(db,'rider','/dispatch/order/cash/no-show-start',{expectedVersion:2,contactMethod:'call'});
     await assert.rejects(call(db,'rider','/dispatch/order/cash/no-show-report',{expectedVersion:3,reason:'No answer',photoFileId:'noshow'}),{code:'cash_wait_not_elapsed'});
     const later='2026-10-05T00:10:00.000Z';
@@ -332,7 +333,8 @@ test('no-show enforces contact and server wait, returns exact shop principal onc
     assert.equal(order.cashProgress.redelivery.pickup.label,'GRIDGO Office');
     assert.equal((await reconcileCash(db)).ok,true);
     await db.transaction(async()=>{const store=await loadStore(db);store.orders[0].handover={version:1,otp:'123456',createdAt:AT};await saveStore(db,store);});
-    const api=await apiForTest(t),offers=await api('rider','GET','/dispatch/offers');
+    let apiOutput='';
+    const api=await apiForTest(t,{}, {onOutput:chunk=>{apiOutput+=chunk;}}),offers=await api('rider','GET','/dispatch/offers');
     assert.equal(offers.status,200,JSON.stringify(offers.body));
     const offer=offers.body.offers.find(o=>o.id==='order');
     assert.equal(offer.activeTrip.pickup.label,'GRIDGO Office');
@@ -354,10 +356,19 @@ test('no-show enforces contact and server wait, returns exact shop principal onc
     assert.deepEqual(prepared.body.receipt.payments.map(p=>[p.type,p.amountMinor]),[['digital',12000],['digital',8900]]);
     const delivered=await api('rider','POST','/dispatch/order/delivery',{otp:'123456',evidenceType:'photo',evidenceFileId:'redel-drop',receiptMode:'digital',
       acknowledgementSignature:{fileId:'redel-signature',signerName:'Client Recipient',arNumber:prepared.body.receipt.arNumber}});
-    assert.equal(delivered.status,200,JSON.stringify(delivered.body));
-    assert.equal((await cashWallet(db,'rider')).balanceMinor,37920);
+    assert.equal(delivered.status,200,`${JSON.stringify(delivered.body)}\n${apiOutput}`);
+    assert.equal((await cashWallet(db,'rider')).balanceMinor,commissionFree?39700:37920);
     assert.equal((await loadStore(db)).orders[0].handover.otp,'123456');
     assert.equal((await reconcileCash(db)).ok,true);
+    const final=(await loadStore(db)).orders[0];
+    assert.equal(final.riderCommissionBps,8000);
+    assert.equal(final.cashProgress.redelivery.riderCommissionBps,commissionFree?10000:8000);
+    if(commissionFree) {
+      const wallet=await api('rider','GET','/me/rider-wallet');
+      assert.equal(wallet.body.wallet.commissionFree.state,'active');
+      assert.equal(wallet.body.deliveries[0].gridgoDeliveryShareMinor,0);
+      assert.equal(wallet.body.deliveries[0].deliveryFeeMinor,8900);
+    }
   } finally {await db.close();}
 });
 
