@@ -1768,6 +1768,9 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   if (staff || selected === 'supplier') await read('order_actions', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
   const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
   await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [suppliers]);
+  if (selected === 'client') await read('supplier_shop_media', "WHERE supplier_id = ANY($1::text[]) AND slot = 'logo'", [
+    loaded.orders.filter(row=>row.data?.orderType==='express').map(row=>row.supplier_id).filter(Boolean),
+  ]);
   await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   await read('zones', 'WHERE code = ANY($1::text[])', [loaded.orders.map(row => row.zone_code).filter(Boolean)]);
 

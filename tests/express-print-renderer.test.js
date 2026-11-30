@@ -24,6 +24,19 @@ test('private production PDF applies page choices, paper, orientation and colour
  const measured=await renderColourAnalysis(printed,{detectedContentType:'application/pdf'},{paper:null,layout:'source',thresholds:colourSettings()});
  assert.equal(measured[0].strongColourBps,0);assert.ok(measured[1].strongColourBps>0);
  assert.ok(Math.abs(measured[1].strongColourBps-result.pages[1].strongColourBps)<50);
+ const previews=[];
+ for(const page of [1,2]) {
+  const bytes=await renderArtworkPreview(printed,'application/pdf',{page});
+  assert.equal(bytes.readUInt32BE(20),1600);assert.ok(bytes.readUInt32BE(16)<1600);
+  const png=path.join(dir,`page-${page}.png`);await fs.writeFile(png,bytes);
+  const raster=readPpm(execFileSync('convert',[png,'-depth','8','ppm:-'],{maxBuffer:10*1024*1024}),2000);
+  let coloured=false;
+  for(let i=0;i<raster.pixels.length;i+=3)if(Math.max(...raster.pixels.subarray(i,i+3))-Math.min(...raster.pixels.subarray(i,i+3))>30){coloured=true;break;}
+  previews.push({bytes,coloured});
+ }
+ assert.equal(previews[0].coloured,false,'the B&W choice stays gray in its actual page image');
+ assert.equal(previews[1].coloured,true,'the later page is the colour output, not a copy of page one');
+ assert.ok(!previews[0].bytes.equals(previews[1].bytes));
 });
 test('a page range becomes the exact production PDF and blue paper is single-ink',async t=>{
  assert.equal(typeof renderer.renderExpressPrint,'function');

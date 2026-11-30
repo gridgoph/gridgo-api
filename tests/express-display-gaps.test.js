@@ -22,6 +22,32 @@ function setup(pages=50) {
 }
 const request=(fulfillmentMode='delivery')=>({acceptFirst:true,location,fulfillmentMode,files,supplierId:'shop_a',...(fulfillmentMode==='delivery'?{dropoff:{...location,label:'Destination'}}:{})});
 
+test('owning client Express orders identify only a shop, including on a different phone after pickup',()=>{
+ const {store,client}=setup();
+ const profile=store.supplierProfiles[0],supplier=store.users.find(u=>u.id===profile.userId);
+ const order={id:'identity-order',clientId:client.id,supplierId:profile.userId,state:'issue_window_open',orderType:'express',
+  supplierSubtotalMinor:100,serviceFeeMinor:500,payments:{},timeline:[],expressOrder:{version:1,events:[],printSettings:[],pickedUpAt:AT}};
+ store.orders.push(order);
+ const logo={fileId:'logo',ownerId:supplier.id,purpose:'supplier_shop_image',state:'ready',objectKey:'private/logo.png'};
+ store.files.push(logo);store.supplierShopMedia=[{supplierId:supplier.id,slot:'logo',fileId:logo.fileId}];
+ assert.equal(publicOrderFor(order,client,store).shopName,profile.shopName);
+ assert.deepEqual(publicOrderFor(order,client,store).logo,{fileId:'logo',url:'/catalog/media/logo'});
+ for(const user of [{id:'other',role:'client'},supplier,{id:'ops',role:'ops_admin'}]) {
+  assert.equal(publicOrderFor(order,user,store).shopName,undefined);
+  assert.equal(publicOrderFor(order,user,store).logo,undefined);
+ }
+ logo.deleteRequestedAt=AT;assert.equal(publicOrderFor(order,client,store).logo,null);delete logo.deleteRequestedAt;
+ profile.shopName='';assert.equal(publicOrderFor(order,client,store).shopName,null,'never fall back to a personal name');
+ profile.homePrinter={barangay:'Area'};order.shopName='stale private name';order.logo={fileId:'stale'};
+ for(const state of ['supplier_assigned','production','issue_window_open','cancelled']) {
+  order.state=state;
+  assert.equal(publicOrderFor(order,client,store).shopName,undefined);
+  assert.equal(publicOrderFor(order,client,store).logo,undefined);
+ }
+ delete profile.homePrinter;order.homePrinter={supplierId:profile.userId,barangay:'Area'};
+ assert.equal(publicOrderFor(order,client,store).shopName,undefined,'a historical home snapshot stays private after profile changes');
+});
+
 test('delivery minimum is exposed on both list routes; printing alone meets the inclusive boundary',async()=>{
   for(const pages of [49,50,51]) {
     const {store,call}=setup(pages);

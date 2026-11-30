@@ -1,4 +1,5 @@
 import { ensureExpressPreview, priceExpressPages } from './express-print.js';
+import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
 import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint } from './express-shop-pricing.js';
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
@@ -2109,8 +2110,11 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       const analysis=result.analysis||{status:'failed',error:'colour_analysis_limit'};
       const pageMix=analysis?.status==='ready'&&result.request.express.productType==='documents'
         ?priceExpressPages(analysis.pages,{...result.request.express,copies:1},{bw:0,light:0,full:0},result.request.express.lightMaxBps):null;
+      const output=store.files.find(row=>row.fileId===analysis.outputFileId&&row.expressRendering?.key===result.key&&row.state==='ready'&&!row.deleteRequestedAt&&!row.deletedAt);
+      const pages=(pageMix?pageMix.pages.map(({priceMinor,...page})=>page):analysis.pages)?.map((page,index)=>({...page,
+        ...(expressPreviewPageCount(output)>index ? {preview:publicArtworkPreviewPage(output,index+1)} : {})}));
       return {fileId:file.fileId,analysisKey:result.key,status:analysis?.status||'failed',
-        ...(analysis?.status==='ready'?{outputFileId:analysis.outputFileId,pages:pageMix?pageMix.pages.map(({priceMinor,...page})=>page):analysis.pages,...(pageMix?{counts:pageMix.counts}:{}),print:result.request.express}:{}),
+        ...(analysis?.status==='ready'?{outputFileId:analysis.outputFileId,pages,...(pageMix?{counts:pageMix.counts}:{}),print:result.request.express}:{}),
         ...(analysis?.status==='failed'?{fallback:{originalFile:true,reason:analysis.error||'colour_analysis_limit',message:'Print preparation failed. Review original whole-file pricing before sending.'}}:{})};
     });
     return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};

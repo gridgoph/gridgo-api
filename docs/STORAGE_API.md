@@ -680,6 +680,20 @@ source path, document content, or renderer stderr appears in these projections.
   Returns `{ok:true}`. Arbitrary messages, URLs and document text are not accepted.
   This is needed because direct signed MinIO reads do not pass through the API.
 
+Prepared Express PDFs additionally accept `?page=N` on `preview-url` and
+`preview`. N is an integer output position from 1 to the prepared page count
+(at most 200); invalid/out-of-range values return `400 invalid_preview_page`.
+Omitting it retains page one. The prepared file's `preview.pages` and ready
+Express `pages[].preview` expose the per-page resolver paths. Each image is
+rendered lazily from the print-ready PDF and cached independently, with the
+same 1600-pixel/8-MiB rendition limits and private signing. A failed later page
+does not replace page one's cache or status. Retry cooldown is per page.
+These page paths are private to the owning client and assigned shop (existing
+file-check and per-line gates), plus Operations/Super Admin. Every cached page
+shares the parent's retention, deletion and open-case holds. See
+[Express preview](EXPRESS_API.md#per-page-preview-orientation-and-plans-ceb14ba0)
+for source/output numbering and the prepared colour/layout contract.
+
 Client follow-up: resolve `downloadUrlPath` with the Clerk bearer, then use `url`
 as the image source in the visual proof. Display an obvious error with Retry
 for non-2xx responses and image-load failures, keep **Open original file**, and

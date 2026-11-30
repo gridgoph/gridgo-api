@@ -48,6 +48,9 @@ export function catalogItemsWithPhotos(body) {
   for (const shop of [body?.shop, ...(Array.isArray(body?.shops) ? body.shops : [])]) {
     if (shop?.logo?.fileId) items.push({ photos: [shop.logo] });
   }
+  for (const order of [body?.order, ...(Array.isArray(body?.orders) ? body.orders : [])]) {
+    if (order?.logo?.fileId) items.push({ photos: [order.logo] });
+  }
   return items;
 }
 
