@@ -9,6 +9,35 @@ import {createPayoutMilestones} from '../src/operational-model.js';
 import {shopMoneySettings} from '../src/shop-money-settings.js';
 import {recordCounterCash,runShopSettlement,shopMoneyPaused} from '../src/shop-money.js';
 const AT='2026-11-23T08:00:00.000Z';
+test('missed-job release switch defaults off, is supplier-readable, and requires audited versioned Super Admin edits',{skip:!process.env.DATABASE_URL},async t=>{
+ const db=createDatabase(process.env);t.after(()=>db.close());
+ await setupVerification(db,s=>{s.settings.shopMoney={weeklyNettingEnabled:false,overduePauseEnabled:false};});
+ const api=await apiForTest(t,{NODE_ENV:'production',CORS_ALLOWED_ORIGINS:'https://app.example.invalid',MINIO_PUBLIC_URL:'https://storage.example.invalid'});
+ const read=await api('supplier','GET','/settings');assert.equal(read.status,200);
+ assert.equal(read.body.settings.shopMoney.missedJobPauseEnabled,false);
+ const version=read.body.version,reason='Reviewed missed-offer rollout';
+ const body={expectedVersion:version,reason,shopMoney:{missedJobPauseEnabled:true}};
+ for(const actor of ['ops','supplier','client'])assert.equal((await api(actor,'PATCH','/settings',body)).status,403);
+ assert.equal((await api('admin','PATCH','/settings',{...body,expectedVersion:version-1})).body.error,'settings_version_conflict');
+ assert.equal((await api('admin','PATCH','/settings',{...body,reason:''})).body.error,'settings_reason_required');
+ assert.equal((await api('admin','PATCH','/settings',{...body,shopMoney:{missedJobPauseEnabled:'true'}})).body.error,'invalid_shop_money_settings');
+ const enabled=await api('admin','PATCH','/settings',body);assert.equal(enabled.status,200,JSON.stringify(enabled.body));
+ assert.equal(enabled.body.version,version+1);
+ assert.equal(enabled.body.settings.shopMoney.missedJobPauseEnabled,true);
+ assert.equal((await api('supplier','GET','/settings')).body.settings.shopMoney.missedJobPauseEnabled,true);
+ assert.equal((await api('admin','PATCH','/settings',body)).body.error,'settings_version_conflict');
+ const disabled=await api('admin','PATCH','/settings',{expectedVersion:enabled.body.version,reason:'Hold missed-offer rollout',shopMoney:{missedJobPauseEnabled:false}});
+ assert.equal(disabled.status,200,JSON.stringify(disabled.body));
+ assert.equal((await api('supplier','GET','/settings')).body.settings.shopMoney.missedJobPauseEnabled,false);
+ const loaded=await loadStore(db),policy=loaded.settings.shopMoney;
+ assert.equal(policy.missedJobPauseEnabled,false);
+ assert.equal(policy.weeklyNettingEnabled,false);assert.equal(policy.overduePauseEnabled,false);
+ const audits=loaded.auditLog.filter(e=>e.action==='settings.operational_update');assert.equal(audits.length,2);
+ assert.equal(audits[0].actorId,'admin');assert.equal(audits[0].reason,reason);
+ assert.equal(audits[0].detail.current.shopMoney.missedJobPauseEnabled,true);
+ assert.equal(audits[1].detail.previous.shopMoney.missedJobPauseEnabled,true);
+ assert.equal(audits[1].detail.current.shopMoney.missedJobPauseEnabled,false);
+});
 async function setup(db) {
  await setupVerification(db,s=>{
   s.approvalCases.find(c=>c.userId==='supplier').status='approved';
