@@ -30,13 +30,14 @@ export function recordMissedOffer(store,order,{at,id}) {
   const key=`missed-offer:${order.id}`;
   if((store.notifications||[]).some(n=>n.occurrenceKey===key))return;
   const p=store.supplierProfiles?.find(p=>p.userId===order.supplierId);if(!p)return;
-  const count=shopJobPerformance(store,p.userId,at).consecutiveMisses,limit=shopMoneySettings(store.settings).missedJobLimit;
-  if(count>=limit) {
+  const count=shopJobPerformance(store,p.userId,at).consecutiveMisses,policy=shopMoneySettings(store.settings),limit=policy.missedJobLimit;
+  const paused=policy.missedJobPauseEnabled&&count>=limit;
+  if(paused) {
     p.availability={...p.availability,missedJobPause:{active:true,at,orderId:order.id,limit}};
     p.version=(p.version||1)+1;p.updatedAt=at;
   }
-  notifyShopAvailability(store,p.userId,{type:'shop_missed_job',title:count>=limit?'We paused your shop':'You missed an Express job',
-    body:count>=limit?'Accepted jobs can continue. Open Jobs to resume orders or stay closed today.':'A job received no answer. Open Jobs when you are ready for new orders.',occurrenceKey:key},{at,id});
-  appendAudit(store,{actor:{role:'system'},action:'shop.missed_offer',entityType:'supplier_profile',entityId:p.userId,detail:{orderId:order.id,count,limit,paused:count>=limit}},{at,id});
+  notifyShopAvailability(store,p.userId,{type:'shop_missed_job',title:paused?'We paused your shop':'You missed an Express job',
+    body:paused?'Accepted jobs can continue. Open Jobs to resume orders or stay closed today.':'A job received no answer. Open Jobs when you are ready for new orders.',occurrenceKey:key},{at,id});
+  appendAudit(store,{actor:{role:'system'},action:'shop.missed_offer',entityType:'supplier_profile',entityId:p.userId,detail:{orderId:order.id,count,limit,paused}},{at,id});
   queueInvalidate(store,{resource:'catalog',supplierId:p.userId,userIds:[p.userId]});
 }
