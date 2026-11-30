@@ -21,6 +21,14 @@ test('real PDF renderer returns only the landscape first page as a bounded PNG',
   assert.equal(png.readUInt32BE(16), 1600);
   assert.ok(png.readUInt32BE(20) < 1600);
 });
+test('page selection renders a distinct later page and rejects unbounded input',async t=>{
+ const directory=await fs.mkdtemp(path.join(os.tmpdir(),'preview-pages-test-'));t.after(()=>fs.rm(directory,{recursive:true,force:true}));
+ const source=path.join(directory,'input.pdf');await fs.writeFile(source,previewPdf());
+ const first=await renderArtworkPreview(source,'application/pdf');
+ const second=await renderArtworkPreview(source,'application/pdf',{page:2});
+ assert.notDeepEqual(second,first);assert.equal(second.readUInt32BE(20),1600);
+ for(const page of [0,-1,201,1.5,'2',NaN])await assert.rejects(renderArtworkPreview(source,'application/pdf',{page}),{code:'invalid_preview_page',status:400});
+});
 test('Word previews are unavailable even for valid DOCX and before source access', async t => {
   const expected = { code: 'preview_word_not_available', status: 422, message: 'Preview not available for Word files yet - open the original' };
   await assert.rejects(render(t, docx(null), DOCX_CONTENT_TYPE), expected);

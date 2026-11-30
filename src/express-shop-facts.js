@@ -12,7 +12,7 @@ export function expressShopLogo(store, supplierId, home) {
   if (home) return null;
   const media = (store.supplierShopMedia || []).find(row => row.supplierId === supplierId && row.slot === 'logo');
   const file = media && (store.files || []).find(row => row.fileId === media.fileId);
-  return file?.state === 'ready' && file.objectKey ? { fileId: file.fileId, url: `/catalog/media/${file.fileId}` } : null;
+  return file?.state === 'ready' && !file.deleteRequestedAt && !file.deletedAt && file.objectKey ? { fileId: file.fileId, url: `/catalog/media/${file.fileId}` } : null;
 }
 
 /** Extra services a printer offers, from its live capabilities and public listings. */

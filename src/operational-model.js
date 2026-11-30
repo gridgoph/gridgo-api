@@ -32,6 +32,7 @@ import { adjustedDeliverySplit, effectiveDeliveryFeeMinor, deliveryPinCollectedM
 import { feeSchedule, validateFeeSchedule, groupLevelFee } from './service-fee.js';
 import { riderPackingFlow, FORCED_STEP_REASONS } from './shop-handover.js';
 import { publicArtworkPreview } from './artwork-preview.js';
+import { expressShopLogo } from './express-shop-facts.js';
 import { PACKAGING_STATES, productionTransitionReadiness, receiptScanFiles, supplierJobDetails } from './job-readiness.js';
 import { displayFilename } from './display-filename.js';
 import { deliveryMilestones } from './rider-tracking.js';
@@ -1321,6 +1322,8 @@ function minimizePartyContact(value, rider = false) {
 export function publicOrderFor(order, user, store = null) {
   if (!order) return null;
   const publicRecord = clone(order);
+  delete publicRecord.shopName;
+  delete publicRecord.logo;
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
@@ -1889,6 +1892,11 @@ export function publicOrderFor(order, user, store = null) {
   // The orders queue names the client. Only Operations and Super Admin receive
   // it. A shop, a rider, and the client keep the projection they already had.
   if (owningClient && order.orderType === 'express') {
+    const profile = store?.supplierProfiles?.find(row=>row.userId===order.supplierId);
+    if (profile && !profile.homePrinter && profile.supplierType !== 'home' && order.homePrinter?.supplierId !== order.supplierId) {
+      publicRecord.shopName = profile.shopName || null;
+      publicRecord.logo = expressShopLogo(store,order.supplierId,false);
+    }
     publicRecord.clientItemSubtotalMinor = order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor);
     for(const key of ['supplierSubtotalMinor','subtotalMinor','serviceFeeMinor','grossServiceFeeMinor','serviceFeeRateBps','serviceFeeSchedule','serviceFeeWorking','organizationDiscountRateBps','downpaymentPercent']) delete publicRecord[key];
     for(const payment of Object.values(publicRecord.payments||{})) delete payment.componentLines;
