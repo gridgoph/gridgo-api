@@ -26,6 +26,9 @@ WORKDIR /app
 # Word conversion belongs in a separate isolated service.
 RUN apk add --no-cache poppler-utils fontconfig font-urw-base35 font-dejavu util-linux imagemagick zbar tesseract-ocr tesseract-ocr-data-eng
 
+# Alpine installs the URW glyphs without their PDF-family aliases.
+COPY deploy/99-gridgo-pdf-fonts.conf /etc/fonts/conf.d/99-gridgo-pdf-fonts.conf
+
 ARG GRIDGO_BUILD_SHA=unknown
 ARG GRIDGO_BUILD_TIME=unknown
 

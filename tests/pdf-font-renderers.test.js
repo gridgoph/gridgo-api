@@ -101,3 +101,51 @@ test('embedded font raster pixels are unchanged when installed fallback fonts ar
     assert.deepEqual(isolated, normal, `embedded font page ${page} depends on installed substitutes`);
   }
 });
+
+// The image owns these aliases; host fontconfig distributions may differ.
+test('production PDF aliases select metric-compatible URW faces and retain DejaVu fallback',
+  {skip: process.env.GRIDGO_ASSERT_PDF_FONT_ALIASES !== '1'}, () => {
+    for (const [requested, family] of [
+      ['Helvetica', 'Nimbus Sans'], ['Arial', 'Nimbus Sans'],
+      ['Times', 'Nimbus Roman'], ['Times New Roman', 'Nimbus Roman'],
+      ['Courier', 'Nimbus Mono PS'],
+      ['Symbol', 'Standard Symbols PS'], ['ZapfDingbats', 'D050000L'],
+    ]) {
+      for (const style of family.startsWith('Nimbus') ? ['', ':bold', ':italic', ':bold:italic'] : ['']) {
+        const query = requested + style;
+        const actual = execFileSync('fc-match', ['-f', '%{family}', query], {encoding: 'utf8'});
+        assert.equal(actual, family, query);
+        // Compare the actual face, not just the family, to catch lost bold/slant.
+        assert.equal(execFileSync('fc-match', ['-f', '%{file}', query], {encoding: 'utf8'}),
+          execFileSync('fc-match', ['-f', '%{file}', family + style], {encoding: 'utf8'}), query);
+      }
+    }
+    for (const fallback of ['sans-serif', 'GRIDGO-missing-font']) {
+      assert.equal(execFileSync('fc-match', ['-f', '%{family}', fallback], {encoding: 'utf8'}), 'DejaVu Sans');
+    }
+  });
+
+test('non-embedded Helvetica layout matches an isolated metric-compatible URW render', async t => {
+  const directory = await workspace(t);
+  // Select only Nimbus Sans font files for the reference, bypassing system aliases.
+  const fontFiles = [...new Set(execFileSync('fc-list', ['-f', '%{file}\n', ':family=Nimbus Sans'],
+    {encoding: 'utf8'}).trim().split('\n').filter(Boolean))];
+  assert.ok(fontFiles.length >= 4, 'the URW reference needs regular, bold and italic faces');
+  const fonts = path.join(directory, 'fonts');
+  await fs.mkdir(fonts);
+  for (const file of fontFiles) await fs.copyFile(file, path.join(fonts, path.basename(file)));
+  const config = path.join(directory, 'fonts.conf');
+  await fs.writeFile(config, `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig><dir>${fonts}</dir><cachedir>${directory}/cache</cachedir>
+<alias binding="strong"><family>Helvetica</family><prefer><family>Nimbus Sans</family></prefer></alias>
+</fontconfig>`);
+  const source = path.join(fixtures, 'standard.pdf');
+  for (const page of [1, 2, 3]) {
+    const normal = await rasterPdf(source, directory, page);
+    const reference = await rasterPdf(source, directory, page, {...process.env, FONTCONFIG_FILE: config});
+    assert.equal(normal.width, reference.width);
+    assert.equal(normal.height, reference.height);
+    assert.ok(normal.pixels.equals(reference.pixels), `Helvetica page ${page} differs from URW reference metrics`);
+  }
+});
