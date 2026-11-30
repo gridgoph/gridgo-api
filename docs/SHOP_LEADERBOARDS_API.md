@@ -20,7 +20,8 @@ Operations-permitted countdown field.
     "weights": { "stars": 40, "acceptance": 30, "onTime": 20, "answerSpeed": 10 },
     "minimumOrders": 5,
     "radiusKm": 5,
-    "monthlyTopCount": 3
+    "monthlyTopCount": 3,
+    "minimumReviewsForStars": 5
   }
 }
 ```
@@ -28,7 +29,12 @@ Operations-permitted countdown field.
 Weights are integer percentages from 0 to 100 and must total exactly 100 after
 merging a partial patch. Minimum orders is an integer 1–10,000; radius is a
 finite number greater than zero and at most 500 km; monthly top count is an
-integer 1–100. Unknown fields, arrays, null and numeric strings are rejected
+integer 1–100. `minimumReviewsForStars` is an integer 1–10,000, default 5.
+It gates public shop stars, client review summaries and quality matching; the
+supplier's `reviewsUntilMatching` uses the same threshold. A change takes effect
+on subsequent reads; it never rewrites reviews or closed monthly awards. Apply
+`1796034000000_express_configurable_rules` before using this field.
+Unknown fields, arrays, null and numeric strings are rejected
 with `400 invalid_shop_leaderboard_settings`. The defaults above apply to
 existing installations without a reference-data update. No migration creates
 an award, account or operational order.

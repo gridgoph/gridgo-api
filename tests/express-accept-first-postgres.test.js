@@ -82,7 +82,7 @@ test('only Super Admin changes the Express checkout rules; other roles never rea
   await database.transaction(() => saveStore(database, store));
   const api = await parityApiForTest(t, false, Date.parse(AT));
   let settings = await api('admin', 'GET', '/settings');
-  assert.deepEqual(settings.body.settings.expressCheckout, { feeMinimumMinor: 500, feeRateBps: 2000, paymentConfirmation: 'manual',
+  assert.deepEqual(settings.body.settings.expressCheckout, { feeMinimumMinor: 500, feeRateBps: 2000, shopsPerRound: 3, keepTryingNearbyMinutes: 5, roundTotalUpTo50Centavos: true, paymentConfirmation: 'manual',
     manualQrInstantMaxMinor: 30000, manualQrReviewMinutes: 3, manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00' });
   const version = settings.body.version;
   const ops = await api('ops', 'PATCH', '/settings', { expectedVersion: version, reason: 'Try the fee', expressCheckout: { feeMinimumMinor: 600 } });
@@ -94,7 +94,7 @@ test('only Super Admin changes the Express checkout rules; other roles never rea
   const changed = await api('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Raise the Express minimum', expressCheckout: { feeMinimumMinor: 600, manualQrInstantMaxMinor: 25000 } });
   assert.equal(changed.status, 200, JSON.stringify(changed.body));
   const loaded = await database.transaction(() => loadStore(database));
-  assert.deepEqual(loaded.settings.expressCheckout, { feeMinimumMinor: 600, feeRateBps: 2000, paymentConfirmation: 'manual',
+  assert.deepEqual(loaded.settings.expressCheckout, { feeMinimumMinor: 600, feeRateBps: 2000, shopsPerRound: 3, keepTryingNearbyMinutes: 5, roundTotalUpTo50Centavos: true, paymentConfirmation: 'manual',
     manualQrInstantMaxMinor: 25000, manualQrReviewMinutes: 3, manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00' });
   const client = await api('client', 'GET', '/settings');
   assert.equal(JSON.stringify(client.body).includes('expressCheckout'), false);

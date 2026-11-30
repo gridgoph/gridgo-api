@@ -1,8 +1,8 @@
 import { maskChatContacts } from './chat-contact-masking.js';
 import { expressAcceptRate, isAcceptFirst } from './express-checkout-rules.js';
 import { reportOrderAllowed } from './review-data.js';
-/** The same minimum gates both public stars and quality ranking. */
-export const MIN_REVIEWS_FOR_RATING = 5;
+import { minimumReviewsForRating } from './shop-rating-settings.js';
+export { MIN_REVIEWS_FOR_RATING, minimumReviewsForRating } from './shop-rating-settings.js';
 
 /**
  * What clients said about this shop's work.
@@ -26,7 +26,7 @@ export function shopRating(store, supplierId) {
 /** Omit public ratings until enough valid quality reviews exist. */
 export function publicShopRating(store, supplierId) {
   const rating = shopRating(store, supplierId);
-  return rating && rating.count >= MIN_REVIEWS_FOR_RATING
+  return rating && rating.count >= minimumReviewsForRating(store.settings)
     ? { average: Number(rating.average.toFixed(1)), count: rating.count }
     : null;
 }
@@ -95,7 +95,7 @@ function reviewerName(store, clientId) {
   return parts.length > 1 ? `${parts[0]} ${[...parts.at(-1)][0]}.` : parts[0];
 }
 
-/** Authenticated client summary. Below five reviews no review data is shown. */
+/** Authenticated client summary. Below the configured review minimum no review data is shown. */
 export function shopRatingsSummary(store, supplierId, at) {
   const rating = publicShopRating(store, supplierId);
   if (!rating) return null;
