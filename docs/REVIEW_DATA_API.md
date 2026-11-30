@@ -205,12 +205,17 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
   `/ops/colour-price-checks`, `/ops/special-instructions`, `/ops/reschedule-requests`,
   `/ops/client-shop-chats`, `GET /ops/shops[/:id]/hours|performance`;
 - accounts and listings: `GET /users[/:id[/verification-documents|/production-lapses]]`,
-  `GET /approval-cases[/:id]` and `POST /approval-cases/:id/approve|reject|suspend|restore`,
+  `GET /approval-cases[/:id]` and `POST /approval-cases/:id/approve|reject|suspend|restore|needs-reupload`
+  (rider document details and signed file reads remain scoped to review riders),
   `GET /supplier-services[/:id]`, `POST /supplier-services/:id/verify|suspend`,
   `GET /ops/catalog-items[/:id]`, `GET /ops/catalog/shops[/:id]`, `GET /ops/catalog/items/:id`,
   `GET /ops/catalog-reviews`, `POST /ops/catalog-reviews/:id/decision`,
   `GET /ops/product-type-requests`, `POST /ops/product-type-requests/:id/decision`,
   `POST /catalog-items/:id/suspend|restore`;
+- organization desk: `GET /ops/organizations[/:id]`, `POST /ops/organizations/:id/notice`,
+  `GET /ops/organization-partners[/:id]`, `GET /ops/member-perk`. Partners and totals
+  include only review organization accounts whose members are all review accounts.
+  Perk settings are read-only; an editor outside the review view is shown as `null`;
 - files: `POST /files`, `POST /files/:id/attach`, `GET /files/:id[/download-url|/content|/preview-url]`;
 - support chat: `GET /support-chat/threads|people|stream`, `POST /support-chat/threads`,
   `GET /support-chat/threads/:id[/messages]`, `POST /support-chat/threads/:id/messages`,
@@ -222,14 +227,25 @@ Admin-only work such as approval-case decisions and listing take-downs still ret
 payouts, milestone releases, refund money, credits, vouchers, settings writes (`PATCH /settings`), the payment
 QR, pricing and fee previews (`/settings/service-fee/preview`), announcements, privacy and account-deletion requests, issue
 reports, the tracker, every `/admin/*` route, audit reads and exports, role, account
-standing and review-data changes, organization accounts and staff directories stay
+standing and review-data changes, organization partnership/perk writes and staff directories stay
 forbidden.
+
+The organization account is the officer's signed-in identity. Test Operations
+keeps the ordinary Operations permissions: partner review and member totals, never
+member names or uploaded list contacts. The officer's review client account uses
+the existing `/me/organization/members*` routes for member-list testing. Partnership
+changes and perk settings remain Super Admin-only; this allowance does not grant
+those roles or enable a perk for review accounts.
 
 ### Review-only reads and writes
 
 After authentication the request runs on a review-only view of the store: marked
 users (plus the viewer), review orders, and every row whose parties, order, refund
-request, case, listing, cart or line item are in that view. The reporting flag is
+request, case, listing, cart or line item are in that view. Supplier services are
+filtered before their child listings, so service-backed review listings can be
+read and decided. Organization references also require a visible review officer
+account; an organization with any unmarked member (including historical or pending
+memberships) is excluded entirely. The reporting flag is
 ignored. A record outside the view is invisible: lists omit it and direct reads and
 writes return the route's ordinary `404`, exactly as for an unknown id (for
 `/orders/:id/*` and `/dispatch/:id/*`, `404 {"error":"order_not_found"}`). Writes are
