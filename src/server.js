@@ -2543,6 +2543,11 @@ async function handleAuditedRequest(req, res) {
         at: now(),
       });
     }
+    if (req.method === 'GET' && pathname === '/rider-commission-free') {
+      const { rows: [row] } = await database.query("SELECT settings->'riderCommissionFreeEnabled' AS enabled FROM platform_settings WHERE singleton");
+      res.setHeader('Cache-Control', 'no-store');
+      return send(res, 200, { riderCommissionFreeEnabled: riderCommissionFreeEnabled({ riderCommissionFreeEnabled: row?.enabled }) });
+    }
     if (req.method === 'GET' && pathname === '/app-minimum-builds') {
       const { rows: [row] } = await database.query('SELECT version, settings FROM platform_settings WHERE singleton');
       res.setHeader('Cache-Control', 'no-store');
