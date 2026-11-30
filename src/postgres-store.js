@@ -1122,6 +1122,26 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
   });
 }
 
+/** Call policy only: order assignment/window, current accounts and memberships.
+ * Never writable; transitions still reload the complete graph under the domain lock.
+ */
+export async function loadCallPolicyStore(database, calls) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    const orderIds = [...new Set(calls.map(call => call.order_id))];
+    await read('orders', 'WHERE id = ANY($1::text[])', [orderIds]);
+    await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    const partyIds = [...new Set(calls.flatMap(call => [call.caller_id, call.callee_id])
+      .concat(loaded.orders.flatMap(order => [order.client_id, order.supplier_id, order.rider_id])).filter(Boolean))];
+    await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [partyIds]);
+    const userIds = [...new Set([...partyIds, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await read('users', 'WHERE id = ANY($1::text[])', [userIds]);
+    await read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    await read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    return graph.finish();
+  });
+}
+
 /** Bounded outbox batch; token ownership is rechecked after the lease claim. */
 export async function loadPushDeliveryStore(database, rows) {
   return database.snapshot(async () => {

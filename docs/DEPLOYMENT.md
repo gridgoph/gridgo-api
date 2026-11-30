@@ -641,7 +641,8 @@ WHERE n.nspname = 'public' AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx'
 ) ORDER BY c.relname;
 
 SELECT format('REINDEX INDEX CONCURRENTLY %I.%I;', n.nspname, c.relname)
@@ -702,7 +703,8 @@ WHERE n.nspname = 'public' AND NOT i.indisvalid AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx'
 )
 \gexec
 SQL
@@ -813,3 +815,30 @@ increment. Existing orders, fee snapshots, active timers, payout plans and
 production switches remain unchanged. The defaults stay 3 shops, 5 Nearby
 minutes, 5 reviews and rounding up to PHP 0.50. Settings and companion-app
 projection contracts are in [Express](EXPRESS_API.md#super-admin-settings).
+
+
+## Call timer read scope
+
+Migration `1796067000000_call_sweep_reads` builds `order_calls_active_sweep_idx`
+concurrently, indexing only ringing/accepted calls by UUID for the one-second
+seek scan. Check its `indisvalid`/`indisready` flags with the index validation
+query above. The same recovery query includes this index; an interrupted build
+is repaired with `REINDEX INDEX CONCURRENTLY`, never by changing migration rows.
+
+The call timer reads current order assignment/window and party membership/approval
+facts in one read-only snapshot. A valid call takes no domain lock and reads no
+notification, audit or location history. A due transition still acquires the
+original domain lock, reloads the complete writable graph and repeats the policy
+before using the existing save/outbox/audit boundary. Call-history cleanup retains
+its domain transaction, reads 200 calls at a time through the primary key, and
+loads only each batch's policy facts; retention windows and deletion rules stay
+the same. Actual due transitions still use a full load and remain a follow-up.
+
+Run `scripts/benchmark-call-sweeps.mjs` only against a private migrated test
+database. It resets synthetic fixtures, compares old and scoped idle-call/history
+reads at 1x and 10x notification/audit/location row counts, checks equal outcomes,
+and reports median/p95 timings plus query/row budgets and the active-call plan.
+`PERF_HISTORY_COUNTS` supplies the three baseline counts, and `PERF_SAMPLES`
+controls measured repetitions after a warm-up. Production request-log acceptance
+and rollout remain separate release checks; no production statistics settings
+are changed by this slice.
