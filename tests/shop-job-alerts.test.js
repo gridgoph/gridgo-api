@@ -7,12 +7,28 @@ import {supplierMatchBlockersFor} from '../src/supplier-eligibility.js';
 import {pingPrinterDemand} from '../src/printer-demand.js';
 const AT='2026-11-23T02:00:00.000Z';
 const at=n=>new Date(Date.parse(AT)+n*60000).toISOString();
-function setup() {const s=fixture();s.orders=[];return s;}
+function setup() {const s=fixture();s.orders=[];s.settings.shopMoney={missedJobPauseEnabled:true};return s;}
 function offer(s,n,status='timed_out') {
  const o={id:`offer-${n}`,supplierId:'supplier',orderType:'express',expressOrder:{acceptFlow:2},shopAcceptance:{supplierId:'supplier',assignedAt:at(n),deadlineAt:at(n+1),status}};
  s.orders.push(o);return o;
 }
 const status=(s,body,when=at(10),user=actors.supplier)=>routeShopStatus({req:{method:'PATCH'},url:new URL('http://api.test/me/shop-status'),store:s,user,readBody:async()=>body,now:()=>when,id,audit:(s,e)=>s.auditLog.push(e)});
+for(const enabled of [undefined,false])test(`missed offers with pause ${enabled===undefined?'unset':'disabled'} keep counting and notifying without pausing`,()=>{
+ const s=setup(),p=s.supplierProfiles[0],before=structuredClone(p);
+ s.settings.shopMoney=enabled===undefined?{missedJobLimit:2}:{missedJobLimit:2,missedJobPauseEnabled:enabled};
+ for(let n=1;n<=5;n++){const o=offer(s,n);recordMissedOffer(s,o,{at:at(n+1),id});recordMissedOffer(s,o,{at:at(n+1),id});}
+ assert.deepEqual(p,before);
+ assert.equal(shopJobPerformance(s,'supplier',at(10)).consecutiveMisses,5);
+ assert.equal(shopJobPerformance(s,'supplier',at(10)).paused,false);
+ assert.ok(!supplierMatchBlockersFor(s,at(10))('supplier',p).includes('shop_missed_jobs'));
+ for(const userId of ['supplier','ops','admin']) {
+  const reminders=s.notifications.filter(n=>n.userId===userId&&n.type==='shop_missed_job');
+  assert.equal(reminders.length,5);
+  for(const n of reminders){assert.equal(n.title,'You missed an Express job');assert.equal(n.body,'A job received no answer. Open Jobs when you are ready for new orders.');}
+ }
+ const audits=s.auditLog.filter(e=>e.action==='shop.missed_offer');assert.equal(audits.length,5);
+ assert.ok(audits.every(e=>e.detail.paused===false));
+});
 test('three consecutive missed offers pause new work once, with each miss notifying shop and every administrator',()=>{
  const s=setup(),p=s.supplierProfiles[0];
  for(let n=1;n<=3;n++){const o=offer(s,n);recordMissedOffer(s,o,{at:at(n+1),id});recordMissedOffer(s,o,{at:at(n+1),id});}
@@ -22,6 +38,10 @@ test('three consecutive missed offers pause new work once, with each miss notify
  assert.ok(supplierMatchBlockersFor(s,at(10))('supplier',p).includes('shop_missed_jobs'));
  assert.equal(shopJobPerformance(s,'supplier',at(10)).acceptance.rate,0);
  assert.equal(shopJobPerformance(s,'supplier',at(10)).missedToday.length,3);
+ const reminders=s.notifications.filter(n=>n.userId==='supplier'&&n.type==='shop_missed_job');
+ assert.deepEqual(reminders.map(n=>n.title),['You missed an Express job','You missed an Express job','We paused your shop']);
+ assert.equal(reminders[2].body,'Accepted jobs can continue. Open Jobs to resume orders or stay closed today.');
+ assert.deepEqual(s.auditLog.filter(e=>e.action==='shop.missed_offer').map(e=>e.detail.paused),[false,false,true]);
 });
 test('accepts and declines break the streak; review offers never count',()=>{
  const s=setup();offer(s,1);offer(s,2,'declined');const third=offer(s,3);recordMissedOffer(s,third,{at:at(4),id});

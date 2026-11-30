@@ -8,6 +8,13 @@ Shops earn around the clock. At 16:00 Asia/Manila on a business day, the lifecyc
 
 The run is a review list, not a receipt or a bank transfer. The team prepares a shop's current eligible items, verifies its frozen receiving QR, sends one combined transfer outside GRIDGO, then records that transfer. GRIDGO bears transfer fees; no fee is subtracted from the shop's balance. Automatic payouts remain deferred to the payment gateway work.
 
+The additive `shopMoney.missedJobPauseEnabled` switch defaults OFF in every
+environment and is included in the supplier app's `GET /settings` shop money
+projection. Only Super Admin may change it; the same version, reason and audit
+requirements apply. Missed offers count and notify while OFF but cannot create
+a missed-job pause. See [weekly settlement and availability](SHOP_WEEKLY_SETTLEMENT_API.md#release-controls)
+for its independent release controls.
+
 Super Admin edits the existing versioned `PATCH /settings` with a reason:
 
 ```json

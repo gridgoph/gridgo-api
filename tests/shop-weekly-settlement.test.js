@@ -55,7 +55,11 @@ test('new money settings validate integers, clocks, weekdays and production rele
  assert.equal(shopMoneySettings({}, {NODE_ENV:'production'}).weeklyNettingEnabled,false);
  assert.equal(shopMoneySettings({}, {NODE_ENV:'development'}).weeklyNettingEnabled,true);
  assert.equal(shopMoneySettings({}, {NODE_ENV:'test'}).overduePauseEnabled,true);
- for(const patch of [{weeklyDueWeekday:7},{weeklyDueTime:'24:00'},{missedJobLimit:0},{demandAlertsPerDay:1.5},{reviewMinutes:0},{reviewOpens:'18:00',reviewCloses:'17:00'},{openMinutes:[0]},{weeklyNettingEnabled:'yes'}])
+ for(const NODE_ENV of [undefined,'production','development','test']) {
+  assert.equal(shopMoneySettings({}, {NODE_ENV}).missedJobPauseEnabled,false);
+  assert.equal(shopMoneySettings({shopMoney:{missedJobPauseEnabled:true}}, {NODE_ENV}).missedJobPauseEnabled,true);
+ }
+ for(const patch of [{weeklyDueWeekday:7},{weeklyDueTime:'24:00'},{missedJobLimit:0},{demandAlertsPerDay:1.5},{reviewMinutes:0},{reviewOpens:'18:00',reviewCloses:'17:00'},{openMinutes:[0]},{weeklyNettingEnabled:'yes'},...['true',1,null].map(missedJobPauseEnabled=>({missedJobPauseEnabled}))])
   assert.throws(()=>validateShopMoneySettings({shopMoney:patch}));
 });
 

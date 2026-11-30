@@ -798,6 +798,12 @@ in production; activation requires the release decision. Development/test
 NODE_ENV defaults them ON. Review the [API contract](SHOP_WEEKLY_SETTLEMENT_API.md)
 before enabling either control through Super Admin settings.
 
+`shopMoney.missedJobPauseEnabled` separately defaults OFF in every environment,
+including existing settings where it is absent. Leave it OFF until Super Admin
+approves the missed-job pause rollout and compatible shop apps can resume orders.
+This additive settings key needs no migration. Miss reminders/counts continue
+while OFF; weekly netting and overdue-payment controls retain their behavior.
+
 ## Configurable Express rules
 
 Apply `1796034000000_express_configurable_rules` before deploying this release.

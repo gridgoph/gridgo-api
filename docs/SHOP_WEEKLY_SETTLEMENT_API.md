@@ -15,6 +15,16 @@ Production activation remains a release decision. With weekly netting off, the
 existing daily settlement and existing issued daily payment deadlines continue.
 Turning off the new overdue control disables weekly payment pauses only.
 
+`shopMoney.missedJobPauseEnabled` defaults **false in every environment**, including
+existing settings without the key. Only Super Admin may enable it through the same
+versioned, reason-required, audited `PATCH /settings`. While off, unanswered offers
+still count and send `shop_missed_job` reminders, but never create `missedJobPause`
+or say the shop was paused. Enabling it restores threshold-based pausing on the
+next missed offer. It does not change weekly netting or overdue-payment controls.
+`GET /settings` exposes `settings.shopMoney.missedJobPauseEnabled` to the supplier
+app alongside its existing shop money settings. This is an additive boolean;
+released apps may ignore it. No schema migration or data rewrite is required.
+
 Additional `shopMoney` settings (partial patches retain omitted values):
 
 | Setting | Default | Meaning |
@@ -24,6 +34,7 @@ Additional `shopMoney` settings (partial patches retain omitted values):
 | payoutTime | 16:00 | Existing settlement preparation time |
 | reviewMinutes | 3 | Working minutes for manual receipt review |
 | reviewOpens / reviewCloses | 08:00 / 17:00 | Manila review window, daily |
+| missedJobPauseEnabled | false | Release switch for automatic missed-job pauses |
 | missedJobLimit | 3 | Consecutive unanswered accept-first offers |
 | acceptanceSeconds | 60 | Snapshotted on each new accept-first offer |
 | demandAlertsPerDay | 2 | Per-shop budget, Manila calendar day |
@@ -94,8 +105,9 @@ leaderboards: accepted / (accepted + declined + timed out), excluding review,
 removed, withdrawn and unresolved offers. No-outcome periods return a null rate.
 
 Each unanswered offer creates one durable owner reminder and a durable inbox row
-for every current Operations/Super Admin membership. At the threshold, new jobs
-pause and the shop is hidden; accepted work continues. Accepts and declines
+for every current Operations/Super Admin membership. With `missedJobPauseEnabled`
+on, at the threshold new jobs pause and the shop is hidden; accepted work continues.
+With it off, every reminder says only that a job was missed. Accepts and declines
 break the consecutive-miss streak. Replaying a timeout creates no extra reminder.
 
 Owners patch `/me/shop-status` with the current `expectedVersion` and:
