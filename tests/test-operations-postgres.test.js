@@ -9,6 +9,7 @@ import { TEST_OPERATIONS_ROUTES } from '../src/test-operations.js';
 import { fixture, AT } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 import { resetDatabase } from './fixtures/reset-database.js';
+import { addPartner, addMember, setPerk } from './fixtures/organization-members.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 // Every unmarked identifier, name and email below carries this marker.
@@ -73,6 +74,19 @@ function world() {
   store.files.push({ fileId: `${REAL}file`, ownerId: `${REAL}client`, purpose: 'artwork', state: 'ready', objectKey: `private/${REAL}file`,
     size: 100, originalFilename: `${REAL}.pdf`, detectedContentType: 'application/pdf', declaredContentType: 'application/pdf', createdAt: AT,
     references: [{ type: 'order', id: real.id, field: 'artwork' }] });
+  for (const riderId of ['rider2', `${REAL}rider`]) {
+    const fileId = `license_${riderId}`;
+    store.files.push({ fileId, ownerId: riderId, purpose: 'rider_verification_document', state: 'ready', objectKey: `private/${fileId}`,
+      size: 100, originalFilename: `${fileId}.png`, detectedContentType: 'image/png', declaredContentType: 'image/png', createdAt: AT, references: [] });
+    store.riderDocuments.push({ id: `document_${riderId}`, riderId, kind: 'drivers_license', fileId, expiresOn: '2030-01-01', isCurrent: true, uploadedAt: AT });
+  }
+  for (const orgId of ['org', `${REAL}org`, 'mixedorg']) {
+    addPartner(store, { orgId, label: `${orgId} Guild`, at: AT });
+    store.users.find(row => row.id === orgId).reviewData = !orgId.startsWith(REAL);
+    addMember(store, orgId === 'org' ? 'client' : `${REAL}client`, { orgId, at: AT });
+    setPerk(store, orgId, { enabled: false, updatedBy: `${REAL}admin` }, AT);
+  }
+  setPerk(store, null, { enabled: false, updatedBy: `${REAL}admin` }, AT);
   return store;
 }
 
@@ -91,6 +105,96 @@ async function setup(t, mutate = () => {}) {
 const clean = (label, text) => {
   assert.ok(!text.includes(REAL) && !text.includes(REAL_PHONE), `${label} exposed unmarked data: ${text.slice(0, 600)}`);
 };
+
+test('test operations reads and decides a service-backed review listing without changing real listings', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, store => {
+    for (const item of store.catalogItems) item.reviewStatus = 'pending';
+    store.catalogOptionGroups.push({ id: 'spec', catalogItemId: 'item_supplier', name: 'Size', kind: 'spec', required: true, sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
+    store.catalogOptions.push({ id: 'size', optionGroupId: 'spec', label: 'Standard', priceModifierMinor: 0, active: true, sortOrder: 0, createdAt: AT, updatedAt: AT });
+  });
+  const before = await loadStore(db);
+  checked(await api(`${REAL}ops`, 'GET', `/ops/catalog-items/item_${REAL}shop`));
+  const listing = checked(await api('ops', 'GET', '/ops/catalog-items/item_supplier'));
+  clean('review listing', JSON.stringify(listing));
+  assert.equal(listing.item.id, 'item_supplier');
+  const filtered = checked(await api('ops', 'GET', '/ops/catalog-items?q=missing-listing'));
+  assert.deepEqual(filtered.items, []);
+  assert.equal(filtered.total, 0);
+  assert.deepEqual(filtered.shops.map(row => row.supplierId), ['supplier']);
+  const decision = { expectedVersion: 1, status: 'approved', photosUnbranded: true };
+  assert.equal(checked(await api('ops', 'POST', '/ops/catalog-reviews/item_supplier/decision', decision)).item.reviewStatus, 'approved');
+  assert.equal(checked(await api('ops', 'GET', '/ops/catalog/items/item_supplier')).item.id, 'item_supplier');
+  for (const path of [`/ops/catalog-items/item_${REAL}shop`, `/ops/catalog/items/item_${REAL}shop`]) {
+    assert.equal(checked(await api('ops', 'GET', path), 404).error, 'catalog_item_not_found');
+  }
+  assert.equal(checked(await api('ops', 'POST', `/ops/catalog-reviews/item_${REAL}shop/decision`, decision), 404).error, 'catalog_item_not_found');
+  const saved = await loadStore(db);
+  assert.deepEqual(saved.catalogItems.find(row => row.supplierId === `${REAL}shop`), before.catalogItems.find(row => row.supplierId === `${REAL}shop`));
+});
+
+test('test operations reviews documents and requests reupload only for review riders', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t);
+  const before = await loadStore(db);
+  checked(await api(`${REAL}ops`, 'GET', `/approval-cases/case_${REAL}rider`));
+  checked(await api(`${REAL}ops`, 'GET', `/files/license_${REAL}rider`));
+  const detail = checked(await api('ops', 'GET', '/approval-cases/case_rider2'));
+  assert.ok(JSON.stringify(detail).includes('license_rider2'));
+  clean('rider review', JSON.stringify(detail));
+  checked(await api('ops', 'GET', '/files/license_rider2'));
+  checked(await api('ops', 'GET', '/files/license_rider2/download-url'));
+  const body = { expectedVersion: 1, requestId: 'review-reupload', documents: [{ kind: 'drivers_license', reason: 'Retake the unreadable image' }] };
+  assert.equal(checked(await api('ops', 'POST', '/approval-cases/case_rider2/needs-reupload', body)).replayed, false);
+  assert.equal(checked(await api('ops', 'POST', '/approval-cases/case_rider2/needs-reupload', body)).replayed, true);
+  assert.equal(checked(await api('ops', 'GET', `/approval-cases/case_${REAL}rider`), 404).error, 'approval_case_not_found');
+  assert.equal(checked(await api('ops', 'POST', `/approval-cases/case_${REAL}rider/needs-reupload`, { ...body, requestId: 'real-reupload' }), 404).error, 'approval_case_not_found');
+  checked(await api('ops', 'GET', `/files/license_${REAL}rider`), 404);
+  checked(await api('ops', 'GET', `/files/license_${REAL}rider/download-url`), 404);
+  const saved = await loadStore(db);
+  assert.equal(saved.approvalCases.find(row => row.id === 'case_rider2').riderReview.status, 'needs_reupload');
+  assert.equal(saved.riderDocuments.find(row => row.riderId === 'rider2').reuploadReason, body.documents[0].reason);
+  assert.equal(saved.approvalCaseEvents.filter(row => row.requestId === body.requestId).length, 1);
+  assert.deepEqual(saved.approvalCases.find(row => row.id === `case_${REAL}rider`), before.approvalCases.find(row => row.id === `case_${REAL}rider`));
+  assert.deepEqual(saved.riderDocuments.find(row => row.riderId === `${REAL}rider`), before.riderDocuments.find(row => row.riderId === `${REAL}rider`));
+});
+
+test('test operations organization desk exposes only review officers and members and cannot change perks', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t);
+  const before = await loadStore(db);
+  checked(await api(`${REAL}ops`, 'GET', `/ops/organization-partners/${REAL}org`));
+  checked(await api(`${REAL}ops`, 'GET', '/ops/organizations/mixedorg'));
+  const organizations = checked(await api('ops', 'GET', '/ops/organizations'));
+  assert.deepEqual(organizations.organizations.map(row => row.userId), ['org']);
+  const partners = checked(await api('ops', 'GET', '/ops/organization-partners'));
+  assert.deepEqual(partners.partners.map(row => row.userId), ['org']);
+  assert.equal(partners.partners[0].results.memberCount, 1);
+  assert.equal(partners.partners[0].perkOverride.updatedBy, null);
+  const standard = checked(await api('ops', 'GET', '/ops/member-perk')).standard;
+  assert.equal(standard.enabled, false);
+  assert.equal(standard.updatedBy, null);
+  clean('partners', JSON.stringify(partners));
+  clean('standard perk', JSON.stringify(standard));
+  checked(await api('ops', 'GET', '/ops/organizations/org'));
+  checked(await api('ops', 'GET', '/ops/organization-partners/org'));
+  checked(await api('ops', 'POST', '/ops/organizations/org/notice', { title: 'Review reminder', body: 'Confirm the test officer' }), 201);
+  // Officer/member list operations stay on their existing client-account routes.
+  assert.equal(checked(await api('org', 'GET', '/me/organization/members')).members.length, 1);
+  for (const orgId of [`${REAL}org`, 'mixedorg']) {
+    checked(await api('ops', 'GET', `/ops/organizations/${orgId}`), 404);
+    checked(await api('ops', 'GET', `/ops/organization-partners/${orgId}`), 404);
+    checked(await api('ops', 'POST', `/ops/organizations/${orgId}/notice`, { title: 'Forbidden', body: 'Forbidden' }), 404);
+  }
+  for (const [method, path] of [['PUT', '/ops/member-perk'], ['PUT', '/ops/organization-partners/org'],
+    ['PUT', '/ops/organization-partners/org/perk'], ['DELETE', '/ops/organization-partners/org/perk'],
+    ['GET', '/me/organization/members'], ['GET', '/me/organization/members/list']]) {
+    assert.equal(checked(await api('ops', method, path, method === 'GET' ? undefined : {}), 403).error, 'test_operations_forbidden');
+  }
+  const saved = await loadStore(db);
+  assert.deepEqual(saved.settings, before.settings);
+  assert.deepEqual(saved.memberPerkSettings, before.memberPerkSettings);
+  assert.deepEqual(saved.organizationPartners, before.organizationPartners);
+  assert.deepEqual(saved.organizationMemberships, before.organizationMemberships);
+  assert.ok(!saved.notifications.some(row => row.type === 'organization_notice' && row.organizationUserId !== 'org'));
+});
 
 test('a test operations session carries a review order through the operations desk', { skip: !DATABASE_URL }, async t => {
   const { db, api } = await setup(t, store => {
@@ -203,7 +307,7 @@ test('routes off the test operations allowlist answer test_operations_forbidden'
     ['PATCH', `/users/${REAL}client/review-data`, { reviewData: true, expectedVersion: 1, reason: 'x' }],
     ['PATCH', `/users/${REAL}client/role`, { role: 'ops_admin' }], ['PATCH', 'users/client/account', {}],
     ['POST', '/orders/order/milestones/production_started/release', {}], ['POST', '/refund-requests/reviewrefund/settle', {}],
-    ['POST', '/credits/grant', { userId: 'client', amountMinor: 100 }], ['GET', '/ops/vouchers'], ['GET', '/ops/founding-testers'], ['GET', '/ops/organizations'],
+    ['POST', '/credits/grant', { userId: 'client', amountMinor: 100 }], ['GET', '/ops/vouchers'], ['GET', '/ops/founding-testers'],
     ['GET', `/orders/order/audit`], ['GET', '/ops/push/stats'], ['DELETE', '/support-chat/threads/00000000-0000-4000-8000-000000000000'],
     ['GET', '/support-chat/me'], ['POST', '/announcements', { title: 'x', body: 'y', audience: 'everyone' }],
   ]) {
@@ -242,6 +346,7 @@ const GET_ROUTES = [
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',
   '/ops/finance/supplier-invoices', '/ops/organizations', '/ops/organizations/{user}', '/ops/organizations/{user}/statements',
+  '/ops/organization-partners', '/ops/organization-partners/{user}', '/ops/member-perk',
   '/ops/account-deletion-requests', '/ops/issue-reports', '/ops/vouchers', '/ops/founding-testers', '/ops/catalog-items', '/ops/catalog-items/{item}',
   '/ops/catalog/shops', '/ops/catalog/shops/{shop}', '/ops/catalog/items/{item}', '/ops/catalog-reviews', '/ops/product-type-requests',
   '/approval-cases', '/approval-cases/{case}', '/users', '/users?role=client', '/users/{user}', '/users/{user}/verification-documents',
@@ -273,7 +378,7 @@ test('every GET route as test operations exposes no unmarked id, email, phone or
   checked(await api(`${REAL}ops`, 'POST', `/support-chat/threads/${staffThread}/messages`, { body: `${REAL} staff note` }), 201);
   const ids = {
     order: ['order', `${REAL}order`], shop: ['supplier', `${REAL}shop`], item: ['item_supplier', `item_${REAL}shop`],
-    photo: ['photo_supplier', `photo_${REAL}shop`], user: ['client', 'supplier', 'rider', `${REAL}client`, `${REAL}shop`, `${REAL}rider`, `${REAL}ops`, `${REAL}admin`],
+    photo: ['photo_supplier', `photo_${REAL}shop`], user: ['client', 'supplier', 'rider', 'org', 'mixedorg', `${REAL}org`, `${REAL}client`, `${REAL}shop`, `${REAL}rider`, `${REAL}ops`, `${REAL}admin`],
     claim: ['reviewclaim', `${REAL}claim`], issue: ['reviewissue', `${REAL}issue`], refund: ['reviewrefund', `${REAL}refund`],
     case: ['case_rider', `case_${REAL}rider`], service: ['service_supplier', `service_${REAL}shop`], file: ['photo_supplier', `${REAL}file`, `photo_${REAL}shop`],
     thread: [reviewThread, realThread, staffThread],

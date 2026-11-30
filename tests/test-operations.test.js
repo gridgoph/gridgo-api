@@ -82,16 +82,67 @@ test('view writes merge back into the full store', () => {
   assert.equal(mergeTestOperationsView(plain), plain);
 });
 
+test('service-backed review listings and their options survive the parent filter', () => {
+  const s = store();
+  s.supplierServices.push({ id: 'service_review', supplierId: 'shop' }, { id: 'service_real', supplierId: 'realshop' });
+  s.catalogItems[0].supplierServiceId = 'service_review';
+  s.catalogItems[1].supplierServiceId = 'service_real';
+  // A marked owner cannot make a real service visible through a listing.
+  s.catalogItems.push({ id: 'mixed', supplierId: 'shop', supplierServiceId: 'service_real' });
+  const view = testOperationsView(s, s.users[0]);
+  assert.deepEqual(ids(view.catalogItems), ['item_review']);
+  assert.deepEqual(ids(view.catalogOptions), ['option_review']);
+});
+
+test('organization graphs require a review officer account and review members', () => {
+  const s = store();
+  for (const [id, reviewData] of [['org', true], ['realorg', false], ['mixedorg', true]]) {
+    s.users.push({ id, role: 'client', accountType: 'organization', reviewData });
+    s.organizationAccounts.push({ userId: id, currentOfficer: { id: `officer_${id}` } });
+  }
+  s.organizationPartners = ['org', 'realorg', 'mixedorg'].map(userId => ({ userId }));
+  s.organizationMemberships = [
+    { id: 'member', organizationUserId: 'org', clientId: 'client' },
+    { id: 'real_member', organizationUserId: 'realorg', clientId: 'real' },
+    { id: 'cross_member', organizationUserId: 'realorg', clientId: 'client' },
+    { id: 'mixed_member', organizationUserId: 'mixedorg', clientId: 'real' },
+  ];
+  s.memberPerkSettings = [
+    { id: 'standard', organizationUserId: null, updatedBy: 'ops', amountMinor: 100 },
+    ...['org', 'realorg', 'mixedorg'].map(organizationUserId => ({ id: organizationUserId, organizationUserId, updatedBy: 'ops' })),
+  ];
+  const view = testOperationsView(s, s.users[0]);
+  assert.deepEqual(view.organizationAccounts.map(row => row.userId), ['org']);
+  assert.deepEqual(view.organizationPartners.map(row => row.userId), ['org']);
+  assert.deepEqual(ids(view.organizationMemberships), ['member']);
+  assert.deepEqual(ids(view.memberPerkSettings), ['standard', 'org']);
+  assert.equal(view.memberPerkSettings[0].amountMinor, 100);
+  assert.equal(s.memberPerkSettings[0].updatedBy, 'ops');
+  assert.ok(!ids(view.users).includes('mixedorg'));
+});
+
+test('review approval events retain their idempotency keys without exposing real cases', () => {
+  const s = store();
+  s.approvalCaseEvents.push({ id: 'review_event', approvalCaseId: 'case_review', requestId: 'decision-key' },
+    { id: 'real_event', approvalCaseId: 'case', requestId: 'real-key' },
+    { id: 'real_actor', approvalCaseId: 'case_review', requestId: 'staff-key', actorUserId: 'ops' });
+  assert.deepEqual(ids(testOperationsView(s, s.users[0]).approvalCaseEvents), ['review_event']);
+});
+
 test('the route allowlist denies by default', () => {
   for (const [method, path] of [['GET', '/orders'], ['POST', '/orders/o/payments/initial/confirm'], ['POST', '/orders/o/transition'],
     ['GET', '/support-chat/threads'], ['GET', '/notifications/stream'], ['GET', '/ops/riders/locations'], ['POST', '/baskets/b/payment/confirm'],
     ['OPTIONS', '/admin/staff'], ['HEAD', '/orders'], ['GET', '/settings'], ['GET', '/ops/hub'], ['GET', '/dispatch/offers'],
-    ['POST', '/orders/o/artwork-downloads']]) assert.equal(testOperationsRouteAllowed(method, path), true, `${method} ${path}`);
+    ['POST', '/orders/o/artwork-downloads'], ['POST', '/approval-cases/c/needs-reupload'],
+    ['GET', '/ops/organizations'], ['GET', '/ops/organizations/o'], ['POST', '/ops/organizations/o/notice'],
+    ['GET', '/ops/organization-partners'], ['GET', '/ops/organization-partners/o'], ['GET', '/ops/member-perk']]) assert.equal(testOperationsRouteAllowed(method, path), true, `${method} ${path}`);
   for (const [method, path] of [['PATCH', '/settings'], ['POST', '/settings/service-fee/preview'], ['GET', '/settings/payment-qr'],
     ['GET', '/orders/o/artwork-downloads'], ['PATCH', '/users/u/review-data'], ['PATCH', '/users/u/role'], ['GET', '/audit'],
     ['GET', '/ops/finance/supplier-invoices'], ['POST', '/orders/o/milestones/delivered/release'], ['POST', '/refund-requests/r/settle'],
     ['GET', '/admin/staff'], ['GET', '/ops/issue-reports'], ['GET', '/orders/o/audit'], ['DELETE', '/files/f'], ['GET', '/api/support-chat/threads'],
-    ['GET', '/orders/o/extra/segment'], ['POST', '/credits/grant'], ['GET', '/ops/organizations']]) {
+    ['GET', '/orders/o/extra/segment'], ['POST', '/credits/grant'], ['PUT', '/ops/member-perk'],
+    ['PUT', '/ops/organization-partners/o'], ['PUT', '/ops/organization-partners/o/perk'],
+    ['DELETE', '/ops/organization-partners/o/perk'], ['GET', '/me/organization/members/list']]) {
     assert.equal(testOperationsRouteAllowed(method, path), false, `${method} ${path}`);
   }
 });

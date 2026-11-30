@@ -243,10 +243,18 @@ export async function readStaffDesk(database, graph, actorIds, path, params, hel
     if (path.endsWith('/statements')) { try { id = decodeURIComponent(id); } catch { return initial; } }
     if (id) await identities([id]);
     else {
-      const rows = await database.query(`SELECT user_id FROM (SELECT user_id FROM organization_accounts UNION SELECT id FROM users WHERE account_type='organization') s WHERE user_id > $1 COLLATE "C" ORDER BY user_id COLLATE "C" LIMIT 51`, [binaryCursorPrefix(params.get('after') || '')]);
+      const rows = await database.query(`SELECT user_id FROM (SELECT user_id FROM organization_accounts UNION SELECT id FROM users WHERE account_type='organization') s WHERE user_id > $1 COLLATE "C"
+        ${reviewOnly ? `AND user_id IN (SELECT id FROM users WHERE review_data)
+          AND NOT EXISTS (SELECT 1 FROM organization_memberships m JOIN users u ON u.id=m.client_id
+            WHERE m.organization_user_id=s.user_id AND NOT u.review_data)` : ''}
+        ORDER BY user_id COLLATE "C" LIMIT 51`, [binaryCursorPrefix(params.get('after') || '')]);
       await identities(rows.rows.map(r => r.user_id));
     }
     const users = loaded.users.map(r => r.id);
+    if (reviewOnly) {
+      await read('organization_memberships', 'WHERE organization_user_id = ANY($1::text[])', [users]);
+      await identities(loaded.organization_memberships.map(row => row.client_id));
+    }
     for (const table of ['organization_accounts','client_profiles']) await read(table, 'WHERE user_id = ANY($1::text[])', [users]);
     await read('approval_case_events', 'WHERE approval_case_id = ANY($1::text[])', [loaded.approval_cases.map(r => r.id)]);
     await read('platform_settings', 'WHERE singleton');
@@ -294,6 +302,13 @@ export async function readStaffDesk(database, graph, actorIds, path, params, hel
 async function readStaffCatalog(database, graph, ids, params, helpers) {
   let query;
   try { query = helpers.parseStaffCatalogQuery({ searchParams: params }); } catch { return graph.finish(); }
+  if (helpers.reviewOnly) {
+    // The review view must filter parents before the in-memory desk computes
+    // facets, totals and pagination. A SQL-filtered page loses those facts.
+    await graph.read('supplier_catalog_items', 'WHERE supplier_id IN (SELECT id FROM users WHERE review_data)');
+    await helpers.readCatalogItemContext(graph, ids);
+    return graph.finish();
+  }
   const values = [], filters = ['i.quote_request_id IS NULL'];
   const bind = value => { values.push(value); return `$${values.length}`; };
   const review = helpers.reviewOnly ? ' AND i.supplier_id IN (SELECT id FROM users WHERE review_data)' : '';
@@ -353,9 +368,6 @@ async function readStaffCatalog(database, graph, ids, params, helpers) {
   await helpers.readCatalogItemContext(graph, ids);
   const store = graph.finish(), byId = new Map(store.catalogItems.map(r => [r.id, r]));
   const last = page.at(-1);
-  // Review-only parent filtering precedes the legacy graph adapter. Capturing
-  // the SQL result in a callback would bypass that filtering (including facets).
-  if (helpers.reviewOnly) return store;
   Object.defineProperty(store, 'listStaffCatalogItems', { value: async () => ({
     items: page.map(r => byId.get(r.id)), shops, total,
     nextCursor: more ? encodeCatalogListCursor({ at: last.updated_at ?? null, id: last.id }) : null,
