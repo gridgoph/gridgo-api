@@ -890,3 +890,36 @@ sets the three baseline counts; `PERF_SAMPLES` defaults to seven measured
 samples after warm-up. These local worker timings do not establish production
 request-log acceptance; release and production checks remain with the release
 authority.
+
+### Order subresource and team read queries
+
+Migration `1796077000000_order_subresource_reads` builds
+`order_change_payouts_order_read_idx` concurrently for per-order applied-change
+payout projections. Check its `indisvalid` and `indisready` flags after deployment;
+an interrupted build uses the `REINDEX INDEX CONCURRENTLY` recovery described
+above. Existing primary, order, user and shop indexes serve the other scoped reads.
+
+```sql
+SELECT indisvalid, indisready FROM pg_index
+WHERE indexrelid = 'order_change_payouts_order_read_idx'::regclass;
+```
+
+Deadline requests, change-request lists/details, delivery pins, approval proofs
+(including PDF downloads), share state, shop memberships, team settings, working
+members, team invites/members and the Operations shop-team read now use targeted
+repeatable-read graphs. Existing handlers retain their authorization and error
+projections; all mutations and their transaction/audit boundaries are unchanged.
+The team home and stats reads remain full-store because their legacy first
+duplicate acceptance depends on unsorted action iteration. Dispatch and Express
+positive-work saves still require full shared-maintenance parity before conversion.
+Checkout, call reads that reconcile timeouts, audited file/preview work and the
+remaining generic mutations also retain their existing full-store boundary.
+
+Run `scripts/benchmark-order-subresource-reads.mjs` only against a private migrated
+test database. It resets synthetic fixtures and compares the original full graph
+with the targeted graphs at the configured `PERF_HISTORY_COUNTS` and ten times
+those counts. It prints graph-load medians/p95 and query/row budgets, local HTTP
+medians/p95 for four representative routes, and the new index's flags.
+`PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
+synthetic Clerk-signed test sessions and isolated API processes; these measurements
+do not establish hosted-production request-log acceptance.

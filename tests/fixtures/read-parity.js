@@ -45,7 +45,7 @@ export async function setupReadParity(database) {
 }
 
 // Test-only dispatcher bypass and clock; production has no baseline switch.
-export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false } = {}) {
+export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false, rejectFullLoad = false } = {}) {
   const hook = `
     import { registerHooks } from 'node:module';
     import { execFileSync } from 'node:child_process';
@@ -72,6 +72,18 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
         const source = String(result.source).replace(/export function isHotReadPath\\(pathname\\) \\{[^}]+\\}/,
           'export function isHotReadPath() { return false; }');
         if (source === String(result.source)) throw new Error('Full-store baseline was not installed');
+        return { ...result, source };
+      }` : ''}
+      ${!full && rejectFullLoad ? `if (path === 'src/postgres-store.js') {
+        const source = String(result.source).replace('export async function loadStore(database) {',
+          'export async function loadStore(database) { throw new Error("Unexpected complete domain load");');
+        if (source === String(result.source)) throw new Error('Full-load guard was not installed');
+        return { ...result, source };
+      }` : ''}
+      ${!full && rejectFullLoad ? `if (path === 'src/cash-ledger.js') {
+        const source = String(result.source).replace('store.cashWallets = {};',
+          'throw new Error("Unexpected global wallet load");');
+        if (source === String(result.source)) throw new Error('Wallet-load guard was not installed');
         return { ...result, source };
       }` : ''}
       return result;
