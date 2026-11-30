@@ -935,6 +935,45 @@ with colour conversion and placement already applied. The client can use its
 normal authorized download and preview endpoints; the PDF contains every output
 page for the viewer. Originals remain separate.
 
+Ready `POST /express/preview` results also add `pages[].preview` with
+`{page,status,downloadUrlPath,retryPath}`. `pages[].page` is still the original
+source page; `preview.page` is its one-based **output** position. For example,
+source range `2,4` returns source page 4 with output page 2 and
+`downloadUrlPath:"/files/<outputFileId>/preview-url?page=2"`. Resolve that path
+with the Clerk session, then display the returned signed `url` as the image.
+The prepared file's normal metadata and order `artworkPreviews` also carry a
+`pages` array of these resolvers, so the shop can open every prepared page.
+
+Images are generated on demand by the existing private preview pipeline from
+the immutable prepared PDF. They include the applied grayscale/colour, paper,
+orientation, margins and clipping; blue-paper Plans use the blue preview
+backdrop without adding background ink to the print file. The existing
+first-page path stays compatible. Each page is cached separately in private
+storage (maximum 200 output pages, 1600 pixels on the long edge, 8 MiB per PNG,
+64 MiB source, bounded converter time/memory). Retry and its 30-second cooldown
+are per page; cached reads only refresh the signed URL. File authorization is
+rechecked before generation/signing and after conversion. Per-page reads are
+for the owning client, the assigned shop under the existing file-release and
+line-scope rules, and Operations/Super Admin. Other clients, other shops and
+riders cannot resolve these page paths. Deletion and open-case holds apply to
+every cached page, including a conversion racing deletion. No extra migration
+is required; page-cache metadata uses the existing file JSONB.
+
+### Shop identity on client orders (18CA1296)
+
+The owning client's Express order projection (detail and list, and mutations
+returning that projection) adds
+`shopName` and `logo` for an ordinary shop. `shopName` is the current supplier
+profile's display name, or `null` if unset; it never falls back to a person's
+name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` using
+the existing catalogue media/signing contract. A signing outage leaves the
+metadata stub so the client can show initials. Deleted/pending logos are omitted.
+This lets a rating screen identify the shop on a phone that did not select it.
+Home printers receive neither field, including when an order's home snapshot
+outlives a profile change. Their existing acceptance-scoped first-name and
+pickup-point rules are unchanged. Other parties and regular orders keep their
+existing projections.
+
 ### Shop rates and exact map totals
 
 Shop owners set `expressPricing` on the existing catalogue create/PATCH routes.

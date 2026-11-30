@@ -9,8 +9,22 @@ import { renderArtworkPreview, PREVIEW_MAX_SOURCE, previewError } from './artwor
 
 const DOCUMENTS = ['application/pdf'];
 const IMAGES = ['image/jpeg', 'image/png', 'image/webp'];
-export const previewObjectKey = key => `${key}.preview-v1.png`;
+export const PREVIEW_MAX_PAGES = 200;
+export const previewObjectKey = (key, page = 1) => page === 1 ? `${key}.preview-v1.png` : `${key}.preview-v1.page-${page}.png`;
 export const isPreviewDocument = file => file?.purpose === 'artwork' && DOCUMENTS.includes(file.detectedContentType);
+export function expressPreviewPageCount(file) {
+  const count = file?.detected?.pageCount;
+  return isPreviewDocument(file) && file.expressRendering && Number.isSafeInteger(count) && count > 0 && count <= PREVIEW_MAX_PAGES ? count : 0;
+}
+const pageState = (file, page) => page === 1 ? file?.preview : file?.previewPages?.[page];
+function setPageState(file, page, state) {
+  if (page === 1) file.preview = state;
+  else (file.previewPages ||= {})[page] = state;
+}
+export function publicArtworkPreviewPage(file, page) {
+  return { page, status:pageState(file,page)?.status || 'pending',
+    downloadUrlPath:`/files/${file.fileId}/preview-url?page=${page}`, retryPath:`/files/${file.fileId}/preview?page=${page}` };
+}
 export function publicArtworkPreview(file) {
   if (file?.purpose !== 'artwork' || file.state !== 'ready') return undefined;
   const supported = DOCUMENTS.includes(file.detectedContentType) || IMAGES.includes(file.detectedContentType);
@@ -19,6 +33,7 @@ export function publicArtworkPreview(file) {
     ...(file.expressRendering?.request?.express?.paperColour==='blue'?{paperColour:'blue'}:{}),
     status: !supported ? 'unsupported' : IMAGES.includes(file.detectedContentType) ? 'ready' : file.preview?.status || 'pending',
     downloadUrlPath: `/files/${file.fileId}/preview-url`, retryPath: `/files/${file.fileId}/preview`,
+    ...(expressPreviewPageCount(file) ? {pages:Array.from({length:expressPreviewPageCount(file)},(_,i)=>publicArtworkPreviewPage(file,i+1))} : {}),
     ...(word ? { error: 'preview_word_not_available' } : file.preview?.error ? { error: file.preview.error } : {}),
   };
 }
@@ -29,7 +44,7 @@ export function logPreviewFailure(fileId, phase, error) {
 }
 
 export function createArtworkPreviews({ database, load, save, storage, render = renderArtworkPreview, now = () => new Date().toISOString() }) {
-  async function resolve(fileId, { authorize, sourcePath, retry = false } = {}) {
+  async function resolve(fileId, { authorize, sourcePath, retry = false, page = 1 } = {}) {
     // One renderer across API replicas. This lock is independent of the domain
     // lock: conversion must not stall orders/payments. Refuse excess work rather
     // than queuing arbitrary documents or exhausting the connection pool.
@@ -41,14 +56,15 @@ export function createArtworkPreviews({ database, load, save, storage, render = 
       if (file.purpose === 'artwork' && file.detectedContentType === DOCX_CONTENT_TYPE) throw previewError('preview_word_not_available', 422);
       if (!isPreviewDocument(file) && !IMAGES.includes(file.detectedContentType)) throw previewError('preview_not_supported', 422);
       if (file.purpose !== 'artwork') throw previewError('preview_not_supported', 422);
+      if (!Number.isSafeInteger(page) || page < 1 || page > (expressPreviewPageCount(file) || 1)) throw previewError('invalid_preview_page', 400);
       const image = IMAGES.includes(file.detectedContentType);
       let directory;
       try {
-        if (!image && (!file.preview || file.preview.status !== 'ready' || retry)) {
+        if (!image && (pageState(file,page)?.status !== 'ready' || retry)) {
           const locked = (await database.query("SELECT pg_try_advisory_xact_lock(hashtext('gridgo-preview-renderer')) AS locked")).rows[0].locked;
           if (!locked) return { error: previewError('preview_busy', 503) };
-          if (file.preview?.attemptedAt && Date.parse(now()) - Date.parse(file.preview.attemptedAt) < 30_000) {
-            return { error: previewError(file.preview.error || 'preview_retry_later', 429) };
+          if (pageState(file,page)?.attemptedAt && Date.parse(now()) - Date.parse(pageState(file,page).attemptedAt) < 30_000) {
+            return { error: previewError(pageState(file,page).error || 'preview_retry_later', 429) };
           }
           if (file.size > PREVIEW_MAX_SOURCE) throw previewError('preview_source_too_large', 422);
           let input = sourcePath;
@@ -65,31 +81,31 @@ export function createArtworkPreviews({ database, load, save, storage, render = 
             await pipeline(await storage.getObject(file.objectKey), limit, fs.createWriteStream(input, { mode: 0o600 }), { signal: AbortSignal.timeout(30_000) });
             if (size !== file.size) throw previewError('preview_source_mismatch', 409);
           }
-          const bytes = await render(input, file.detectedContentType, {paperColour:file.expressRendering?.request?.express?.paperColour||'white'});
+          const bytes = await render(input, file.detectedContentType, {page,paperColour:file.expressRendering?.request?.express?.paperColour||'white'});
           const originalKey = file.objectKey;
           await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
           store = await load(); file = store.files.find(row => row.fileId === fileId);
           await authorize(store, file);
           if (file.objectKey !== originalKey) throw previewError('preview_source_changed', 409);
-          const key = previewObjectKey(originalKey);
+          const key = previewObjectKey(originalKey,page);
           await storage.putObject({ key, body: bytes, size: bytes.length, contentType: 'image/png', privateFinancial: true });
-          file.preview = { status: 'ready', size: bytes.length, attemptedAt: now(), version: 1 };
+          setPageState(file,page,{ status: 'ready', size: bytes.length, attemptedAt: now(), version: 1 });
           await save(store);
         }
-        const key = image ? file.objectKey : previewObjectKey(file.objectKey);
+        const key = image ? file.objectKey : previewObjectKey(file.objectKey,page);
         const stat = await storage.statObject(key);
-        if (stat.size !== (image ? file.size : file.preview.size)) throw previewError('preview_object_mismatch', 409);
+        if (stat.size !== (image ? file.size : pageState(file,page).size)) throw previewError('preview_object_mismatch', 409);
         const signed = await storage.presignGet(key, { privateFinancial: true });
-        return { value: { fileId, contentType: image ? file.detectedContentType : 'image/png', page: 1, ...signed } };
+        return { value: { fileId, contentType: image ? file.detectedContentType : 'image/png', page, ...signed } };
       } catch (error) {
         logPreviewFailure(fileId, 'generation_or_read', error);
         // A failed read does not poison a good cached rendition. Retry can
         // regenerate missing/corrupt bytes; signing failures just need a new URL.
-        if (!image && file?.state === 'ready' && file.preview?.status !== 'ready') {
+        if (!image && file?.state === 'ready' && pageState(file,page)?.status !== 'ready') {
           await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
           store = await load(); file = store.files.find(row => row.fileId === fileId);
           if (file?.state === 'ready') {
-            file.preview = { status: 'failed', error: error.code?.startsWith('preview_') ? error.code : 'preview_generation_failed', attemptedAt: now(), version: 1 };
+            setPageState(file,page,{ status: 'failed', error: error.code?.startsWith('preview_') ? error.code : 'preview_generation_failed', attemptedAt: now(), version: 1 });
             await save(store);
           }
         }

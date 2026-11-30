@@ -2194,6 +2194,7 @@ async function publicOrder(order, user, orderStore, unreadCounts = null, signing
   await signProductionPhotos(record, signing);
   await signProductionPhotos(record, signing, "packingProgress");
   await signArtworkAttachments(record, signing);
+  if (record.logo) await decorateCatalogPhotoUrls(orderStore, {order:record});
   return record;
 }
 
@@ -4091,11 +4092,15 @@ async function handleAuditedRequest(req, res) {
     if ((req.method === 'GET' && /^\/files\/[^/]+\/preview-url$/.test(pathname))
         || (req.method === 'POST' && /^\/files\/[^/]+\/(preview|preview-failure)$/.test(pathname))) {
       const fileId = pathname.split('/')[2];
+      const pageSelected = url.searchParams.has('page');
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       try {
         const authorize = async (current, file) => {
           const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
           authorizeFileRead(actor, current, file);
+          if (pageSelected && file.expressRendering && !['client','supplier','ops_admin','super_admin'].includes(actor.role)) {
+            throw new AttachmentError(403, 'forbidden', 'This page preview is private to the print parties.');
+          }
         };
         await authorize(store, findFile(store, fileId));
         if (pathname.endsWith('/preview-failure')) {
@@ -4107,7 +4112,8 @@ async function handleAuditedRequest(req, res) {
           return send(res, 200, { ok: true });
         }
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
-        const preview = await artworkPreviews.resolve(fileId, { authorize, retry: req.method === 'POST' });
+        const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
+        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST' });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
     }

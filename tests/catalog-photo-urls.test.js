@@ -106,3 +106,11 @@ test("otherListings photos get the same signed URL decoration", async () => {
   });
   assert.equal(body.otherListings[0].photos[0].downloadUrl, "https://signed.test/photo");
 });
+
+test('client order shop logos use the existing private signer on detail and list payloads',async()=>{
+ const body={order:{logo:{fileId:'logo',url:'/catalog/media/logo'}},orders:[{logo:{fileId:'logo',url:'/catalog/media/logo'}}]};
+ await decorateCatalogPhotoUrls({},body,{findFile:()=>({objectKey:'private/logo'}),presignGet:async()=>({url:'https://signed.test/logo',expiresAt:'expiry'})});
+ for(const order of [body.order,...body.orders]) {
+  assert.equal(order.logo.downloadUrl,'https://signed.test/logo');assert.equal(order.logo.downloadUrlExpiresAt,'expiry');
+ }
+});
