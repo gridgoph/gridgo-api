@@ -1809,6 +1809,7 @@ test("settings use audited compare-and-swap and suppliers govern supported payme
     assert.deepEqual(current.body.settings.paymentQr, {
       method: "qr_manual",
       caption: "QR Ph",
+      gatewayDisplayName: "Payment gateway",
     });
     assert.equal(current.body.settings.productionNudge.enabled, true);
     assert.equal(current.body.settings.productionNudge.afterValue, 4);
@@ -2096,7 +2097,7 @@ test("a Super Admin can replace the public payment QR without changing method or
     const current = await request(instance.api, "/settings", { subject: "clerk_ops" });
     assert.equal(current.status, 200);
     assert.equal(Object.hasOwn(current.body.settings.paymentQr, "imageUrl"), false);
-    assert.deepEqual(current.body.settings.paymentQr, { method: "qr_manual", caption: "QR Ph" });
+    assert.deepEqual(current.body.settings.paymentQr, { method: "qr_manual", caption: "QR Ph", gatewayDisplayName: "Payment gateway" });
 
     const opsActivate = await request(instance.api, "/settings/payment-qr", {
       method: "POST",
@@ -2118,7 +2119,7 @@ test("a Super Admin can replace the public payment QR without changing method or
         body: { expectedVersion: current.body.version, reason: "Confirm paymentQr survives a band-free patch" },
       });
       assert.equal(patched.status, 200, JSON.stringify(patched.body));
-      assert.deepEqual(patched.body.settings.paymentQr, { method: "qr_manual", caption: "QR Ph" });
+      assert.deepEqual(patched.body.settings.paymentQr, { method: "qr_manual", caption: "QR Ph", gatewayDisplayName: "Payment gateway" });
       return;
     }
 

@@ -22,6 +22,13 @@ export function homePickupPointVisible(order, user) {
   && order.shopAcceptance?.status === 'accepted' && !order.expressOrder.pickedUpAt
   && ['awaiting_initial_payment', 'initial_payment_review', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(order.state);
 }
+/** A home identity is revealed to its owning client only during accepted work. */
+export function homePrinterNameVisible(order, user) {
+ return user?.role==='client'&&user.id===order?.clientId&&order.expressOrder?.acceptFlow===2
+  &&order.homePrinter?.supplierId===order.supplierId&&order.shopAcceptance?.supplierId===order.supplierId
+  &&order.shopAcceptance?.status==='accepted'&&!order.expressOrder.pickedUpAt
+  &&['awaiting_initial_payment','initial_payment_review','payment_authorized','production','supplier_self_qc','ready_for_dispatch','rider_assigned','picked_up','out_for_delivery','awaiting_collection'].includes(order.state);
+}
 export const homeProfile = (store, id) => store?.supplierProfiles?.find(p => p.userId === id && p.homePrinter);
 export const homeSettings = settings => ({minimumAgeYears:18,starterWeeklyJobCap:30,verificationWindowDays:30,...settings?.homePrinter});
 const fail = (status, code) => { throw Object.assign(new Error(code), {status, code}); };
@@ -84,6 +91,7 @@ export function snapshotHomePrinter(store,order) {
  if(!profile){delete order.homePrinter;return;}
  const h=profile.homePrinter;
  order.homePrinter={supplierId:profile.userId,barangay:h.barangay,street:h.street,pin:structuredClone(order.pickup||profile.shop),
+  firstName:String(store.users?.find(u=>u.id===profile.userId)?.name||profile.contactName||'').trim().split(/\s+/)[0]||null,
   propertyType:h.propertyType,landmark:h.landmark,privateNames:[profile.shopName,profile.contactName,store.users?.find(u=>u.id===profile.userId)?.name].filter(Boolean),
   ...(h.pickupPoint?{pickupPoint:{lat:h.pickupPoint.lat,lng:h.pickupPoint.lng,kind:h.pickupPoint.kind,description:h.pickupPoint.description}}:{})};
 }
@@ -148,15 +156,23 @@ export function homePrinterResponse(store,value,user) {
   if(Array.isArray(item))return item.map(v=>visit(v,context,home,key));
   const order=orderById.get(item.orderId||item.id);
   if(order)context=order;
-  const direct=lookup(item.supplierId||item.userId||item.id||store.cartLines?.find(line=>item.lineIds?.includes(line.id))?.supplierId);
+  const supplierId=item.supplierId||store.cartLines?.find(line=>item.lineIds?.includes(line.id))?.supplierId
+   ||[item.userId,item.id].find(id=>id&&(lookup(id)||store.supplierProfiles?.some(p=>p.userId===id)));
+  const direct=lookup(supplierId);
   const frozen=context?metadata.get(context.id):null;
-  home=direct&&frozen&&direct.supplierId===frozen.supplierId?frozen:direct||frozen||home;
+  // A nested reroute candidate belongs to its own supplier. Do not inherit the
+  // previous home's masking when the explicit supplier is an ordinary shop.
+  home=supplierId?(direct&&frozen&&direct.supplierId===frozen.supplierId?frozen:direct||null):order?frozen:home;
   if(Number.isFinite(item.lat)&&Number.isFinite(item.lng)) {
    const target=frozen?.pin?.lat===item.lat&&frozen?.pin?.lng===item.lng?frozen:privateHomes.find(h=>h.pin?.lat===item.lat&&h.pin?.lng===item.lng);
    if(target) return context?.supplierId===target.supplierId?homePickupProjection(context,user,metadata.get(context.id)||target):{barangay:target.barangay};
   }
   const out={};
   for(const [k,v] of Object.entries(item)) {
+   if(k==='homePrinterFirstName') {
+    if(context&&home?.supplierId===context.supplierId&&homePrinterNameVisible(context,user))out[k]=v;
+    continue;
+   }
    // A multi-role identity may read its own personal account in the client app;
    // this does not grant access to its home's shop details or job pickup pin.
    if(user?.id&&item.id===user.id&&['name','email','phone'].includes(k)){out[k]=v;continue;}

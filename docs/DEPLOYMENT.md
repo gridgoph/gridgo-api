@@ -1,5 +1,10 @@
 # GRIDGO API production deployment
 
+Apply `1796019000000_express_display_gaps` before the Express display additions.
+It adds default delivery-minimum and payment-gateway display settings with
+database validation, preserving configured values and all historical money.
+See [Express display fields](EXPRESS_API.md#delivery-minimum-and-additive-map-fields).
+
 Apply `1795812000000_rider_commission_free` before deploying the rider incentive
 API. It preserves historical payouts and records a permanent first-delivery
 period per Clerk identity. The Super Admin setting `riderCommissionFreeEnabled`

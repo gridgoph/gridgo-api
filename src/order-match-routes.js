@@ -10,6 +10,7 @@ import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
 import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-checkout-rules.js';
+import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
@@ -1796,6 +1797,11 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
 export function checkoutBasket(store, user, cart, body, createId, at, req) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
+    // New drafts lock this rule on their lines; released drafts remain valid.
+    const minimum=lines[0]?.expressPrint?.deliveryMinimumMinor;
+    if(cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
+      fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+    }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
     const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType},at).find(s=>s.supplierId===lines[0]?.supplierId);
     if(!shop || lines.some(line=>!line.expressPrint || !shop.catalogItemIds.includes(line.catalogItemId) || line.supplierId!==shop.supplierId)) fail(409,'express_shop_unavailable','Choose an open Express shop.');
@@ -2131,7 +2137,8 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const body=['nearest','top_rated','fewest_jobs'].includes(options.sort)
       ?{shops:expressShopList(store,user,options,now()).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
       :expressPrinterChoices(store,user,options,now());
-    return {status:200,body,mutated:false};
+    return {status:200,body:{...body,expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
+      awayShopCount:body.awayShopCount??body.shops.filter(shop=>shop.selectable&&['B','C'].includes(shop.zone?.code)).length},mutated:false};
   }
   if(pathname==='/me/express-guide' && ['GET','PATCH'].includes(req.method)) {
     const guide=req.method==='PATCH'?updateExpressGuide(store,user,await readBody(req),now()):expressGuide(store,user,now());
@@ -2852,7 +2859,8 @@ export function expressConfirmation(cart,lines) {
    (_key,value)=>value && !Array.isArray(value) && typeof value==='object'
      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value)).digest('hex');
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false}={}) {
+ const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
  if(!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400,'invalid_fulfillment_mode','Choose pickup or delivery.');
@@ -2893,13 +2901,15 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    const line={id:id('line'),cartId:cart.id,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
      optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
      specialInstructions:specialInstructions(input.note),
-     expressPrint:{...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
+     expressPrint:{deliveryMinimumMinor:minimum,...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
      structuredSpec:{size:input.paper,colourMode:standard.print?.colour||input.colour,sides:input.sides}};
    line.documentPages=documentPagesFor(store,productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,input.pageRange??null,{required:true});line.measurement={pages:line.documentPages.printed};
    expressLinePrice(line);assertListingArtwork(store,item,line);
    return line;
  });
  assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
+ const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+ if(!quoteOnly&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
  store.carts.push(cart);store.cartLines.push(...lines);
  lockCartFeeSchedules(store,cart,at);
  // The upload proves mission step one; no order or reward is manufactured.
@@ -2932,17 +2942,20 @@ export function quotedExpressPrinters(store,user,body,at) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
  const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType},at);
+ const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
  for(const shop of rows) {
   // Closed cards remain visible but cannot manufacture a current checkout quote.
   if(!shop.selectable){quoted.push(shop);continue;}
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
-   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at).body;
+   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true}).body;
    if(result.quote.status!=='priced')continue;
    const privatePoint=store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop;
    // The card total is this checkout quote, never a sum of display prices.
-   quoted.push({...shop,readyAt:result.shop.readyAt,quote:result.quote,paymentTiming:result.paymentTiming,
+   const deliveryMinimumMet=body.fulfillmentMode!=='delivery'||preview.cartLines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+   quoted.push({...shop,selectable:shop.selectable&&deliveryMinimumMet,deliveryMinimumMet,
+    ...(!deliveryMinimumMet?{unavailabilityReason:'express_delivery_minimum_not_met'}:{}),readyAt:result.shop.readyAt,quote:result.quote,paymentTiming:result.paymentTiming,
     price:expressCardPrice(result.quote,preview.cartLines),
     paymentMethods:expressPaymentMethods(store,user,{home:shop.printerType==='home',verified:shop.verified,fulfillmentMode:body.fulfillmentMode,printAndFeeMinor:result.quote.clientItemSubtotalMinor}),
     deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)});

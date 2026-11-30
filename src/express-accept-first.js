@@ -1,4 +1,5 @@
 import { nearestTopShopOrder } from './shop-leaderboard-months.js';
+import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress } from './express-orders.js';
 import { PICKUP_PIN_VERSION } from './pickup-pin.js';
@@ -11,7 +12,7 @@ import { clientPaymentSnapshot } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { paymentSettled } from './operational-model.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_SHOPS_PER_ROUND, EXPRESS_KEEP_TRYING_MS, EXPRESS_CLIENT_DECISION_MS,
-  expressPaymentOptions, expressCheckoutSettings, isAcceptFirst } from './express-checkout-rules.js';
+  expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
 
 /*
  * Accept-first Express (expressOrder.acceptFlow 2). The client sends, the shop has
@@ -31,6 +32,7 @@ export function beginAcceptFirst(store, order, { at, createId }) {
   const e = order.expressOrder;
   e.requestId ||= order.id;
   e.attempt ||= 1;
+  e.answerTime = expressAnswerTime(store, order.supplierId, at);
   e.routing.triedSupplierIds = [...new Set([...(e.routing.triedSupplierIds || []), order.supplierId])];
   // Uploads are checked automatically at upload and checkout; nobody reviews Express files by hand.
   order.fileCheck = { status: 'passed', requestedAt: at, reviewedAt: at, reviewedBy: null, reason: null, checklist: null, automatic: true };
@@ -75,6 +77,7 @@ function draftBody(order) {
   const e = order.expressOrder, r = e.routing;
   return {
     acceptFirst: true, fulfillmentMode: order.fulfillmentMode, location: { lat: e.location.lat, lng: e.location.lng },
+    [EXPRESS_DELIVERY_MINIMUM]: e.deliveryMinimumMinor ?? 0,
     ...(order.fulfillmentMode === 'delivery' ? { dropoff: { lat: order.dropoff.lat, lng: order.dropoff.lng, label: order.dropoff.label } } : {}),
     productType: r.productType || 'documents', sort: r.sort, shopsOnly: r.shopsOnly === true, verifiedOnly: r.verifiedOnly === true,
     files: e.printSettings.map(print => ({ fileId: print.sourceFileId || print.fileId, copies: print.copies, colour: print.colour, paper: print.paper, sides: print.sides,
@@ -200,8 +203,8 @@ function advance(store, order, ctx) {
     || (e.printerZone?.key ? ({ nearby: 'A', away: 'B', long_distance: 'C' })[e.printerZone.key] : null) || 'A';
   const fresh = rows.filter(row => !(r.triedSupplierIds || []).includes(row.supplierId));
   const awayPreview = () => {
-    const row = fresh.find(item => inScope(item, { ...r, scope: 'away' }));
-    return row ? { deliveryFeeMinor: row.quote.deliveryFeeMinor || 0, available: true } : { deliveryFeeMinor: null, available: false };
+    const away = fresh.filter(item => inScope(item, { ...r, scope: 'away' })), row = away[0];
+    return { deliveryFeeMinor: row ? row.quote.deliveryFeeMinor || 0 : null, available: away.length > 0, shopCount: away.length };
   };
   if ((r.roundAsked ?? 1) >= EXPRESS_SHOPS_PER_ROUND) { hold(store, order, 'exhausted', ctx, { searchAway: awayPreview() }); return null; }
   for (const row of fresh.filter(item => inScope(item, r))) {

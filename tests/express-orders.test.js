@@ -5,6 +5,7 @@ import { fixture } from './fixtures/scheduling.js';
 const AT = '2026-09-23T01:00:00.000Z';
 function setup() {
   const {store,client}=fixture({express:true});
+  store.settings.expressDeliveryMinimumMinor=0; // Low-value pricing/flow fixtures.
   for(const item of store.catalogItems) { item.express=true; item.printLayouts=['fit_to_paper','actual_size_centered','actual_size_original_position']; item.pricingUnit='per_page'; item.subcategoryCode='document_printing'; }
   for(const service of store.supplierServices) service.categoryCode='document_publication';
   return {store,client};

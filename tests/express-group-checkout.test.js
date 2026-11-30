@@ -10,7 +10,9 @@ import { assertRefundWorkAllowed } from '../src/refund-policy.js';
 import { canReadOrderArtwork } from '../src/order-file-access.js';
 const AT='2026-09-23T01:00:00.000Z';
 function setup() {
- const {store,client}=fixture({express:true});store.version=3;
+ const {store,client}=fixture({express:true});
+ store.settings.expressDeliveryMinimumMinor=0; // Low-value pricing/flow fixtures.
+ store.version=3;
  for(const item of store.catalogItems)Object.assign(item,{express:true,printLayouts:['fit_to_paper'],pricingUnit:'per_page',subcategoryCode:'document_printing'});
  for(const service of store.supplierServices)service.categoryCode='document_publication';
  const member={...client,id:'member',clerkUserId:'clerk_member',name:'Member',email:'member@example.invalid'};store.users.push(member);
@@ -21,6 +23,14 @@ function setup() {
  return {store,client,member,call,id};
 }
 const print=fileId=>({fileId,copies:2,pageRange:'2-3',colour:'bw',paper:'a4',sides:'two',layout:'fit_to_paper',acceptedWarnings:[]});
+test('group delivery minimum checks combined printing and returns the specific refusal',async()=>{
+ const {store,client,call,g}=await groupFixture();
+ store.settings.expressDeliveryMinimumMinor=5000;
+ await call(client,'POST',`/express/groups/${g.id}/close`);
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/prepare`),e=>e.code==='express_delivery_minimum_not_met');
+ store.settings.expressDeliveryMinimumMinor=2400;
+ assert.equal((await call(client,'POST',`/express/groups/${g.id}/prepare`)).status,200);
+});
 async function groupFixture(){const f=setup(),{call,client,member}=f;const created=await call(client,'POST','/express/groups',{fulfillmentMode:'delivery',location:{lat:7.064,lng:125.6085},dropoff:{lat:7.065,lng:125.609,label:'Destination'},timeLimitMinutes:30});const g=created.body.group;await call(member,'POST',`/express/groups/invites/${created.body.inviteToken}/join`);await call(client,'PUT',`/express/groups/${g.id}/files`,{files:[print('file_art')]});await call(member,'PUT',`/express/groups/${g.id}/files`,{files:[print('member_art')]});return {...f,g};}
 test('member files are independently owned and normal selected-page totals equal one Express checkout',async()=>{
  const {store,client,member,call,g,id}=await groupFixture();

@@ -1093,6 +1093,62 @@ Delivery is added after rounding, so a delivery total may end anywhere; pickup h
 no minimum order. Non-Express orders keep the progressive brackets in
 [Service fees](SERVICE_FEE_API.md); the Express rule never applies to them.
 
+### Delivery minimum and additive map fields
+
+`GET /express/shops` (including the released file-free GET) and
+`POST /express/shops` return `expressDeliveryMinimumMinor`, default `5000`
+(PHP 50). New Express delivery drafts require at least this **printing
+subtotal**, before GRIDGO fees, delivery charges and discounts. Pickup has no
+minimum. Documents, A3, plans and group drafts use the same check. A refused
+draft/checkout returns `409 express_delivery_minimum_not_met`; switch to pickup
+or increase the printing subtotal. No draft is saved on refusal.
+
+File-aware lists keep below-minimum quotes visible, with `selectable: false`,
+`deliveryMinimumMet: false` and
+`unavailabilityReason: "express_delivery_minimum_not_met"`. Otherwise
+`deliveryMinimumMet` is true. File-free lists cannot evaluate this flag.
+Each new draft locks the setting in its line `expressPrint.deliveryMinimumMinor`;
+checkout rechecks that printing principal against the locked rule. Existing
+drafts without the snapshot stay valid. Sent attempts keep the rule in
+`expressOrder.deliveryMinimumMinor`, including reroutes; settings changes do
+not rewrite an existing request.
+
+Shop cards add `averageAnswerSeconds` (rounded integer or `null`),
+`answerTimeSampleCount` and `answerTimeWindowDays: 30`. These use accept-first
+offers assigned in the last 30 days with a timestamped acceptance or decline.
+Timeouts, unanswered offers, missing timing evidence, removed orders and review
+data are excluded. The server uses the same canonical outcomes as performance.
+The selected shop's figures are snapshotted when its attempt is sent and returned
+on the owning client's waiting `expressOrder`, so a tracker refresh does not
+depend on loading unrelated order history. Old attempts without timing evidence
+return `null` and zero samples.
+
+Both shop-list routes also return `awayShopCount`: selectable printers in zones
+B/C after the caller's type/verification filters, before nearby-list expansion.
+The after-three option uses the request-specific `reroute.searchAway.shopCount`
+described below. A printer may be a shop or a home printer; closed, incapable or
+below-minimum choices do not count.
+
+These settings are edited by **Super Admin only**, using `PATCH /settings` with
+the usual `expectedVersion` and non-empty `reason`:
+
+```json
+{ "expectedVersion": 1, "reason": "Update Express display rules",
+  "expressDeliveryMinimumMinor": 5000,
+  "paymentGatewayDisplayName": "Payment gateway" }
+```
+
+The minimum is non-negative safe-integer minor units (`0` disables it).
+The gateway label is trimmed, non-empty plain text of 1–80 characters without
+control characters. Bad values return `400 invalid_express_delivery_minimum`
+or `400 invalid_payment_gateway_display_name`. Other roles cannot write either
+setting. Changes use the existing atomic settings audit/version boundary.
+`GET /settings` exposes both values and adds
+`settings.paymentQr.gatewayDisplayName` for the QR screen's “Powered by” line,
+default `"Payment gateway"`. This label does not configure a gateway or change
+payment confirmation. Apply migration `1796019000000_express_display_gaps`
+before deploying; it preserves configured values and existing orders.
+
 The draft quote and the client's `expressOrder.money` show the breakdown:
 `printingMinor`, `gridgoFeeMinor`, `gridgoFeeRule` (`minimumMinor`,
 `rateBasisPoints`, `applied: "rate" | "minimum"`, `roundTotalUpToMinor`),
@@ -1121,6 +1177,7 @@ How the rule meets other money:
 
 - `acceptFlow: 2`
 - `acceptWindowSeconds: 60`
+- `averageAnswerSeconds`, `answerTimeSampleCount`, `answerTimeWindowDays`
 - `request`: `{ requestId, attempt, previousOrderId, nextOrderId, shopInRound, shopsPerRound: 3 }`
 - `reroute`, `money`, `payment` and `pickupPoint`
 
@@ -1157,7 +1214,11 @@ now, in the client's sort order, within the original printer's zone or closer:
   `deliveryFeeMinor`, `totalMinor` and `previousTotalMinor`. When signed approval
   proof is required, every move waits here so the client can sign.
 - **Three shops asked in the round**: `reroute.status = "exhausted"` with
-  `searchAway: { available, deliveryFeeMinor }`. The response says nothing was
+  `searchAway: { available, deliveryFeeMinor, shopCount }`. `shopCount` counts
+  currently eligible, untried printers beyond this request's nearby zone, using
+  the same exact-file quotes and filters as rerouting (zero when none remain).
+  This is a snapshot at the decision point; availability is checked again on tap.
+  The response says nothing was
   charged.
 
 `reroute.options` lists what the client can send to
@@ -1267,6 +1328,16 @@ by hand, orders whose total is at most `manualQrInstantMaxMinor`. A larger draft
 returns `409 home_printer_order_limit`, and `POST /express/shops` leaves that
 home printer out. The private pickup point is in
 [Home printers](HOME_PRINTERS_API.md#pickup-point).
+
+New home order snapshots keep the printer's first name privately. Accept-first
+responses add `expressOrder.homePrinterFirstName` only for the owning client,
+after this printer accepts, during the active job (pickup or delivery). It is
+hidden before acceptance, after pickup/completion or cancellation, and from
+other client, supplier and rider projections. Older snapshots without a first
+name return `null` during the eligible window. This does not reveal a surname,
+street or home pin. History keeps the barangay-only rule. Reroute candidates
+are masked by their own supplier: ordinary shops keep their own name and exact
+distance; home candidates keep barangay-only names and 500 m rounded distance.
 
 ### Accept rate
 
