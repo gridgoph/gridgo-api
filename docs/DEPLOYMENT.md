@@ -926,3 +926,39 @@ medians/p95 for four representative routes, and the new index's flags.
 `PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
 locally signed session JWTs and isolated API processes; these measurements
 do not establish hosted-production request-log acceptance.
+
+### Order conversation and receipt reads
+
+Order client/shop, pickup and delivery conversation GETs now load only the
+requested order, its authorization facts and the message page's file metadata.
+The client/shop page selector is shared with the existing handler, including
+supplier-assignment filtering and cursor validation. Pickup and delivery retain
+their 200-message limit and current-rider scope. Legacy attachments without file
+references remain readable; hidden/deleted attachments and review-only visibility
+keep their existing policy. Nested legacy organization memberships keep the full
+read graph because their visibility loop depends on unsorted iteration. This
+fallback also rejects saves. Chat read markers retain their existing SQL writes
+and transaction boundaries; these graphs cannot be saved.
+
+Physical-invoice, acknowledgement-receipt (including PDF) and handover
+GETs also use targeted graphs. No credentials are added to ordinary order
+projections. Existing order, basket, conversation and file indexes support these
+reads; this slice requires no migration.
+
+The four positive-work save timers (dispatch, accept-first Express, save upkeep
+and calls) retain their complete writable graphs. Their shared save boundary also
+matches unrelated invitations, writes their audit/inbox/outbox effects, and runs
+verification, reward, money and other maintenance. Tests exercise each positive
+timer with unrelated invitation work to guard against narrowing that boundary.
+Team home/stats retain the first duplicate-acceptance behavior. Shared-team and
+worker access to the new order reads still uses the established full fallback.
+Invoice GETs retain the full graph: signed artwork attachments need the complete
+file-access graph, which this slice has not proven. Checkout and audited
+file/preview lifecycle work remain unchanged.
+
+Run `scripts/benchmark-order-conversation-reads.mjs` only against a private
+migrated test database. It resets synthetic fixtures and reports full-versus-scoped
+graph and local HTTP median/p95 timings at `PERF_HISTORY_COUNTS` and ten times
+those counts, asserting flat scoped query/row budgets. `PERF_SAMPLES` defaults to
+seven; optional `PERF_SOURCE_REF` selects an older Git revision for the full HTTP
+baseline. Hosted production request-log acceptance remains a release check.
