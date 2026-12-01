@@ -44,12 +44,14 @@ export function logPreviewFailure(fileId, phase, error) {
 }
 
 export function createArtworkPreviews({ database, load, save, storage, render = renderArtworkPreview, now = () => new Date().toISOString() }) {
-  async function resolve(fileId, { authorize, sourcePath, retry = false, page = 1 } = {}) {
+  async function resolve(fileId, { authorize, sourcePath, retry = false, page = 1, loadRead = load } = {}) {
     // One renderer across API replicas. This lock is independent of the domain
     // lock: conversion must not stall orders/payments. Refuse excess work rather
     // than queuing arbitrary documents or exhausting the connection pool.
     const result = await database.transaction(async () => {
-      let store = await load();
+      // Cached reads need only the file's authorization graph. Any render or
+      // failure save still reloads the complete writer under the domain lock.
+      let store = await loadRead();
       let file = store.files.find(row => row.fileId === fileId);
       await authorize(store, file);
       // Keep Word originals usable, but never render or sign old Word previews.

@@ -374,7 +374,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath,
+  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
   loadHotReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -2759,7 +2759,9 @@ async function handleAuditedRequest(req, res) {
     // legacy graph (including checkout) retains its established boundary.
     if (!scopedClientStore) await expireElapsedIssueWindows();
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
+    const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
+    hotRead ||= filePreviewRead;
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
@@ -2788,7 +2790,7 @@ async function handleAuditedRequest(req, res) {
 
     res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
     // These subresources project frozen order facts, never rider wallet balances.
-    if (!(hotRead && isOrderSubresourceReadPath(pathname))) await hydrateCashWallets(database,store);
+    if (!(hotRead && (isOrderSubresourceReadPath(pathname) || filePreviewRead))) await hydrateCashWallets(database,store);
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -4126,7 +4128,8 @@ async function handleAuditedRequest(req, res) {
         }
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
-        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST' });
+        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST',
+          loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : undefined });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
     }

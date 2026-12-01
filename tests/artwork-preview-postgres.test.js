@@ -2,7 +2,7 @@ import test from 'node:test';
 import { resetDatabase } from './fixtures/reset-database.js';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore } from '../src/postgres-store.js';
+import { loadStore, saveStore, loadHotReadStore } from '../src/postgres-store.js';
 import { createArtworkPreviews } from '../src/artwork-preview.js';
 import { authorizeFileRead } from '../src/attachments.js';
 import { createFileRetention } from '../src/file-retention.js';
@@ -23,7 +23,7 @@ test('deleting artwork during conversion cannot recreate original or derived byt
   const storage = { deleteObject: async key => objects.delete(key), putObject: async ({ key }) => objects.add(key) };
   const load = () => loadStore(db), save = store => saveStore(db, store);
   const previews = createArtworkPreviews({ database: db, load, save, storage, render: async () => { started(); await rendered; return Buffer.from('png'); } });
-  const resolving = previews.resolve('preview-file', { sourcePath: '/unused-in-this-render-race-test', authorize: (store, file) => authorizeFileRead({ id: 'preview-owner', role: 'client' }, store, file) });
+  const resolving = previews.resolve('preview-file', { loadRead: () => loadHotReadStore(db, 'clerk_preview_owner', '/files/preview-file/preview-url'), sourcePath: '/unused-in-this-render-race-test', authorize: (store, file) => authorizeFileRead({ id: 'preview-owner', role: 'client' }, store, file) });
   // Attach rejection handler immediately; the fixture pauses only the renderer.
   const refused = assert.rejects(resolving, { code: 'file_not_found' });
   await rendering;

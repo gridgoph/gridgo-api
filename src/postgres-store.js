@@ -1497,6 +1497,10 @@ async function readMatchGraph(graph, actorIds, pathname, params) {
 }
 
 const FILE_READ = /^\/files\/[^/]+(?:\/(?:download-url|content))?$/;
+export function isFilePreviewReadPath(method, pathname) {
+  return method === 'GET' && /^\/files\/[^/]+\/preview-url$/.test(pathname)
+    || method === 'POST' && /^\/files\/[^/]+\/(preview|preview-failure)$/.test(pathname);
+}
 
 // Match Boolean(jsonValue) for the retained JSONB flags, including legacy false,
 // zero and empty-string values. The route remains responsible for authorization.
@@ -1523,10 +1527,10 @@ async function readSavedFilesGraph(database, graph, ids, searchParams) {
  * Chat references snapshot their orderId separately from their message id.
  * Load all references, including legacy line scope and refund ownership.
  */
-async function readFileGraph(graph, actorIds, pathname) {
+async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } = {}) {
   const { loaded, read } = graph;
   const fileId = pathname.split('/')[2];
-  await read('files', 'WHERE file_id = $1', [fileId]);
+  if (!fileLoaded) await read('files', 'WHERE file_id = $1', [fileId]);
   await read('file_references', 'WHERE file_id = $1', [fileId]);
   const files = loaded.files, references = loaded.file_references;
   const referenceIds = references.map(row => row.reference_id);
@@ -1579,7 +1583,7 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || QUOTE_READ.test(pathname); }
+export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2388,12 +2392,27 @@ async function readTeamRoute(graph, ids, pathname) {
 }
 
 export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
-  if (!isHotReadPath(pathname)) throw new Error('Unsupported targeted read path');
+  const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
+  if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const ids = loaded.users.map(row => row.id);
     await readIdentity(graph, ids);
+    if (preview) {
+      await read('files', 'WHERE file_id = $1', [pathname.split('/')[2]]);
+      // Review-only filtering can follow nested, historical organization
+      // memberships in unsorted order. Retain the complete visibility graph
+      // until a bounded equivalent is proven. It remains read-only.
+      // Unsupported purposes still authorize before returning their preview
+      // error; their purpose-specific authorization graphs are outside this slice.
+      if (isTestOperationsUser(graph.finish(), ids[0]) || loaded.files.some(file => file.purpose !== 'artwork')) {
+        const store = await loadStore(database);
+        notificationReadStores.add(store);
+        return store;
+      }
+      return readFileGraph(graph, ids, pathname, { fileLoaded: true });
+    }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
     // These handlers query their own legal/chat rows. They need only the

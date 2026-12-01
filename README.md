@@ -197,3 +197,27 @@ See the authoritative contract documents for exact methods, roles, bodies, state
 Account deletion requests and the manual Operations queue: [Account deletion API](docs/ACCOUNT_DELETION_API.md).
 
 Legal documents, versioned enrollment/order consent, acceptance CSV and the manual Privacy Requests queue: [Legal & Privacy API](docs/LEGAL_API.md).
+
+### File preview read scope
+
+Cached artwork preview URLs, preview retry preflight and client preview-failure
+reports use the existing indexed file authorization graph. The resolver repeats
+that bounded read inside its original per-file transaction. Image previews and
+cached PDF pages do not load notification, audit or location history. The graph
+rejects saves. Shared-team/worker callers, review-only Operations visibility and
+unsupported file purposes retain their complete read fallback.
+
+Rendering success or failure still acquires the domain lock and reloads the
+complete writable graph before saving. Audited artwork downloads, attachment,
+deletion/retention and upload-triggered rendering retain their full maintenance,
+audit, inbox and outbox boundary. The positive-work dispatch/Express/upkeep/call
+timers and checkout are unchanged; narrowing those writers still needs full
+shared-maintenance parity, including unrelated invitations and money guards.
+
+Run `scripts/benchmark-file-preview-reads.mjs` only against a private migrated
+test database. It replaces synthetic fixtures and compares complete and targeted
+preview graphs and local HTTP at `PERF_HISTORY_COUNTS` and ten times those
+notification/audit/location counts, asserting flat targeted query/row budgets.
+`PERF_SAMPLES` defaults to seven; `PERF_SOURCE_REF` optionally selects the original
+HTTP source revision. Local synthetic timings do not establish hosted-production
+request-log acceptance. This slice needs no migration or new index.

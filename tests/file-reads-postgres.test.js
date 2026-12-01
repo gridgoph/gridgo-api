@@ -71,7 +71,7 @@ test('file graphs only hydrate requested file references and keep a fixed query 
   const database = createDatabase(process.env); t.after(() => database.close());
   await setup(database);
   assert.ok(isHotReadPath('/files/art_a_active'));
-  assert.equal(isHotReadPath('/files/art_a_active/preview-url'),false);
+  assert.equal(isHotReadPath('/files/art_a_active/preview-url'),true);
   const sample = async () => {
     const {db,queries} = instrument(database);
     const store = await loadHotReadStore(db,'clerk_supplier','/files/art_a_active');
