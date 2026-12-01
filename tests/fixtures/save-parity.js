@@ -37,7 +37,8 @@ export async function setupSaveParity(db) {
   });
 }
 
-export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false } = {}) {
+export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, timer = null } = {}) {
+  if (timer && !['sweepCalls', 'sweepDispatchOffers', 'sweepExpressAcceptFirst', 'sweepSaveUpkeep'].includes(timer)) throw new Error('Unsupported test timer');
   const injected = `async function query(text, values) { if (text.includes(${JSON.stringify(failSql)})) throw new Error("injected_sql_failure");`;
   const hook = `
     import { registerHooks, syncBuiltinESMExports } from 'node:module';
@@ -58,9 +59,10 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
         source=source.replaceAll('void runLifecycleWork();','').replaceAll('void runFileRetention();','').replaceAll('await fileRetention.reconcile();','void 0;').replaceAll('void fileRetention.reconcile()', 'void Promise.resolve()');
-        source=source.replace(/setInterval\\((runLifecycleWork|sweepCalls|sweepSaveUpkeep|runFileRetention|sweepDispatchOffers),/g,'setInterval(() => {},');
+        source=source.replace(/setInterval\\((runLifecycleWork|sweepCalls|sweepSaveUpkeep|runFileRetention|sweepDispatchOffers|sweepExpressAcceptFirst),/g,'setInterval(() => {},');
         ${upkeep ? `source=source.replace('const lifecycleTimer =', 'setTimeout(() => sweepSaveUpkeep(), 100).unref(); const lifecycleTimer =');` : ''}
       }
+      ${timer ? `if(url.endsWith('/src/server.js')) source=source.replace('const lifecycleTimer =', 'setTimeout(async () => { await ${timer}(${timer === 'sweepDispatchOffers' ? 'true' : ''}); console.log(\"fixture_timer_completed\"); }, 100).unref(); const lifecycleTimer =');` : ''}
       ${disableColour ? `if(url.endsWith('/src/colour-worker.js')) source=source.replace('return async function drain() {','return async function drain() { return;');` : ''}
       ${traceLoads ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace('export async function loadStore(database) {', 'export async function loadStore(database) { console.log("benchmark_full_store_load");');` : ''}
       ${failSql ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {', ${JSON.stringify(injected)});` : ''}
