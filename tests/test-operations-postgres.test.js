@@ -145,6 +145,12 @@ test('test operations reviews documents and requests reupload only for review ri
   const body = { expectedVersion: 1, requestId: 'review-reupload', documents: [{ kind: 'drivers_license', reason: 'Retake the unreadable image' }] };
   assert.equal(checked(await api('ops', 'POST', '/approval-cases/case_rider2/needs-reupload', body)).replayed, false);
   assert.equal(checked(await api('ops', 'POST', '/approval-cases/case_rider2/needs-reupload', body)).replayed, true);
+  const dates = checked(await api('ops', 'GET', '/ops/riders/rider2/commission-free'));
+  assert.equal(dates.commissionFree.state, 'before_first_delivery');
+  assert.equal(dates.commissionFree.commissionFreeStartDate, null);
+  assert.equal(dates.commissionFree.commissionFreeEndDate, null);
+  assert.equal(checked(await api('ops', 'GET', `/ops/riders/${REAL}rider/commission-free`), 404).error, 'rider_not_found');
+  assert.equal((await api('ops', 'POST', '/ops/riders/rider2/commission-free', {})).body.error, 'test_operations_forbidden');
   assert.equal(checked(await api('ops', 'GET', `/approval-cases/case_${REAL}rider`), 404).error, 'approval_case_not_found');
   assert.equal(checked(await api('ops', 'POST', `/approval-cases/case_${REAL}rider/needs-reupload`, { ...body, requestId: 'real-reupload' }), 404).error, 'approval_case_not_found');
   checked(await api('ops', 'GET', `/files/license_${REAL}rider`), 404);
@@ -341,7 +347,7 @@ const GET_ROUTES = [
   '/claims', '/claims?includeReviewData=1', '/claims/{claim}', '/issues', '/issues?includeReviewData=1', '/issues/{issue}',
   '/escalations', '/escalations?includeReviewData=1', '/refund-requests', '/refund-requests?includeReviewData=1', '/refund-requests/{refund}',
   '/refund-requests/{refund}/settlement-preview', '/dispatch/offers', '/dispatch/{order}/location',
-  '/ops/riders/locations', '/ops/riders/locations?includeReviewData=1', '/ops/orders/{order}/location-diagnostics',
+  '/ops/riders/locations', '/ops/riders/locations?includeReviewData=1', '/ops/riders/{user}/commission-free', '/ops/orders/{order}/location-diagnostics',
   '/ops/hub', '/ops/hub/escalations', '/ops/hub/receipt-scans', '/ops/hub/unclaimed', '/ops/hub/handouts', '/ops/shop-failures',
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',

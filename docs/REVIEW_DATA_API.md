@@ -207,6 +207,8 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
 - accounts and listings: `GET /users[/:id[/verification-documents|/production-lapses]]`,
   `GET /approval-cases[/:id]` and `POST /approval-cases/:id/approve|reject|suspend|restore|needs-reupload`
   (rider document details and signed file reads remain scoped to review riders),
+  `GET /ops/riders/:userId/commission-free` (view-only start and end dates for a review rider;
+  a rider outside that view is `404`, and the read does not turn the commission-free week on),
   `GET /supplier-services[/:id]`, `POST /supplier-services/:id/verify|suspend`,
   `GET /ops/catalog-items[/:id]`, `GET /ops/catalog/shops[/:id]`, `GET /ops/catalog/items/:id`,
   `GET /ops/catalog-reviews`, `POST /ops/catalog-reviews/:id/decision`,

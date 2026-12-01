@@ -131,7 +131,7 @@ test('review approval events retain their idempotency keys without exposing real
 
 test('the route allowlist denies by default', () => {
   for (const [method, path] of [['GET', '/orders'], ['POST', '/orders/o/payments/initial/confirm'], ['POST', '/orders/o/transition'],
-    ['GET', '/support-chat/threads'], ['GET', '/notifications/stream'], ['GET', '/ops/riders/locations'], ['POST', '/baskets/b/payment/confirm'],
+    ['GET', '/support-chat/threads'], ['GET', '/notifications/stream'], ['GET', '/ops/riders/locations'], ['GET', '/ops/riders/rider/commission-free'], ['POST', '/baskets/b/payment/confirm'],
     ['OPTIONS', '/admin/staff'], ['HEAD', '/orders'], ['GET', '/settings'], ['GET', '/ops/hub'], ['GET', '/dispatch/offers'],
     ['POST', '/orders/o/artwork-downloads'], ['POST', '/approval-cases/c/needs-reupload'],
     ['GET', '/ops/organizations'], ['GET', '/ops/organizations/o'], ['POST', '/ops/organizations/o/notice'],
@@ -139,7 +139,7 @@ test('the route allowlist denies by default', () => {
   for (const [method, path] of [['PATCH', '/settings'], ['POST', '/settings/service-fee/preview'], ['GET', '/settings/payment-qr'],
     ['GET', '/orders/o/artwork-downloads'], ['PATCH', '/users/u/review-data'], ['PATCH', '/users/u/role'], ['GET', '/audit'],
     ['GET', '/ops/finance/supplier-invoices'], ['POST', '/orders/o/milestones/delivered/release'], ['POST', '/refund-requests/r/settle'],
-    ['GET', '/admin/staff'], ['GET', '/ops/issue-reports'], ['GET', '/orders/o/audit'], ['DELETE', '/files/f'], ['GET', '/api/support-chat/threads'],
+    ['GET', '/admin/staff'], ['GET', '/ops/issue-reports'], ['GET', '/orders/o/audit'], ['DELETE', '/files/f'], ['GET', '/api/support-chat/threads'], ['POST', '/ops/riders/rider/commission-free'],
     ['GET', '/orders/o/extra/segment'], ['POST', '/credits/grant'], ['PUT', '/ops/member-perk'],
     ['PUT', '/ops/organization-partners/o'], ['PUT', '/ops/organization-partners/o/perk'],
     ['DELETE', '/ops/organization-partners/o/perk'], ['GET', '/me/organization/members/list']]) {

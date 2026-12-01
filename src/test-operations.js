@@ -70,6 +70,9 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', `/dispatch/${ID}/location`),
   // Operations queues, already filtered to the review view.
   route('GET', '/ops/riders/locations'),
+  // View-only commission-free dates for a rider already in the review view.
+  // Does not enable the commission-free week.
+  route('GET', `/ops/riders/${ID}/commission-free`),
   route('GET', `/ops/orders/${ID}/location-diagnostics`),
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),
   route('GET', '/ops/(?:shop-failures|colour-price-checks|special-instructions|reschedule-requests|client-shop-chats)'),
