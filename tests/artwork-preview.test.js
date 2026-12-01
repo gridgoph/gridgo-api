@@ -83,3 +83,34 @@ test('Word preview reads and Retry authorize first and never read, render or sig
   }
   assert.equal(authorized, 2);
 });
+
+test('cached previews use a read graph without entering the full writer', async () => {
+  const file = { fileId:'cached', purpose:'artwork', state:'ready', size:100,
+    detectedContentType:'application/pdf', objectKey:'private/cached', preview:{status:'ready',size:100} };
+  const unexpected = () => assert.fail('cached preview must not load or save the complete domain');
+  const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:unexpected}, load:unexpected, save:unexpected,
+    storage:{statObject:async()=>({size:100}),presignGet:async()=>({url:'signed'})} });
+  assert.equal((await previews.resolve('cached', { loadRead:async()=>({files:[file]}), authorize:()=>{} })).fileId,'cached');
+});
+
+for (const failure of [false, true]) {
+  test(`preview ${failure ? 'failure' : 'render'} reloads the full writer after acquiring the domain lock`, async () => {
+    const file = { fileId:'pending', purpose:'artwork', state:'ready', size:100,
+      detectedContentType:'application/pdf', objectKey:'private/pending' };
+    const full = { files:[structuredClone(file)], unrelated:{preserved:true} };
+    let locked = false, reads = 0, saves = 0;
+    const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:async(sql,values)=>{
+      if (values?.[0] === 'gridgo-domain-mutation') locked=true;
+      return {rows:[{locked:true}]};
+    }}, load:async()=>{ assert.ok(locked); reads++; return full; },
+    save:async store=>{ assert.equal(store,full); assert.ok(store.unrelated.preserved); saves++; },
+    render:async()=>{ if(failure)throw Object.assign(new Error(),{code:'preview_rasterization_failed',status:503}); return Buffer.alloc(100); },
+    storage:{putObject:async()=>{},statObject:async()=>({size:100}),presignGet:async()=>({url:'signed'})} });
+    const resolving = previews.resolve('pending',{loadRead:async()=>({files:[file]}),sourcePath:'/unused-source',authorize:()=>{}});
+    if (failure) await assert.rejects(resolving,{code:'preview_rasterization_failed'});
+    else assert.equal((await resolving).fileId,'pending');
+    assert.equal(reads,1); assert.equal(saves,1);
+    assert.equal(full.files[0].preview.status,failure?'failed':'ready');
+    assert.equal(file.preview,undefined,'read graph remains unchanged');
+  });
+}
