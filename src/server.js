@@ -374,7 +374,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath,
+  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath,
   loadHotReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -2761,7 +2761,9 @@ async function handleAuditedRequest(req, res) {
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub) {
+    // Targeted team reads include the caller's memberships and all shared-device
+    // binding facts. Other graphs retain the established team/worker fallback.
+    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -2785,7 +2787,8 @@ async function handleAuditedRequest(req, res) {
       }) : scopedClientStore || await load();
 
     res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
-    await hydrateCashWallets(database,store);
+    // These subresources project frozen order facts, never rider wallet balances.
+    if (!(hotRead && isOrderSubresourceReadPath(pathname))) await hydrateCashWallets(database,store);
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -3209,6 +3212,10 @@ async function handleAuditedRequest(req, res) {
     const testOperations = Boolean(user) && isTestOperationsUser(store, user.id);
     if (testOperations) {
       store = testOperationsView(store, user);
+      const commissionRiderId = /^\/ops\/riders\/([^/]+)\/commission-free$/.exec(pathname)?.[1];
+      if (commissionRiderId && !isReviewData(store.users.find(row => row.id === commissionRiderId))) {
+        return send(res, 403, TEST_OPERATIONS_FORBIDDEN);
+      }
       const orderId = pathname === '/dispatch/offers' ? null : /^\/(?:orders|dispatch)\/([^/]+)/.exec(pathname)?.[1];
       if (orderId && !store.orders.some(order => order.id === orderId)) return send(res, 404, { error: 'order_not_found' });
     }

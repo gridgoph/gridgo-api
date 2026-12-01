@@ -893,3 +893,72 @@ sets the three baseline counts; `PERF_SAMPLES` defaults to seven measured
 samples after warm-up. These local worker timings do not establish production
 request-log acceptance; release and production checks remain with the release
 authority.
+
+### Order subresource and team read queries
+
+Migration `1796077000000_order_subresource_reads` builds
+`order_change_payouts_order_read_idx` concurrently for per-order applied-change
+payout projections. Check its `indisvalid` and `indisready` flags after deployment;
+an interrupted build uses the `REINDEX INDEX CONCURRENTLY` recovery described
+above. Existing primary, order, user and shop indexes serve the other scoped reads.
+
+```sql
+SELECT indisvalid, indisready FROM pg_index
+WHERE indexrelid = 'order_change_payouts_order_read_idx'::regclass;
+```
+
+Deadline requests, change-request lists/details, delivery pins, approval proofs
+(including PDF downloads), share state, shop memberships, team settings, working
+members, team invites/members and the Operations shop-team read now use targeted
+repeatable-read graphs. Existing handlers retain their authorization and error
+projections; all mutations and their transaction/audit boundaries are unchanged.
+The team home and stats reads remain full-store because their legacy first
+duplicate acceptance depends on unsorted action iteration. Dispatch and Express
+positive-work saves still require full shared-maintenance parity before conversion.
+Checkout, call reads that reconcile timeouts, audited file/preview work and the
+remaining generic mutations also retain their existing full-store boundary.
+
+Run `scripts/benchmark-order-subresource-reads.mjs` only against a private migrated
+test database. It resets synthetic fixtures and compares the original full graph
+with the targeted graphs at the configured `PERF_HISTORY_COUNTS` and ten times
+those counts. It prints graph-load medians/p95 and query/row budgets, local HTTP
+medians/p95 for four representative routes, and the new index's flags.
+`PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
+locally signed session JWTs and isolated API processes; these measurements
+do not establish hosted-production request-log acceptance.
+
+### Order conversation and receipt reads
+
+Order client/shop, pickup and delivery conversation GETs now load only the
+requested order, its authorization facts and the message page's file metadata.
+The client/shop page selector is shared with the existing handler, including
+supplier-assignment filtering and cursor validation. Pickup and delivery retain
+their 200-message limit and current-rider scope. Legacy attachments without file
+references remain readable; hidden/deleted attachments and review-only visibility
+keep their existing policy. Nested legacy organization memberships keep the full
+read graph because their visibility loop depends on unsorted iteration. This
+fallback also rejects saves. Chat read markers retain their existing SQL writes
+and transaction boundaries; these graphs cannot be saved.
+
+Physical-invoice, acknowledgement-receipt (including PDF) and handover
+GETs also use targeted graphs. No credentials are added to ordinary order
+projections. Existing order, basket, conversation and file indexes support these
+reads; this slice requires no migration.
+
+The four positive-work save timers (dispatch, accept-first Express, save upkeep
+and calls) retain their complete writable graphs. Their shared save boundary also
+matches unrelated invitations, writes their audit/inbox/outbox effects, and runs
+verification, reward, money and other maintenance. Tests exercise each positive
+timer with unrelated invitation work to guard against narrowing that boundary.
+Team home/stats retain the first duplicate-acceptance behavior. Shared-team and
+worker access to the new order reads still uses the established full fallback.
+Invoice GETs retain the full graph: signed artwork attachments need the complete
+file-access graph, which this slice has not proven. Checkout and audited
+file/preview lifecycle work remain unchanged.
+
+Run `scripts/benchmark-order-conversation-reads.mjs` only against a private
+migrated test database. It resets synthetic fixtures and reports full-versus-scoped
+graph and local HTTP median/p95 timings at `PERF_HISTORY_COUNTS` and ten times
+those counts, asserting flat scoped query/row budgets. `PERF_SAMPLES` defaults to
+seven; optional `PERF_SOURCE_REF` selects an older Git revision for the full HTTP
+baseline. Hosted production request-log acceptance remains a release check.

@@ -1,3 +1,4 @@
+import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
 import { verificationLedgerTable, verificationLedgerRows, loadVerificationLedgerRows } from "./supplier-verification-store.js";
 import {shopMoneyTables,shopMoneyRows,loadShopMoneyRows} from './shop-money-store.js';
@@ -1567,10 +1568,18 @@ const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-accou
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
 const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
+// Exact GET surfaces only. Calls reconcile global state before answering and
+// remain on the complete writable graph; action/preview paths are excluded.
+const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
+export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
+// Team home/stats retain the full adapter: their first duplicate acceptance
+// currently depends on unsorted action iteration, which an index can change.
+const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
+export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || QUOTE_READ.test(pathname); }
+export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || QUOTE_READ.test(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2247,6 +2256,137 @@ export async function appendTesterProgramAudit(database, entry, at) {
   [id, eventAt, actorId, actorRole, action, entityType, entityId, orderId, data]);
 }
 
+/** The handlers keep their own existence/party checks, including historical
+ * reschedule suppliers. Do not reuse order-detail visibility filtering here:
+ * an inaccessible real order must still produce its existing 403 response.
+ */
+async function readOrderSubresource(database, graph, ids, pathname, { searchParams, role }) {
+  const { loaded, read } = graph;
+  const [, orderId, resource] = ORDER_SUBRESOURCE_READ.exec(pathname);
+  await read('orders', 'WHERE id = $1', [orderId]);
+  const orderIds = loaded.orders.map(row => row.id);
+  await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+  if (['client-shop-chat', 'pickup-chat', 'delivery-chat'].includes(resource)) {
+    // Messages/read markers stay with the existing SQL handlers. The graph
+    // needs only their attachment metadata, including legacy files without a
+    // reference. Per-order indexes bound this lookup; unrelated files never
+    // enter the compatibility decoder.
+    let messages;
+    if (resource === 'client-shop-chat') {
+      const actor = loaded.users.find(row => ids.includes(row.id));
+      try {
+        messages = (await clientShopChatPage(database, orderId, (role || actor?.role) === 'supplier' ? actor?.id : null, searchParams)).page;
+      } catch (error) {
+        // Preserve existence/authorization before cursor errors in the handler.
+        if (error.status !== 400) throw error;
+        messages = [];
+      }
+    } else {
+      const table = resource === 'pickup-chat' ? 'pickup_chat_messages' : 'delivery_chat_messages';
+      messages = (await database.query(`SELECT attachment_file_ids FROM ${table}
+        WHERE order_id = $1 AND rider_id = $2 ORDER BY created_at ASC, id ASC LIMIT 200`,
+      [orderId, loaded.orders[0]?.rider_id || null])).rows;
+    }
+    const fileIds = [...new Set(messages.flatMap(row => row.attachment_file_ids || []))];
+    await read('files', 'WHERE file_id = ANY($1::text[])', [fileIds]);
+    await read('file_references', 'WHERE file_id = ANY($1::text[])', [fileIds]);
+    await read('platform_settings', 'WHERE singleton');
+    if (isTestOperationsUser(graph.finish(), ids[0])) {
+      // Review-only file visibility also accepts a reference to a different
+      // marked parent, independently of the message's order or file owner.
+      const refs = type => loaded.file_references.filter(row => row.reference_type === type).map(row => row.reference_id);
+      await read('orders', 'WHERE id = ANY($1::text[])', [[...orderIds, ...refs('order')]]);
+      await read('supplier_catalog_items', 'WHERE id = ANY($1::text[])', [refs('supplier_catalog_item')]);
+      await read('supplier_services', 'WHERE id = ANY($1::text[])', [loaded.supplier_catalog_items.map(row => row.supplier_service_id)]);
+    }
+  }
+  if (resource.startsWith('change-requests')) {
+    for (const name of ['order_change_requests', 'order_change_payouts', 'refund_requests', 'refund_settlements', 'order_line_items']) {
+      await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    }
+  }
+  if (resource.startsWith('approval-proof')) {
+    await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    await read('order_line_item_options', 'WHERE order_line_item_id = ANY($1::text[])', [loaded.order_line_items.map(row => row.id)]);
+    const snapshot = graph.finish(), fileIds = new Set(snapshot.orders.flatMap(order => [...(order.artworkFileIds || []), ...(order.proofFileIds || [])]));
+    for (const line of snapshot.orderLineItems) {
+      for (const fileId of artworkFileIdsFor(line)) fileIds.add(fileId);
+      if (line.mockupFileId) fileIds.add(line.mockupFileId);
+      if (line.coverSpine?.coverFileId) fileIds.add(line.coverSpine.coverFileId);
+    }
+    await read('files', 'WHERE file_id = ANY($1::text[])', [[...fileIds]]);
+    await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    if (isTestOperationsUser(graph.finish(), ids[0])) {
+      // The review view accepts a file through *any* visible reference, even a
+      // legacy reference to a different order. Preserve those parent facts;
+      // handlers still select only the requested order and its proof snapshots.
+      const refs = type => loaded.file_references.filter(row => row.reference_type === type).map(row => row.reference_id);
+      await read('orders', 'WHERE id = ANY($1::text[])', [[...orderIds, ...refs('order')]]);
+      await read('supplier_catalog_items', 'WHERE id = ANY($1::text[])', [refs('supplier_catalog_item')]);
+      await read('supplier_services', 'WHERE id = ANY($1::text[])', [loaded.supplier_catalog_items.map(row => row.supplier_service_id)]);
+    }
+  }
+  if (resource === 'share') {
+    const clients = loaded.orders.map(row => row.client_id);
+    for (const name of ['order_surveys', 'order_share_cards']) await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    for (const name of ['founding_testers', 'tester_invite_codes']) await read(name, 'WHERE client_id = ANY($1::text[])', [clients]);
+    await read('platform_settings', 'WHERE singleton');
+  }
+  // Review-only filtering checks direct child owners/creators and parent IDs.
+  const people = new Set(ids);
+  for (const ref of loaded.file_references) if (ref.reference_type === 'user') people.add(ref.reference_id);
+  for (const rows of Object.values(graph.finish())) if (Array.isArray(rows)) for (const row of rows) {
+    for (const key of ['userId', 'clientId', 'supplierId', 'riderId', 'ownerId', 'staffId', 'partyUserId', 'originalSupplierId', 'redeemedBy', 'createdBy']) {
+      if (row[key]) people.add(row[key]);
+    }
+  }
+  if (resource.endsWith('-chat') && isTestOperationsUser(graph.finish(), ids[0])) {
+    // Review visibility hides an organization with any unmarked member, even
+    // historical members. Follow only the relevant ownership graph before
+    // filtering files.
+    await read('organization_memberships', `WHERE organization_user_id IN (
+      WITH RECURSIVE related(user_id) AS (
+        SELECT unnest($1::text[]) UNION
+        SELECT m.client_id FROM organization_memberships m JOIN related r ON m.organization_user_id=r.user_id
+      ) SELECT user_id FROM related)`, [[...people]]);
+    const organizations = new Set(loaded.organization_memberships.map(row => row.organization_user_id));
+    if (loaded.organization_memberships.some(row => organizations.has(row.client_id))) {
+      // Nested legacy memberships make the visibility loop depend on unsorted
+      // iteration. Keep its original complete query instead of imposing an
+      // indexed subset's order. This fallback still cannot enter save().
+      const store = await loadStore(database);
+      notificationReadStores.add(store);
+      return store;
+    }
+    for (const row of loaded.organization_memberships) people.add(row.client_id);
+  }
+  await readIdentity(graph, [...people]);
+  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [[...people]]);
+  return graph.finish();
+}
+
+/** A caller's memberships plus their related shops, or one explicit staff desk.
+ * Shared-device binding needs all sessions for this identity before selecting
+ * a shop. No team action or PIN mutation is admitted to this read-only graph.
+ */
+async function readTeamRoute(graph, ids, pathname) {
+  const { loaded, read } = graph;
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
+  const explicitShop = /^\/ops\/shops\/([^/]+)\/team$/.exec(pathname)?.[1];
+  const shops = [...new Set([...ids.filter(id => loaded.user_role_memberships.some(row => row.user_id === id && row.role === 'supplier')),
+    ...loaded.shop_memberships.map(row => row.shop_id), ...(explicitShop ? [explicitShop] : [])])];
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
+  for (const name of ['shop_team_settings', 'shop_team_member_settings', 'shop_pin_staff']) await read(name, 'WHERE shop_id = ANY($1::text[])', [shops]);
+  await read('shop_worker_sessions', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
+  if (pathname !== '/me/shop-memberships') await read('shop_invites', 'WHERE shop_id = ANY($1::text[])', [shops]);
+  const people = [...new Set([...ids, ...shops, ...loaded.shop_memberships.map(row => row.user_id)])];
+  await readIdentity(graph, people);
+  // A teammate may also own a home shop. The common response privacy policy
+  // uses that profile to mask their shop identity even on another team's list.
+  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [people]);
+  return graph.finish();
+}
+
 export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   if (!isHotReadPath(pathname)) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -2254,6 +2394,8 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const ids = loaded.users.map(row => row.id);
     await readIdentity(graph, ids);
+    if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
+    if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
     // These handlers query their own legal/chat rows. They need only the
     // current caller's membership context from the compatibility graph.
     if (['/me/legal/pending', '/support-chat/me', '/api/support-chat/me'].includes(pathname)) return graph.finish();
