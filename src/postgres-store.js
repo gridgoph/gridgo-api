@@ -2351,13 +2351,22 @@ async function readOrderSubresource(database, graph, ids, pathname, { searchPara
   }
   if ((resource.endsWith('-chat') || resource === 'invoice') && isTestOperationsUser(graph.finish(), ids[0])) {
     // Review visibility hides an organization with any unmarked member, even
-    // historical members. Follow only the relevant ownership graph, including
-    // nested legacy memberships, before filtering files or basket parents.
+    // historical members. Follow only the relevant ownership graph before
+    // filtering files or basket parents.
     await read('organization_memberships', `WHERE organization_user_id IN (
       WITH RECURSIVE related(user_id) AS (
         SELECT unnest($1::text[]) UNION
         SELECT m.client_id FROM organization_memberships m JOIN related r ON m.organization_user_id=r.user_id
       ) SELECT user_id FROM related)`, [[...people]]);
+    const organizations = new Set(loaded.organization_memberships.map(row => row.organization_user_id));
+    if (loaded.organization_memberships.some(row => organizations.has(row.client_id))) {
+      // Nested legacy memberships make the visibility loop depend on unsorted
+      // iteration. Keep its original complete query instead of imposing an
+      // indexed subset's order. This fallback still cannot enter save().
+      const store = await loadStore(database);
+      notificationReadStores.add(store);
+      return store;
+    }
     for (const row of loaded.organization_memberships) people.add(row.client_id);
   }
   await readIdentity(graph, [...people]);

@@ -221,3 +221,26 @@ test('invoice reads preserve shared receipts, client money privacy and review ba
   assert.equal(client.body.invoice.lines[0].unitPriceMinor, undefined);
 
 });
+
+test('nested legacy organization memberships retain the full read graph and its iteration policy', { skip }, async t => {
+  const { setupConversations } = await import('./fixtures/order-conversations.js');
+  const database = createDatabase(process.env); t.after(() => database.close());
+  await setupConversations(database);
+  await database.query("UPDATE files SET owner_id='review_client' WHERE file_id='chat_ready'");
+  await database.query("DELETE FROM file_references WHERE file_id='chat_ready'");
+  await database.query(`INSERT INTO organization_partners(user_id,label,status,partner_since,created_at,updated_at)
+    VALUES('review_client','Fixture','active','2026-01-01',$1,$1),('review_supplier','Fixture','active','2026-01-01',$1,$1)`, [AT]);
+  await database.query(`INSERT INTO organization_memberships(id,organization_user_id,client_id,status,source,term,term_ends_at,requested_at,created_at,updated_at)
+    VALUES('z_child','review_supplier','other','removed','link','Fixture',$1,$1,$1,$1),
+      ('a_parent','review_client','review_supplier','removed','link','Fixture',$1,$1,$1,$1)`, [AT]);
+  const graph = await loadHotReadStore(database, 'clerk_test_ops', '/orders/review/client-shop-chat', { at: AT });
+  assert.ok(graph.orders.some(order => order.id === 'unrelated'), 'nested membership policy keeps the complete legacy graph');
+  await assert.rejects(database.transaction(() => saveStore(database, graph)), /read-only/);
+  const old = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
+  const scoped = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true });
+  const expected = await old('test_ops', 'GET', '/orders/review/client-shop-chat');
+  await database.query('DELETE FROM client_shop_chat_reads');
+  const actual = await scoped('test_ops', 'GET', '/orders/review/client-shop-chat');
+  assert.deepEqual(actual.body, expected.body);
+  assert.equal(actual.status, expected.status);
+});

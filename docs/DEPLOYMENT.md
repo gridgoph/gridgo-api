@@ -935,7 +935,9 @@ The client/shop page selector is shared with the existing handler, including
 supplier-assignment filtering and cursor validation. Pickup and delivery retain
 their 200-message limit and current-rider scope. Legacy attachments without file
 references remain readable; hidden/deleted attachments and review-only visibility
-keep their existing policy. Chat read markers retain their existing SQL writes
+keep their existing policy. Nested legacy organization memberships keep the full
+read graph because their visibility loop depends on unsorted iteration. This
+fallback also rejects saves. Chat read markers retain their existing SQL writes
 and transaction boundaries; these graphs cannot be saved.
 
 Physical-invoice, invoice, acknowledgement-receipt (including PDF) and handover
