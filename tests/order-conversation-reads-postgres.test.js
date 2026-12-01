@@ -8,13 +8,13 @@ import { AT } from './fixtures/reschedule.js';
 
 const skip = !process.env.DATABASE_URL;
 const resources = ['client-shop-chat', 'pickup-chat', 'delivery-chat', 'physical-invoice',
-  'acknowledgement-receipt', 'acknowledgement-receipt/download', 'invoice', 'handover'];
+  'acknowledgement-receipt', 'acknowledgement-receipt/download', 'handover'];
 const paths = resources.map(resource => `/orders/a_active/${resource}`);
 
 // A missing dispatcher classification must not silently fall back to a full load.
 test('conversation and receipt reads select bounded graphs without admitting action paths', () => {
   for (const path of paths) assert.equal(isHotReadPath(path), true, path);
-  for (const path of ['/orders/a_active/calls', '/orders/a_active/client-shop-chat/messages',
+  for (const path of ['/orders/a_active/calls', '/orders/a_active/invoice', '/orders/a_active/client-shop-chat/messages',
     '/orders/a_active/pickup-chat/messages', '/orders/a_active/delivery-chat/messages',
     '/orders/a_active/acknowledgement-receipt/sign', '/me/shop-team', '/me/shop-team/stats']) {
     assert.equal(isHotReadPath(path), false, path);
@@ -75,7 +75,7 @@ test('converted conversations and receipts answer with full and wallet loaders f
   await setupConversations(database);
   const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true });
   for (const [resource, who] of [['client-shop-chat', 'client'], ['pickup-chat', 'supplier'], ['delivery-chat', 'client'],
-    ['physical-invoice', 'client'], ['acknowledgement-receipt', 'client'], ['acknowledgement-receipt/download', 'client'], ['invoice', 'client'], ['handover', 'client']]) {
+    ['physical-invoice', 'client'], ['acknowledgement-receipt', 'client'], ['acknowledgement-receipt/download', 'client'], ['handover', 'client']]) {
     const response = await api(who, 'GET', `/orders/a_active/${resource}`, null, { raw: true });
     assert.equal(response.status, 200, `${resource}: ${response.body}`);
   }
@@ -183,43 +183,6 @@ test('review conversation files preserve organization visibility through histori
   const visible = graph => testOperationsView(graph, graph.users.find(row => row.id === 'test_ops')).files.some(file => file.fileId === 'chat_ready');
   assert.equal(visible(full), false);
   assert.equal(visible(scoped), false, 'unmarked historical member hides the organization-owned file');
-});
-
-test('invoice reads preserve shared receipts, client money privacy and review baskets', { skip }, async t => {
-  const { setupConversations } = await import('./fixtures/order-conversations.js');
-  const { loadStore } = await import('../src/postgres-store.js');
-  const database = createDatabase(process.env); t.after(() => database.close());
-  await setupConversations(database);
-  await database.transaction(async () => {
-    const store = await loadStore(database);
-    for (const [id, clientId, orderIds] of [['ordinary_basket', 'client', ['a_active', 'order']],
-      ['review_basket', 'review_client', ['review', 'review_offer']]]) {
-      store.baskets.push({ id, clientId, receiptOrderId: orderIds[0], orderIds, totalMinor: 24000,
-        deadline: '2099-01-01T00:00:00.000Z', fulfillmentMode: 'delivery', payment: { method: 'qr_manual', status: 'confirmed' },
-        createdAt: AT, updatedAt: AT });
-    }
-    const invoice = structuredClone(store.orderInvoices[0]);
-    Object.assign(invoice, { orderId: 'review', invoiceNumber: 'INV-REVIEW' });
-    Object.assign(invoice.snapshot, { orderId: 'review', invoiceNumber: 'INV-REVIEW' });
-    store.orderInvoices.push(invoice);
-    await saveStore(database, store);
-  });
-  const old = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
-  const scoped = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true });
-  for (const who of ['client', 'supplier', 'ops', 'admin', 'test_ops', 'review_client']) {
-    for (const orderId of ['a_active', 'order', 'review', 'review_offer']) {
-      const path = `/orders/${orderId}/invoice`;
-      const expected = await old(who, 'GET', path);
-      const actual = await scoped(who, 'GET', path);
-      assert.deepEqual({ status: actual.status, body: actual.body }, { status: expected.status, body: expected.body }, `${who} ${path}`);
-    }
-  }
-  const client = await scoped('client', 'GET', '/orders/order/invoice');
-  assert.equal(client.status, 200);
-  assert.equal(client.body.invoice.invoiceNumber, 'INV-FIXTURE');
-  assert.equal(client.body.invoice.itemSubtotalMinor, undefined);
-  assert.equal(client.body.invoice.lines[0].unitPriceMinor, undefined);
-
 });
 
 test('nested legacy organization memberships retain the full read graph and its iteration policy', { skip }, async t => {

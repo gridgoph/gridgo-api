@@ -1570,7 +1570,7 @@ const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
 // Exact GET surfaces only. Calls reconcile global state before answering and
 // remain on the complete writable graph; action/preview paths are excluded.
-const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|invoice|handover)$/;
+const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
 // Team home/stats retain the full adapter: their first duplicate acceptance
 // currently depends on unsorted action iteration, which an index can change.
@@ -2266,15 +2266,6 @@ async function readOrderSubresource(database, graph, ids, pathname, { searchPara
   await read('orders', 'WHERE id = $1', [orderId]);
   const orderIds = loaded.orders.map(row => row.id);
   await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [orderIds]);
-  if (resource === 'invoice') {
-    await read('order_basket_groups', 'WHERE order_id = ANY($1::text[])', [orderIds]);
-    await read('order_baskets', 'WHERE id = ANY($1::text[])', [loaded.order_basket_groups.map(row => row.basket_id)]);
-    await read('order_basket_groups', 'WHERE basket_id = ANY($1::text[])', [loaded.order_baskets.map(row => row.id)]);
-    // Review-only basket visibility tests every sibling's review mark. The
-    // immutable invoice remains selected by the basket's receipt order.
-    await read('orders', 'WHERE id = ANY($1::text[])', [[...orderIds, ...loaded.order_basket_groups.map(row => row.order_id)]]);
-    await read('order_invoices', 'WHERE order_id = ANY($1::text[])', [[...orderIds, ...loaded.order_baskets.map(row => row.receipt_order_id)]]);
-  }
   if (['client-shop-chat', 'pickup-chat', 'delivery-chat'].includes(resource)) {
     // Messages/read markers stay with the existing SQL handlers. The graph
     // needs only their attachment metadata, including legacy files without a
@@ -2349,10 +2340,10 @@ async function readOrderSubresource(database, graph, ids, pathname, { searchPara
       if (row[key]) people.add(row[key]);
     }
   }
-  if ((resource.endsWith('-chat') || resource === 'invoice') && isTestOperationsUser(graph.finish(), ids[0])) {
+  if (resource.endsWith('-chat') && isTestOperationsUser(graph.finish(), ids[0])) {
     // Review visibility hides an organization with any unmarked member, even
     // historical members. Follow only the relevant ownership graph before
-    // filtering files or basket parents.
+    // filtering files.
     await read('organization_memberships', `WHERE organization_user_id IN (
       WITH RECURSIVE related(user_id) AS (
         SELECT unnest($1::text[]) UNION

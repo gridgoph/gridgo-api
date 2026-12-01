@@ -940,9 +940,8 @@ read graph because their visibility loop depends on unsorted iteration. This
 fallback also rejects saves. Chat read markers retain their existing SQL writes
 and transaction boundaries; these graphs cannot be saved.
 
-Physical-invoice, invoice, acknowledgement-receipt (including PDF) and handover
-GETs also use targeted graphs. Basket invoices include sibling review marks and
-the receipt order's immutable invoice. No credentials are added to ordinary order
+Physical-invoice, acknowledgement-receipt (including PDF) and handover
+GETs also use targeted graphs. No credentials are added to ordinary order
 projections. Existing order, basket, conversation and file indexes support these
 reads; this slice requires no migration.
 
@@ -953,7 +952,9 @@ verification, reward, money and other maintenance. Tests exercise each positive
 timer with unrelated invitation work to guard against narrowing that boundary.
 Team home/stats retain the first duplicate-acceptance behavior. Shared-team and
 worker access to the new order reads still uses the established full fallback.
-Checkout and audited file/preview lifecycle work remain unchanged.
+Invoice GETs retain the full graph: signed artwork attachments need the complete
+file-access graph, which this slice has not proven. Checkout and audited
+file/preview lifecycle work remain unchanged.
 
 Run `scripts/benchmark-order-conversation-reads.mjs` only against a private
 migrated test database. It resets synthetic fixtures and reports full-versus-scoped

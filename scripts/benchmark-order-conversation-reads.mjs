@@ -62,7 +62,7 @@ try {
   const baseline = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true, timing: true, sourceRef: process.env.PERF_SOURCE_REF || null });
   const targeted = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, timing: true, rejectFullLoad: true });
   const paths = ['client-shop-chat', 'pickup-chat', 'delivery-chat', 'physical-invoice',
-    'acknowledgement-receipt', 'acknowledgement-receipt/download', 'invoice', 'handover']
+    'acknowledgement-receipt', 'acknowledgement-receipt/download', 'handover']
     .map(resource => `/orders/a_active/${resource}`);
   const results = [];
   for (const factor of [1, 10]) {
@@ -74,7 +74,7 @@ try {
       scoped.push({ path, ...metrics });
     }
     const http = [];
-    for (const path of paths.filter(path => /\/(client-shop-chat|pickup-chat|delivery-chat|invoice)$/.test(path))) {
+    for (const path of paths.filter(path => /\/(client-shop-chat|pickup-chat|delivery-chat|physical-invoice)$/.test(path))) {
       http.push({ path, old: await measureHttp(baseline, path), scoped: await measureHttp(targeted, path) });
     }
     results.push({ factor, notifications: counts[0] * factor, audit: counts[1] * factor,
