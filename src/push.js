@@ -547,6 +547,11 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
     data, androidChannelId: presentation.androidChannelId, sound: presentation.sound,
     ...(notification.type === "order_call_incoming" ? { transient: true } : {}),
   };
+  if (notification.type === 'rider_commission_free_ending') return {
+    title: `${reviewPrefix}Your commission-free period ends tomorrow`,
+    body: 'You keep 100% of delivery fees until tomorrow, 11:59 PM Manila time. Your regular rider rate applies after that.',
+    data, androidChannelId: presentation.androidChannelId, sound: presentation.sound,
+  };
   return {
     title: publicMessage ? (trimmedString(notification.title) || "GRIDGO") : `${reviewPrefix}GRIDGO update`,
     body: publicMessage ? (trimmedString(notification.body) || "Open GRIDGO for the latest update.") : "Open GRIDGO for the latest update.",

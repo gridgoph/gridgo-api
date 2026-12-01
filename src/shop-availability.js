@@ -5,11 +5,14 @@ export const NIGHT_MODES = ['off', 'until_21', 'until_23', 'all_night'];
 const DAY = 86400000;
 export const manilaDay = at => new Date(Date.parse(at) + 480 * 60000).toISOString().slice(0, 10);
 const midnight = day => Date.parse(`${day}T00:00:00+08:00`);
-export const shopPaused = (profile, at) => Date.parse(profile?.availability?.pausedUntil) > Date.parse(at);
+export const shopPaused = (profile, at) => profile?.availability?.missedJobPause?.active===true
+  ||Date.parse(profile?.availability?.pausedUntil)>Date.parse(at)
+  ||profile?.availability?.openRestoreClosed===true&&Date.parse(profile.availability.openUntil)<=Date.parse(at);
 const closedOn = (schedule, day) => schedule.closures?.some(c => c.startDay <= day && c.endDay >= day);
 
 /** Separate night windows leave published production calendars unchanged. */
 export function nightWindow(profile, at) {
+  if(Date.parse(profile?.availability?.openUntil)>Date.parse(at))return {night:manilaDay(at),startsAt:at,endsAt:profile.availability.openUntil,temporary:true};
   const mode = profile?.availability?.nightJobs || 'off';
   if (!NIGHT_MODES.includes(mode) || mode === 'off') return null;
   const schedule = profile.schedule || defaultShopSchedule();
@@ -36,6 +39,7 @@ export function nightWindow(profile, at) {
 export function expressAvailability(profile, settings, at, fulfillmentMode = 'pickup') {
   if (profile?.isClosed || shopPaused(profile, at) || profile?.expressEnabled === false) return null;
   if(profile?.homePrinter) {
+    if(profile.homePrinter.onboardingLiveAt&&profile.schedule&&!isOpenAt(profile.schedule,at))return null;
     const deliveryAvailable=isOpenAt(operatingHours(settings).schedule,at);
     if(!profile.homePrinter.online || fulfillmentMode==='pickup'&&!profile.pickupAvailable || fulfillmentMode==='delivery'&&!deliveryAvailable)return null;
     return {nightWindow:{startsAt:at,endsAt:new Date(Date.parse(at)+DAY).toISOString(),home:true},deliveryAvailable};

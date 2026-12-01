@@ -78,6 +78,22 @@ async function finish(database, store, call, state, { createId, at }) {
   staffNotice(store, call, createId, at);
 }
 
+/** Shared by the read-only timer probe and the locked transition. */
+export function callEndState(call, store, at) {
+  const order = store.orders.find(o => o.id === call.order_id);
+  if (!currentParties(call, order, store) || !callWindow(order, call.pair, at)) return "ended";
+  if (call.state === "ringing" && Date.parse(at) >= Date.parse(call.ring_expires_at)) return "missed";
+  if (call.state === "accepted" && (Date.parse(at) >= Math.min(Date.parse(call.caller_seen_at), Date.parse(call.callee_seen_at)) + CALL_LEASE_MS
+    || Date.parse(at) >= Date.parse(call.accepted_at) + 2 * 60 * 60 * 1000)) return "ended";
+  return null;
+}
+
+export function callHistoryClosed(call, store, at) {
+  const order = store.orders.find(o => o.id === call.order_id);
+  const window = call.pair === "delivery" ? deliveryChatWindow(order, at) : pickupChatWindow(order, at);
+  return !currentParties(call, order, store) || window.status === "closed";
+}
+
 /** Called under the domain lock, before save on every mutation and on a 1s tick. */
 export async function reconcileCalls(database, store, { createId, at, orderIds = null }) {
   const scope = orderIds && new Set(orderIds);
@@ -85,12 +101,7 @@ export async function reconcileCalls(database, store, { createId, at, orderIds =
   let count = 0;
   for (const call of rows) {
     if (scope && !scope.has(call.order_id)) continue;
-    const order = store.orders.find(o => o.id === call.order_id);
-    let state;
-    if (!currentParties(call, order, store) || !callWindow(order, call.pair, at)) state = "ended";
-    else if (call.state === "ringing" && Date.parse(at) >= Date.parse(call.ring_expires_at)) state = "missed";
-    else if (call.state === "accepted" && (Date.parse(at) >= Math.min(Date.parse(call.caller_seen_at), Date.parse(call.callee_seen_at)) + CALL_LEASE_MS
-      || Date.parse(at) >= Date.parse(call.accepted_at) + 2 * 60 * 60 * 1000)) state = "ended";
+    const state = callEndState(call, store, at);
     if (state) { await finish(database, store, call, state, { createId, at }); count++; }
   }
   return count;
@@ -244,9 +255,7 @@ export async function purgeClosedCalls(database, store, at) {
   const { rows } = await database.query(`SELECT * FROM order_calls WHERE ${activeOrderSql('order_calls.order_id')}`);
   let removed = 0;
   for (const call of rows) {
-    const order = store.orders.find(o => o.id === call.order_id);
-    const window = call.pair === 'delivery' ? deliveryChatWindow(order, at) : pickupChatWindow(order, at);
-    if (!currentParties(call, order, store) || window.status === 'closed') {
+    if (callHistoryClosed(call, store, at)) {
       await database.query('DELETE FROM order_calls WHERE id = $1', [call.id]); removed++;
     }
   }

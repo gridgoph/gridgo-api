@@ -16,6 +16,8 @@ is untouched. Mission rewards remain the existing vouchers.
 
 All money fields use integer PHP centavos. Express client responses contain
 peso amounts, with no service-fee rate, schedule, percentage or separate fee line.
+The exception is [accept-first Express](#accept-first-express-send-accept-then-pay),
+which shows the shop's printing price and the GRIDGO fee as separate lines.
 All routes require a Clerk session and the appropriate PostgreSQL membership.
 Mutations use the normal domain transaction, lock, audit/inbox and after-commit
 push boundary. No endpoint transfers money externally.
@@ -85,7 +87,10 @@ exact `quote` and `paymentTiming`. Do not add display prices to estimate checkou
 Optional fields:
 
 - `sort`: `nearby` (default; `nearest` is an alias), `all_davao`, `fastest`,
-  `top_rated`, `lowest_price`, or the retained `fewest_jobs`.
+  `ready_soonest`, `top_rated`, `cheapest`, `lowest_price`, or the retained
+  `fewest_jobs`. `ready_soonest` orders by `readyAt` (the same order as
+  `fastest`). `cheapest` orders by the card's `price.totalMinor`, so delivery is
+  included on Deliver; it is available for every paper and product type.
 - `shopsOnly`, `verifiedOnly`: booleans, default false. Filtering precedes
   expansion. `lowest_price` compares the complete printing subtotal and is
   available for A3 and plans.
@@ -122,6 +127,74 @@ home-printer enrollment, persistence and operational rules are defined in
 [Home printers](HOME_PRINTERS_API.md). Its profile adapter supplies
 `supplierType:"home"` and `barangay`; public responses never expose its pin.
 
+#### Map pins, card facts and filters (1A336F51)
+
+Every POST card that has a current quote adds
+`price:{totalMinor,printedPages,perPageMinor,perPageMixed}`:
+
+- `totalMinor` is that card's `quote.totalMinor`: the checkout quote of a
+  preview draft built by the same draft and checkout code for this printer, so
+  it includes printing, the GRIDGO fee, delivery on Deliver and any automatic
+  discount. It always equals the draft quote and the placed order total for the
+  same inputs. Show it on the pin; never add display prices to make a total.
+- `printedPages` is selected pages × copies across files (printed units for plans).
+- `perPageMinor` is the printer's own page rate (per printed unit for plans) for this order.
+  When files carry different rates (for example B&W and colour), it is printing
+  ÷ printed pages rounded up to the centavo and `perPageMixed` is `true`.
+
+Closed or unquoted cards omit `price`. All cards (POST and GET) also carry:
+
+- `logo`: `{fileId,url}` for the shop's ready logo image, else `null`. The
+  response signs it like catalogue photos (`downloadUrl`,
+  `downloadUrlExpiresAt`). Home printers always return `null`; show initials.
+- `services`: any of `stapling | binding | lamination | rush`, from live
+  document finishing capabilities, public listings and rush-enabled services.
+- `paymentMethods`: `["qr_ph"]` or `["cash","qr_ph"]`. Cash is listed only when
+  checkout would accept it for this client and printer: cash switched on,
+  individual client, not a review account or barred client, Deliver, verified
+  shop and, on quoted cards, printing plus fee under the cash limit. Home
+  printers are QR only.
+- `topShop`: whether this printer holds the current monthly Top Shop award.
+- `topShopBadge`: `{type:"top_shop",month:"YYYY-MM",validFrom,validUntil}` or
+  `null`. The month is the earned month; the badge is valid during the following
+  Manila calendar month. Only Nearest (including the `nearby` alias) receives
+  the placement boost. See [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
+  No ranks, scores or score parts appear on client printer cards.
+- Existing `rating` (`{average,count}` or `null`), `jobsAhead`, `readyAt`,
+  `verified`, `isOpenNow` and the home-printer privacy fields are unchanged.
+
+The response adds `filterData` for the Filters panel. It counts the printers in
+the same zones as the list but **before** `shopsOnly`/`verifiedOnly`, so the
+panel can show every choice and compute its live “Show N printers” count from
+the cards:
+
+```json
+{
+  "printers": 6, "verified": 4, "openNow": 5, "topShops": 1,
+  "printerType": { "shop": 5, "home": 1 },
+  "services": { "stapling": 2, "binding": 1, "lamination": 0, "rush": 1 },
+  "paymentMethods": { "cash": 0, "qr_ph": 6 },
+  "price": {
+    "total": { "minMinor": 2900, "maxMinor": 18300,
+      "buckets": [{ "fromMinor": 2900, "toMinor": 4440, "count": 3 },
+        { "fromMinor": 4441, "toMinor": 5981, "count": 0 }] },
+    "perPage": { "minMinor": 300, "maxMinor": 300,
+      "buckets": [{ "fromMinor": 300, "toMinor": 300, "count": 6 }] }
+  }
+}
+```
+
+`price` is `null` when no card is quoted. Each histogram has at most ten
+contiguous, inclusive integer buckets of equal width,
+`ceil((maxMinor - minMinor + 1) / 10)`, from `minMinor` to `maxMinor` (the example
+is truncated); bucket counts add up to the quoted cards.
+
+The order a sort produces is exported as `expressPrinterOrder(store, location,
+sort)` (`src/express-printers.js`) so automatic rerouting after a decline can
+follow the client's chosen sort. The retained GET has no files to quote, so it
+returns `400 express_shop_pricing_required` for `cheapest` and `filterData`
+without prices for its non-legacy sorts.
+
 The existing shared `settings.deliveryFeeBands` remains the only fare source.
 Zone A maps to `nearby`, B to `away`, C to `long_distance`; bounds are inclusive.
 Current repository defaults already match 5/10/15 km and PHP 89/149/229. Existing
@@ -151,7 +224,7 @@ checkout if a later settings change takes the printer above that permission.
 The retained `GET /express/shops?lat=...&lng=...&fulfillmentMode=...` preserves
 its default `nearest` and legacy `top_rated | fewest_jobs` open-only list with
 additive card metadata. Those legacy sorts keep their existing ranking behavior.
-Explicit new sorts (`nearby | all_davao | fastest`) opt into the new card policy;
+Explicit new sorts (`nearby | all_davao | fastest | ready_soonest`) opt into the new card policy;
 query booleans `shopsOnly=true|false`, `verifiedOnly=true|false` are supported.
 It cannot quote `lowest_price`. The new screen should use the POST read with its
 files to avoid counting printers that cannot accept that Preview.
@@ -333,6 +406,11 @@ processes cannot apply the earlier A3 reassignment/payment-window behavior.
 
 ## Shop counter code
 
+This section is the **version 1** hand-over, used by every order placed without
+`expressPickupPin` (all orders placed before this change, every released client
+build, and Express groups). New client builds use
+[On my way and pickup PIN](#on-my-way-and-pickup-pin) instead.
+
 When ready, only the owning client's `expressOrder` includes `pickupCode`, a
 six-character digit string (retain leading zeroes). Ordinary supplier, rider,
 staff and unrelated-client projections do not reveal it.
@@ -355,6 +433,115 @@ inspection-bound rider packing photo, and the shop signature attached by that
 rider through `/dispatch/:id/pickup-confirm`. A shop-only tap cannot supply or
 confirm those rider-owned facts. Express skips the shop production evidence
 only; replacing rider evidence/authority needs a separate handover contract.
+
+## On my way and pickup PIN
+
+Version 2 hand-over (report 83C6494A). The live tracker every order now carries
+is in [ORDER_TRACKING_API.md](ORDER_TRACKING_API.md).
+
+**Opt in at checkout.** A client build that shows the new screens sends
+`"expressPickupPin": "on_my_way"` in `POST /me/carts/:cartId/checkout`. For a
+single-client pickup order this snapshots `expressOrder.handoverVersion: 2` and
+creates **no** `pickupCode`. Any other value is `400 invalid_express_pickup_pin`.
+Delivery orders and Express groups ignore the opt-in and stay on their existing
+flows. The handover version is immutable (database trigger), so an order never
+switches flows part way. `expressOrder.pickupHandover` tells the app which flow
+an order uses: `on_my_way_pin` or `counter_code`.
+
+**I'm on my way.** `POST /orders/:id/express/on-my-way` (owning client) with an
+optional `{ "location": { "lat": 7.06, "lng": 125.61 } }` (the client's current
+point; the checkout location is used without it). Allowed only while the order is
+ready (`ready_for_dispatch`), otherwise `409 express_not_ready`; version 1 orders
+get `409 express_on_my_way_unavailable`. The first call:
+
+- creates the 6-digit pickup PIN (leading zeroes kept) and returns it as
+  `expressOrder.pickupPin` — the only place it is ever shown, and only to the
+  owning client;
+- records `expressOrder.onMyWay` `{at, updatedAt, walkMinutes, walkEstimateSource,
+  clientLabel}`. The walk time is straight line at 80 m a minute; a home printer's
+  point is rounded to 500 m like its shop card, so the estimate never pins a home
+  address. `clientLabel` is the first name and last initial ("Mara L.");
+- sends the shop a `shop_client_on_the_way` push: "Mara L. is on the way",
+  "About 7 min away. Ask for the 6-digit pickup PIN before you hand over."
+
+Repeating the call keeps the same PIN and only refreshes the walk estimate; the
+shop is told once. The shop, its Staff and Operations see `onMyWay`,
+`pickupPinIssued`, `pickupPinLocked` and (shop/Operations) `pickupPinRetryAfter`,
+never the PIN. While the client is on the way the shop and its counter Staff also
+see `counterCollection.amountMinor`, the cash to take at the counter: the
+accept-first cash-at-pickup amount (`0` when the client paid by QR or the payment
+is already confirmed). This is the client's price, not shop earnings.
+
+**Hand-over.** The shop (owner or Staff) calls the existing
+`POST /orders/:id/express/pickup` with `{ "code": "482917" }`, plus the
+accept-first `"cashReceived": true` when the client chose cash at pickup
+([Accept-first Express](#accept-first-express-send-accept-then-pay)). There is
+one hand-over contract; the PIN only replaces the counter code:
+
+| Case | Response |
+| --- | --- |
+| Client has not tapped I'm on my way | `409 express_pickup_pin_not_issued` |
+| Wrong PIN | `409 express_pickup_code_mismatch` with `attemptsLeft`; nothing is handed over |
+| 5 wrong in a row | `429 express_pickup_attempts_exceeded` with `retryAfter` (15 minutes) |
+| 10 wrong in total | `423 express_pickup_pin_locked`; even the right PIN waits for Operations |
+| Cash at pickup without `cashReceived: true` | `409 express_cash_confirmation_required` |
+| Payment not settled (and not released by accept-first) | `409 payment_required` |
+| Right PIN | `200`; repeat success is idempotent |
+
+Wrong tries are committed even though they are refusals. Payment and cash
+confirmation are checked before the PIN, so they are never counted as PIN
+guesses, and a wrong PIN confirms no cash. On lock, Operations and
+Super Admin get `ops_express_pickup_pin_locked` and the client gets
+`order_pickup_pin_locked` ("Too many wrong PINs were tried at the counter…"); the
+client's PIN is hidden until reset. Operations or Super Admin unlocks with
+`POST /orders/:id/express/pickup-pin/reset` and `{ "reason": "…" }` (optionally
+`"pin": "rider"`): it issues a new PIN, clears the counters, audits the reason
+and tells the client (`order_pickup_pin_reset`). The old PIN stops working.
+
+Success records `expressOrder.pickedUpAt` and `expressOrder.pickupHandover`
+`{at, method:"pickup_pin", byUserId, cashReceived}`, then uses the same
+handover completion as version 1 (issue window, job delivered, payouts and their
+Operations gates unchanged). The PIN disappears from the client view.
+`handedOver` `{at, method, cashReceived}` is projected to the client, the shop
+and Operations.
+
+With `cashReceived: true` the hand-over does exactly what the accept-first
+counter-code hand-over does: the payment is confirmed
+(`confirmationSource: "counter_cash"`), a reserved voucher is used, and the
+shop's counter debt for GRIDGO's fee is recorded once in
+[Shop money](SHOP_MONEY_API.md). No second cash field or record exists.
+
+**Home printers** use the same flow at their pickup point; nothing extra is
+exposed. **Delivery** gives the PIN step to the rider (below).
+
+### Delivery: the rider PIN step
+
+For an Express delivery, the assigned rider calls
+`POST /orders/:id/express/on-my-way` while the order is `rider_assigned`. It
+returns `expressOrder.riderPin.code` to that rider only and sends the shop
+`shop_rider_on_the_way`. The shop enters the rider's PIN through the same
+`POST /orders/:id/express/pickup` with `{code}`, with the same retry and lock
+rules. Success sets `riderPin.verifiedAt` and moves nothing: the rider's six
+checks, counts, packing photo and signature still hand the package over. A
+reassigned rider needs a new PIN.
+
+When Super Admin sets `expressRiderPinRequired: true` (default `false`),
+`POST /dispatch/:id/pickup-checklist` and `/pickup-confirm` refuse with
+`409 express_rider_pin_required` until the current rider's PIN is confirmed.
+Leave it off until rider and supplier builds with the PIN step reach coverage,
+so released rider apps keep working.
+
+### Old and new app versions
+
+| Client build | Order flow | What it sees |
+| --- | --- | --- |
+| Released (no opt-in) | version 1 counter code | Unchanged: `pickupCode` when ready |
+| New (opt-in) | version 2 PIN | Tracker, I'm on my way, PIN after the tap |
+
+Orders already in progress keep their `pickupCode` and the old hand-over. A
+released supplier app keeps working for both: it already sends the client's
+six digits to `/express/pickup`. On a version 2 order it gets
+`express_pickup_pin_not_issued` until the client taps I'm on my way.
 
 ## Supplier offer push
 
@@ -674,3 +861,575 @@ Guided document shops may offer A3 at their own snapshotted page prices. A3
 Express uses artwork review, then shop acceptance, then client QR payment before
 work starts. Standard Express retains checkout payment. See the exact calls in
 [Supplier sign-up](SUPPLIER_SIGNUP_API.md#capability-aware-matching-and-a3-express).
+
+## Per-page preview, orientation and Plans (CEB14BA0)
+
+Apply forward migrations `1795788000000_express_print_pricing` and
+`1795788001000_express_print_sources` before this API release. Existing orders,
+legacy `colour:"bw"|"colour"` requests and their prices remain unchanged. New
+clients opt into this contract with `printVersion:2`, `colourMode`, `orientation`
+or `planType`; omitting the legacy `colour` also selects the new contract.
+
+### Prepare the exact print result
+
+Signed-in clients call `POST /express/preview` with one to twenty owned, ready
+artwork uploads and their settings. This queues bounded asynchronous work on the
+existing colour worker. It returns `202 {files:[{fileId,analysisKey,status}]}` while
+pending; repeat the same POST to read the result without adding another job.
+A failed job may be retried with top-level `retry:true` after 30 seconds. No
+renderer runs inside the HTTP mutation transaction.
+
+```json
+{
+  "productType":"documents",
+  "files":[{
+    "fileId":"file_document",
+    "printVersion":2,
+    "paper":"a4",
+    "colourMode":"choose",
+    "colourPages":"2, 8-9",
+    "orientation":"portrait",
+    "layout":"fit_to_paper",
+    "sides":"one",
+    "copies":2,
+    "acceptedWarnings":[]
+  }]
+}
+```
+
+Document paper is `a4 | short | long | a3`. `colourMode` is `auto` (default),
+`all_bw`, or `choose`. Choose sends `colourPages`, a range in original one-based
+page numbers; an empty string selects no colour pages. `pageRange` independently
+selects the pages to print; every chosen colour page must belong to that range.
+Copies multiply the selected-page subtotal exactly once. No duplex discount or
+extra page multiplier is applied.
+
+Every selected page is measured on the selected paper with the selected layout
+and orientation, using the existing strong-colour saturation/lightness rules.
+Zero strong colour is B&W; positive coverage up to the inclusive Light threshold
+is Light; coverage above it is Full. `settings.expressLightColourMaxBps` defaults
+to 2500 (25%) and accepts integer 0–10000. Only Super Admin may change it through
+`PATCH /settings` with `expectedVersion` and a reason; the existing audit applies.
+The threshold and colour-detection settings are frozen in each rendering request.
+New settings never rewrite accepted evidence.
+Carry the returned `analysisKey` as `files[].previewKey` on map/draft calls to
+pin that prepared specification across later settings edits. The key is resolved
+only under the owning original file and must match every normalized choice;
+changing paper, orientation, layout or page selection requires a new preview.
+Accept-first reroutes carry this key automatically.
+
+Auto uses the measured tier. All B&W converts every selected page to grayscale.
+Choose converts unselected colour pages to grayscale; selected pages use their
+measured tier. A zero-strong-colour page is converted to grayscale even if its
+original contains pale colours. Ready results include `pages` with original
+`page`, `outputPage`, `strongColourBps` and `printColour`. Draft `printPreview` and
+cart `expressPrint` additionally expose measured/applied tiers, `youSet` and counts
+without shop page prices.
+
+Document orientation is `auto | portrait | landscape`; Auto follows each source
+page independently. Layout is `fit_to_paper | actual_size_centered |
+actual_size_original_position` (Fit to page, Centred, Top-left). Measurement and
+production share the same placement calculation, including margins and clipping.
+The ready `outputFileId` is a private PDF containing exactly the selected pages
+with colour conversion and placement already applied. The client can use its
+normal authorized download and preview endpoints; the PDF contains every output
+page for the viewer. Originals remain separate.
+
+Ready `POST /express/preview` results also add `pages[].preview` with
+`{page,status,downloadUrlPath,retryPath}`. `pages[].page` is still the original
+source page; `preview.page` is its one-based **output** position. For example,
+source range `2,4` returns source page 4 with output page 2 and
+`downloadUrlPath:"/files/<outputFileId>/preview-url?page=2"`. Resolve that path
+with the Clerk session, then display the returned signed `url` as the image.
+The prepared file's normal metadata and order `artworkPreviews` also carry a
+`pages` array of these resolvers, so the shop can open every prepared page.
+
+Images are generated on demand by the existing private preview pipeline from
+the immutable prepared PDF. They include the applied grayscale/colour, paper,
+orientation, margins and clipping; blue-paper Plans use the blue preview
+backdrop without adding background ink to the print file. The existing
+first-page path stays compatible. Each page is cached separately in private
+storage (maximum 200 output pages, 1600 pixels on the long edge, 8 MiB per PNG,
+64 MiB source, bounded converter time/memory). Retry and its 30-second cooldown
+are per page; cached reads only refresh the signed URL. File authorization is
+rechecked before generation/signing and after conversion. Per-page reads are
+for the owning client, the assigned shop under the existing file-release and
+line-scope rules, and Operations/Super Admin. Other clients, other shops and
+riders cannot resolve these page paths. Deletion and open-case holds apply to
+every cached page, including a conversion racing deletion. No extra migration
+is required; page-cache metadata uses the existing file JSONB.
+
+### Shop identity on client orders (18CA1296)
+
+The owning client's Express order projection (detail and list, and mutations
+returning that projection) adds
+`shopName` and `logo` for an ordinary shop. `shopName` is the current supplier
+profile's display name, or `null` if unset; it never falls back to a person's
+name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` using
+the existing catalogue media/signing contract. A signing outage leaves the
+metadata stub so the client can show initials. Deleted/pending logos are omitted.
+This lets a rating screen identify the shop on a phone that did not select it.
+Home printers receive neither field, including when an order's home snapshot
+outlives a profile change. Their existing acceptance-scoped first-name and
+pickup-point rules are unchanged. Other parties and regular orders keep their
+existing projections.
+
+### Shop rates and exact map totals
+
+Shop owners set `expressPricing` on the existing catalogue create/PATCH routes.
+It is reviewed with the other sensitive listing prices, and pending revisions
+never change client quotes. Prices are positive safe integer PHP minor units in
+whole pesos (multiples of 100). Each configured document size has all three rates:
+
+```json
+{"expressPricing":{
+  "a4":{"bw":200,"light":400,"full":600},
+  "long":{"bw":300,"light":500,"full":700},
+  "plans":{
+    "whiteprint":{"20x30":{"bw":3000,"colour":5000}},
+    "blue_ink":{"24x36":{"blue":4500}},
+    "blue_paper":{"24x36":{"blue":5000}}
+  }
+}}
+```
+
+Until a shop configures document tiers, B&W uses its approved B&W catalogue
+selection price and Full uses its approved colour selection price; Light defaults
+to Full. Compatible fixed-colour variants under the same shop service may supply
+those two prices. There is no substitution from platform rates or area guides.
+A shop missing a required compatible rate is omitted from the priced map choices.
+Legacy requests and existing order snapshots keep their previous pricing.
+
+Use the same `files` array for preview, map and draft. Both `POST /express/shops`
+and `GET /express/shops?lat=...&lng=...&files=<URL-encoded JSON array>` quote through
+the same draft/pricing function used by checkout. GET also accepts
+`productType=documents|plans` and `acceptFirst=true|false`; for delivery, lat/lng identify the destination.
+POST continues to accept the labelled `dropoff`. `cheapest` sorts by the complete
+client total. Pins use `price.totalMinor`, which equals `quote.totalMinor` and the
+subsequent checkout total for unchanged inputs. Mixed page rates set
+`price.perPageMixed:true`; its displayed per-page rate is the rounded-up average.
+Never rebuild the total from that display rate. Legacy GET without files retains
+its released response and cannot quote a cheapest total.
+
+### Plans
+
+New Plans requests use `productType:"plans"`, `planType:"whiteprint"|"blue_ink"|
+"blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0`.
+Orientation must be Auto and sides must be One. Whiteprint accepts
+`colour:"bw"|"colour"`; Blue ink and Blue paper require `colour:"blue"` and convert
+all marks to blue ink. Blue paper uses a blue viewer backdrop; unmarked areas in
+the production PDF remain transparent so the printer adds no background ink.
+Signed PNG previews already simulate the paper colour. A PDF viewer should use
+the returned `paperColour` as its canvas backdrop, without adding that backdrop
+to the production document. They use the
+shop's explicit price for that exact type, dimensions and ink; A2/A1 are never
+aliases for 20×30/24×36. Unconfigured types/sizes are unavailable rather than
+receiving an invented price. Plan prices are fixed per printed page, not the
+three document tiers. Home printers continue to offer documents only.
+
+### Bounds, fallback and production privacy
+
+Preparation accepts PDF, PNG, JPEG and WebP, up to 64 MiB and 200 PDF pages.
+PDF rasterization preserves at least 300 dpi at the final placement (rather
+than stretching a small source raster), with a 10000-pixel long-side cap and
+100 MiB decoded-page limit; oversized pages fail explicitly rather than silently
+lowering resolution. The complete private PDF is capped at 64 MiB. Jobs run in a bounded worker thread, off the HTTP event loop, with the
+existing single renderer lock, restricted subprocess environment, per-command
+25-second timeout, roughly 90-second overall budget and temporary-file cleanup.
+At most 32 immutable analysis/render variants are retained per upload.
+
+Pending preparation returns `409 express_preview_pending` from draft/map quoting;
+clients poll preview before choosing a shop. On render failure, unsupported input
+or exhausted variant capacity, preview exposes an explicit original-file fallback.
+A draft can proceed using one whole-file colour mode: B&W for All B&W, colour for
+Auto/Choose, or the selected plan ink. It retains the selected page range and
+charges the shop's whole-file B&W/Full or plan rate for every selected page.
+`printPreview[].renderStatus:"fallback"` and `fallback` identify the reason,
+original-file use and applied colour mode. Orientation/layout/colour conversion
+are not baked into fallback originals; show this limitation before the client
+accepts `looksRight` and the settings-bound `expressConfirmation`.
+
+A ready order gives the shop only its prepared production PDF. Its print settings
+include `outputAlreadyApplied:true` and `productionPrint` (all output pages,
+actual size, Auto orientation, colours as prepared). Do not apply the original
+page range, fit or grayscale conversion a second time. The original upload and
+original guidance are retained as immutable Operations evidence; supplier file
+reads cannot follow that original reference. Existing job/privacy gates still
+apply. Per-page shop prices remain private from clients.
+
+The accepted render identity, file choice, page prices and fallback are immutable.
+Later worker completion, threshold edits or shop price changes cannot silently
+switch an accepted fallback to another file or change its total. Automatic
+reroutes also retain the accepted whole-file fallback mode, even when a render
+has since succeeded, while using the next shop’s own whole-file rate. A fresh draft
+and preview confirmation are required to adopt a later successful render.
+
+Legacy automatic reassignment cannot transfer a version-2 shop-priced mix to a
+different shop at the first shop's rates: it requires a new shop choice/quote.
+Accept-first automatic reroutes reconstruct from the staff-private
+`sourceFileId` (or `fileId` on original-file fallback) and preserve `printVersion`,
+`colourMode`, `colourPages`, `orientation`, `planType`, the frozen preview key, paper, layout and page range.
+The shop-facing `fileId` is the prepared PDF and must not be used as a new source
+with the original page range or layout reapplied.
+
+## Accept-first Express: send, accept, then pay
+
+Accept-first is the Express flow for issue reports DCF1099B and 1A336F51. The
+client sends the request, the shop has **60 seconds by default** to accept, and
+the client pays only after the shop accepts. Nobody reviews Express files by hand: uploads
+pass the automatic checks at upload and checkout, and the order is released to
+the shop at once.
+
+### Opting in and compatibility
+
+The flow is opt-in per request so released apps keep working. Send
+`"acceptFirst": true` to `POST /express/shops` and `POST /express/drafts`.
+Without it, the existing pay-at-checkout flow (and the A3/plans
+pay-after-acceptance flow below) is unchanged. The draft also records the
+client's list order and filters, so a refused request moves the same way:
+
+```json
+{ "acceptFirst": true, "supplierId": "shop_1", "location": { "lat": 7.06, "lng": 125.60 },
+  "fulfillmentMode": "pickup", "sort": "nearest", "shopsOnly": false, "verifiedOnly": false,
+  "files": [{ "fileId": "file_1", "copies": 1, "colour": "bw", "paper": "a4", "sides": "one",
+    "layout": "fit_to_paper", "acceptedWarnings": [] }] }
+```
+
+`sort` is one of `nearest` (default), `nearby`, `all_davao`, `fastest`,
+`ready_soonest`, `top_rated`, `fewest_jobs`, `lowest_price` or `cheapest`.
+Unknown values return `400 invalid_express_sort`. Group orders keep their own
+flow; `acceptFirst` with a group returns `409 express_accept_first_unavailable`.
+
+The draft returns `paymentTiming: "after_acceptance"` and `acceptFirst: true`.
+Checkout (`POST /me/carts/:id/checkout` with `looksRight` and
+`expressConfirmation`) takes **no payment**. A body with `payment` returns
+`409 express_payment_after_acceptance`. The order goes straight to
+`supplier_assigned` with `fileCheck.status = "passed"` and `fileCheck.automatic = true`,
+and the shop receives its offer. Checkout returns `409 express_payment_unavailable`
+when no payment method could be offered after acceptance (for example, a total
+over the instant QR limit outside review hours while cash is switched off).
+
+### Price: shop price plus the GRIDGO fee
+
+Accept-first prices each page at the shop's own listing price, for documents as
+well as A3 and plans. The GRIDGO fee is the **higher of a minimum and a rate of
+the printing**, and printing plus fee is **rounded up to the next PHP 0.50 by
+default**. The shop keeps its full price: `supplierPlatformPayoutMinor` equals the printing
+subtotal. Defaults are PHP 5 (`500`) and 20% (`2000` basis points):
+
+| Printing | GRIDGO fee | Total |
+|---|---|---|
+| 12 pages x PHP 3 = PHP 36 | PHP 7.50 (20%) | PHP 43.50 |
+| 1 page x PHP 1 = PHP 1 | PHP 5 (minimum) | PHP 6 |
+| PHP 48 | PHP 10 | PHP 58 |
+| PHP 25.01 | PHP 5.49 | PHP 30.50 |
+
+The rule is snapshotted on the order as service fee schedule version 3
+(`{version:3, rule:"express_minimum_or_rate", minimumMinor, rateBps,
+roundTotalUpToMinor:50}`), computed with exact integer arithmetic. When
+`expressCheckout.roundTotalUpTo50Centavos` is false, new schedules use
+`roundTotalUpToMinor:1`: ceil to one centavo, with no PHP 0.50 increment.
+For example, PHP 36.12 plus 20% totals PHP 43.35 instead of PHP 43.50.
+Existing schedules retain their stored increment, including extras accepted
+later. The database function `gridgo_service_fee` and the committed-order guard use the same rule.
+Delivery is added after rounding, so a delivery total may end anywhere; pickup has
+no minimum order. Non-Express orders keep the progressive brackets in
+[Service fees](SERVICE_FEE_API.md); the Express rule never applies to them.
+
+### Delivery minimum and additive map fields
+
+`GET /express/shops` (including the released file-free GET) and
+`POST /express/shops` return `expressDeliveryMinimumMinor`, default `5000`
+(PHP 50). New Express delivery drafts require at least this **printing
+subtotal**, before GRIDGO fees, delivery charges and discounts. Pickup has no
+minimum. Documents, A3, plans and group drafts use the same check. A refused
+draft/checkout returns `409 express_delivery_minimum_not_met`; switch to pickup
+or increase the printing subtotal. No draft is saved on refusal.
+
+File-aware lists keep below-minimum quotes visible, with `selectable: false`,
+`deliveryMinimumMet: false` and
+`unavailabilityReason: "express_delivery_minimum_not_met"`. Otherwise
+`deliveryMinimumMet` is true. File-free lists cannot evaluate this flag.
+Each new draft locks the setting in its line `expressPrint.deliveryMinimumMinor`;
+checkout rechecks that printing principal against the locked rule. Existing
+drafts without the snapshot stay valid. Sent attempts keep the rule in
+`expressOrder.deliveryMinimumMinor`, including reroutes; settings changes do
+not rewrite an existing request.
+
+Shop cards add `averageAnswerSeconds` (rounded integer or `null`),
+`answerTimeSampleCount` and `answerTimeWindowDays: 30`. These use accept-first
+offers assigned in the last 30 days with a timestamped acceptance or decline.
+Timeouts, unanswered offers, missing timing evidence, removed orders and review
+data are excluded. The server uses the same canonical outcomes as performance.
+The selected shop's figures are snapshotted when its attempt is sent and returned
+on the owning client's waiting `expressOrder`, so a tracker refresh does not
+depend on loading unrelated order history. Old attempts without timing evidence
+return `null` and zero samples.
+
+Both shop-list routes also return `awayShopCount`: selectable printers in zones
+B/C after the caller's type/verification filters, before nearby-list expansion.
+The end-of-round option uses the request-specific `reroute.searchAway.shopCount`
+described below. A printer may be a shop or a home printer; closed, incapable or
+below-minimum choices do not count.
+
+These settings are edited by **Super Admin only**, using `PATCH /settings` with
+the usual `expectedVersion` and non-empty `reason`:
+
+```json
+{ "expectedVersion": 1, "reason": "Update Express display rules",
+  "expressDeliveryMinimumMinor": 5000,
+  "paymentGatewayDisplayName": "Payment gateway" }
+```
+
+The minimum is non-negative safe-integer minor units (`0` disables it).
+The gateway label is trimmed, non-empty plain text of 1–80 characters without
+control characters. Bad values return `400 invalid_express_delivery_minimum`
+or `400 invalid_payment_gateway_display_name`. Other roles cannot write either
+setting. Changes use the existing atomic settings audit/version boundary.
+`GET /settings` exposes both values and adds
+`settings.paymentQr.gatewayDisplayName` for the QR screen's “Powered by” line,
+default `"Payment gateway"`. This label does not configure a gateway or change
+payment confirmation. Apply migration `1796019000000_express_display_gaps`
+before deploying; it preserves configured values and existing orders.
+
+The draft quote and the client's `expressOrder.money` show the breakdown:
+`printingMinor`, `gridgoFeeMinor`, `gridgoFeeRule` (`minimumMinor`,
+`rateBasisPoints`, `applied: "rate" | "minimum"`, `roundTotalUpToMinor`),
+`printingLines[]` (`pages`, `copies`, `unitPriceMinor`, `amountMinor`),
+`deliveryFeeMinor`, `discountMinor` and `totalMinor`. Payout stages and shop
+money stay hidden from the client.
+
+How the rule meets other money:
+
+- **Vouchers, the organization discount and member perks** reduce only the
+  GRIDGO fee, after rounding, exactly as they reduce the bracket fee today. A
+  voucher that covers the whole order still also covers printing and delivery. A
+  discounted total may therefore not end on PHP 0.50. Discounts never reduce the
+  shop's price.
+- **Refunds** use the existing refund workflow and the order's own snapshot. A
+  refused or unanswered request is cancelled before any payment, so there is
+  nothing to refund. A voucher-covered attempt that already settled keeps the
+  existing outcome (cancel, `refundRequired`, choose again).
+- **Group orders** are unchanged and keep the bracket fee.
+- **A3 and plans** sent with `acceptFirst` use this flow and this fee. Without
+  it they keep the existing A3 extension below.
+
+### Waiting for the shop (configured accept window)
+
+`expressOrder` adds, for the owning client and staff:
+
+- `acceptFlow: 2`
+- `acceptWindowSeconds`: the offer's snapshotted `shopAcceptance.windowSeconds` (default `60`)
+- `averageAnswerSeconds`, `answerTimeSampleCount`, `answerTimeWindowDays`
+- `request`: `{ requestId, attempt, previousOrderId, nextOrderId, shopInRound, shopsPerRound: 3 }`
+- `reroute`, `money`, `payment` and `pickupPoint`
+
+`shopMoney.acceptanceSeconds` configures each new offer's real deadline and
+`expressOrder.acceptWindowSeconds`; both come from the same offer snapshot.
+Changing settings does not change an existing deadline. Client, shop owner,
+manager and staff projections all carry the configured window, including order
+and job list/detail responses. Older offers without a window snapshot retain
+the 60-second fallback. The server checks deadlines every second.
+
+Shop staff and managers also receive `expressOrder.acceptFlow: 2` so their
+existing permitted extras actions can distinguish accept-first work. Legacy
+pay-first projections do not gain an accept-first flag; money/privacy and shop
+membership permissions are unchanged.
+
+The shop answers with the existing `POST /orders/:id/express/accept` and
+`/decline` routes. A decline or a missed window gives the shop **no warning**. It
+only lowers the shop's accept rate. Accept-first refusals never create
+production-penalty or performance warning events.
+
+The client may cancel at any time before paying with
+`POST /orders/:id/express/cancel` (`{}`). Nothing is charged, a reserved voucher
+returns without forfeit, and a member perk returns on save.
+
+### Reroute in the client's sort order
+
+Each shop attempt is its own order, because committed order lines and prices are
+immutable. Attempts share `expressOrder.requestId`. A refused attempt is
+cancelled without charge, with `reroute: { status: "moved", nextOrderId, consent }`.
+Clients follow `request.nextOrderId` to the live attempt; a moved attempt's
+`expressOrder.status` is `moved`. A refusing shop loses the job and its files at
+once.
+
+After a refusal the server finds the next shop that can print this exact request
+now, in the client's sort order, within the original printer's zone or closer:
+
+- **Same or lower printing plus fee, and no higher delivery fee**: sent
+  automatically (`consent: "automatic"`). The new attempt shows
+  `request.shopInRound` ("Shop 2 of 3").
+- **Anything higher**: the request waits with `reroute.status = "price_check"`
+  and `reroute.candidate`, which holds `supplierId`, `name`, `printerType`,
+  `distanceMeters`, `readyAt`, `printingMinor`, `gridgoFeeMinor`,
+  `deliveryFeeMinor`, `totalMinor` and `previousTotalMinor`. When signed approval
+  proof is required, every move waits here so the client can sign.
+- **Configured number of shops asked in the round (default three)**: `reroute.status = "exhausted"` with
+  `searchAway: { available, deliveryFeeMinor, shopCount }`. `shopCount` counts
+  currently eligible, untried printers beyond this request's nearby zone, using
+  the same exact-file quotes and filters as rerouting (zero when none remain).
+  This is a snapshot at the decision point; availability is checked again on tap.
+  The response says nothing was
+  charged.
+
+`reroute.options` lists what the client can send to
+`POST /orders/:id/express/reroute`:
+
+| `action` | When | Body | Effect |
+|---|---|---|---|
+| `accept` | `price_check` | `expectedTotalMinor`, optional `approval` | Sends to the candidate. A different total returns `409 express_price_changed` and changes nothing. |
+| `pick` | any wait | `supplierId`, `expectedTotalMinor`, optional `approval` | Sends to a shop from `POST /express/shops` and starts a new round. A shop that already refused returns `409 express_shop_already_asked`. |
+| `search_away` | `exhausted` | — | Starts a new round beyond the nearby zone. The away delivery fee shown on the button is accepted by this tap. |
+| `keep_trying` | `exhausted` | — | `status: "retrying"` for the request's configured Nearby minutes (default 5, `retryUntil`), checking nearby shops every 30 seconds. Then `exhausted` again, and the client is notified. |
+| `cancel` | any wait | — | Same as `/express/cancel`. |
+
+Unanswered `price_check` and `exhausted` waits close after **10 minutes**
+(`reroute.expiresAt`) with `reroute.status = "expired"`. Nothing is charged.
+Errors: `409 express_reroute_not_waiting`, `400 invalid_express_reroute`,
+`400 express_expected_total_required`, `409 express_shop_unavailable`.
+
+### Paying after acceptance (5 minutes)
+
+On acceptance the order moves to `awaiting_initial_payment` with
+`expressOrder.payBy` five minutes later. `expressOrder.payment.options` holds
+the choices, computed at acceptance:
+
+```json
+{ "amountMinor": 4350, "payBy": "…", "defaultMethod": "cash_at_pickup",
+  "methods": [
+    { "method": "cash_at_pickup", "available": true, "reason": null },
+    { "method": "qr_ph", "available": true, "reason": null, "confirmation": "manual",
+      "shopStartsOnReceipt": true, "reviewMinutes": null, "instantMaxMinor": 30000,
+      "reviewHours": { "opens": "08:00", "closes": "17:00", "timeZone": "Asia/Manila" } } ] }
+```
+
+The client pays with `POST /orders/:id/express/pay`:
+
+- `{ "method": "cash_at_pickup" }`. Offered, and then the default, only where
+  cash payments are switched on: the platform `cash.enabled` switch **and** the
+  shop's counter-cash policy. It also needs pickup, an individual client, a total
+  under the cash limit, and a shop that is not a home printer. Otherwise the reason
+  is one of `cash_disabled`, `shop_cash_disabled`, `cash_pickup_only`,
+  `cash_individual_only`, `cash_limit_exceeded` or `home_printer_qr_only`, and QR
+  is the only choice. Choosing cash lets the shop start at once
+  (`paymentRelease.kind = "cash_at_pickup"`, state `payment_authorized`) and
+  uses a reserved voucher.
+- `{ "method": "qr_ph", "reference": "…", "proofFileId": "…" }`. The GRIDGO QR
+  receipt, uploaded as a `payment_proof` file. With confirmation `manual`:
+  - A total **at or under PHP 300** releases the shop when the receipt is sent
+    (`paymentRelease.kind = "receipt_under_limit"`). Operations still confirms or
+    rejects it later.
+  - **Over PHP 300**, the order waits in `initial_payment_review` with
+    `paymentReview.dueAt`, 3 minutes later. Operations confirms with the existing
+    payment route. A missed due time sends Operations an overdue notice and keeps
+    the shop's slot. Outside 08:00–17:00 Manila, QR over the limit is not offered
+    (`reason: "manual_review_closed"`).
+
+The legacy installment submit route returns `409 express_pay_route_required` for
+accept-first orders. Errors: `409 express_payment_not_due`,
+`409 express_payment_expired`, `409 express_cash_unavailable`,
+`409 express_qr_unavailable`, `400 payment_reference_required`,
+`400 invalid_express_payment_method`. If no payment is chosen by `payBy`, the
+attempt is cancelled and nothing is charged.
+
+A receipt proves one payment: a proof file attached to another order returns
+`409 payment_proof_already_used`, and a QR reference already used on another
+order returns `409 payment_reference_already_used`.
+
+If Operations rejects a receipt that already released the shop, work continues,
+`paymentRelease.receiptRejected` is set, and handover waits. The client sends a
+new receipt to `/express/pay`. Handover still waits until Operations confirms that
+new receipt, which clears `receiptRejected`.
+
+An accept-first **delivery** moves to `ready_for_dispatch` or any rider state
+only once the payment is confirmed (`409 payment_required`). A receipt under the
+limit lets the shop print; it does not send a rider.
+
+**Pickup.** The shop's existing PIN step (`POST /orders/:id/express/pickup`
+with `code`) completes the handover. For cash at pickup it also needs
+`"cashReceived": true` (else `409 express_cash_confirmation_required`). The cash
+is then confirmed (`confirmationSource: "counter_cash"`), and the shop's counter
+debt for GRIDGO's share (the fee) is recorded once, as in
+[Shop money](SHOP_MONEY_API.md). A receipt released under the limit may be handed
+over at the counter while Operations still reviews it. GRIDGO accepts that risk
+up to the limit, as the reports ask; a rejected receipt blocks handover.
+
+### Super Admin settings
+
+`PATCH /settings` takes `expressCheckout` (Super Admin only; partial patches keep
+omitted values). Operations and Super Admin read the effective values from
+`GET /settings`; other roles never receive them.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `feeMinimumMinor` | `500` | GRIDGO fee minimum |
+| `feeRateBps` | `2000` | GRIDGO fee rate of printing (0–10000) |
+| `roundTotalUpTo50Centavos` | `true` | Boolean; false ceils new fee totals to one centavo instead of PHP 0.50 |
+| `shopsPerRound` | `3` | Whole number of shops to try before asking the client (1–20) |
+| `keepTryingNearbyMinutes` | `5` | Whole minutes of Nearby retry (1–60) |
+| `paymentConfirmation` | `manual` | `manual` or `gateway`. `gateway` returns `409 payment_gateway_not_configured` until a payment gateway is connected. |
+| `manualQrInstantMaxMinor` | `30000` | QR at or under this releases the shop on the receipt; also the home-printer order cap |
+| `manualQrReviewMinutes` | `3` | Review time for larger QR payments (1–60) |
+| `manualQrReviewOpens` / `manualQrReviewCloses` | `08:00` / `17:00` | Manila review hours; QR over the limit is hidden outside them |
+
+All settings writes require `expectedVersion` and a nonempty `reason`. Stale
+versions return `409 settings_version_conflict`; missing reasons return
+`400 settings_reason_required`. Invalid values return
+`400 invalid_express_checkout_settings`. The existing
+`settings.operational_update` audit/change log records actor, time, reason and
+previous/current values. Partial patches keep omitted values.
+
+New sends snapshot the fee on their order and the routing controls as
+`expressOrder.routing.shopsPerRound` / `keepTryingNearbyMinutes`. All subsequent
+attempts and rounds in that request preserve those routing controls; old requests
+without them keep 3 shops / 5 minutes. Responses use the request snapshot for
+`request.shopsPerRound`. A settings save does not rewrite orders, active timers,
+prices or retry deadlines. The review threshold is separately configured through
+`shopLeaderboard.minimumReviewsForStars` (default 5; integer 1–10000), documented
+in [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
+
+Apply migration `1796034000000_express_configurable_rules` before this release.
+It adds the four defaults without overwriting configured keys, validates their
+stored types/ranges, and extends the SQL Express fee/extras guards to accept
+increments 50 and 1. It rewrites no order or operational record. Omitted settings
+retain today's behavior on fresh installs and old deployments.
+
+### Home printers
+
+Home printers take QR only (`home_printer_qr_only`) and, while QR is confirmed
+by hand, orders whose total is at most `manualQrInstantMaxMinor`. A larger draft
+returns `409 home_printer_order_limit`, and `POST /express/shops` leaves that
+home printer out. The private pickup point is in
+[Home printers](HOME_PRINTERS_API.md#pickup-point).
+
+New home order snapshots keep the printer's first name privately. Accept-first
+responses add `expressOrder.homePrinterFirstName` only for the owning client,
+after this printer accepts, during the active job (pickup or delivery). It is
+hidden before acceptance, after pickup/completion or cancellation, and from
+other client, supplier and rider projections. Older snapshots without a first
+name return `null` during the eligible window. This does not reveal a surname,
+street or home pin. History keeps the barangay-only rule. Reroute candidates
+are masked by their own supplier: ordinary shops keep their own name and exact
+distance; home candidates keep barangay-only names and 500 m rounded distance.
+
+### Accept rate
+
+Supplier Performance adds `expressAcceptance`:
+`{ windowDays: 30, offered, accepted, declined, timedOut, rate }`. It covers
+accept-first offers whose window started in the last 30 days. Declines and missed
+windows count against it. Offers the client withdrew, and offers still open, are
+left out. There is no warning.
+
+
+## Shop rating summaries
+
+[Shop ratings](SHOP_RATINGS_API.md) defines structured review tags, private
+comment display and `GET /shops/:supplierId/ratings` for clients choosing a shop.
+Home printers use the same five-review threshold and summary without addresses.
+
+## Weekly settlement, missed jobs and demand alerts
+
+The additive owner Money/Jobs contract, production release controls, immutable
+scheduled-payout boundary, receipt confirmation, missed-offer pause and daily
+printer-demand budget are in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md).

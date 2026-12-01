@@ -10,7 +10,9 @@ import { assertRefundWorkAllowed } from '../src/refund-policy.js';
 import { canReadOrderArtwork } from '../src/order-file-access.js';
 const AT='2026-09-23T01:00:00.000Z';
 function setup() {
- const {store,client}=fixture({express:true});store.version=3;
+ const {store,client}=fixture({express:true});
+ store.settings.expressDeliveryMinimumMinor=0; // Low-value pricing/flow fixtures.
+ store.version=3;
  for(const item of store.catalogItems)Object.assign(item,{express:true,printLayouts:['fit_to_paper'],pricingUnit:'per_page',subcategoryCode:'document_printing'});
  for(const service of store.supplierServices)service.categoryCode='document_publication';
  const member={...client,id:'member',clerkUserId:'clerk_member',name:'Member',email:'member@example.invalid'};store.users.push(member);
@@ -21,6 +23,14 @@ function setup() {
  return {store,client,member,call,id};
 }
 const print=fileId=>({fileId,copies:2,pageRange:'2-3',colour:'bw',paper:'a4',sides:'two',layout:'fit_to_paper',acceptedWarnings:[]});
+test('group delivery minimum checks combined printing and returns the specific refusal',async()=>{
+ const {store,client,call,g}=await groupFixture();
+ store.settings.expressDeliveryMinimumMinor=5000;
+ await call(client,'POST',`/express/groups/${g.id}/close`);
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/prepare`),e=>e.code==='express_delivery_minimum_not_met');
+ store.settings.expressDeliveryMinimumMinor=2400;
+ assert.equal((await call(client,'POST',`/express/groups/${g.id}/prepare`)).status,200);
+});
 async function groupFixture(){const f=setup(),{call,client,member}=f;const created=await call(client,'POST','/express/groups',{fulfillmentMode:'delivery',location:{lat:7.064,lng:125.6085},dropoff:{lat:7.065,lng:125.609,label:'Destination'},timeLimitMinutes:30});const g=created.body.group;await call(member,'POST',`/express/groups/invites/${created.body.inviteToken}/join`);await call(client,'PUT',`/express/groups/${g.id}/files`,{files:[print('file_art')]});await call(member,'PUT',`/express/groups/${g.id}/files`,{files:[print('member_art')]});return {...f,g};}
 test('member files are independently owned and normal selected-page totals equal one Express checkout',async()=>{
  const {store,client,member,call,g,id}=await groupFixture();
@@ -98,4 +108,24 @@ test('group checkout uses approved listing controls while a private revision wai
  await call(client,'POST',`/express/groups/${g.id}/close`);const draft=await call(client,'POST',`/express/groups/${g.id}/prepare`);
  const paid=await call(client,'POST',`/express/groups/${g.id}/checkout`,{looksRight:true,expressConfirmation:draft.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-APPROVED',proofFileId:'file_qr'}});
  assert.equal(paid.status,201);assert.ok(store.catalogItems.every(item=>item.reviewStatus==='pending'&&item.printLayouts[0]==='actual_size_centered'));
+});
+test('the host member perk lowers one Express group total, is shared by printing and never changes shop or rider pay',async()=>{
+ const {addPartner,addMember}=await import('./fixtures/organization-members.js');
+ const run=async (perk)=>{
+  const f=await groupFixture(),{store,client,member,call,g}=f;
+  if(perk)addPartner(store,{at:AT,perk:{amountMinor:101}});
+  // A joiner's own membership never prices the host's order.
+  if(perk==='host')addMember(store,client.id,{at:AT});if(perk==='joiner')addMember(store,member.id,{at:AT});
+  await call(client,'POST',`/express/groups/${g.id}/close`);const d=await call(client,'POST',`/express/groups/${g.id}/prepare`);
+  await call(client,'POST',`/express/groups/${g.id}/checkout`,{looksRight:true,expressConfirmation:d.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-TEST',proofFileId:'file_qr'}});
+  return {store,order:store.orders.at(-1),group:store.expressGroups[0],quote:d.body.quote};
+ };
+ const plain=await run(null),host=await run('host'),joiner=await run('joiner');
+ assert.equal(joiner.order.totalMinor,plain.order.totalMinor);assert.equal(joiner.store.memberPerkUses.length,0);
+ assert.equal(host.order.memberPerkMinor,101);assert.equal(host.quote.totalMinor,host.order.totalMinor);assert.equal(host.order.totalMinor,plain.order.totalMinor-101);
+ assert.equal(host.group.amounts.reduce((n,a)=>n+a.amountOwedMinor,0),host.order.totalMinor);
+ for(const [i,a] of host.group.amounts.entries())assert.ok(a.amountOwedMinor<plain.group.amounts[i].amountOwedMinor);
+ for(const key of ['supplierSubtotalMinor','supplierPlatformPayoutMinor','riderPayoutMinor','deliveryFeeMinor'])assert.equal(host.order[key],plain.order[key],key);
+ assert.deepEqual(host.order.payoutMilestones.map(m=>m.amountMinor),plain.order.payoutMilestones.map(m=>m.amountMinor));
+ assert.equal(host.store.memberPerkUses.length,1);
 });

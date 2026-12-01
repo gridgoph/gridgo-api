@@ -1,9 +1,13 @@
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
+import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
+import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
+import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
 import { publicShopFileAccesses } from './shop-file-access.js';
 import { expressRates, validateExpressRates, publicExpress, expressClientProjection } from './express-orders.js';
+import { orderTracker } from './order-tracker.js';
 import { validateCashSettings, cashAmounts } from './cash-policy.js';
 import { staffOrderProjection } from './shop-staff-order.js';
 import { orderRemovalBlock } from './order-removal.js';
@@ -13,6 +17,7 @@ import { collectedVoucherFundingMinor } from './voucher-funding.js';
 import { DEFAULT_SAVED_FILES_LIMIT_BYTES } from './file-retention-policy.js';
 import { deliveryPackagePhotoId } from './delivery-package-photos.js';
 import { clientVoucher } from './voucher-projection.js';
+import { clientPerk } from './member-perk-projection.js';
 import { isReviewData, assertReviewMoneyAllowed } from './review-data.js';
 import { performanceEnabled } from './supplier-performance-policy.js';
 import { approvalProofSummary, canReadApprovalProof } from './approval-proof.js';
@@ -24,9 +29,10 @@ import { changesFor, publicChange, supplementTotals, changePayoutsFor } from './
 import { instructionLines } from './special-instructions.js';
 import { publicDeliveryPin } from './delivery-pin.js';
 import { adjustedDeliverySplit, effectiveDeliveryFeeMinor, deliveryPinCollectedMinor } from './delivery-pin-policy.js';
-import { feeSchedule, validateFeeSchedule } from './service-fee.js';
+import { feeSchedule, validateFeeSchedule, groupLevelFee } from './service-fee.js';
 import { riderPackingFlow, FORCED_STEP_REASONS } from './shop-handover.js';
 import { publicArtworkPreview } from './artwork-preview.js';
+import { expressShopLogo } from './express-shop-facts.js';
 import { PACKAGING_STATES, productionTransitionReadiness, receiptScanFiles, supplierJobDetails } from './job-readiness.js';
 import { displayFilename } from './display-filename.js';
 import { deliveryMilestones } from './rider-tracking.js';
@@ -275,18 +281,26 @@ export function defaultProductionNudge() {
 export function defaultOperationalSettings() {
   return {
     supplierVerification: verificationSettings(),
+    supplierOnboarding: supplierOnboardingSettings(),
+    areaPriceGuides: [],
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(),
     foundingTesterLaunchAt: null,
     testerMonthlyBudgetMinor: null,
     testerSignupFormUrlTemplate: null,
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
+    expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
+    paymentGatewayDisplayName: paymentGatewayDisplayName(),
+    expressLightColourMaxBps: 2500,
+    orderChatCloseAfterPickupHours: 24,
     groupPaymentTimeoutMinutes: 10,
     serviceFeeRateBps: 1_000,
     organizationDiscountRateBps: 500,
     riderCommissionBps: 8_000,
+    riderCommissionFreeEnabled: riderCommissionFreeEnabled(),
     shopMoney: {...shopMoneySettings(),launchedAt:new Date().toISOString()},
     riderOfferTimeoutSeconds: 30,
+    shopTeamJoinQrRefreshSeconds: 60,
     cash: { enabled: false, limitMinor: 150000, noShowWaitSeconds: 600 },
     clientRiderLocationRevealDistanceMeters: 1_000, // Deprecated; no longer controls visibility.
     riderLocationRefreshIntervalSeconds: 20,
@@ -318,6 +332,12 @@ export function defaultOperationalSettings() {
      * Off until Super Admin turns it on. Never an official GRIDGO receipt.
      */
     shopReceiptScanRequired: false,
+    /**
+     * Express delivery: whether the rider's pickup checks wait until the shop
+     * has entered the rider's 6-digit PIN. Off until the rider and supplier
+     * releases that show the PIN step reach coverage.
+     */
+    expressRiderPinRequired: false,
     /** Enable only after every API/mail consumer supports per-app early access. */
     shopEarlyAccessEnabled: false,
     /** Days a published quote's options stay acceptable (docs/QUOTE_REQUESTS_API.md). */
@@ -342,11 +362,18 @@ export function defaultOperationalSettings() {
 }
 
 export function validateOperationalSettings(settings) {
+  validateExpressDisplaySettings(settings, fail);
+  validateSupplierOnboardingSettings(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
   validateHomeSettings(settings);
+  if (settings?.orderChatCloseAfterPickupHours !== undefined && (!Number.isInteger(settings.orderChatCloseAfterPickupHours) || settings.orderChatCloseAfterPickupHours < 1 || settings.orderChatCloseAfterPickupHours > 168)) fail(400, 'invalid_order_chat_lifetime', 'Choose 1 to 168 hours.');
   validateExpressRates(Object.hasOwn(settings || {}, 'expressRates') ? settings.expressRates : expressRates());
   validateCashSettings(settings);
+  if (settings.shopTeamJoinQrRefreshSeconds !== undefined && (!Number.isInteger(settings.shopTeamJoinQrRefreshSeconds)
+      || settings.shopTeamJoinQrRefreshSeconds < 15 || settings.shopTeamJoinQrRefreshSeconds > 300)) {
+    fail(400, 'invalid_shop_join_qr_refresh', 'Choose an integer from 15 to 300 seconds.');
+  }
   if (settings.riderOfferTimeoutSeconds !== undefined && (!Number.isInteger(settings.riderOfferTimeoutSeconds)
       || settings.riderOfferTimeoutSeconds < 10 || settings.riderOfferTimeoutSeconds > 120)) {
     fail(400, 'invalid_rider_offer_timeout', 'Set the rider offer countdown to an integer from 10 to 120 seconds.');
@@ -355,6 +382,7 @@ export function validateOperationalSettings(settings) {
   if (settings?.clientShopChatContactThreshold !== undefined && (!Number.isSafeInteger(settings.clientShopChatContactThreshold) || settings.clientShopChatContactThreshold < 1 || settings.clientShopChatContactThreshold > 20)) {
     fail(400, 'invalid_chat_contact_threshold', 'Choose an integer between 1 and 20.');
   }
+  if (settings?.expressLightColourMaxBps !== undefined && (!Number.isSafeInteger(settings.expressLightColourMaxBps) || settings.expressLightColourMaxBps<0 || settings.expressLightColourMaxBps>10000)) fail(400,'invalid_express_light_colour_threshold','Choose a Light colour threshold from 0 to 10000 basis points.');
   if (settings?.colourDetection !== undefined) validateColourSettings(settings.colourDetection);
   if (settings.serviceFeeSchedule) validateFeeSchedule(settings.serviceFeeSchedule);
   if (settings.scheduledServiceFee) {
@@ -425,6 +453,9 @@ export function validateOperationalSettings(settings) {
   if (settings?.coverSpineRequired !== undefined && typeof settings.coverSpineRequired !== "boolean") {
     fail(400, "invalid_cover_spine_required", "coverSpineRequired must be a JSON boolean.", { field: "coverSpineRequired" });
   }
+  if (settings?.expressRiderPinRequired !== undefined && typeof settings.expressRiderPinRequired !== "boolean") {
+    fail(400, "invalid_express_rider_pin_required", "expressRiderPinRequired must be a JSON boolean.", { field: "expressRiderPinRequired" });
+  }
   if (settings?.shopReceiptScanRequired !== undefined && typeof settings.shopReceiptScanRequired !== "boolean") {
     fail(400, "invalid_shop_receipt_scan_required", "shopReceiptScanRequired must be a JSON boolean.", { field: "shopReceiptScanRequired" });
   }
@@ -436,6 +467,9 @@ export function validateOperationalSettings(settings) {
     fail(400, "invalid_quote_validity_days", "quoteValidityDays must be a whole number of days from 1 to 90.", { field: "quoteValidityDays" });
   }
   const riderCommissionBps = settings?.riderCommissionBps;
+  if (settings?.riderCommissionFreeEnabled !== undefined && typeof settings.riderCommissionFreeEnabled !== 'boolean') {
+    fail(400, 'invalid_rider_commission_free_enabled', 'riderCommissionFreeEnabled must be a JSON boolean.', { field: 'riderCommissionFreeEnabled' });
+  }
   if (riderCommissionBps !== undefined && (!Number.isInteger(riderCommissionBps)
       || riderCommissionBps < 0 || riderCommissionBps > 10_000)) {
     fail(400, "invalid_rider_commission_rate",
@@ -641,6 +675,7 @@ export function deliveryFeeForDistance(distanceMeters, settings) {
 
 export function calculateOrderMoney({
   organizationEligible = false,
+  memberPerkMinor = 0,
   supplierSubtotalMinor,
   fulfillmentMode,
   paymentPlan,
@@ -654,7 +689,10 @@ export function calculateOrderMoney({
   const supplierSubtotal = finiteMinor(supplierSubtotalMinor, "supplierSubtotalMinor");
   const schedule = feeSchedule(settings);
   const serviceFeeRateBps = schedule.version === 1 ? schedule.rateBps : null;
-  const fee = organizationFeeMoney(supplierSubtotal, settings, organizationEligible);
+  const fee = organizationFeeMoney(supplierSubtotal, settings, organizationEligible && !memberPerkMinor);
+  // The member perk is GRIDGO's own money: it can only lower the service fee.
+  if (finiteMinor(memberPerkMinor, "memberPerkMinor") > fee.serviceFeeMinor) fail(400, "invalid_money", "A member perk cannot exceed the service fee.", { field: "memberPerkMinor" });
+  if (memberPerkMinor) Object.assign(fee, { memberPerkMinor, serviceFeeMinor: fee.serviceFeeMinor - memberPerkMinor });
   const { serviceFeeMinor } = fee;
   const allowedPlans = new Set(["delivery_online", "pickup_full_online", "pickup_downpayment_store"]);
   if (!allowedPlans.has(paymentPlan)) {
@@ -976,6 +1014,7 @@ export function moneyReportingForOrder(order, store = null) {
       ...(order.voucher ? { voucherDiscountMinor: order.voucherDiscountMinor } : {}),
       grossServiceFeeMinor: order.grossServiceFeeMinor ?? order.serviceFeeMinor ?? 0,
       organizationDiscountMinor: order.organizationDiscountMinor ?? 0,
+      ...(order.memberPerkMinor ? { memberPerkMinor: order.memberPerkMinor } : {}),
       netServiceFeeMinor: (order.serviceFeeMinor ?? 0) - (order.voucherServiceFeeMinor || 0) + supplementTotals(store, order).feeMinor - shopMove.gridgoCoverMinor,
       ...(order.shopMoves?.length ? { shopMoveCoverMinor: shopMove.gridgoCoverMinor, shopMoveClientRefundMinor: shopMove.clientRefundMinor, shopMoveClientTopUpMinor: shopMove.clientTopUpMinor } : {}),
       billedMinor: order.commercialCommittedAt ? (order.serviceFeeMinor || 0) + supplementTotals(store, order).feeMinor + split.platformDeliveryShareMinor - (order.voucherDiscountMinor || 0) : 0,
@@ -1283,6 +1322,8 @@ function minimizePartyContact(value, rider = false) {
 export function publicOrderFor(order, user, store = null) {
   if (!order) return null;
   const publicRecord = clone(order);
+  delete publicRecord.shopName;
+  delete publicRecord.logo;
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
@@ -1346,7 +1387,7 @@ export function publicOrderFor(order, user, store = null) {
     if (review) publicRecord.review = review;
   }
   if (!["ops_admin", "super_admin"].includes(user?.role) && !(user?.role === "client" && user.id === order.clientId)) delete publicRecord.organizationOfficer;
-  if (user?.role === "client" && (order.organizationDiscountRateBps > 0 || order.serviceFeeSchedule?.version === 2 || order.pendingQuote?.serviceFeeSchedule?.version === 2)) {
+  if (user?.role === "client" && (order.organizationDiscountRateBps > 0 || groupLevelFee(order.serviceFeeSchedule) || order.pendingQuote?.serviceFeeSchedule?.version === 2)) {
     for (const record of [publicRecord, publicRecord.acceptedQuote, publicRecord.pendingQuote, ...(publicRecord.quoteHistory || [])]) {
       if (!record) continue;
       if (record.supplierSubtotalMinor != null && record.serviceFeeMinor != null) record.clientItemSubtotalMinor = record.supplierSubtotalMinor + (record.grossServiceFeeMinor ?? record.serviceFeeMinor);
@@ -1411,6 +1452,11 @@ export function publicOrderFor(order, user, store = null) {
   publicRecord.rated = Boolean(
     store && (store.shopReviews || []).some((review) => review.orderId === order.id),
   );
+  // Live tracker (docs/ORDER_TRACKING_API.md). The raw progress count stays
+  // behind it, so riders and other readers never see who printed what.
+  delete publicRecord.productionCount;
+  const tracker = orderTracker(store, order, user);
+  if (tracker) publicRecord.tracker = tracker;
   // Every client order screen reads this as an array. Seeded queue jobs and
   // older rows never stored one; omitting it crashes the order page.
   if (!Array.isArray(publicRecord.timeline)) publicRecord.timeline = [];
@@ -1490,6 +1536,7 @@ export function publicOrderFor(order, user, store = null) {
   const assignedSupplier = user?.role === "supplier" && order.supplierId === user.id;
   const owningClient = user?.role === "client" && order.clientId === user.id;
   const rider = user?.role === "rider";
+  if (!ops && !(rider && order.riderId === user.id)) delete publicRecord.riderCommissionFree;
   delete publicRecord.cashProgress;
   delete publicRecord.cashAmounts;
   delete publicRecord.cashRedelivery;
@@ -1520,9 +1567,12 @@ export function publicOrderFor(order, user, store = null) {
       deliveryFeeMinor:leg.feeMinor,riderPayoutMinor:leg.riderPayoutMinor,riderCommissionBps:leg.riderCommissionBps};
   }
   if (!ops && !owningClient) {
-    for (const field of ['voucher', 'voucherDiscountMinor', 'voucherServiceFeeMinor', 'voucherDeliveryMinor', 'clientServiceFeeMinor', 'clientDeliveryFeeMinor', 'voucherSupplierMinor', 'clientSupplierSubtotalMinor', 'gridgoSupplierTopupMinor', 'gridgoRiderTopupMinor', 'coversOrderTotal']) delete publicRecord[field];
+    for (const field of ['voucher', 'voucherDiscountMinor', 'voucherServiceFeeMinor', 'voucherDeliveryMinor', 'clientServiceFeeMinor', 'clientDeliveryFeeMinor', 'voucherSupplierMinor', 'clientSupplierSubtotalMinor', 'gridgoSupplierTopupMinor', 'gridgoRiderTopupMinor', 'coversOrderTotal', 'memberPerk', 'memberPerkMinor']) delete publicRecord[field];
+    // A membership is the client's own business: no shop or rider learns of it from a quote either.
+    for (const record of [publicRecord.acceptedQuote, publicRecord.pendingQuote, ...(publicRecord.quoteHistory || [])]) if (record) { delete record.memberPerk; delete record.memberPerkMinor; }
   }
   if (!ops) {
+    if (publicRecord.memberPerk) publicRecord.memberPerk = clientPerk(publicRecord.memberPerk);
     for (const field of ['voucherSupplierMinor', 'clientSupplierSubtotalMinor', 'gridgoSupplierTopupMinor', 'gridgoRiderTopupMinor']) delete publicRecord[field];
     if (publicRecord.voucher) publicRecord.voucher = clientVoucher(publicRecord.voucher);
     // Supplier settlement shows the complete principal; client cash/funding details are staff-only.
@@ -1842,6 +1892,11 @@ export function publicOrderFor(order, user, store = null) {
   // The orders queue names the client. Only Operations and Super Admin receive
   // it. A shop, a rider, and the client keep the projection they already had.
   if (owningClient && order.orderType === 'express') {
+    const profile = store?.supplierProfiles?.find(row=>row.userId===order.supplierId);
+    if (profile && !profile.homePrinter && profile.supplierType !== 'home' && order.homePrinter?.supplierId !== order.supplierId) {
+      publicRecord.shopName = profile.shopName || null;
+      publicRecord.logo = expressShopLogo(store,order.supplierId,false);
+    }
     publicRecord.clientItemSubtotalMinor = order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor);
     for(const key of ['supplierSubtotalMinor','subtotalMinor','serviceFeeMinor','grossServiceFeeMinor','serviceFeeRateBps','serviceFeeSchedule','serviceFeeWorking','organizationDiscountRateBps','downpaymentPercent']) delete publicRecord[key];
     for(const payment of Object.values(publicRecord.payments||{})) delete payment.componentLines;

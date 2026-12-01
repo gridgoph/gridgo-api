@@ -7,6 +7,7 @@ const AT = '2026-09-23T01:00:00.000Z';
 const location = {lat:7.064,lng:125.6085};
 function setup() {
   const {store,client}=fixture({express:true});
+  store.settings.expressDeliveryMinimumMinor=0; // Low-value pricing/flow fixtures.
   addShop(store,'shop_c',{lat:7.13,lng:125.6085});
   addShop(store,'shop_d',{lat:7.18,lng:125.6085});
   addShop(store,'shop_e',{lat:7.25,lng:125.6085});

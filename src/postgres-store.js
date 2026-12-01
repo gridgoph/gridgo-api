@@ -31,6 +31,7 @@ import { surveyTable, surveyRows, loadSurveyRows } from './survey-store.js';
 import { sharingTables, emptySharingStore, sharingRows, loadSharingRows } from './sharing-store.js';
 import { checkoutExitTables, checkoutExitRows, loadCheckoutExitRows } from './checkout-exit-store.js';
 import { voucherTables, emptyVoucherStore, voucherRows, loadVoucherRows } from './voucher-store.js';
+import { memberTables, emptyMemberStore, memberRows, loadMemberRows } from './member-store.js';
 import { loadLegalPenaltyGate } from './legal.js';
 import { manilaDate } from './season-windows.js';
 import { synchronizeProductionHours, productionHoursSynchronized } from "./production-days.js";
@@ -87,10 +88,12 @@ const TABLES = [
   { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
-  { name: "shop_reviews", keys: ["id"], columns: ["id", "order_id", "supplier_id", "client_id", "quality_stars", "speed_stars", "value_stars", "comment", "created_at"] },
+  { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
+  { name: 'shop_top_stickers', keys: ['month','supplier_id'], columns: ['month','supplier_id','delivered_at','delivered_by'] },
+  { name: "shop_reviews", keys: ["id"], columns: ["id", "order_id", "supplier_id", "client_id", "quality_stars", "speed_stars", "value_stars", "comment", "tags", "created_at"] },
   { name: "supplier_payment_terms", keys: ["supplier_id"], columns: ["supplier_id", "delivery_downpayment_rate_bps", "pickup_full_online_enabled", "pickup_downpayment_store_enabled", "pickup_downpayment_rate_bps", "version", "updated_at"] },
   { name: "rider_profiles", keys: ["user_id"], columns: ["user_id", "vehicle_type", "plate_number", "license_number", "version", "updated_at"] },
-  { name: "approval_cases", keys: ["id"], columns: ["id", "user_id", "kind", "status", "version", "application_revision", "business_permit_required", "submitted_at", "decided_at", "decided_by", "rejection_reason", "suspension_reason", "created_at", "updated_at"] },
+  { name: "approval_cases", keys: ["id"], columns: ["id", "user_id", "kind", "status", "version", "application_revision", "business_permit_required", "submitted_at", "decided_at", "decided_by", "rejection_reason", "suspension_reason", "created_at", "updated_at", "rider_review"] },
   { name: "approval_case_events", keys: ["id"], columns: ["id", "approval_case_id", "application_revision", "from_status", "to_status", "actor_user_id", "actor_kind", "reason", "request_id", "snapshot", "created_at"], appendOnly: true },
   { name: "catalog_products", keys: ["id"], columns: ["id", "name", "family", "base_price_minor", "unit", "position", "data"] },
   { name: "taxonomy_categories", keys: ["id"], columns: ["id", "code", "name", "active", "sort_order", "position", "data"] },
@@ -107,7 +110,8 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "quote_request_id", "quote_client_id"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id"] },
+  { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
   { name: "supplier_catalog_option_groups", keys: ["id"], columns: ["id", "catalog_item_id", "name", "kind", "help_text", "required", "selection_mode", "sort_order", "version", "created_at", "updated_at"] },
@@ -129,7 +133,7 @@ const TABLES = [
   { name: "client_carts", keys: ["id"], columns: ["id", "client_id", "state", "version", "service_level", "scheduled_for", "fulfillment_mode", "default_dropoff_lat", "default_dropoff_lng", "default_dropoff_label", "checked_out_order_id", "created_at", "updated_at", "checked_out_at", "deadline", "request_fulfillment", "order_type", "express_location"] },
   { name: "client_cart_lines", keys: ["id"], columns: ["id", "cart_id", "supplier_id", "catalog_item_id", "option_ids", "speed_tier_id", "quantity", "service_fee_snapshot", "structured_spec", "artwork_file_id", "artwork_links", "artwork_attachments", "artwork_warning_acceptances", "express_print", "print_layout", "quantity_mode", "color_targets", "cover_spine", "special_instructions", "document_pages", "match_deadline", "deadline", "delivery_key", "sample", "sample_batch_draft_id", "sample_batch_pricing", "mockup_file_id", "dropoff_lat", "dropoff_lng", "dropoff_label", "measure_pages", "measure_width_milli", "measure_height_milli", "measure_length_milli", "sort_order", "created_at", "updated_at"] },
   { name: "order_jobs", keys: ["id"], columns: ["id", "order_id", "supplier_id", "rider_id", "state", "fulfillment_mode", "pickup_lat", "pickup_lng", "pickup_label", "dropoff_lat", "dropoff_lng", "dropoff_label", "supplier_subtotal_minor", "delivery_distance_meters", "delivery_fee_minor", "rider_commission_bps", "estimated_hours", "estimated_production_minutes", "scheduled_for", "deadline", "created_at", "updated_at"] },
-  { name: "order_line_items", keys: ["id"], columns: ["id", "order_id", "job_id", "source_catalog_item_id", "source_supplier_service_id", "item_name_snapshot", "description_snapshot", "pricing_basis_snapshot", "pricing_unit_snapshot", "package_qty_snapshot", "turnaround_hours_snapshot", "speed_tier_snapshot", "turnaround_days_snapshot", "turnaround_minutes_snapshot", "production_day_minutes_snapshot", "base_unit_price_minor", "effective_unit_price_minor", "quantity", "line_subtotal_minor", "accepted_format_codes_snapshot", "structured_spec_snapshot", "artwork_file_id", "artwork_links", "artwork_attachments", "artwork_guidance", "express_print", "print_layout", "quantity_mode", "colour_pricing", "color_targets", "cover_spine", "special_instructions", "document_pages", "mockup_file_id", "dropoff_lat", "dropoff_lng", "dropoff_label", "measure_pages", "measure_width_milli", "measure_height_milli", "measure_length_milli", "sort_order", "snapshot_finalized", "created_at"] },
+  { name: "order_line_items", keys: ["id"], columns: ["id", "order_id", "job_id", "source_catalog_item_id", "source_supplier_service_id", "item_name_snapshot", "description_snapshot", "pricing_basis_snapshot", "pricing_unit_snapshot", "package_qty_snapshot", "turnaround_hours_snapshot", "speed_tier_snapshot", "turnaround_days_snapshot", "turnaround_minutes_snapshot", "production_day_minutes_snapshot", "base_unit_price_minor", "effective_unit_price_minor", "quantity", "line_subtotal_minor", "accepted_format_codes_snapshot", "structured_spec_snapshot", "artwork_file_id", "artwork_links", "artwork_attachments", "artwork_guidance", "express_print", "express_original_file_id", "express_original_guidance", "print_layout", "quantity_mode", "colour_pricing", "color_targets", "cover_spine", "special_instructions", "document_pages", "mockup_file_id", "dropoff_lat", "dropoff_lng", "dropoff_label", "measure_pages", "measure_width_milli", "measure_height_milli", "measure_length_milli", "sort_order", "snapshot_finalized", "created_at"] },
   { name: "order_line_item_options", keys: ["id"], columns: ["id", "order_line_item_id", "source_option_group_id", "source_option_id", "group_name_snapshot", "group_kind_snapshot", "option_label_snapshot", "price_modifier_minor", "sort_order"] },
   { name: "order_invoices", keys: ["order_id"], columns: ["order_id", "invoice_number", "issued_at", "snapshot"] },
   { name: "order_baskets", keys: ["id"], columns: ["id", "client_id", "receipt_order_id", "total_minor", "pickup_fee_minor", "deadline", "fulfillment_mode", "payment", "created_at", "updated_at"] },
@@ -142,6 +146,7 @@ const TABLES = [
   { name: "production_lapses", keys: ["id"], columns: ["id", "order_id", "supplier_id", "tier", "deadline_at", "detected_at", "rate_bps", "deduction_minor", "remaining_balance_minor", "applied_at", "data"] },
   ...refundTableDefinitions,
   ...voucherTables,
+  ...memberTables,
   surveyTable,
   ...sharingTables,
   foundingTesterTable,
@@ -152,7 +157,7 @@ const TABLES = [
   { name: "supplier_shop_media", keys: ["supplier_id", "slot"], columns: ["supplier_id", "slot", "file_id", "updated_at"] },
   { name: "supplier_payout_accounts", keys: ["supplier_id"], columns: ["supplier_id", "provider", "account_name", "account_number", "institution", "qr_file_id", "version", "updated_at"] },
   { name: "file_references", keys: ["file_id", "reference_type", "reference_id", "field"], columns: ["file_id", "reference_type", "reference_id", "field", "position", "data"] },
-  { name: "rider_documents", keys: ["id"], columns: ["id", "rider_id", "kind", "file_id", "expires_on", "is_current", "uploaded_at", "replaced_at"] },
+  { name: "rider_documents", keys: ["id"], columns: ["id", "rider_id", "kind", "file_id", "expires_on", "is_current", "uploaded_at", "replaced_at", "description", "reupload_reason"] },
   { name: "credit_accounts", keys: ["user_id"], columns: ["user_id", "balance_minor", "data"] },
   { name: "credit_ledger", keys: ["id"], columns: ["id", "user_id", "amount_minor", "balance_after_minor", "created_at", "position", "data"] },
   { name: "claims", keys: ["id"], columns: ["id", "order_id", "status", "created_at", "updated_at", "position", "data"] },
@@ -179,6 +184,7 @@ export function emptyStore() {
     shopMoneyEvents: [],
     shopFileAccesses: [],
     ...emptyVoucherStore(),
+    ...emptyMemberStore(),
     orderSurveys: [],
     ...emptySharingStore(),
     ...emptyQuoteRequestStore(),
@@ -238,6 +244,8 @@ export function emptyStore() {
     productionLapses: [],
     orderJobs: [],
     shopReviews: [],
+    shopLeaderboardMonths: [],
+    shopTopStickers: [],
     catalogPriceTiers: [],
     catalogSpeedTiers: [],
     orderLineItems: [],
@@ -275,6 +283,7 @@ function rowsFromStore(store) {
   rows.shop_file_accesses = fileAccessRows(store);
   staffRows(store, rows);
   voucherRows(store, rows);
+  memberRows(store, rows);
   performanceRows(store, rows);
   surveyRows(store, rows);
   sharingRows(store, rows);
@@ -363,6 +372,10 @@ function rowsFromStore(store) {
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
   rows.supplier_payout_policies=(store.supplierPayoutPolicies||[]).map(p=>({supplier_id:p.supplierId,holder:p.holder??null,consent:p.consent??null,paused_until:p.pausedUntil??null,updated_at:p.updatedAt}));
+  rows.shop_leaderboard_months=(store.shopLeaderboardMonths||[]).map(row=>({month:row.month,closed_at:row.closedAt,
+    data:without(row,['month','closedAt'])}));
+  rows.shop_top_stickers=(store.shopTopStickers||[]).map(row=>({month:row.month,supplier_id:row.supplierId,
+    delivered_at:row.deliveredAt??null,delivered_by:row.deliveredBy??null}));
   for (const review of (store.shopReviews || [])) {
     rows.shop_reviews.push({
       id: review.id,
@@ -373,6 +386,7 @@ function rowsFromStore(store) {
       speed_stars: review.speedStars,
       value_stars: review.valueStars,
       comment: review.comment ?? null,
+      tags: review.tags || [],
       created_at: review.createdAt,
     });
   }
@@ -411,7 +425,7 @@ function rowsFromStore(store) {
       submitted_at: approvalCase.submittedAt ?? null, decided_at: approvalCase.decidedAt ?? null,
       decided_by: approvalCase.decidedBy ?? null, rejection_reason: approvalCase.rejectionReason ?? null,
       suspension_reason: approvalCase.suspensionReason ?? null, created_at: approvalCase.createdAt,
-      updated_at: approvalCase.updatedAt,
+      updated_at: approvalCase.updatedAt, rider_review: approvalCase.riderReview || {},
     });
   }
   for (const event of (store.approvalCaseEvents || [])) {
@@ -495,6 +509,7 @@ function rowsFromStore(store) {
     rows.supplier_catalog_items.push({
       id: item.id, supplier_id: item.supplierId, supplier_service_id: item.supplierServiceId,
       template_data: item.templateData ?? null,
+      signup_document_standard: item.signupDocumentStandard === true,
       review_status: item.reviewStatus || "approved", review_reason: item.reviewReason ?? null,
       reviewed_at: item.reviewedAt ?? null, reviewed_by: item.reviewedBy ?? null, approved_snapshot: item.approvedSnapshot ?? null,
       subcategory_code: item.subcategoryCode, name: item.name, description: item.description || "",
@@ -528,6 +543,12 @@ function rowsFromStore(store) {
     });
   }
   for (const item of store.catalogItems || []) {
+    for (const [paper,prices] of Object.entries(item.expressPricing || {})) {
+      if(paper==='plans') {
+        for(const [type,sizes] of Object.entries(prices))for(const [size,tiers] of Object.entries(sizes))for(const [tier,price] of Object.entries(tiers))
+          rows.supplier_catalog_express_prices.push({catalog_item_id:item.id,paper_size:size,plan_type:type,tier_code:tier,price_minor:money(price,'express.pagePriceMinor')});
+      } else for(const [tier,price] of Object.entries(prices))rows.supplier_catalog_express_prices.push({catalog_item_id:item.id,paper_size:paper,plan_type:'',tier_code:tier,price_minor:money(price,'express.pagePriceMinor')});
+    }
     for (const size of item.colourPricing?.sizes || []) {
       const key = `${size.widthMilli}:${size.heightMilli}`;
       rows.supplier_catalog_colour_sizes.push({catalog_item_id:item.id,size_key:key,paper_size:size.paperSize,width_milli:size.widthMilli,height_milli:size.heightMilli,tier_set:size.tierSet});
@@ -793,6 +814,8 @@ function rowsFromStore(store) {
       special_instructions: line.specialInstructions || "",
       document_pages: line.documentPages ?? null,
       express_print: line.expressPrint ?? null,
+      express_original_file_id: line.expressOriginalFileId ?? null,
+      express_original_guidance: line.expressOriginalGuidance ?? null,
       mockup_file_id: line.mockupFileId ?? null,
       dropoff_lat: line.dropoff?.lat ?? null,
       dropoff_lng: line.dropoff?.lng ?? null,
@@ -838,7 +861,7 @@ function rowsFromStore(store) {
     });
   }
   for (const document of (store.riderDocuments || [])) {
-    rows.rider_documents.push({ id: document.id, rider_id: document.riderId, kind: document.kind, file_id: document.fileId, expires_on: document.expiresOn ?? null, is_current: document.isCurrent !== false, uploaded_at: document.uploadedAt, replaced_at: document.replacedAt ?? null });
+    rows.rider_documents.push({ id: document.id, rider_id: document.riderId, kind: document.kind, file_id: document.fileId, expires_on: document.expiresOn ?? null, is_current: document.isCurrent !== false, uploaded_at: document.uploadedAt, description: document.description ?? null, reupload_reason: document.reuploadReason ?? null, replaced_at: document.replacedAt ?? null });
   }
   for (const [userId, account] of Object.entries(store.credits || {})) {
     rows.credit_accounts.push({ user_id: userId, balance_minor: money(account.balanceMinor, "credits.balanceMinor"), data: without(account, ["balanceMinor", "ledger"]) });
@@ -965,6 +988,21 @@ function readGraph(database) {
           AND r.reference_type='user' AND r.reference_id=supplier_profiles.user_id
       ) END AS home_verification_types`]}:options;
     const sql=orderReadQuery(table,where,projection);
+    if(name==='supplier_catalog_items') {
+      // Tier facts share the parent read and snapshot; keep catalogue reads in
+      // their fixed query budget rather than adding a round trip per request.
+      const rows=(await database.query(`SELECT item.*,
+        (SELECT jsonb_agg(to_jsonb(price)) FROM supplier_catalog_express_prices price
+          WHERE price.catalog_item_id=item.id) AS express_price_facts
+        FROM (${sql}) item`,values)).rows;
+      const ids=new Set(rows.map(row=>row.id));
+      loaded.supplier_catalog_express_prices=loaded.supplier_catalog_express_prices.filter(row=>!ids.has(row.catalog_item_id));
+      loaded[name]=rows.map(({express_price_facts,...item})=>{
+        loaded.supplier_catalog_express_prices.push(...(express_price_facts||[]));
+        return item;
+      });
+      return;
+    }
     if(name!=='supplier_payout_accounts') {
       loaded[name]=(await database.query(sql,values)).rows;
       return;
@@ -1004,6 +1042,26 @@ async function readIdentity(graph, userIds) {
   await graph.read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
   const pendingSuppliers=graph.loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending').map(row=>row.user_id);
   if(pendingSuppliers.length)await graph.read('supplier_verification_ledger', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
+}
+
+/** What prices a client's member perk: their memberships, those organizations' live
+ * verification, and the uses that count against the member and budget caps.
+ */
+async function readMemberPerkContext(graph, clientId, { all = false, also: extra = [] } = {}) {
+  const { loaded, read } = graph;
+  await read('organization_memberships', 'WHERE client_id = $1', [clientId]);
+  const organizations = [...new Set([...extra, ...loaded.organization_memberships.filter(row => row.client_id === clientId && (all || row.status === 'active')).map(row => row.organization_user_id)])];
+  if (!organizations.length) return;
+  // Unscoped graphs replace a table on every read; keep what is already there.
+  const also = async (name, where, values) => {
+    const table = TABLES.find(entry => entry.name === name), previous = loaded[name];
+    await read(name, where, values);
+    loaded[name] = [...new Map([...previous, ...loaded[name]].map(row => [rowKey(row, table.keys), row])).values()];
+  };
+  await also('users', 'WHERE id = ANY($1::text[])', [organizations]);
+  for (const name of ['user_role_memberships', 'approval_cases', 'organization_accounts', 'organization_partners']) await also(name, 'WHERE user_id = ANY($1::text[])', [organizations]);
+  await also('member_perk_settings', "WHERE id = 'standard' OR id = ANY($1::text[])", [organizations]);
+  await also('member_perk_uses', "WHERE organization_user_id = ANY($1::text[]) AND status <> 'returned'", [organizations]);
 }
 
 async function readNotificationContext(graph, { orderIds = [], caseIds = [], activeRiderIds = [] } = {}) {
@@ -1061,6 +1119,77 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     const store = graph.finish();
     if (subjectId) await attachOrderRemovalContext(database, store, { subjectId });
     return store;
+  });
+}
+
+/** Call policy only: order assignment/window, current accounts and memberships.
+ * Never writable; transitions still reload the complete graph under the domain lock.
+ */
+export async function loadCallPolicyStore(database, calls) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    const orderIds = [...new Set(calls.map(call => call.order_id))];
+    await read('orders', 'WHERE id = ANY($1::text[])', [orderIds]);
+    await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    const partyIds = [...new Set(calls.flatMap(call => [call.caller_id, call.callee_id])
+      .concat(loaded.orders.flatMap(order => [order.client_id, order.supplier_id, order.rider_id])).filter(Boolean))];
+    await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [partyIds]);
+    const userIds = [...new Set([...partyIds, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await read('users', 'WHERE id = ANY($1::text[])', [userIds]);
+    await read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    await read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    return graph.finish();
+  });
+}
+
+/** Group timer policy only. All selections inherit the compatibility decoder's
+ * removed-order/basket visibility. Terminal groups can still have order-state,
+ * replacement, refund or push work, so they are not filtered by group state.
+ */
+export async function loadExpressGroupSweepStore(database, cursor = null) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    const after = column => cursor === null ? '' : `AND ${column} > $1`;
+    const values = cursor === null ? [] : [cursor];
+    await read('express_groups', `WHERE id IN (
+      SELECT id FROM express_groups WHERE state IN ('open','checkout_open') ${after('id')}
+      UNION SELECT group_id FROM express_group_members
+        WHERE jsonb_array_length(COALESCE(data->'pushPending','[]'))>0 ${after('group_id')}
+      UNION SELECT g.id FROM express_groups g JOIN orders o ON o.id=g.data->>'orderId'
+        WHERE g.data->>'orderId' IS NOT NULL ${after('g.id')} AND (
+          o.state IS DISTINCT FROM g.data->>'lastOrderState'
+          OR o.data#>>'{groupOrder,shopDecision,status}'='pending'
+          OR o.state='cancelled')
+      ) ORDER BY id LIMIT 200`, values);
+    if (!loaded.express_groups.length) return graph.finish();
+    const groups = loaded.express_groups, groupIds = groups.map(row => row.id);
+    const memberTable = TABLES.find(table => table.name === 'express_group_members');
+    const readMembers = async (column, ids) => (await database.query(
+      `SELECT ${memberTable.columns.join(', ')} FROM express_group_members WHERE ${column}=ANY($1::text[])`, [ids])).rows;
+    const members = await readMembers('group_id', groupIds);
+    // Cooldowns are per user across all groups, including inactive memberships.
+    // Context members outside this batch influence the clock but have no parent
+    // group here, so flushGroupPushes cannot produce work for them in this batch.
+    loaded.express_group_members = members;
+    const userIds = [...new Set(members.filter(row => row.data?.pushPending?.length).map(row => row.user_id))];
+    // Apply the same visibility policy through selected parent IDs. The generic
+    // member anti-join can choose a scan of every retained group even when its
+    // user filter selects only a few memberships. Parents exist by the member FK.
+    if (userIds.length) {
+      const contextMembers = await readMembers('user_id', userIds);
+      await read('express_groups', 'WHERE id=ANY($1::text[])', [[...new Set(contextMembers.map(row => row.group_id))]], { select: ['id'] });
+      const visible = new Set(loaded.express_groups.map(row => row.id));
+      loaded.express_group_members = [...new Map([...members, ...contextMembers.filter(row => visible.has(row.group_id))]
+        .map(row => [rowKey(row, memberTable.keys), row])).values()];
+      loaded.express_groups = groups;
+    }
+    const orderIds = [...new Set(groups.map(row => row.data?.orderId).filter(Boolean))];
+    await read('orders', 'WHERE id=ANY($1::text[])', [orderIds]);
+    for (const name of ['order_payments', 'order_payment_allocations', 'order_change_payments', 'refund_requests', 'refund_settlements']) {
+      await read(name, 'WHERE order_id=ANY($1::text[])', [orderIds]);
+    }
+    await read('platform_settings', 'WHERE singleton');
+    return graph.finish();
   });
 }
 
@@ -1333,6 +1462,7 @@ async function readCartGraph(graph, actorIds, pathname) {
     await read('voucher_campaigns', 'WHERE id = ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
     await read('voucher_reservations', 'WHERE voucher_id = ANY($1::text[])', [loaded.vouchers.map(row => row.id)]);
     await read('voucher_cart_choices', 'WHERE id = $1', [cartId]);
+    await readMemberPerkContext(graph, cart.client_id);
     await read('order_basket_groups', 'WHERE basket_id IN (SELECT basket_id FROM order_basket_groups WHERE order_id = $1)', [cart.checked_out_order_id]);
     await read('order_baskets', 'WHERE id = ANY($1::text[])', [loaded.order_basket_groups.map(row => row.basket_id)]);
     // Preserve catalogue files and references while adding every artwork/preview
@@ -1431,15 +1561,24 @@ async function readFileGraph(graph, actorIds, pathname) {
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
 const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
+// Exact GET surfaces only. Calls reconcile global state before answering and
+// remain on the complete writable graph; action/preview paths are excluded.
+const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share)$/;
+export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
+// Team home/stats retain the full adapter: their first duplicate acceptance
+// currently depends on unsorted action iteration, which an index can change.
+const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
+export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
+const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || QUOTE_READ.test(pathname); }
+export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || QUOTE_READ.test(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -1708,6 +1847,9 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   if (staff || selected === 'supplier') await read('order_actions', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
   const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
   await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [suppliers]);
+  if (selected === 'client') await read('supplier_shop_media', "WHERE supplier_id = ANY($1::text[]) AND slot = 'logo'", [
+    loaded.orders.filter(row=>row.data?.orderType==='express').map(row=>row.supplier_id).filter(Boolean),
+  ]);
   await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   await read('zones', 'WHERE code = ANY($1::text[])', [loaded.orders.map(row => row.zone_code).filter(Boolean)]);
 
@@ -1744,6 +1886,13 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   }
   if (referenceContext) for (const row of [...referenceContext.orders, ...referenceContext.orderJobs]) {
     for (const field of userFields) if (row[field]) userIds.add(row[field]);
+  }
+  // Tracker first names: who accepted, started printing and marked ready.
+  for (const order of graph.finish().orders || []) {
+    if (typeof order.shopAcceptance?.acceptedBy === 'string') userIds.add(order.shopAcceptance.acceptedBy);
+    for (const entry of Array.isArray(order.timeline) ? order.timeline : []) {
+      if (TRACKER_NAMED_STATES.has(entry?.state) && typeof entry.by === 'string') userIds.add(entry.by);
+    }
   }
   await readIdentity(graph, [...userIds]);
   const store = graph.finish();
@@ -2000,6 +2149,7 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   await read('voucher_reservations', 'WHERE client_id=$1', [clientId]);
   await read('voucher_redemptions', 'WHERE client_id=$1', [clientId]);
   await read('voucher_cart_choices', 'WHERE id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
+  await readMemberPerkContext(graph, clientId);
   await read('promotion_settings', "WHERE id='launch'");
   const email = String(actor.email || '').trim().toLowerCase();
   for (const name of ['tester_invites', 'promotion_invites']) await read(name, 'WHERE client_id=$1 OR email=$2', [clientId, email]);
@@ -2105,6 +2255,83 @@ export async function appendTesterProgramAudit(database, entry, at) {
   [id, eventAt, actorId, actorRole, action, entityType, entityId, orderId, data]);
 }
 
+/** The handlers keep their own existence/party checks, including historical
+ * reschedule suppliers. Do not reuse order-detail visibility filtering here:
+ * an inaccessible real order must still produce its existing 403 response.
+ */
+async function readOrderSubresource(graph, ids, pathname) {
+  const { loaded, read } = graph;
+  const [, orderId, resource] = ORDER_SUBRESOURCE_READ.exec(pathname);
+  await read('orders', 'WHERE id = $1', [orderId]);
+  const orderIds = loaded.orders.map(row => row.id);
+  await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+  if (resource.startsWith('change-requests')) {
+    for (const name of ['order_change_requests', 'order_change_payouts', 'refund_requests', 'refund_settlements', 'order_line_items']) {
+      await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    }
+  }
+  if (resource.startsWith('approval-proof')) {
+    await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    await read('order_line_item_options', 'WHERE order_line_item_id = ANY($1::text[])', [loaded.order_line_items.map(row => row.id)]);
+    const snapshot = graph.finish(), fileIds = new Set(snapshot.orders.flatMap(order => [...(order.artworkFileIds || []), ...(order.proofFileIds || [])]));
+    for (const line of snapshot.orderLineItems) {
+      for (const fileId of artworkFileIdsFor(line)) fileIds.add(fileId);
+      if (line.mockupFileId) fileIds.add(line.mockupFileId);
+      if (line.coverSpine?.coverFileId) fileIds.add(line.coverSpine.coverFileId);
+    }
+    await read('files', 'WHERE file_id = ANY($1::text[])', [[...fileIds]]);
+    await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    if (isTestOperationsUser(graph.finish(), ids[0])) {
+      // The review view accepts a file through *any* visible reference, even a
+      // legacy reference to a different order. Preserve those parent facts;
+      // handlers still select only the requested order and its proof snapshots.
+      const refs = type => loaded.file_references.filter(row => row.reference_type === type).map(row => row.reference_id);
+      await read('orders', 'WHERE id = ANY($1::text[])', [[...orderIds, ...refs('order')]]);
+      await read('supplier_catalog_items', 'WHERE id = ANY($1::text[])', [refs('supplier_catalog_item')]);
+      await read('supplier_services', 'WHERE id = ANY($1::text[])', [loaded.supplier_catalog_items.map(row => row.supplier_service_id)]);
+    }
+  }
+  if (resource === 'share') {
+    const clients = loaded.orders.map(row => row.client_id);
+    for (const name of ['order_surveys', 'order_share_cards']) await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
+    for (const name of ['founding_testers', 'tester_invite_codes']) await read(name, 'WHERE client_id = ANY($1::text[])', [clients]);
+    await read('platform_settings', 'WHERE singleton');
+  }
+  // Review-only filtering checks direct child owners/creators and parent IDs.
+  const people = new Set(ids);
+  for (const ref of loaded.file_references) if (ref.reference_type === 'user') people.add(ref.reference_id);
+  for (const rows of Object.values(graph.finish())) if (Array.isArray(rows)) for (const row of rows) {
+    for (const key of ['userId', 'clientId', 'supplierId', 'riderId', 'ownerId', 'staffId', 'partyUserId', 'originalSupplierId', 'redeemedBy', 'createdBy']) {
+      if (row[key]) people.add(row[key]);
+    }
+  }
+  await readIdentity(graph, [...people]);
+  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [[...people]]);
+  return graph.finish();
+}
+
+/** A caller's memberships plus their related shops, or one explicit staff desk.
+ * Shared-device binding needs all sessions for this identity before selecting
+ * a shop. No team action or PIN mutation is admitted to this read-only graph.
+ */
+async function readTeamRoute(graph, ids, pathname) {
+  const { loaded, read } = graph;
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
+  const explicitShop = /^\/ops\/shops\/([^/]+)\/team$/.exec(pathname)?.[1];
+  const shops = [...new Set([...ids.filter(id => loaded.user_role_memberships.some(row => row.user_id === id && row.role === 'supplier')),
+    ...loaded.shop_memberships.map(row => row.shop_id), ...(explicitShop ? [explicitShop] : [])])];
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
+  for (const name of ['shop_team_settings', 'shop_team_member_settings', 'shop_pin_staff']) await read(name, 'WHERE shop_id = ANY($1::text[])', [shops]);
+  await read('shop_worker_sessions', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
+  if (pathname !== '/me/shop-memberships') await read('shop_invites', 'WHERE shop_id = ANY($1::text[])', [shops]);
+  const people = [...new Set([...ids, ...shops, ...loaded.shop_memberships.map(row => row.user_id)])];
+  await readIdentity(graph, people);
+  // A teammate may also own a home shop. The common response privacy policy
+  // uses that profile to mask their shop identity even on another team's list.
+  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [people]);
+  return graph.finish();
+}
+
 export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   if (!isHotReadPath(pathname)) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -2112,11 +2339,18 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const ids = loaded.users.map(row => row.id);
     await readIdentity(graph, ids);
+    if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(graph, ids, pathname);
+    if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
     // These handlers query their own legal/chat rows. They need only the
     // current caller's membership context from the compatibility graph.
     if (['/me/legal/pending', '/support-chat/me', '/api/support-chat/me'].includes(pathname)) return graph.finish();
     if (pathname === '/devices') {
       await read('device_tokens', 'WHERE user_id = ANY($1::text[])', [ids]);
+      return graph.finish();
+    }
+    if (pathname === '/me/memberships') {
+      const matched = ids.length ? (await database.query("SELECT organization_user_id FROM member_list_entries WHERE matched_client_id = ANY($1::text[]) AND status = 'open'", [ids])).rows : [];
+      if (ids.length) await readMemberPerkContext(graph, ids[0], { all: true, also: matched.map(row => row.organization_user_id) });
       return graph.finish();
     }
     if (pathname === '/season-windows') {
@@ -2373,6 +2607,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   store.shopFileAccesses = loadFileAccessRows(loaded.shop_file_accesses);
   loadStaffRows(store, loaded);
   loadVoucherRows(store, loaded);
+  loadMemberRows(store, loaded);
   loadPerformanceRows(store, loaded);
   loadSurveyRows(store, loaded);
   loadSharingRows(store, loaded);
@@ -2453,6 +2688,9 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   });
   store.supplierSignups=loaded.supplier_signups.map(s=>({clerkUserId:s.clerk_user_id,supplierId:s.supplier_id,version:s.version,steps:s.steps,updatedAt:s.updated_at}));
   store.supplierPayoutPolicies=loaded.supplier_payout_policies.map(p=>({supplierId:p.supplier_id,holder:p.holder,consent:p.consent,pausedUntil:p.paused_until,updatedAt:p.updated_at}));
+  store.shopLeaderboardMonths=loaded.shop_leaderboard_months.map(row=>({...row.data,month:row.month,closedAt:row.closed_at}));
+  store.shopTopStickers=loaded.shop_top_stickers.map(row=>({month:row.month,supplierId:row.supplier_id,
+    deliveredAt:row.delivered_at,deliveredBy:row.delivered_by}));
   store.shopReviews = orderedBy(loaded.shop_reviews, "supplier_id", "created_at", "id").map((row) => ({
     id: row.id,
     orderId: row.order_id,
@@ -2462,6 +2700,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     speedStars: row.speed_stars,
     valueStars: row.value_stars,
     comment: row.comment,
+    tags: row.tags || [],
     createdAt: row.created_at,
   }));
   store.supplierPaymentTerms = orderedBy(loaded.supplier_payment_terms, "supplier_id").map((row) => ({
@@ -2481,6 +2720,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   store.approvalCases = orderedBy(loaded.approval_cases, "created_at", "id").map((row) => {
     const item = { id: row.id, userId: row.user_id, kind: row.kind, status: row.status, version: row.version, applicationRevision: row.application_revision, createdAt: row.created_at, updatedAt: row.updated_at };
     if (row.business_permit_required) item.businessPermitRequired = true;
+    if (Object.keys(row.rider_review || {}).length) item.riderReview = row.rider_review;
     present(item, "submittedAt", row.submitted_at);
     present(item, "decidedAt", row.decided_at);
     present(item, "decidedBy", row.decided_by);
@@ -2552,8 +2792,10 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
       printerMaxWidthFeet: row.printer_max_width_feet,
       printLayouts: row.print_layouts || [],
       pricedByColour: row.priced_by_colour === true, oneColour: row.one_colour === true,
+      ...(expressPricingFromRows(loaded,row.id) ? {expressPricing:expressPricingFromRows(loaded,row.id)} : {}),
       colourPricing: colourPricingFromRows(loaded,row.id),
       express: row.express === true,
+      ...(row.signup_document_standard ? {signupDocumentStandard:true} : {}),
       sampleAvailable: row.sample_available === true,
       samplePriceMinor: row.sample_price_minor ?? null,
       productionTimeReviewReasons: row.production_time_review_reasons || [],
@@ -2709,6 +2951,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     ...(row.artwork_guidance == null ? {} : { artworkGuidance: row.artwork_guidance }),
     ...(row.document_pages == null ? {} : { documentPages: row.document_pages }),
     ...(row.express_print == null ? {} : { expressPrint: row.express_print }),
+    ...(row.express_original_file_id == null ? {} : {expressOriginalFileId:row.express_original_file_id,expressOriginalGuidance:row.express_original_guidance}),
     ...(row.mockup_file_id == null ? {} : { mockupFileId: row.mockup_file_id }),
     ...(row.dropoff_lat == null ? {} : { dropoff: { lat: row.dropoff_lat, lng: row.dropoff_lng, label: row.dropoff_label } }),
   }));
@@ -2825,6 +3068,8 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   }));
   store.riderDocuments = orderedBy(loaded.rider_documents, "uploaded_at", "id").map((row) => {
     const item = { id: row.id, riderId: row.rider_id, kind: row.kind, fileId: row.file_id, isCurrent: row.is_current, uploadedAt: row.uploaded_at };
+    present(item, "description", row.description);
+    present(item, "reuploadReason", row.reupload_reason);
     present(item, "expiresOn", row.expires_on);
     present(item, "replacedAt", row.replaced_at);
     return item;
@@ -3164,6 +3409,18 @@ function catalogHitsCte() {
   `;
 }
 
+function expressPricingFromRows(loaded,id) {
+  const rows=(loaded.supplier_catalog_express_prices || []).filter(row=>row.catalog_item_id===id);
+  if(!rows.length)return null;
+  const pricing={};
+  for(const row of rows) {
+    if(row.plan_type) {
+      pricing.plans ||= {};pricing.plans[row.plan_type] ||= {};pricing.plans[row.plan_type][row.paper_size] ||= {};
+      pricing.plans[row.plan_type][row.paper_size][row.tier_code]=row.price_minor;
+    }else {(pricing[row.paper_size] ||= {})[row.tier_code]=row.price_minor;}
+  }
+  return pricing;
+}
 function colourPricingFromRows(loaded,id) {
   const sizes = (loaded.supplier_catalog_colour_sizes || []).filter(row => row.catalog_item_id === id).map(size => ({
     paperSize:size.paper_size,widthMilli:size.width_milli,heightMilli:size.height_milli,
@@ -3207,6 +3464,7 @@ function catalogItemFromListRow(row) {
     printLayouts: row.print_layouts || [],
     pricedByColour: row.priced_by_colour === true, oneColour: row.one_colour === true,
     express: row.express === true,
+    ...(row.signup_document_standard ? {signupDocumentStandard:true} : {}),
     // Sample First (docs/SAMPLE_FIRST_API.md): the shop's raw offer, same as the single read.
     sampleAvailable: row.sample_available === true,
     samplePriceMinor: row.sample_price_minor ?? null,
@@ -3268,13 +3526,14 @@ async function queryOwnCatalogItems(database, params) {
   const page = hasMore ? rows.slice(0, limit) : rows;
   const last = hasMore ? page[page.length - 1] : null;
   const ids = page.map(row => row.id);
-  const [sizes,prices] = await Promise.all([
+  const [sizes,prices,expressPrices] = await Promise.all([
     database.query('SELECT * FROM supplier_catalog_colour_sizes WHERE catalog_item_id = ANY($1::text[])',[ids]),
     database.query('SELECT * FROM supplier_catalog_colour_prices WHERE catalog_item_id = ANY($1::text[])',[ids]),
+    database.query('SELECT * FROM supplier_catalog_express_prices WHERE catalog_item_id = ANY($1::text[])',[ids]),
   ]);
-  const colours = {supplier_catalog_colour_sizes:sizes.rows,supplier_catalog_colour_prices:prices.rows};
+  const colours = {supplier_catalog_colour_sizes:sizes.rows,supplier_catalog_colour_prices:prices.rows,supplier_catalog_express_prices:expressPrices.rows};
   return {
-    items: page.map(row => ({...catalogItemFromListRow(row),colourPricing:colourPricingFromRows(colours,row.id)})),
+    items: page.map(row => ({...catalogItemFromListRow(row),colourPricing:colourPricingFromRows(colours,row.id),...(expressPricingFromRows(colours,row.id)?{expressPricing:expressPricingFromRows(colours,row.id)}:{})})),
     nextCursor: last
       ? encodeCatalogCursor({
           k: hasQuery ? [last.rank, catalogSecondaryFromRow(last, sort)] : catalogSecondaryFromRow(last, sort),

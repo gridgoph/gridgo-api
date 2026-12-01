@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore, loadHotReadStore } from '../src/postgres-store.js';
+import { fixture, AT } from './fixtures/reschedule.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { parityApiForTest } from './fixtures/read-parity.js';
+import { publicOrderFor } from '../src/operational-model.js';
+
+const skip=!process.env.DATABASE_URL;
+test('Super Admin display settings use version/reason auditing and persist across unrelated writes', {skip}, async t=>{
+  const db=createDatabase(process.env);t.after(()=>db.close());
+  await resetDatabase(db,'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  await db.transaction(()=>saveStore(db,fixture()));
+  const api=await parityApiForTest(t,false,Date.parse(AT));
+  const initial=await api('admin','GET','/settings');
+  assert.equal(initial.body.settings.expressDeliveryMinimumMinor,5000);
+  assert.equal(initial.body.settings.paymentQr.gatewayDisplayName,'Payment gateway');
+  const body={expectedVersion:initial.body.version,reason:'Update display rules',expressDeliveryMinimumMinor:6000,paymentGatewayDisplayName:'Configured payment gateway'};
+  for(const role of ['client','supplier','rider','ops'])assert.equal((await api(role,'PATCH','/settings',body)).status,403);
+  assert.equal((await api('admin','PATCH','/settings',{...body,expectedVersion:body.expectedVersion-1})).body.error,'settings_version_conflict');
+  assert.equal((await api('admin','PATCH','/settings',{...body,reason:''})).body.error,'settings_reason_required');
+  for(const value of [-1,1.5,'5000',null])assert.equal((await api('admin','PATCH','/settings',{...body,expressDeliveryMinimumMinor:value})).body.error,'invalid_express_delivery_minimum');
+  for(const value of ['', 'x'.repeat(81), 'two\nlines', null])assert.equal((await api('admin','PATCH','/settings',{...body,paymentGatewayDisplayName:value})).body.error,'invalid_payment_gateway_display_name');
+  const changed=await api('admin','PATCH','/settings',body);
+  assert.equal(changed.status,200,JSON.stringify(changed.body));
+  const unrelated=await api('admin','PATCH','/settings',{expectedVersion:changed.body.version,reason:'Unrelated setting',issueWindowHours:48});
+  assert.equal(unrelated.status,200,JSON.stringify(unrelated.body));
+  for(const role of ['client','supplier','ops','admin']) {
+    const read=await api(role,'GET','/settings');
+    assert.equal(read.body.settings.expressDeliveryMinimumMinor,6000);
+    assert.equal(read.body.settings.paymentQr.gatewayDisplayName,'Configured payment gateway');
+  }
+  const loaded=await db.transaction(()=>loadStore(db));
+  assert.equal(loaded.settings.expressDeliveryMinimumMinor,6000);
+  assert.equal(loaded.settings.paymentGatewayDisplayName,'Configured payment gateway');
+  const audit=await db.query("SELECT data FROM audit_log WHERE action='settings.operational_update' ORDER BY position LIMIT 1");
+  assert.equal(audit.rows[0].data.detail.previous.expressDeliveryMinimumMinor,5000);
+  assert.equal(audit.rows[0].data.detail.current.expressDeliveryMinimumMinor,6000);
+  await assert.rejects(db.query("UPDATE platform_settings SET settings=jsonb_set(settings,'{expressDeliveryMinimumMinor}','-1')"),/express_delivery_minimum/);
+  await assert.rejects(db.query("UPDATE platform_settings SET settings=jsonb_set(settings,'{paymentGatewayDisplayName}','\"\"')"),/payment_gateway_display_name/);
+});
+
+test('scoped order tracker loads the ready actor and preserves answer/name snapshots after PostgreSQL round trips', {skip},async t=>{
+  const db=createDatabase(process.env);t.after(()=>db.close());
+  await resetDatabase(db,'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store=fixture(),order=store.orders[0];
+  store.users.push({id:'ready_worker',role:'client',accountType:'individual',name:'First Family',email:'ready_worker@example.invalid',clerkUserId:'clerk_ready_worker',createdAt:AT});
+  store.userRoleMemberships.push({userId:'ready_worker',role:'client',createdAt:AT});
+  order.state='ready_for_dispatch';order.readyAt=AT;
+  order.timeline.push({at:AT,state:'ready_for_dispatch',by:'ready_worker'});
+  order.orderType='express';
+  order.expressOrder={version:1,originalSupplierId:order.supplierId,pickupCode:'123456',acceptFlow:2,events:[],printSettings:[],answerTime:{averageAnswerSeconds:17,answerTimeSampleCount:3,answerTimeWindowDays:30}};
+  order.homePrinter={supplierId:order.supplierId,barangay:'Private area',pin:order.pickup,firstName:'Printer'};
+  order.shopAcceptance={supplierId:order.supplierId,status:'accepted',assignedAt:AT,acceptedAt:AT};
+  await db.transaction(()=>saveStore(db,store));
+  const full=await db.transaction(()=>loadStore(db));
+  const scoped=await loadHotReadStore(db,'clerk_client',`/orders/${order.id}`);
+  assert.ok(scoped.users.some(u=>u.id==='ready_worker'));
+  const user={id:'client',role:'client'};
+  const actual=publicOrderFor(scoped.orders.find(o=>o.id===order.id),user,scoped);
+  const expected=publicOrderFor(full.orders.find(o=>o.id===order.id),user,full);
+  assert.equal(actual.tracker.steps[3].byFirstName,'First');
+  assert.equal(actual.expressOrder.averageAnswerSeconds,17);
+  assert.equal(actual.expressOrder.homePrinterFirstName,'Printer');
+  assert.deepEqual(actual,expected);
+  const api=await parityApiForTest(t,false,Date.parse(AT));
+  const read=await api('client','GET',`/orders/${order.id}`);
+  assert.equal(read.status,200,JSON.stringify(read.body));
+  assert.equal(read.body.order.tracker.steps[3].byFirstName,'First');
+  assert.equal(read.body.order.expressOrder.homePrinterFirstName,'Printer');
+});

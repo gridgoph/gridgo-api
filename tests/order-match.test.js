@@ -423,6 +423,11 @@ test("quality comes from stars once a shop has enough of them, and from the list
     ranking: ["quality", "speed", "cost", "distance"], dropoff: DROPOFF,
   });
   assert.equal(unrated.shop.supplierId, "shop_complete");
+  sparse.settings.shopLeaderboard = { minimumReviewsForStars: 4 };
+  assert.equal(matchShop(sparse, {
+    now: MONDAY_8AM, subcategoryCode: "flyers",
+    ranking: ["quality", "speed", "cost", "distance"], dropoff: DROPOFF,
+  }).shop.supplierId, "shop_reviewed");
 });
 
 test("a tarpaulin listing is ineligible when requested width exceeds the printer cap", () => {

@@ -1,3 +1,4 @@
+import { minimumReviewsForRating, reviewTags, visibleReviewComment, reviewPrivateLabels } from './shop-rating.js';
 import { reportOrderAllowed } from './review-data.js';
 import { isQuoteListing } from "./quote-listings.js";
 /**
@@ -20,7 +21,7 @@ import { isQuoteListing } from "./quote-listings.js";
  * three numbers at once.
  */
 
-import { MIN_REVIEWS_FOR_RATING, onTimeRate } from "./order-match.js";
+import { onTimeRate } from "./order-match.js";
 
 function mean(values) {
   const numbers = values.filter((value) => Number.isFinite(value));
@@ -195,13 +196,14 @@ export function supplierReviewsView(store, supplierId) {
     };
   }).sort((left, right) => (left.position ?? Infinity) - (right.position ?? Infinity) || left.categoryName.localeCompare(right.categoryName));
 
+  const privateLabels = reviewPrivateLabels(store, supplierId);
   return {
     summary: {
       ...shop.overall,
       onTime: shop.onTime,
       // Matching starts trusting the stars over the listing once there are
       // enough of them; before that a shop's first unlucky review would bury it.
-      reviewsUntilMatching: Math.max(0, MIN_REVIEWS_FOR_RATING - shop.overall.count),
+      reviewsUntilMatching: Math.max(0, minimumReviewsForRating(store.settings) - shop.overall.count),
     },
     ranking: {
       position: mine?.position ?? null,
@@ -215,7 +217,8 @@ export function supplierReviewsView(store, supplierId) {
       qualityStars: row.qualityStars,
       speedStars: row.speedStars,
       valueStars: row.valueStars,
-      comment: row.comment ?? null,
+      comment: visibleReviewComment(row.comment, privateLabels),
+      tags: reviewTags(row),
       ...row.subject,
     })),
   };

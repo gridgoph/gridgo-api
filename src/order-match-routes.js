@@ -1,10 +1,18 @@
+import { ensureExpressPreview, priceExpressPages } from './express-print.js';
+import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
+import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint } from './express-shop-pricing.js';
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
 import { shopPaused } from './shop-availability.js';
 import { assertDocumentRequest } from './document-capabilities.js';
 import { pingPrinterDemand } from './printer-demand.js';
 import { isDeepStrictEqual } from 'node:util';
+import { wantsPickupPin } from './pickup-pin.js';
+import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
+import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-checkout-rules.js';
+import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
+import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
@@ -14,9 +22,11 @@ import { colourQuoteFor, queueLineColour } from './colour-analysis.js';
 import { artworkAttachmentsFor, artworkFileIdsFor, artworkPreviewFileId, assertArtworkAttachmentLimit, validateArtworkAttachments, writeArtworkAttachments } from './artwork-attachments.js';
 import { specialInstructions } from './special-instructions.js';
 import { snapshotShopClock } from './shop-hours.js';
-import { feeSchedule, feeSettings } from './service-fee.js';
+import { feeSchedule, feeSettings, groupLevelFee, serviceFeeMoney } from './service-fee.js';
 import { voucherMoney, applyVoucherMoney, splitVoucherMinor } from './voucher-money.js';
 import { clientVoucher } from './voucher-projection.js';
+import { selectMemberPerk, withMemberPerk, publicPerkChoice, perkSnapshot, reserveMemberPerk } from './member-perks.js';
+import { publicMemberPerk } from './member-perk-projection.js';
 import { selectVoucher, settleVoucherInitial, reserveVoucher, releaseVoucherReservations, availableVouchers, addVoucherCode, publicVoucher, confirmVoucher } from './vouchers.js';
 import { cashSettings, requireCashCheckout, cashFail } from './cash-policy.js';
 import { createPayoutMilestones as cashPayoutStages } from './operational-model.js';
@@ -755,7 +765,9 @@ function groupFeeSettings(store, cart, lines, at) {
   const key = JSON.stringify([lines[0]?.supplierId, lineDeliveryKey(lines[0] || {})]);
   const saved = (lines.find(line => JSON.stringify(line.serviceFeeSnapshot?.groupKey) === key)
     ?? lines.find(line => legacyFeeKey(cart, line)))?.serviceFeeSnapshot;
-  return feeSettings(store.settings, saved?.schedule || feeSchedule(store.settings, at));
+  // Accept-first Express drafts use the Express fee rule; every other cart keeps the brackets.
+  return feeSettings(store.settings, saved?.schedule || (lines.some(line => line.expressPrint?.routing)
+    ? expressCheckoutFeeSchedule(store.settings) : feeSchedule(store.settings, at)));
 }
 function legacyFeeKey(cart, line) {
   const [supplierId, date] = line.serviceFeeSnapshot?.groupKey || [];
@@ -782,8 +794,23 @@ export function cartVoucherPlan(store, cart, lines, at) {
     return { supplierSubtotalMinor, deliveryFeeMinor, ...organizationFeeMoney(supplierSubtotalMinor, groupFeeSettings(store, cart, group.lines, at), approvedOrganization(store, cart.clientId)) };
   });
   if (money.some(group => !group)) return null;
-  const voucher = selectVoucher(store, cart, money, at);
-  return { voucher, money, ...voucherMoney(money, voucher?.valueMinor || 0, voucher?.data) };
+  const voucherPlan = groupMoney => {
+    const voucher = selectVoucher(store, cart, groupMoney, at);
+    return { voucher, money: groupMoney, memberPerk: null, ...voucherMoney(groupMoney, voucher?.valueMinor || 0, voucher?.data) };
+  };
+  const plan = voucherPlan(money);
+  const perk = selectMemberPerk(store, cart.clientId, money, at);
+  if (!perk) return plan;
+  // The larger of the organization discount and one member perk applies (a tie
+  // keeps the discount and the perk use). A voucher still stacks on a perk, and
+  // where a voucher already replaced the discount the perk is free to apply.
+  const organizationMinor = addMinor(money.map(group => group.organizationDiscountMinor), 'perk.organizationDiscount');
+  if (perk.amountMinor <= organizationMinor && !plan.voucherDiscountMinor) return plan;
+  const withPerk = voucherPlan(withMemberPerk(money, perk));
+  const totalOf = candidate => addMinor(candidate.groups.map(group => group.totalMinor), 'perk.total');
+  // Never spend a use that changes nothing, such as under a voucher that covers everything.
+  return totalOf(withPerk) < totalOf(plan)
+    ? { ...withPerk, memberPerk: perk, discountKind: withPerk.discountKind ?? 'member_perk' } : plan;
 }
 
 function clientCartLineAmounts(store,cart,lines,at) {
@@ -792,7 +819,7 @@ function clientCartLineAmounts(store,cart,lines,at) {
     const subtotals = group.lines.map(line => cartLineSubtotal(store,line));
     if (subtotals.some(amount => amount == null)) {for (const line of group.lines) amounts.set(line.id,null);continue;}
     const settings = groupFeeSettings(store,cart,group.lines,at);
-    if (settings.serviceFeeSchedule.version === 2) {
+    if (groupLevelFee(settings.serviceFeeSchedule)) {
       const principal = addMinor(subtotals,'colour.groupPrincipal');
       const shares = splitVoucherMinor(clientMoneyMinor({settings},principal)-principal,subtotals);
       group.lines.forEach((line,index) => amounts.set(line.id,subtotals[index]+shares[index]));
@@ -848,10 +875,11 @@ export function clientCartQuote(store, cart, lines, at) {
   if (voucherPlan?.voucher) {
     downpaymentMinor = addMinor(voucherPlan.money.map((group, index) => {
       const allocation = voucherPlan.groups[index], rate = downpaymentPercent * 100;
-      return roundBps(addMinor([group.supplierSubtotalMinor, group.grossServiceFeeMinor, group.deliveryFeeMinor], 'voucher.gross'), rate)
-        - Math.min(allocation.voucherServiceFeeMinor, roundBps(group.grossServiceFeeMinor, rate))
+      const feeMinor = group.grossServiceFeeMinor - (group.memberPerkMinor ?? 0);
+      return roundBps(addMinor([group.supplierSubtotalMinor, feeMinor, group.deliveryFeeMinor], 'voucher.gross'), rate)
+        - Math.min(allocation.voucherServiceFeeMinor, roundBps(feeMinor, rate))
         - Math.min(allocation.voucherDeliveryMinor, roundBps(group.deliveryFeeMinor, rate))
-        - Math.min(allocation.voucherSupplierMinor || 0, roundBps(addMinor([group.supplierSubtotalMinor, group.grossServiceFeeMinor, group.deliveryFeeMinor], 'voucher.gross'), rate) - roundBps(group.grossServiceFeeMinor, rate) - roundBps(group.deliveryFeeMinor, rate));
+        - Math.min(allocation.voucherSupplierMinor || 0, roundBps(addMinor([group.supplierSubtotalMinor, feeMinor, group.deliveryFeeMinor], 'voucher.gross'), rate) - roundBps(feeMinor, rate) - roundBps(group.deliveryFeeMinor, rate));
     }), 'voucher.downpayment');
   }
   const projected = {
@@ -860,18 +888,32 @@ export function clientCartQuote(store, cart, lines, at) {
     voucher: voucherPlan?.voucher ? publicVoucher(store, voucherPlan.voucher, at) : null,
     voucherDiscountMinor: voucherPlan?.voucherDiscountMinor || 0,
     discountKind: voucherPlan?.discountKind || null,
+    memberPerk: publicPerkChoice(store, voucherPlan?.memberPerk ?? null),
+    memberPerkMinor: voucherPlan?.memberPerk?.amountMinor ?? 0,
     voucherGroups: voucherPlan?.groups.map((group, index) => {
       const { voucherSupplierMinor: _supplierFunding, clientSupplierSubtotalMinor: _supplierCash, ...visible } = group;
       return { groupId: grouped[index].lines[0].id,
-      ...(voucherPlan.money[index].serviceFeeSchedule?.version === 2 ? {
+      ...(groupLevelFee(voucherPlan.money[index].serviceFeeSchedule) ? {
         organizationDiscountMinor: group.organizationDiscountMinor, voucherDiscountMinor: group.voucherDiscountMinor,
-        totalMinor: group.totalMinor,
+        ...(group.memberPerkMinor ? { memberPerkMinor: group.memberPerkMinor } : {}), totalMinor: group.totalMinor,
       } : visible) }; }) || [],
     clientItemSubtotalMinor, deliveryLines, deliveryFeeMinor, totalMinor, organizationDiscountMinor, organizationDiscountLabel: "Organization discount",
     ...(hubPickup ? { pickupFeeMinor: hubPickup.feeMinor } : {}),
     upfrontReason: grouped.length > 1 ? "multiple_fulfillment_groups" : "platform_setting",
     downpaymentPercent, downpaymentMinor, balanceMinor: totalMinor == null ? null : totalMinor - downpaymentMinor,
   };
+  if (cart.orderType === "express" && lines.length && subtotals.every((amount) => amount != null)) {
+    const schedule = groupFeeSettings(store, cart, lines, at).serviceFeeSchedule;
+    if (schedule.version === 3) {
+      // Accept-first shows the shop's price and the GRIDGO fee separately.
+      const printingMinor = addMinor(subtotals, "quote.printing");
+      const fee = serviceFeeMoney(printingMinor, schedule);
+      Object.assign(projected, { printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,
+        gridgoFeeRule: { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, applied: fee.serviceFeeWorking[0].applied, roundTotalUpToMinor: schedule.roundTotalUpToMinor },
+        printingLines: lines.map((line, index) => ({ lineId: line.id, pages: line.documentPages?.printed ?? null, copies: line.quantity,
+          unitPriceMinor: line.expressPrint?.rateMinor ?? null, amountMinor: subtotals[index] })) });
+    }
+  }
   return cart.orderType === "express" ? expressClientProjection(projected) : projected;
 }
 
@@ -919,6 +961,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
       measurement: item?.pricingUnit === "per_page" ? (documentPages ? { pages: documentPages.printed } : null) : line.measurement ? { ...line.measurement } : null,
       documentPages,
       structuredSpec: structuredClone(line.structuredSpec || {}),
+      ...(line.expressPrint?.printVersion===2?{expressPrint:publicExpressPrint(line.expressPrint)}:{}),
       artworkFileId: line.artworkFileId ?? null,
       artworkLinks: structuredClone(line.artworkLinks || []),
       artworkAttachments: artworkAttachmentsFor(line),
@@ -961,7 +1004,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     const itemSubtotalMinor = amounts.some((amount) => amount == null) ? null : addMinor(amounts, "group.itemSubtotalMinor");
     const fee = itemSubtotalMinor == null ? null : organizationFeeMoney(itemSubtotalMinor, groupFeeSettings(store, cart, groupLines, at), approvedOrganization(store, cart.clientId));
     const serviceFeeMinor = fee?.grossServiceFeeMinor ?? null;
-    if (fee?.serviceFeeSchedule.version === 2) {
+    if (groupLevelFee(fee?.serviceFeeSchedule)) {
       const shares = splitVoucherMinor(serviceFeeMinor, amounts);
       groupLines.forEach((line, index) => {
         publicLines.find(row => row.id === line.id).clientLineSubtotalMinor = amounts[index] + shares[index];
@@ -991,6 +1034,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     if (plan) groups.forEach((group, index) => Object.assign(group, {
       totalMinor: plan.groups[index].totalMinor, organizationDiscountMinor: plan.groups[index].organizationDiscountMinor,
       voucherDiscountMinor: plan.groups[index].voucherDiscountMinor,
+      ...(plan.groups[index].memberPerkMinor ? { memberPerkMinor: plan.groups[index].memberPerkMinor } : {}),
     }));
   }
   const colourAmounts = clientCartLineAmounts(store,cart,lines,at);
@@ -1146,7 +1190,7 @@ function matchedOrderInternal(store, order) {
     ...(order.shopDeliveryCount > 1 ? { deliveryNumber: order.deliveryNumber, shopDeliveryCount: order.shopDeliveryCount } : {}),
     state: order.state,
     ...publicOrganizationDiscount(order),
-    ...(order.orderType === "express" || order.basketId || order.organizationDiscountRateBps > 0 || order.serviceFeeSchedule?.version === 2 ? { clientItemSubtotalMinor: order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor) } : {
+    ...(order.orderType === "express" || order.basketId || order.organizationDiscountRateBps > 0 || groupLevelFee(order.serviceFeeSchedule) ? { clientItemSubtotalMinor: order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor) } : {
       itemSubtotalMinor: order.supplierSubtotalMinor,
       serviceFeeRateBps: order.serviceFeeRateBps,
       serviceFeeMinor: order.serviceFeeMinor,
@@ -1177,6 +1221,7 @@ function matchedOrderInternal(store, order) {
     },
     jobs,
     ...(order.voucher ? { voucher: clientVoucher(order.voucher), voucherDiscountMinor: order.voucherDiscountMinor } : {}),
+    ...publicMemberPerk(order),
     invoiceNumber: order.invoiceNumber,
     organizationOfficer: structuredClone(order.organizationOfficer || null),
     fileCheck: { status: order.fileCheck.status, requestedAt: order.fileCheck.requestedAt, waitingSeconds: fileCheckProjection(order).waitingSeconds },
@@ -1189,7 +1234,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, offeredProjection = null, zeroCashBoundary = false } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1200,12 +1245,14 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   // never changes what this client owes.
   const group=(store.expressGroups||[]).find(g=>g.cartId===cart.id&&g.state==='checkout_open'&&g.hostId===user.id);
   const cash = body.payment?.method === 'cash';
-  const paymentAfterAcceptance=cart.orderType==='express'&&cartLines.some(line=>line.expressPrint?.paper==='a3'||line.expressPrint?.productType==='plans');
+  const acceptFirst=cart.orderType==='express'&&cartLines.some(line=>line.expressPrint?.routing);
+  const paymentAfterAcceptance=cart.orderType==='express'&&cartLines.some(line=>line.expressPrint?.paper==='a3'||line.expressPrint?.productType==='plans'||line.expressPrint?.routing);
   if(paymentAfterAcceptance&&!zeroCashBoundary&&body.payment!=null)fail(409,'express_payment_after_acceptance','Pay for this Express order after the shop accepts.');
-  const downpaymentPercent = cash || basketId ? 100 : downpaymentPercentSetting(store.settings);
+  // Accept-first is paid in one step after acceptance, at the counter or by QR.
+  const downpaymentPercent = cash || basketId || acceptFirst ? 100 : downpaymentPercentSetting(store.settings);
   const order = {
     id: orderId,
-    ...(cart.orderType === "express" ? {orderType:"express", expressOrder:createExpressSnapshot(cart,cartLines,at)} : {}),
+    ...(cart.orderType === "express" ? {orderType:"express", expressOrder:createExpressSnapshot(cart,cartLines,at,{pickupPin:wantsPickupPin(body,{fulfillmentMode:cart.fulfillmentMode,group})})} : {}),
     ...(group?{groupOrder:{id:group.id,hostId:group.hostId,hostName:user.name,memberCount:(store.expressGroupMembers||[]).filter(m=>m.groupId===group.id&&m.active).length,backupReceiver:structuredClone(group.backupReceiver)}}:{}),
     shopClockVersion: 1,
     operatingClock: operatingClockSnapshot(store.settings, store.version),
@@ -1339,8 +1386,8 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
       snapshot.lineItem.jobId = jobId;
       if(line.expressPrint) {
         snapshot.lineItem.expressPrint=structuredClone(line.expressPrint);
-        snapshot.lineItem.effectiveUnitPriceMinor=line.expressPrint.rateMinor;
-        snapshot.lineItem.baseUnitPriceMinor=line.expressPrint.rateMinor;
+        snapshot.lineItem.effectiveUnitPriceMinor=expressLinePrice(line).unitRateMinor;
+        snapshot.lineItem.baseUnitPriceMinor=expressLinePrice(line).unitRateMinor;
         // A per-unit plan listing sells sheets. Copies remain on the immutable
         // Express settings; the invoice/counter quantity is the billed sheets.
         if(line.expressPrint.productType==='plans'&&item.pricingUnit==='per_unit') {
@@ -1374,6 +1421,16 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
       if (guidance) snapshot.lineItem.artworkGuidance = guidance;
       if (line.mockupFileId) snapshot.lineItem.mockupFileId = line.mockupFileId;
       if (line.dropoff) snapshot.lineItem.dropoff = { ...line.dropoff };
+      if(line.expressPrint?.outputFileId) {
+        const output=groupFileFor(store,user,cart,line.expressPrint.outputFileId);
+        if(output.expressRendering?.key!==line.expressPrint.analysisKey)fail(409,'express_preview_required');
+        snapshot.lineItem.expressOriginalFileId=line.artworkFileId;
+        snapshot.lineItem.artworkFileId=output.fileId;
+        snapshot.lineItem.artworkAttachments=[{kind:'file',fileId:output.fileId}];
+        snapshot.lineItem.expressOriginalGuidance=snapshot.lineItem.artworkGuidance;
+        snapshot.lineItem.artworkGuidance=artworkGuidanceSnapshot(store,item,{...line,artworkFileId:output.fileId,artworkAttachments:[{kind:'file',fileId:output.fileId}]},[output.fileId],at);
+        snapshot.lineItem.printLayout={version:1,code:'actual_size_centered',check:{prepared:true,outputAlreadyApplied:true}};
+      }
       return { cartLine: line, ...snapshot };
     });
     const supplierSubtotalMinor = addMinor(jobSnapshots.map((row) => row.lineItem.lineSubtotalMinor), "job.supplierSubtotalMinor");
@@ -1383,7 +1440,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
       fulfillmentMode: cart.fulfillmentMode, pickup: { ...profile.shop },
       ...(jobDropoff ? { dropoff: jobDropoff } : {}),
       supplierSubtotalMinor, deliveryDistanceMeters: distance, deliveryFeeMinor,
-      ...deliverySplit(deliveryFeeMinor, order.hubPickup ? 0 : cash ? 8000 : (store.settings.riderCommissionBps ?? 8_000)),
+      ...deliverySplit(deliveryFeeMinor, order.hubPickup ? 0 : (store.settings.riderCommissionBps ?? 8_000)),
       estimatedProductionMinutes: Math.round(estimatedHours * 60),
       estimatedHours, ...(cart.scheduledFor ? { scheduledFor: cart.scheduledFor } : {}),
       createdAt: at, updatedAt: at,
@@ -1440,7 +1497,10 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   // Pickup is a per-order platform charge. The internal trip to the hub keeps
   // the existing zero-charge job contract and never earns a share of this fee.
   const deliveryTotalMinor = addMinor([...jobs.map((job) => job.deliveryFeeMinor), order.pickupFeeMinor ?? 0], "order.deliveryFeeMinor");
-  const fee = organizationFeeMoney(itemSubtotalMinor, groupFeeSettings(store, cart, cartLines, at), !voucher && approvedOrganization(store, user.id));
+  const baseFee = organizationFeeMoney(itemSubtotalMinor, groupFeeSettings(store, cart, cartLines, at), !voucher && !memberPerk && approvedOrganization(store, user.id));
+  const memberPerkMinor = voucherAllocation?.memberPerkMinor ?? 0;
+  const fee = memberPerkMinor ? { ...baseFee, serviceFeeMinor: baseFee.serviceFeeMinor - memberPerkMinor, memberPerkMinor,
+    memberPerk: perkSnapshot(store, memberPerk, memberPerk.useId, memberPerkMinor) } : baseFee;
   const { serviceFeeMinor } = fee;
   const totalMinor = addMinor([itemSubtotalMinor, serviceFeeMinor, deliveryTotalMinor], "order.totalMinor");
   const downpaymentRateBps = downpaymentPercent * 100;
@@ -1453,7 +1513,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     subtotalMinor: itemSubtotalMinor,
     serviceFeeMinor,
     deliveryFeeMinor: deliveryTotalMinor,
-    ...deliverySplit(deliveryTotalMinor, order.hubPickup ? 0 : cash ? 8000 : (store.settings.riderCommissionBps ?? 8_000)),
+    ...deliverySplit(deliveryTotalMinor, order.hubPickup ? 0 : (store.settings.riderCommissionBps ?? 8_000)),
     totalMinor,
     onlineDueMinor: totalMinor,
     supplierPlatformPayoutMinor: itemSubtotalMinor,
@@ -1524,7 +1584,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     order.expressOrder.paymentTiming='after_acceptance';
     order.payments.initial.status='not_submitted';
     order.state='needs_qa';
-    order.timeline=[{at,state:'needs_qa',by:user.id,note:'A3 Express placed; artwork review and shop acceptance precede client payment.'}];
+    order.timeline=[{at,state:'needs_qa',by:user.id,note:acceptFirst?'Express request placed; the shop accepts before the client pays.':'A3 Express placed; artwork review and shop acceptance precede client payment.'}];
   } else {
     const payment = record(body.payment, 'payment');
     if (payment.method !== 'qr_manual') fail(400, 'payment_method_not_allowed', 'Checkout accepts QR Ph manual payment only.', { allowed: ['qr_manual'] });
@@ -1543,6 +1603,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     store.orderLineItems.push(snapshot.lineItem);
     store.orderLineItemOptions.push(...snapshot.options);
     for (const fileId of artworkFileIdsFor(snapshot.lineItem)) attachOrderFile(groupFileFor(store, user, cart, fileId), orderId, `line:${snapshot.lineItem.id}:artwork`);
+    if(snapshot.lineItem.expressOriginalFileId)attachOrderFile(groupFileFor(store,user,cart,snapshot.lineItem.expressOriginalFileId),orderId,`line:${snapshot.lineItem.id}:express_original`);
     if (snapshot.lineItem.mockupFileId) attachOrderFile(fileFor(store, user, snapshot.lineItem.mockupFileId, "mockup", "mockupFileId"), orderId, `line:${snapshot.lineItem.id}:mockup`);
   }
   if (proof) attachOrderFile(proof, orderId, "payment:initial:proof");
@@ -1608,7 +1669,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     detail: { jobCount: jobs.length, itemSubtotalMinor, ...fee, deliveryFeeMinor: deliveryTotalMinor, totalMinor },
   });
   for (const { item } of [...grouped.values()].flat()) if (isQuoteListing(item)) markQuoteOrdered(store, item, order, { user, at, createId });
-  if (!zeroCashBoundary) notifyOpsJobNeedsQa(store, order, { createId, at });
+  if (!zeroCashBoundary && !acceptFirst) notifyOpsJobNeedsQa(store, order, { createId, at });
   if (!basketId) {
     if (!zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
     notifyClientReceiptReady(store, order, { createId, at });
@@ -1737,6 +1798,11 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
 export function checkoutBasket(store, user, cart, body, createId, at, req) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
+    // New drafts lock this rule on their lines; released drafts remain valid.
+    const minimum=lines[0]?.expressPrint?.deliveryMinimumMinor;
+    if(cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
+      fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+    }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
     const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType},at).find(s=>s.supplierId===lines[0]?.supplierId);
     if(!shop || lines.some(line=>!line.expressPrint || !shop.catalogItemIds.includes(line.catalogItemId) || line.supplierId!==shop.supplierId)) fail(409,'express_shop_unavailable','Choose an open Express shop.');
@@ -1777,19 +1843,34 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
   const honouredOffers = groups.map(group => offeredGroupProjection(store, cart, group.lines, at));
   const plan = cartVoucherPlan(store, cart, lines, at);
   const voucher = plan?.voucher;
+  const memberPerk = plan?.memberPerk ? { ...plan.memberPerk, useId: createId('mpu') } : null;
+  // A perk can end between the quote and this moment; a client that sends what it
+  // showed is stopped here instead of being charged a different total.
+  const perkMinor = memberPerk?.amountMinor ?? 0;
+  if (body.expectedMemberPerkMinor !== undefined && body.expectedMemberPerkMinor !== perkMinor) {
+    fail(409, 'member_perk_changed', 'Your member perk changed. Check the new total before you pay.', { memberPerkMinor: perkMinor });
+  }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
   if (groups.length < 2) {
-    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], offeredProjection: honouredOffers[0], zeroCashBoundary });
+    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
+    if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, [store.orders.find(o => o.id === result.order.id)], { id: createId, at });
     if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: [result.order.id], amountMinor: plan.voucherDiscountMinor });
     else releaseVoucherReservations(store, { id: createId, at }, r => r.cartId === cart.id);
     if (cash && voucher) confirmVoucher(store,[store.orders.find(o=>o.id===result.order.id)],{id:createId,at,actorId:user.id});
+    const placed = store.orders.find(o => o.id === result.order.id);
     if (zeroCashBoundary) {
-      const order = store.orders.find(o => o.id === result.order.id);
-      settleVoucherInitial(store, [order], { id: createId, at, actorId: user.id });
-      notifyOpsJobNeedsQa(store, order, { createId, at });
-      notifyOrderParties(store, order, { createId, at });
-      result.order = publicMatchedOrder(store, order);
+      settleVoucherInitial(store, [placed], { id: createId, at, actorId: user.id });
+      if (!placed.expressOrder?.acceptFlow) {
+        notifyOpsJobNeedsQa(store, placed, { createId, at });
+        notifyOrderParties(store, placed, { createId, at });
+      }
+      result.order = publicMatchedOrder(store, placed);
+    }
+    if (placed.expressOrder?.acceptFlow === 2) {
+      assertAcceptFirstPayable(store, placed, user, at);
+      beginAcceptFirst(store, placed, { at, createId });
+      result.order = publicMatchedOrder(store, placed);
     }
     return result;
   }
@@ -1804,12 +1885,13 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
     .sort((a, b) => Date.parse(a.group.deadline) - Date.parse(b.group.deadline) || a.index - b.index)) {
     results[index] = checkout(store, user, cart, body, createId, at, req, {
       groupLines: group.lines, basketId, groupLabel: shopLabel(suppliers.indexOf(group.supplierId)), delivery: group,
-      pickupFeeMinor: hubPickup ? pickupShares[index] : null, voucher, voucherAllocation: plan?.groups[index],
+      pickupFeeMinor: hubPickup ? pickupShares[index] : null, voucher, voucherAllocation: plan?.groups[index], memberPerk,
       offeredProjection: honouredOffers[index], zeroCashBoundary,
     });
   }
   const orders = results.map((result) => store.orders.find((order) => order.id === result.order.id));
   if (cash) requireCashCheckout(store.settings, user, addMinor(orders.map(o => o.supplierSubtotalMinor + o.serviceFeeMinor), 'cash.cartSubtotal'));
+  if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, orders.filter(order => order.memberPerkMinor > 0), { id: createId, at });
   if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: orders.map(o => o.id), amountMinor: plan.voucherDiscountMinor });
   else releaseVoucherReservations(store, { id: createId, at }, r => r.cartId === cart.id);
   if (cash && voucher) confirmVoucher(store,orders,{id:createId,at,actorId:user.id});
@@ -1840,12 +1922,14 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
       ...(result.invoice.voucher ? { voucher: result.invoice.voucher, voucherDiscountMinor: result.invoice.voucherDiscountMinor } : {}),
       serviceFeeSchedule: result.invoice.serviceFeeSchedule, serviceFeeWorking: result.invoice.serviceFeeWorking, serviceFeeRateBps: result.invoice.serviceFeeRateBps,
       grossServiceFeeMinor: result.invoice.grossServiceFeeMinor, organizationDiscountMinor: result.invoice.organizationDiscountMinor,
+      ...(result.invoice.memberPerkMinor ? { memberPerkMinor: result.invoice.memberPerkMinor, memberPerk: result.invoice.memberPerk } : {}),
       serviceFeeMinor: result.invoice.serviceFeeMinor, deliveryFeeMinor: result.invoice.deliveryFeeMinor, totalMinor: result.invoice.totalMinor,
       ...(hubPickup ? { pickupFeeMinor: pickupShares[index] } : {}) })),
     itemSubtotalMinor: addMinor(orders.map((order) => order.supplierSubtotalMinor), "basket.itemSubtotalMinor"),
     serviceFeeRateBps: first.serviceFeeRateBps,
     organizationDiscountRateBps: first.organizationDiscountRateBps,
     organizationDiscountMinor: addMinor(orders.map((order) => order.organizationDiscountMinor), "basket.discount"),
+    ...(memberPerk ? { memberPerkMinor: memberPerk.amountMinor, memberPerk: perkSnapshot(store, memberPerk, memberPerk.useId, memberPerk.amountMinor) } : {}),
     grossServiceFeeMinor: addMinor(orders.map((order) => order.grossServiceFeeMinor), "basket.grossFee"),
     serviceFeeMinor: addMinor(orders.map((order) => order.serviceFeeMinor), "basket.serviceFeeMinor"),
     deliveryLines: results.flatMap((result, index) => result.invoice.deliveryLines.map((line) => ({ jobId: line.jobId, shopName: result.order.groupLabel, deadline: groups[index].deadline, amountMinor: line.amountMinor }))),
@@ -1884,7 +1968,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
 }
 
 export function isOrderMatchRoute(method, pathname) {
-  if (["/express/drafts", "/express/shops", "/express/demand", "/me/express-guide"].includes(pathname)) return true;
+  if (["/express/preview", "/express/drafts", "/express/shops", "/express/demand", "/me/express-guide"].includes(pathname)) return true;
   if (["/me/preferences", "/me/addresses", "/me/matches", "/me/matches/next", "/me/carts", "/me/deadline-days", "/me/catalog-quotes", "/me/print-layout-check"].includes(pathname)) return true;
   if (method === "DELETE" && /^\/me\/addresses\/[^/]+$/.test(pathname)) return true;
   if (/^\/me\/carts\/[^/]+(?:\/.*)?$/.test(pathname)) return true;
@@ -1951,6 +2035,19 @@ export async function prepareArtworkCheckout({ req, pathname, store, user, check
   }
 }
 
+/** Run checkout code against the catalogue a client may order from, outside a route. */
+export function withClientCatalog(store, user, fn) {
+  const view = reviewCatalogView(approvedCatalogView(store), user);
+  if (view === store) return fn();
+  const original = Object.fromEntries([...new Set([...CATALOG_REVIEW_TABLES, ...REVIEW_CATALOG_TABLES])].map(key => [key, store[key]]));
+  try {
+    for (const key of Object.keys(original)) store[key] = view[key];
+    return fn();
+  } finally {
+    Object.assign(store, original);
+  }
+}
+
 export async function routeOrderMatch(args) {
   if (!isOrderMatchRoute(args.req.method, args.url.pathname)) return null;
   const { store } = args;
@@ -1981,7 +2078,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     if (!invoice) fail(404, "invoice_not_found", "This order does not have an invoice.");
     const snapshot = clientInvoice(invoice.snapshot, { hideSupplierAmounts: Boolean(order.orderType === "express" || basketForOrder(store, orderId)
       || invoice.snapshot.basketId || invoice.snapshot.groups?.length > 1
-      || invoice.snapshot.organizationDiscountRateBps > 0 || invoice.snapshot.serviceFeeSchedule?.version === 2) && !privileged, exposeWorking: privileged });
+      || invoice.snapshot.organizationDiscountRateBps > 0 || groupLevelFee(invoice.snapshot.serviceFeeSchedule)) && !privileged, exposeWorking: privileged });
     // Invoices issued before the snapshot carried the split were all 75/25.
     if (snapshot.paymentPlan && snapshot.paymentPlan.downpaymentPercent == null) {
       snapshot.paymentPlan.downpaymentPercent = orderDownpaymentPercent(order);
@@ -2001,23 +2098,51 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const mutated = pingPrinterDemand(store, user, record(await readBody(req)), { at: now(), id });
     return {status:200,body:{ok:true},mutated};
   }
+  if(pathname==='/express/preview'&&req.method==='POST') {
+    const body=record(await readBody(req));
+    if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
+    let mutated=false;
+    const files=body.files.map(input=>{
+      record(input,'file');
+      const file=fileFor(store,user,input.fileId,'artwork','fileId');
+      const result=ensureExpressPreview(store,file,input,body.productType||'documents',now(),{retry:body.retry===true});
+      mutated ||= result.queued;
+      const analysis=result.analysis||{status:'failed',error:'colour_analysis_limit'};
+      const pageMix=analysis?.status==='ready'&&result.request.express.productType==='documents'
+        ?priceExpressPages(analysis.pages,{...result.request.express,copies:1},{bw:0,light:0,full:0},result.request.express.lightMaxBps):null;
+      const output=store.files.find(row=>row.fileId===analysis.outputFileId&&row.expressRendering?.key===result.key&&row.state==='ready'&&!row.deleteRequestedAt&&!row.deletedAt);
+      const pages=(pageMix?pageMix.pages.map(({priceMinor,...page})=>page):analysis.pages)?.map((page,index)=>({...page,
+        ...(expressPreviewPageCount(output)>index ? {preview:publicArtworkPreviewPage(output,index+1)} : {})}));
+      return {fileId:file.fileId,analysisKey:result.key,status:analysis?.status||'failed',
+        ...(analysis?.status==='ready'?{outputFileId:analysis.outputFileId,pages,...(pageMix?{counts:pageMix.counts}:{}),print:result.request.express}:{}),
+        ...(analysis?.status==='failed'?{fallback:{originalFile:true,reason:analysis.error||'colour_analysis_limit',message:'Print preparation failed. Review original whole-file pricing before sending.'}}:{})};
+    });
+    return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};
+  }
   if (pathname === '/express/shops' && req.method === 'POST') {
     return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now()),mutated:false};
   }
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
     const filters={};
-    for(const key of ['shopsOnly','verifiedOnly'])if(url.searchParams.has(key)) {
+    for(const key of ['shopsOnly','verifiedOnly','acceptFirst'])if(url.searchParams.has(key)) {
       if(!['true','false'].includes(url.searchParams.get(key)))fail(400,'invalid_express_filter');
       filters[key]=url.searchParams.get(key)==='true';
     }
     const options={location:{lat:Number(url.searchParams.get('lat')),lng:Number(url.searchParams.get('lng'))},sort:url.searchParams.get('sort')||'nearest',fulfillmentMode:url.searchParams.get('fulfillmentMode')||'pickup',...filters};
+    if(url.searchParams.has('files')) {
+      let files;try{files=JSON.parse(url.searchParams.get('files'));}catch{fail(400,'invalid_express_files');}
+      const productType=url.searchParams.get('productType')||'documents';
+      const dropoff=options.fulfillmentMode==='delivery'?{...options.location,label:'Delivery destination'}:undefined;
+      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now()),mutated:false};
+    }
     // Released clients do not understand disabled cards or automatic widening.
     // Keep their three legacy sorts open-only; the file-aware POST opts in.
     const body=['nearest','top_rated','fewest_jobs'].includes(options.sort)
       ?{shops:expressShopList(store,user,options,now()).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
       :expressPrinterChoices(store,user,options,now());
-    return {status:200,body,mutated:false};
+    return {status:200,body:{...body,expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
+      awayShopCount:body.awayShopCount??body.shops.filter(shop=>shop.selectable&&['B','C'].includes(shop.zone?.code)).length},mutated:false};
   }
   if(pathname==='/me/express-guide' && ['GET','PATCH'].includes(req.method)) {
     const guide=req.method==='PATCH'?updateExpressGuide(store,user,await readBody(req),now()):expressGuide(store,user,now());
@@ -2456,7 +2581,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const cart = ownCart(store, user, decodeURIComponent(specialCartMatch[1]), { draft: true });
     if((store.cartLines||[]).some(line=>line.cartId===cart.id&&line.expressPrint?.groupMemberId))fail(409,'group_checkout_required');
     const result = checkoutBasket(store, user, cart, record(await readBody(req)), id, now(), req);
-    result.invoice = clientInvoice(result.invoice, { hideSupplierAmounts: Boolean(cart.orderType === "express" || result.basket || result.invoice.organizationDiscountRateBps > 0 || result.invoice.serviceFeeSchedule?.version === 2) });
+    result.invoice = clientInvoice(result.invoice, { hideSupplierAmounts: Boolean(cart.orderType === "express" || result.basket || result.invoice.organizationDiscountRateBps > 0 || groupLevelFee(result.invoice.serviceFeeSchedule)) });
     return { status: 201, body: cart.orderType === "express" ? expressClientProjection(result) : result, mutated: true };
   }
   if (specialCartMatch && specialCartMatch[2] === "fulfillment" && req.method === "PUT") {
@@ -2738,7 +2863,8 @@ export function expressConfirmation(cart,lines) {
    (_key,value)=>value && !Array.isArray(value) && typeof value==='object'
      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value)).digest('hex');
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false}={}) {
+ const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
  if(!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400,'invalid_fulfillment_mode','Choose pickup or delivery.');
@@ -2746,6 +2872,12 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  if(homeProfile(store,body.supplierId)&&(productType!=='documents'||body.files?.some(f=>!['short','a4','long'].includes(f.paper))))fail(409,'home_documents_only');
  if(!['documents','plans'].includes(productType))fail(400,'invalid_express_product_type');
  if(body.selection!=null&&body.selection!=='just_print_it')fail(400,'invalid_express_selection');
+ if(body.acceptFirst!=null&&typeof body.acceptFirst!=='boolean')fail(400,'invalid_express_accept_first');
+ // Group orders keep their own flow; accept-first is for one client's request.
+ if(body.acceptFirst===true&&groupOwners)fail(409,'express_accept_first_unavailable');
+ // Accept-first is opt-in so released apps that pay at checkout keep their flow.
+ const acceptFirst=body.acceptFirst===true;
+ const routing=acceptFirst?expressRouting(body,productType):null;
  if(body.selection==='just_print_it') {
   if(body.supplierId!=null)fail(400,'invalid_express_selection');
   if(productType==='plans'||body.files?.some(file=>file.paper==='a3'))fail(409,'express_manual_selection_required');
@@ -2759,55 +2891,80 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
  const lines=body.files.map((input,index)=>{
    record(input,'file');
+   const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
+   if(isExpressPrintV2(input))expressPreviewState(store,source,input,productType);
    const item=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).find(i=>{
-     try{expressCatalogOptions(store,i,{...input,productType});return true;}catch(error){if(error.status)return false;throw error;}
+     try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,store.files.find(f=>f.fileId===input.fileId),at);else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst});return true;}catch(error){if(error.status)return false;throw error;}
    });
    if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
    fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
-   if(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides)) fail(400,'invalid_express_print','Choose colour, paper and sides.');
+   if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
    if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
    if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
-   const standard=expressCatalogOptions(store,item,{...input,productType});
+   const standard=isExpressPrintV2(input)?expressV2Selection(store,item,input,productType,store.files.find(f=>f.fileId===input.fileId),at):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst});
    const line={id:id('line'),cartId:cart.id,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
      optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
      specialInstructions:specialInstructions(input.note),
-     expressPrint:{...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(productType==='plans'?{productType}:{}),colour:input.colour,paper:input.paper,paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
-     structuredSpec:{size:input.paper,colourMode:input.colour,sides:input.sides}};
+     expressPrint:{deliveryMinimumMinor:minimum,...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
+     structuredSpec:{size:input.paper,colourMode:standard.print?.colour||input.colour,sides:input.sides}};
    line.documentPages=documentPagesFor(store,productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,input.pageRange??null,{required:true});line.measurement={pages:line.documentPages.printed};
    expressLinePrice(line);assertListingArtwork(store,item,line);
    return line;
  });
  assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
+ const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+ if(!quoteOnly&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
  store.carts.push(cart);store.cartLines.push(...lines);
  lockCartFeeSchedules(store,cart,at);
  // The upload proves mission step one; no order or reward is manufactured.
  let tester=(store.foundingTesters||=[]).find(t=>t.clientId===user.id);
  if(!tester){tester={clientId:user.id};store.foundingTesters.push(tester);}tester.addedAt ||= at;
  const quote=clientCartQuote(store,cart,lines,at);
+ // Home printers stay small while QR payments are confirmed by hand.
+ const homeLimit=homeProfile(store,shop.supplierId)?homePrinterLimitMinor(store.settings):null;
+ if(homeLimit!=null&&quote.totalMinor!=null&&quote.totalMinor>homeLimit) {
+  store.carts=store.carts.filter(row=>row!==cart);store.cartLines=store.cartLines.filter(row=>!lines.includes(row));
+  fail(409,'home_printer_order_limit','Home printers take orders up to the manual payment limit.');
+ }
  delete quote.voucherGroups; delete quote.downpaymentPercent;
  shop.readyAt=projectListingGroup(store,lines,{now:at}).projection.promiseBy;
- return {status:201,body:{cartId:cart.id,confirmation:expressConfirmation(cart,lines),paymentTiming:lines.some(l=>l.expressPrint.paper==='a3'||l.expressPrint.productType==='plans')?'after_acceptance':'checkout',quote,shop},mutated:true};
+ return {status:201,body:{cartId:cart.id,confirmation:expressConfirmation(cart,lines),paymentTiming:acceptFirst||lines.some(l=>l.expressPrint.paper==='a3'||l.expressPrint.productType==='plans')?'after_acceptance':'checkout',
+  ...(acceptFirst?{acceptFirst:true}:{}),quote,shop,printPreview:lines.map(l=>publicExpressPrint(l.expressPrint))},mutated:true};
+}
+const ROUTING_SORTS=['nearest','nearby','all_davao','fastest','top_rated','lowest_price','fewest_jobs','cheapest','ready_soonest'];
+/** The client's list order and filters, kept so a refused request moves the same way. */
+function expressRouting(body,productType) {
+ const sort=body.sort??'nearest';
+ if(!ROUTING_SORTS.includes(sort))fail(400,'invalid_express_sort');
+ for(const key of ['shopsOnly','verifiedOnly'])if(body[key]!=null&&typeof body[key]!=='boolean')fail(400,'invalid_express_filter');
+ return {sort,shopsOnly:body.shopsOnly===true,verifiedOnly:body.verifiedOnly===true,productType,roundAsked:1,round:1};
 }
 
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
-function quotedExpressPrinters(store,user,body,at) {
+export function quotedExpressPrinters(store,user,body,at) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
  const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType},at);
+ const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
  for(const shop of rows) {
   // Closed cards remain visible but cannot manufacture a current checkout quote.
   if(!shop.selectable){quoted.push(shop);continue;}
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
-   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at).body;
+   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true}).body;
    if(result.quote.status!=='priced')continue;
    const privatePoint=store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop;
-   quoted.push({...shop,readyAt:result.shop.readyAt,quote:result.quote,paymentTiming:result.paymentTiming,
+   // The card total is this checkout quote, never a sum of display prices.
+   const deliveryMinimumMet=body.fulfillmentMode!=='delivery'||preview.cartLines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+   quoted.push({...shop,selectable:shop.selectable&&deliveryMinimumMet,deliveryMinimumMet,
+    ...(!deliveryMinimumMet?{unavailabilityReason:'express_delivery_minimum_not_met'}:{}),readyAt:result.shop.readyAt,quote:result.quote,paymentTiming:result.paymentTiming,
+    price:expressCardPrice(result.quote,preview.cartLines),
+    paymentMethods:expressPaymentMethods(store,user,{home:shop.printerType==='home',verified:shop.verified,fulfillmentMode:body.fulfillmentMode,printAndFeeMinor:result.quote.clientItemSubtotalMinor}),
     deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)});
   } catch(error) {
-   if(!['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted'].includes(error.code))throw error;
+   if(!['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit'].includes(error.code))throw error;
   }
  }
  return expressPrinterChoices(store,user,{...body,location},at,quoted);

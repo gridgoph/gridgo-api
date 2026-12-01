@@ -11,7 +11,7 @@ const print=fileId=>({fileId,copies:1,pageRange:'1-3',paper:'a4',colour:'bw',sid
 test('group HTTP transaction, reload, owned artwork, one payment, inbox and mixed-version preservation',{skip},async t=>{
  const db=createDatabase(process.env);t.after(()=>db.close());
  await resetDatabase(db,'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
- const store=fixture();for(const name of ['orders','orderJobs','orderLineItems','orderLineItemOptions','orderInvoices'])store[name]=[];
+ const store=fixture();store.settings.expressDeliveryMinimumMinor=0;for(const name of ['orders','orderJobs','orderLineItems','orderLineItemOptions','orderInvoices'])store[name]=[];
  store.taxonomy=defaultTaxonomy();
  for(const s of store.supplierServices)s.categoryCode='document_publication';
  for(const item of store.catalogItems)Object.assign(item,{subcategoryCode:'document_printing',express:true,pricingUnit:'per_page',printLayouts:['fit_to_paper']});

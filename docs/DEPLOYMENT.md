@@ -1,5 +1,18 @@
 # GRIDGO API production deployment
 
+Apply `1796019000000_express_display_gaps` before the Express display additions.
+It adds default delivery-minimum and payment-gateway display settings with
+database validation, preserving configured values and all historical money.
+See [Express display fields](EXPRESS_API.md#delivery-minimum-and-additive-map-fields).
+
+Apply `1795812000000_rider_commission_free` before deploying the rider incentive
+API. It preserves historical payouts and records a permanent first-delivery
+period per Clerk identity. The Super Admin setting `riderCommissionFreeEnabled`
+defaults **off in production**; enable it only after the release owner approves
+giving up GRIDGO's delivery commission. Explicit development/test environments
+default on. Existing dates never restart when the setting changes. See
+[Rider commission-free period](RIDER_COMMISSION_FREE_API.md).
+
 Apply both shop-selection/invite migrations (`1795272000000` and
 `1795272100000`) before deploying the shared-account shop release. The second
 is required for older API processes to claim, revoke or replace newly issued
@@ -36,6 +49,20 @@ The PostgreSQL/Clerk cutover starts from the captain-authorized empty state. Do 
 The database files live only on the explicitly named volume `gridgo_postgres_data`. Replacing the API or PostgreSQL container does not replace the volume. PostgreSQL must never join `gridgo-edge` or receive a public/host port.
 
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
+
+The API image carries Alpine `fontconfig`, `font-urw-base35` and `font-dejavu`.
+The image installs `deploy/99-gridgo-pdf-fonts.conf` so Helvetica/Arial resolve
+to Nimbus Sans, Times to Nimbus Roman, Courier to Nimbus Mono PS, Symbol to
+Standard Symbols PS and ZapfDingbats to D050000L. These URW substitutes preserve
+standard PDF metrics, including bold/italic selection; DejaVu remains the
+fallback for other families. Without installed substitutes, text can silently
+disappear from artwork previews and prepared print PDFs while shapes remain.
+Embedded fonts continue to use the document's own glyphs. CI installs the Ubuntu
+equivalents (`fontconfig`, `fonts-urw-base35`, `fonts-dejavu-core`) and checks text
+pixels in source pages, previews and prepared print pages inside the built image
+as uid 1001 before publication. The image check asserts the family/style matches
+and compares the non-embedded Helvetica fixture against an isolated URW-only
+render, while embedded-font raster pixels remain independent of substitutes.
 
 ## 2. Required environment and secret files
 
@@ -239,7 +266,7 @@ Identity onboarding is:
 
 1. create or invite the identity through Clerk;
 2. have a client call `/auth/clerk/activate`, or have a supplier/rider call the matching fixed enrollment route; an already-mapped identity keeps its existing memberships;
-3. have a rider attach a current driver's licence and explicitly submit the pending case;
+3. have a rider attach the five required documents, accept the document privacy consent and explicitly submit the pending case (apply `1795793000000_rider_document_review` before deploying the rider onboarding API; existing approved riders retain their work eligibility);
 4. Operations completes supplier/rider verification before matching or dispatch; apart from the first-administrator CLI bootstrap, Operations and administrator memberships still require audited assignment through `PATCH /users/:id/role`.
 
 `POST /auth/login` and `/auth/signup` are gone. Mobile/dashboard clients must send their Clerk JWT directly. `POST /auth/logout` only releases a named phone registration; the client terminates its Clerk session using the Clerk SDK.
@@ -628,7 +655,11 @@ WHERE n.nspname = 'public' AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 ) ORDER BY c.relname;
 
 SELECT format('REINDEX INDEX CONCURRENTLY %I.%I;', n.nspname, c.relname)
@@ -689,7 +720,11 @@ WHERE n.nspname = 'public' AND NOT i.indisvalid AND c.relname IN (
   'files_pending_colour_position_idx',
   'cart_lines_artwork_source_idx',
   'cart_lines_artwork_attachments_idx',
-  'ranking_finished_orders_idx'
+  'ranking_finished_orders_idx',
+  'order_calls_active_sweep_idx',
+  'express_group_members_pending_sweep_idx', 'express_group_members_user_sweep_idx',
+  'express_groups_order_sweep_idx', 'group_sweep_change_payments_order_idx',
+  'group_sweep_refund_requests_order_idx'
 )
 \gexec
 SQL
@@ -774,3 +809,120 @@ without imposing a flaky shared-runner latency threshold. The existing shop-team
 fallback remains unchanged. Authenticated device **writes** retain their existing
 full-store transaction and `save()` maintenance boundary; they are not covered
 by this read-only optimization.
+
+## Weekly shop settlement release controls
+
+Apply `1795810000000_weekly_shop_settlement` before this API release. It adds
+receipt indexes and a scheduled-payout guard without rewriting orders, payout
+plans, settlement runs or transfers. Existing reserved amounts are retained.
+`shopMoney.weeklyNettingEnabled` and `shopMoney.overduePauseEnabled` default OFF
+in production; activation requires the release decision. Development/test
+NODE_ENV defaults them ON. Review the [API contract](SHOP_WEEKLY_SETTLEMENT_API.md)
+before enabling either control through Super Admin settings.
+
+`shopMoney.missedJobPauseEnabled` separately defaults OFF in every environment,
+including existing settings where it is absent. Leave it OFF until Super Admin
+approves the missed-job pause rollout and compatible shop apps can resume orders.
+This additive settings key needs no migration. Miss reminders/counts continue
+while OFF; weekly netting and overdue-payment controls retain their behavior.
+
+## Configurable Express rules
+
+Apply `1796034000000_express_configurable_rules` before deploying this release.
+It adds default-preserving routing/rounding/review controls to platform settings
+and extends the SQL fee and agreed-extras guards for an optional one-centavo
+increment. Existing orders, fee snapshots, active timers, payout plans and
+production switches remain unchanged. The defaults stay 3 shops, 5 Nearby
+minutes, 5 reviews and rounding up to PHP 0.50. Settings and companion-app
+projection contracts are in [Express](EXPRESS_API.md#super-admin-settings).
+
+
+## Call timer read scope
+
+Migration `1796067000000_call_sweep_reads` builds `order_calls_active_sweep_idx`
+concurrently, indexing only ringing/accepted calls by UUID for the one-second
+seek scan. Check its `indisvalid`/`indisready` flags with the index validation
+query above. The same recovery query includes this index; an interrupted build
+is repaired with `REINDEX INDEX CONCURRENTLY`, never by changing migration rows.
+
+The call timer reads current order assignment/window and party membership/approval
+facts in one read-only snapshot. A valid call takes no domain lock and reads no
+notification, audit or location history. A due transition still acquires the
+original domain lock, reloads the complete writable graph and repeats the policy
+before using the existing save/outbox/audit boundary. Call-history cleanup retains
+its domain transaction, reads 200 calls at a time through the primary key, and
+loads only each batch's policy facts; retention windows and deletion rules stay
+the same. Actual due transitions still use a full load and remain a follow-up.
+
+Run `scripts/benchmark-call-sweeps.mjs` only against a private migrated test
+database. It resets synthetic fixtures, compares old and scoped idle-call/history
+reads at 1x and 10x notification/audit/location row counts, checks equal outcomes,
+and reports median/p95 timings plus query/row budgets and the active-call plan.
+`PERF_HISTORY_COUNTS` supplies the three baseline counts, and `PERF_SAMPLES`
+controls measured repetitions after a warm-up. Production request-log acceptance
+and rollout remain separate release checks; no production statistics settings
+are changed by this slice.
+
+
+## Express-group timer read scope
+
+Migration `1796071000000_express_group_sweep_reads` builds five indexes
+concurrently: pending group pushes, cross-group user cooldowns (including
+inactive memberships), linked group orders, and per-order supplement/refund
+facts. Validate their `indisvalid`/`indisready` flags with the query above;
+interrupted builds use the same `REINDEX INDEX CONCURRENTLY` recovery.
+Existing group state/deadline and primary-key indexes support active candidates
+and 200-group seek batches.
+
+Idle Express-group ticks now decide work in one read-only repeatable-read
+snapshot. They retain the old trigger and run the unchanged group policy on
+disposable scoped graphs, including terminal groups' pending order/refund work
+and all visible memberships needed for per-user push cooldowns. Group notices,
+refunds and invalidates from a probe are discarded. A positive decision still
+acquires the original domain lock, reloads the complete writable graph and
+repeats the policy before the existing atomic save/audit/inbox/outbox boundary.
+Dispatch, accept-first Express and group positive-work saves, and checkout,
+remain full-store follow-ups; this release does not move their maintenance.
+
+Run `scripts/benchmark-express-group-sweeps.mjs` only against a private migrated
+test database. It resets synthetic fixtures, compares full-load and scoped
+open-group, unchanged ordered-group and throttled-push decisions at 1x and
+10x notification/audit/location counts, asserts flat scoped query/row budgets,
+and prints default-planner and index-validity evidence. `PERF_HISTORY_COUNTS`
+sets the three baseline counts; `PERF_SAMPLES` defaults to seven measured
+samples after warm-up. These local worker timings do not establish production
+request-log acceptance; release and production checks remain with the release
+authority.
+
+### Order subresource and team read queries
+
+Migration `1796077000000_order_subresource_reads` builds
+`order_change_payouts_order_read_idx` concurrently for per-order applied-change
+payout projections. Check its `indisvalid` and `indisready` flags after deployment;
+an interrupted build uses the `REINDEX INDEX CONCURRENTLY` recovery described
+above. Existing primary, order, user and shop indexes serve the other scoped reads.
+
+```sql
+SELECT indisvalid, indisready FROM pg_index
+WHERE indexrelid = 'order_change_payouts_order_read_idx'::regclass;
+```
+
+Deadline requests, change-request lists/details, delivery pins, approval proofs
+(including PDF downloads), share state, shop memberships, team settings, working
+members, team invites/members and the Operations shop-team read now use targeted
+repeatable-read graphs. Existing handlers retain their authorization and error
+projections; all mutations and their transaction/audit boundaries are unchanged.
+The team home and stats reads remain full-store because their legacy first
+duplicate acceptance depends on unsorted action iteration. Dispatch and Express
+positive-work saves still require full shared-maintenance parity before conversion.
+Checkout, call reads that reconcile timeouts, audited file/preview work and the
+remaining generic mutations also retain their existing full-store boundary.
+
+Run `scripts/benchmark-order-subresource-reads.mjs` only against a private migrated
+test database. It resets synthetic fixtures and compares the original full graph
+with the targeted graphs at the configured `PERF_HISTORY_COUNTS` and ten times
+those counts. It prints graph-load medians/p95 and query/row budgets, local HTTP
+medians/p95 for four representative routes, and the new index's flags.
+`PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
+locally signed session JWTs and isolated API processes; these measurements
+do not establish hosted-production request-log acceptance.

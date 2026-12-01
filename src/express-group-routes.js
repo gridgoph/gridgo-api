@@ -32,11 +32,12 @@ export function buildGroupDraft(store,g,{supplierId=null,id,at,preview=false}={}
   const shops=expressShopList(view,host,{location:g.fulfillmentMode==='delivery'?g.dropoff:g.location,fulfillmentMode:g.fulfillmentMode},at);
   if(g.fulfillmentMode==='pickup'&&!supplierId&&!preview)fail(400,'group_pickup_shop_required');
   const candidates=supplierId?shops.filter(s=>s.supplierId===supplierId):shops;
+  let belowMinimum=false;
   for(const shop of candidates) {
     const target={...view,carts:[],cartLines:[],foundingTesters:structuredClone(store.foundingTesters||[])};
     let result;
     try {result=createExpressDraft(target,host,{location:g.location,dropoff:g.dropoff,fulfillmentMode:g.fulfillmentMode,supplierId:shop.supplierId,files},id,at,null,owners);}
-    catch(error) {if(!supplierId&&error.status===409)continue;throw error;}
+    catch(error) {if(!supplierId&&error.status===409){if(error.code==='express_delivery_minimum_not_met')belowMinimum=true;continue;}throw error;}
     target.cartLines.forEach((line,i)=>Object.assign(line.expressPrint,{groupMemberId:fileMembers[i].userId,groupMemberName:store.users.find(u=>u.id===fileMembers[i].userId)?.name||'Group member'}));
     if(!preview) {
       const existing=store.carts.find(c=>c.id===g.cartId&&c.state==='draft');
@@ -53,7 +54,7 @@ export function buildGroupDraft(store,g,{supplierId=null,id,at,preview=false}={}
     result.body.confirmation=expressConfirmation(target.carts[0],target.cartLines);
     return {cart:target.carts[0],lines:target.cartLines,...result.body};
   }
-  fail(409,'express_shop_unavailable');
+  fail(409,belowMinimum?'express_delivery_minimum_not_met':'express_shop_unavailable');
 }
 export function recalculateGroup(store,g,{id,at,draft=null,order=null}={}) {
   const members=groupMembers(store,g);

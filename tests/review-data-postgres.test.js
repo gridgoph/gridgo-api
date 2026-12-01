@@ -225,8 +225,9 @@ for (const reviewData of [true, false]) test(`checkout, installments and deliver
   }
   const report = moneyReportingForOrder(persisted);
   assert.equal(report.platformRevenue.collectedMinor > 0, !reviewData);
+  const invoiceMonth = (await loadStore(db)).supplierInvoices.find(row => row.orderId === orderId).month;
   for (const suffix of ['', '&includeReviewData=1']) {
-    const finance = checked(await api('ops', 'GET', `/ops/finance/supplier-invoices?month=${new Date().toISOString().slice(0, 7)}${suffix}`));
+    const finance = checked(await api('ops', 'GET', `/ops/finance/supplier-invoices?month=${invoiceMonth}${suffix}`));
     assert.equal(finance.totals.expected, reviewData ? 0 : 1);
     const pricing = checked(await api('admin', 'GET', `/admin/pricing?period=this_month${suffix}`));
     assert.equal(pricing.completedThisMonth, reviewData ? 0 : 1);
