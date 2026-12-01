@@ -75,6 +75,7 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', '/ops/(?:shop-failures|colour-price-checks|special-instructions|reschedule-requests|client-shop-chats)'),
   route('GET', `/ops/shops(?:/${ID})?/(?:hours|performance)`),
   // Shop and rider approval, service lines and listing review.
+  route('GET', `/ops/riders/${ID}/commission-free`),
   route('GET', `/approval-cases(?:/${ID})?`),
   route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload)`),
   route('GET', `/users(?:/${ID}(?:/verification-documents|/production-lapses)?)?`),
