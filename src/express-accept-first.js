@@ -1,4 +1,5 @@
 import { nearestTopShopOrder } from './shop-leaderboard-months.js';
+import { expressPrinterOrder } from './express-printers.js';
 import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress } from './express-orders.js';
@@ -105,10 +106,13 @@ const clientTotal = row => row.quote.printingMinor + row.quote.gridgoFeeMinor + 
 function quotedCandidates(store, order, at) {
   const client = clientOf(store, order);
   if (!client) return [];
-  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(store, client, { ...draftBody(order), sort: 'all_davao' }, at).shops)
+  const draft = draftBody(order);
+  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(store, client, { ...draft, sort: 'all_davao' }, at).shops)
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
-  const by = sorters[SORT_BY[order.expressOrder.routing.sort]];
-  return rows.sort((a, b) => nearestTopShopOrder(order.expressOrder.routing.sort,a,b) || (by ? by(a, b) : 0) || (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity) || a.supplierId.localeCompare(b.supplierId));
+  const { sort, nearestByDistance } = order.expressOrder.routing;
+  if (sort === 'nearest' && nearestByDistance) return rows.sort(expressPrinterOrder(store, draft.dropoff ?? draft.location, sort));
+  const by = sorters[SORT_BY[sort]];
+  return rows.sort((a, b) => nearestTopShopOrder(sort,a,b) || (by ? by(a, b) : 0) || (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity) || a.supplierId.localeCompare(b.supplierId));
 }
 function candidateView(row, order) {
   return { supplierId: row.supplierId, name: row.name, printerType: row.printerType, verified: row.verified === true,

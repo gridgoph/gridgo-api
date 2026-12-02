@@ -4,7 +4,7 @@ import { routeProductTemplates } from './product-templates.js';
 import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit } from './production-time.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { previewProductionTime } from './production-time-preview.js';
-import { reviewCatalogView, includeReviewData } from './review-data.js';
+import { reviewCatalogView, includeReviewData, shopDiscoveryCatalogView } from './review-data.js';
 import { parseColourListing } from './colour-pricing.js';
 import { parseSampleListing } from './sample-first.js';
 import { routeShopHours } from './shop-hours.js';
@@ -675,7 +675,9 @@ export async function routeSupplierCatalog(args) {
   const snapshot = before ? listingSnapshot(store, before) : null;
   const priorStatus = before?.reviewStatus || "approved";
   const catalogRead = req.method === 'GET' && (isPublicSupplierCatalogRoute(req.method, url.pathname) || url.pathname.startsWith('/ops/catalog/') || url.pathname === '/me/catalog-preview');
-  const response = await routeSupplierCatalogExisting(catalogRead ? { ...args, store: reviewCatalogView(store, args.user, includeReviewData(args.user, url.searchParams)) } : args);
+  const reviewed = catalogRead ? reviewCatalogView(store, args.user, includeReviewData(args.user, url.searchParams)) : store;
+  const visible = isPublicSupplierCatalogRoute(req.method, url.pathname) ? shopDiscoveryCatalogView(reviewed, args.user) : reviewed;
+  const response = await routeSupplierCatalogExisting(visible === store ? args : {...args, store: visible});
   const item = snapshot && (store.catalogItems || []).find(row => row.id === itemId);
   const pricingChanged = response?.mutated && item && sensitiveSnapshot(snapshot) !== sensitiveSnapshot(listingSnapshot(store, item));
   if (pricingChanged) {

@@ -181,17 +181,19 @@ test('histogram buckets are inclusive, contiguous and at most ten', ()=>{
   assert.equal(expressFilterData([{selectable:false,price:null}]).price,null);
 });
 
-test('client cards show only the dated monthly badge and boost it only in Nearest',async()=>{
+test('client cards keep the dated monthly badge and sort file-aware Nearest by distance',async()=>{
   const {store,call}=setup();
   store.shopLeaderboardMonths=[{month:'2026-08',validFrom:'2026-08-31T16:00:00.000Z',validUntil:'2026-09-30T16:00:00.000Z',
     winners:[{supplierId:'shop_b',score:97,rank:1,parts:{stars:{value:5}}}]}];
   const nearest=await call('POST','/express/shops',{...pickup,sort:'nearest'});
-  assert.equal(nearest.body.shops[0].supplierId,'shop_b');
-  const row=nearest.body.shops[0];assert.equal(row.topShop,true);
+  assert.equal(nearest.body.shops[0].supplierId,'shop_a');
+  const row=nearest.body.shops.find(shop=>shop.supplierId==='shop_b');assert.equal(row.topShop,true);
   assert.deepEqual(row.topShopBadge,{type:'top_shop',month:'2026-08',validFrom:'2026-08-31T16:00:00.000Z',validUntil:'2026-09-30T16:00:00.000Z'});
   for(const key of ['score','rank','parts','acceptance','declines','gap'])assert.equal(Object.hasOwn(row,key),false,key);
   const price=await call('POST','/express/shops',{...pickup,sort:'cheapest'});
   assert.equal(price.body.shops[0].supplierId,'shop_a');
   const all=await call('POST','/express/shops',{...pickup,sort:'all_davao'});
   assert.equal(all.body.shops[0].supplierId,'shop_a');
+  const nearby=await call('POST','/express/shops',{...pickup,sort:'nearby'});
+  assert.equal(nearby.body.shops[0].supplierId,'shop_b');
 });
