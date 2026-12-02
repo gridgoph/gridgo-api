@@ -2,7 +2,7 @@ import test from 'node:test';
 import { resetDatabase } from './fixtures/reset-database.js';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore, loadHotReadStore } from '../src/postgres-store.js';
+import { loadStore, saveStore, loadHotReadStore, readFileRecord, saveArtworkPreviewPage } from '../src/postgres-store.js';
 import { createArtworkPreviews } from '../src/artwork-preview.js';
 import { authorizeFileRead } from '../src/attachments.js';
 import { createFileRetention } from '../src/file-retention.js';
@@ -22,7 +22,7 @@ test('deleting artwork during conversion cannot recreate original or derived byt
   let release; const rendered = new Promise(resolve => { release = resolve; });
   const storage = { deleteObject: async key => objects.delete(key), putObject: async ({ key }) => objects.add(key) };
   const load = () => loadStore(db), save = store => saveStore(db, store);
-  const previews = createArtworkPreviews({ database: db, load, save, storage, render: async () => { started(); await rendered; return Buffer.from('png'); } });
+  const previews = createArtworkPreviews({ database: db, readFile: (id, opts) => readFileRecord(db, id, opts), savePage: (...args) => saveArtworkPreviewPage(db, ...args), storage, render: async () => { started(); await rendered; return Buffer.from('png'); } });
   const resolving = previews.resolve('preview-file', { loadRead: () => loadHotReadStore(db, 'clerk_preview_owner', '/files/preview-file/preview-url'), sourcePath: '/unused-in-this-render-race-test', authorize: (store, file) => authorizeFileRead({ id: 'preview-owner', role: 'client' }, store, file) });
   // Attach rejection handler immediately; the fixture pauses only the renderer.
   const refused = assert.rejects(resolving, { code: 'file_not_found' });
@@ -32,4 +32,52 @@ test('deleting artwork during conversion cannot recreate original or derived byt
   release(); await refused;
   assert.equal(objects.size, 0);
   assert.equal((await load()).files.find(file => file.fileId === 'preview-file').state, 'deleted');
+});
+
+test('preview publication finishes under a held domain lock and survives its stale file save', { skip: !DATABASE_URL }, async t => {
+  const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users CASCADE');
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.users.push({ id: 'preview-owner', clerkUserId: 'clerk_preview_owner', role: 'client',
+      accountType: 'individual', email: 'owner@preview.test', name: 'Owner', createdAt: '2026-10-01T00:00:00Z' });
+    store.files.push({ fileId: 'preview-file', purpose: 'artwork', ownerId: 'preview-owner', state: 'ready',
+      size: 3, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+      objectKey: 'private/file.pdf', originalFilename: 'file.pdf',
+      createdAt: '2026-10-01T00:00:00Z' });
+    await saveStore(db, store);
+  });
+  let signalRead, releaseSave;
+  const read = new Promise(resolve => { signalRead = resolve; });
+  const maySave = new Promise(resolve => { releaseSave = resolve; });
+  const saving = db.transaction(async () => {
+    const store = await loadStore(db);
+    signalRead();
+    await maySave;
+    store.files.find(file => file.fileId === 'preview-file').savedAt = '2026-10-01T00:01:00Z';
+    await saveStore(db, store);
+  });
+  await read;
+  const storage = { putObject: async () => {}, statObject: async () => ({ size: 3 }), presignGet: async () => ({ url: 'signed' }) };
+  const previews = createArtworkPreviews({
+    database: db, readFile: (id, opts) => readFileRecord(db, id, opts),
+    savePage: (...args) => saveArtworkPreviewPage(db, ...args), storage, render: async () => Buffer.from('png'),
+  });
+  let timer;
+  try {
+    const result = await Promise.race([
+      previews.resolve('preview-file', { sourcePath: '/unused',
+        loadRead: () => loadHotReadStore(db, 'clerk_preview_owner', '/files/preview-file/preview-url'),
+        authorize: (store, file) => authorizeFileRead({ id: 'preview-owner', role: 'client' }, store, file) }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('preview waited for the domain lock')), 5000); }),
+    ]);
+    assert.equal(result.url, 'signed');
+  } finally {
+    clearTimeout(timer);
+    releaseSave();
+    await saving;
+  }
+  const file = await readFileRecord(db, 'preview-file');
+  assert.equal(file.preview.status, 'ready');
+  assert.equal(file.savedAt, '2026-10-01T00:01:00Z');
 });

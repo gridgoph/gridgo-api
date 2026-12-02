@@ -129,15 +129,12 @@ full save. Local synthetic timings do not establish production acceptance.
 
 ## Upload intake and colour work
 
-`POST /files` now authorizes its streaming intake using only the mapped identity,
-role/approval, selected-shop/profile and settings facts. Its separate pending and
-ready metadata transactions keep their existing domain lock and shared `save()`.
-Ordinary active single-client identities can reuse the scoped client writer;
-file appends carry an internal upload-only capability and allocate their exact
-ordinal from `store_collection_counts`. Missing/dirty normalization, sparse file
-layouts, foreign performance dependencies and unsupported/multi-role/team
-identities retain the complete writer. Quota, purpose, upload verdict, private
-object, audit, notifications and compensation rules are unchanged.
+`POST /files` authorizes streaming intake from the mapped identity, roles,
+approval, selected shop and settings. The pending and ready writes recheck
+authorization under the domain lock and commit only the file, its applicable
+audit or quota reservation, replay key and queued preview. File appends get
+their ordinal from `store_collection_counts`. PDF preview publication locks the
+file row and updates its rendition metadata. See [Storage API](STORAGE_API.md#post-files--streamed-upload).
 
 Upload-triggered colour analysis previously loaded the whole store both before
 rendering and again before its result commit. It now reads the selected source
@@ -148,8 +145,8 @@ ownership, unsupported identity or the existing layout/normalization conditions
 retains the complete writer. Rendering still holds the separate colour locks;
 the domain lock is acquired only for the final recheck/commit as before. Legacy
 selection order, failed-result persistence, recipient fan-out and cart schedule
-locks remain covered by old/new comparisons. Preview and compensation writers,
-unsupported uploads, positive upkeep and checkout remain follow-up full paths.
+locks remain covered by old/new comparisons. Positive upkeep and the checkout
+writer continue to use the full adapter.
 
 `scripts/benchmark-upload-intake.mjs` accepts `PERF_PHOTO_PATH` for a synthetic
 JPEG and measures API-own request logs with a local S3 protocol fixture. It grows

@@ -17,24 +17,37 @@ async function invite(db) {
     VALUES('preview_invite','client','PREVIEWFIXTURE','other@example.invalid',$1,'no_client_account')`, [AT]);
 }
 
-for (const mode of ['ready','failed']) {
-  test(`preview ${mode} save equals the full boundary including unrelated audit and staff inbox`, { skip }, async t => {
+for (const mode of ['ready', 'failed']) {
+  test(`preview ${mode} changes only the file and the upkeep timer retains unrelated audit and inbox`, { skip }, async t => {
     const db = createDatabase(process.env); t.after(() => db.close());
-    const run = async full => {
-      await setupSaveParity(db); await invite(db);
-      let output = '';
-      const api = await saveParityApi(t, full, { previewRender: mode, storageHandler, traceLoads:true, onOutput: chunk => { output += chunk; } });
-      const response = await api('client','GET','/files/art_a_active/preview-url',null,{raw:true});
-      assert.equal(response.status,mode==='ready'?200:503,response.body);
-      assert.match(output,/benchmark_full_store_load/,'rendering keeps the complete writer');
-      const rows = await saveRows(db);
-      assert.equal((await db.query("SELECT client_id FROM tester_invites WHERE id='preview_invite'")).rows[0].client_id,'other');
-      assert.equal((await db.query("SELECT count(*)::int AS n FROM audit_log WHERE action='tester_invite.joined'")).rows[0].n,1);
-      for (const userId of ['ops','admin']) assert.ok((await db.query("SELECT 1 FROM notifications WHERE user_id=$1 AND type='tester_invite_joined'",[userId])).rowCount);
-      assert.equal((await db.query("SELECT data#>>'{preview,status}' AS status FROM files WHERE file_id='art_a_active'")).rows[0].status,mode);
-      return {status:response.status,body:response.body,rows};
-    };
-    assert.deepEqual(await run(false),await run(true));
+    await setupSaveParity(db);
+    await invite(db);
+    const before = await saveRows(db);
+    let output = '';
+    const api = await saveParityApi(t, false, {
+      previewRender: mode, storageHandler, traceLoads: true, onOutput: chunk => { output += chunk; },
+    });
+    const response = await api('client', 'GET', '/files/art_a_active/preview-url');
+    assert.equal(response.status, mode === 'ready' ? 200 : 503, JSON.stringify(response.body));
+    assert.doesNotMatch(output, /benchmark_full_store_load/);
+    const { files, ...unchanged } = await saveRows(db);
+    const expected = { ...before };
+    delete expected.files;
+    assert.deepEqual(unchanged, expected);
+    assert.equal(files.find(row => row.file_id === 'art_a_active').data.preview.status, mode);
+    assert.equal((await db.query("SELECT client_id FROM tester_invites WHERE id='preview_invite'")).rows[0].client_id, null);
+
+    let upkeepOutput = '';
+    await saveParityApi(t, false, { timer: 'sweepSaveUpkeep', onOutput: chunk => { upkeepOutput += chunk; } });
+    for (let i = 0; i < 100 && !upkeepOutput.includes('fixture_timer_completed'); i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.match(upkeepOutput, /fixture_timer_completed/);
+    assert.equal((await db.query("SELECT client_id FROM tester_invites WHERE id='preview_invite'")).rows[0].client_id, 'other');
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM audit_log WHERE action='tester_invite.joined'")).rows[0].n, 1);
+    for (const userId of ['ops', 'admin']) {
+      assert.ok((await db.query("SELECT 1 FROM notifications WHERE user_id=$1 AND type='tester_invite_joined'", [userId])).rowCount);
+    }
   });
 }
 
