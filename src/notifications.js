@@ -29,12 +29,13 @@ export const INVALIDATE_RESOURCES = Object.freeze([
   "claims",
   "dispatch",
   "payouts",
-  "carts", "notifications", "identity", "catalog", "services", "availability", "settings", "location", "credits",
+  "carts", "notifications", "identity", "catalog", "services", "availability", "settings", "location", "credits", "files",
   ...STAFF_INVALIDATE_RESOURCES,
 ]);
 
 /** Party alert streams drop these; only an Operations or Super Admin session may apply them. */
 export function invalidateFrameVisible(resource, role) {
+  if (resource === 'files') return role === 'client';
   if (!STAFF_INVALIDATE_RESOURCES.includes(resource)) return true;
   return role === "ops_admin" || role === "super_admin";
 }
@@ -252,7 +253,7 @@ export function invalidateAudienceIds(store, event) {
   if (STAFF_INVALIDATE_RESOURCES.includes(event?.resource)) return opsAdminRecipientIds(store);
   const ids = new Set(event.userIds || []);
   const order = (store.orders || []).find(row => row.id === event.id);
-  if (["notifications", "identity", "credits", "calls"].includes(event.resource)) return [...ids];
+  if (["notifications", "identity", "credits", "calls", "files"].includes(event.resource)) return [...ids];
   if (event.resource === "location") {
     const order = (store.orders || []).find(o => o.id === event.id);
     return (store.users || []).filter(u => canAccessOrder(store,u.id,order,{location:true})).map(u => u.id);

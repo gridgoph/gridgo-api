@@ -207,12 +207,12 @@ cached PDF pages do not load notification, audit or location history. The graph
 rejects saves. Shared-team/worker callers, review-only Operations visibility and
 unsupported file purposes retain their complete read fallback.
 
-Rendering success or failure still acquires the domain lock and reloads the
-complete writable graph before saving. Audited artwork downloads, attachment,
-deletion/retention and upload-triggered rendering retain their full maintenance,
-audit, inbox and outbox boundary. The positive-work dispatch/Express/upkeep/call
-timers and checkout are unchanged; narrowing those writers still needs full
-shared-maintenance parity, including unrelated invitations and money guards.
+Uploads commit ready metadata and return before the PDF renderer runs.
+Preview publication locks the original file row, writes one page's metadata
+and sends a refetch event to the owning client. The existing upkeep timer
+continues to process unrelated lifecycle work with its audit and inbox writes.
+Audited artwork downloads, attachment, and deletion/retention retain their
+existing domain transactions.
 
 Run `scripts/benchmark-file-preview-reads.mjs` only against a private migrated
 test database. It replaces synthetic fixtures and compares complete and targeted

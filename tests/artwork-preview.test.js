@@ -18,17 +18,18 @@ test('page previews cache independently, authorize each read, and reject invalid
   let renders=0, authorized=0;
   const {Readable} = await import('node:stream');
   const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:async()=>({rows:[{locked:true}]})},
-    load:async()=>({files:[file]}), save:async()=>{},
+    readFile:async()=>file, savePage:async()=>{},
     storage:{statObject:async key=>({size:objects.get(key).length}),getObject:async key=>Readable.from(objects.get(key)),
       putObject:async({key,body})=>objects.set(key,body),presignGet:async key=>({url:`signed:${key}`})},
     render:async(_source,_type,options)=>{renders++;return Buffer.from(`png-${options.page}`);},
   });
   const authorize=()=>{authorized++;};
-  for(const page of [1,2,3,2])assert.equal((await previews.resolve(file.fileId,{authorize,page})).page,page);
+  const loadRead = async () => ({ files: [file] });
+  for(const page of [1,2,3,2])assert.equal((await previews.resolve(file.fileId,{authorize,loadRead,page})).page,page);
   assert.equal(renders,3);assert.equal(objects.size,4);assert.ok(authorized>=4);
   assert.equal(file.preview.status,'ready');assert.equal(file.previewPages[2].status,'ready');
-  for(const page of [0,4,-1,1.5,'2',Number.MAX_SAFE_INTEGER])await assert.rejects(previews.resolve(file.fileId,{authorize,page}),{code:'invalid_preview_page',status:400});
-  await assert.rejects(previews.resolve(file.fileId,{page:2,authorize:()=>{throw Object.assign(new Error(),{code:'forbidden'});}}),{code:'forbidden'});
+  for(const page of [0,4,-1,1.5,'2',Number.MAX_SAFE_INTEGER])await assert.rejects(previews.resolve(file.fileId,{authorize,loadRead,page}),{code:'invalid_preview_page',status:400});
+  await assert.rejects(previews.resolve(file.fileId,{page:2,loadRead,authorize:()=>{throw Object.assign(new Error(),{code:'forbidden'});}}),{code:'forbidden'});
   assert.equal(renders,3);
 });
 
@@ -37,13 +38,13 @@ test('a later-page failure and retry leave the first page usable and throttle on
   expressRendering:{key:'key'},objectKey:'private/output.pdf',size:3,preview:{status:'ready',size:3,version:1}};
  let at=Date.parse('2026-11-30T00:00:00Z'),renders=0;
  const previews=createArtworkPreviews({database:{transaction:fn=>fn(),query:async()=>({rows:[{locked:true}]})},
-  load:async()=>({files:[file]}),save:async()=>{},now:()=>new Date(at).toISOString(),
+  readFile:async()=>file,savePage:async()=>{},now:()=>new Date(at).toISOString(),
   storage:{statObject:async()=>({size:3}),putObject:async()=>{},presignGet:async()=>({url:'signed'})},
   render:async()=>{if(++renders===1)throw Object.assign(new Error(),{code:'preview_rasterization_failed',status:503});return Buffer.from('png');}});
- const options={authorize:()=>{},sourcePath:'/unused-input',page:2};
+ const options={loadRead:async()=>({files:[file]}),authorize:()=>{},sourcePath:'/unused-input',page:2};
  await assert.rejects(previews.resolve('prepared',options),{code:'preview_rasterization_failed'});
  assert.equal(file.preview.status,'ready');assert.equal(file.previewPages[2].status,'failed');
- assert.equal((await previews.resolve('prepared',{authorize:()=>{}})).page,1);
+ assert.equal((await previews.resolve('prepared',{loadRead:options.loadRead,authorize:()=>{}})).page,1);
  await assert.rejects(previews.resolve('prepared',{...options,retry:true}),{status:429});
  assert.equal(renders,1);at+=30001;
  assert.equal((await previews.resolve('prepared',{...options,retry:true})).page,2);
@@ -74,12 +75,12 @@ test('Word preview reads and Retry authorize first and never read, render or sig
   let authorized = 0;
   const unexpected = () => assert.fail('Word must not access storage, renderer, locks or save');
   const previews = createArtworkPreviews({
-    database: { transaction: fn => fn(), query: unexpected }, load: async () => ({ files: [file] }), save: unexpected,
+    database: { transaction: fn => fn(), query: unexpected }, readFile: unexpected, savePage: unexpected,
     storage: { statObject: unexpected, getObject: unexpected, putObject: unexpected, presignGet: unexpected }, render: unexpected,
   });
   for (const retry of [false, true]) {
-    await assert.rejects(previews.resolve('word', { retry, authorize: () => { authorized++; } }), { code: 'preview_word_not_available', status: 422 });
-    await assert.rejects(previews.resolve('word', { retry, authorize: () => { throw Object.assign(new Error('Denied'), { code: 'forbidden' }); } }), { code: 'forbidden' });
+    await assert.rejects(previews.resolve('word', { retry, loadRead: async () => ({ files: [file] }), authorize: () => { authorized++; } }), { code: 'preview_word_not_available', status: 422 });
+    await assert.rejects(previews.resolve('word', { retry, loadRead: async () => ({ files: [file] }), authorize: () => { throw Object.assign(new Error('Denied'), { code: 'forbidden' }); } }), { code: 'forbidden' });
   }
   assert.equal(authorized, 2);
 });
@@ -88,29 +89,42 @@ test('cached previews use a read graph without entering the full writer', async 
   const file = { fileId:'cached', purpose:'artwork', state:'ready', size:100,
     detectedContentType:'application/pdf', objectKey:'private/cached', preview:{status:'ready',size:100} };
   const unexpected = () => assert.fail('cached preview must not load or save the complete domain');
-  const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:unexpected}, load:unexpected, save:unexpected,
+  const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:unexpected}, readFile:unexpected, savePage:unexpected,
     storage:{statObject:async()=>({size:100}),presignGet:async()=>({url:'signed'})} });
   assert.equal((await previews.resolve('cached', { loadRead:async()=>({files:[file]}), authorize:()=>{} })).fileId,'cached');
 });
 
 for (const failure of [false, true]) {
-  test(`preview ${failure ? 'failure' : 'render'} reloads the full writer after acquiring the domain lock`, async () => {
-    const file = { fileId:'pending', purpose:'artwork', state:'ready', size:100,
-      detectedContentType:'application/pdf', objectKey:'private/pending' };
-    const full = { files:[structuredClone(file)], unrelated:{preserved:true} };
-    let locked = false, reads = 0, saves = 0;
-    const previews = createArtworkPreviews({ database:{transaction:fn=>fn(),query:async(sql,values)=>{
-      if (values?.[0] === 'gridgo-domain-mutation') locked=true;
-      return {rows:[{locked:true}]};
-    }}, load:async()=>{ assert.ok(locked); reads++; return full; },
-    save:async store=>{ assert.equal(store,full); assert.ok(store.unrelated.preserved); saves++; },
-    render:async()=>{ if(failure)throw Object.assign(new Error(),{code:'preview_rasterization_failed',status:503}); return Buffer.alloc(100); },
-    storage:{putObject:async()=>{},statObject:async()=>({size:100}),presignGet:async()=>({url:'signed'})} });
-    const resolving = previews.resolve('pending',{loadRead:async()=>({files:[file]}),sourcePath:'/unused-source',authorize:()=>{}});
-    if (failure) await assert.rejects(resolving,{code:'preview_rasterization_failed'});
-    else assert.equal((await resolving).fileId,'pending');
-    assert.equal(reads,1); assert.equal(saves,1);
-    assert.equal(full.files[0].preview.status,failure?'failed':'ready');
-    assert.equal(file.preview,undefined,'read graph remains unchanged');
+  test(`preview ${failure ? 'failure' : 'render'} changes only its locked file page`, async () => {
+    const file = { fileId: 'pending', purpose: 'artwork', state: 'ready', size: 100,
+      detectedContentType: 'application/pdf', objectKey: 'private/pending' };
+    let current = structuredClone(file);
+    const previews = createArtworkPreviews({
+      database: { transaction: fn => fn(), query: async (sql) => {
+        assert.match(sql, /pg_try_advisory_xact_lock.*gridgo-preview-renderer/);
+        return { rows: [{ locked: true }] };
+      } },
+      readFile: async (fileId, options) => {
+        assert.equal(fileId, file.fileId);
+        assert.equal(options.forUpdate, true);
+        return current;
+      },
+      savePage: async (locked, page, state) => {
+        assert.equal(locked, current);
+        assert.equal(page, 1);
+        current = { ...current, preview: state };
+      },
+      render: async () => {
+        if (failure) throw Object.assign(new Error(), { code: 'preview_rasterization_failed', status: 503 });
+        return Buffer.alloc(100);
+      },
+      storage: { putObject: async () => {}, statObject: async () => ({ size: 100 }), presignGet: async () => ({ url: 'signed' }) },
+    });
+    const resolving = previews.resolve('pending', { loadRead: async () => ({ files: [file] }),
+      sourcePath: '/unused-source', authorize: () => {} });
+    if (failure) await assert.rejects(resolving, { code: 'preview_rasterization_failed' });
+    else assert.equal((await resolving).fileId, 'pending');
+    assert.equal(current.preview.status, failure ? 'failed' : 'ready');
+    assert.equal(file.preview, undefined);
   });
 }

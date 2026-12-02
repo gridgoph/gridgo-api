@@ -838,7 +838,7 @@ function rowsFromStore(store) {
     });
   }
   for (const [position, file] of (store.files || []).entries()) {
-    rows.files.push({ file_id: file.fileId, owner_id: file.ownerId, purpose: file.purpose, original_filename: file.originalFilename, declared_content_type: file.declaredContentType, detected_content_type: file.detectedContentType ?? null, size_bytes: file.size ?? null, state: file.state, object_key: file.objectKey, created_at: file.createdAt, position, data: without(file, ["fileId", "ownerId", "purpose", "originalFilename", "declaredContentType", "detectedContentType", "size", "state", "objectKey", "createdAt", "references"]) });
+    rows.files.push(fileRow(file, position));
     for (const [referencePosition, reference] of (file.references || []).entries()) {
       rows.file_references.push({ file_id: file.fileId, reference_type: reference.type, reference_id: reference.id, field: reference.field, position: referencePosition, data: without(reference, ["type", "id", "field"]) });
     }
@@ -890,6 +890,26 @@ function rowsFromStore(store) {
     }
   }
   return rows;
+}
+
+function fileRow(file, position) {
+  return {
+    file_id: file.fileId, owner_id: file.ownerId, purpose: file.purpose,
+    original_filename: file.originalFilename, declared_content_type: file.declaredContentType,
+    detected_content_type: file.detectedContentType ?? null, size_bytes: file.size ?? null,
+    state: file.state, object_key: file.objectKey, created_at: file.createdAt, position,
+    data: without(file, ['fileId', 'ownerId', 'purpose', 'originalFilename', 'declaredContentType',
+      'detectedContentType', 'size', 'state', 'objectKey', 'createdAt', 'references']),
+  };
+}
+
+function fileFromRow(row, references = []) {
+  return {
+    ...row.data, fileId: row.file_id, ownerId: row.owner_id, purpose: row.purpose,
+    originalFilename: row.original_filename, declaredContentType: row.declared_content_type,
+    detectedContentType: row.detected_content_type, size: row.size_bytes, state: row.state,
+    objectKey: row.object_key, references, createdAt: row.created_at,
+  };
 }
 
 const DEVICE_TOKENS_TABLE = TABLES.find((table) => table.name === "device_tokens");
@@ -1511,15 +1531,13 @@ async function readSavedFilesGraph(database, graph, ids, searchParams) {
   await graph.read('platform_settings', 'WHERE singleton');
   const saved = jsonTruthy('savedAt');
   const ownArtwork = "owner_id = $1 AND purpose IN ('artwork', 'mockup')";
-  const usage = await database.query(`SELECT COALESCE(sum(size_bytes), 0) AS bytes FROM files
-    WHERE ${ownArtwork} AND state IN ('pending_upload', 'ready', 'delete_pending')
-    AND (${saved} OR ${jsonTruthy('saveToMyFilesRequestedAt')})`, [ids[0]]);
+  const usedBytes = await savedUploadBytes(database, ids[0]);
   await graph.read('files', `WHERE ${ownArtwork} AND state = 'ready' AND ${saved}
     ORDER BY (data->>'savedAt') COLLATE "en-x-icu" DESC, file_id COLLATE "en-x-icu" ASC LIMIT 51 OFFSET $2`, [ids[0], offset]);
   const hasMore = graph.loaded.files.length > 50;
   graph.loaded.files = graph.loaded.files.slice(0, 50);
   const store = graph.finish();
-  store.savedFilesPage = { ownerId: ids[0], offset, nextOffset: hasMore ? offset + 50 : null, usedBytes: Number(usage.rows[0].bytes) };
+  store.savedFilesPage = { ownerId: ids[0], offset, nextOffset: hasMore ? offset + 50 : null, usedBytes };
   return store;
 }
 
@@ -2001,8 +2019,7 @@ export async function loadTesterProgramIdentityStore(database, clerkSubject) {
   });
 }
 
-/** Upload intake authorizes before streaming bytes. No domain history is needed
- * until the separately locked pending/ready metadata mutations. */
+/** The initial and locked upload checks share the same identity/role facts. */
 export async function loadUploadIntakeStore(database, clerkSubject) {
   return database.snapshot(async () => {
     const graph=readGraph(database);
@@ -2020,6 +2037,71 @@ export async function loadUploadIntakeStore(database, clerkSubject) {
     await graph.read('platform_settings','WHERE singleton');
     return graph.finish();
   });
+}
+
+export async function readFileRecord(database, fileId, { forUpdate = false } = {}) {
+  const { rows: [row] } = await database.query(`SELECT * FROM files WHERE file_id=$1${forUpdate ? ' FOR UPDATE' : ''}`, [fileId]);
+  return row ? fileFromRow(row) : null;
+}
+
+export async function saveArtworkPreviewPage(database, file, page, state) {
+  const result = await database.query(`UPDATE files SET data=CASE
+    WHEN $3::int=1 THEN jsonb_set(data, '{preview}', $4::jsonb)
+    ELSE jsonb_set(data, '{previewPages}',
+      CASE WHEN jsonb_typeof(data->'previewPages')='object' THEN data->'previewPages' ELSE '{}'::jsonb END
+        || jsonb_build_object($3::int::text, $4::jsonb))
+    END WHERE file_id=$1 AND object_key=$2 AND state='ready'`,
+  [file.fileId, file.objectKey, page, state]);
+  if (!result.rowCount) throw new Error('Preview source changed inside its publication transaction');
+}
+
+export async function savedUploadBytes(database, ownerId) {
+  const { rows: [row] } = await database.query(`SELECT COALESCE(sum(size_bytes), 0)::bigint AS bytes FROM files
+    WHERE owner_id=$1 AND purpose IN ('artwork', 'mockup') AND state IN ('pending_upload', 'ready', 'delete_pending')
+      AND (${jsonTruthy('savedAt')} OR ${jsonTruthy('saveToMyFilesRequestedAt')})`, [ownerId]);
+  return row.bytes;
+}
+
+export async function readUploadReplay(database, ownerId, uploaderId, purpose, keyHash) {
+  const { rows: [row] } = await database.query(`SELECT files.*, k.request_hash FROM file_upload_keys k
+    JOIN files ON files.file_id=k.file_id
+    WHERE k.owner_id=$1 AND k.uploader_id=$2 AND k.purpose=$3 AND k.key_hash=$4`,
+  [ownerId, uploaderId, purpose, keyHash]);
+  return row ? { file: fileFromRow(row), requestHash: row.request_hash } : null;
+}
+
+export async function recordUploadKey(database, file, keyHash, requestHash) {
+  await database.query(`INSERT INTO file_upload_keys(owner_id,uploader_id,purpose,key_hash,request_hash,file_id)
+    VALUES ($1,$2,$3,$4,$5,$6)
+    ON CONFLICT (owner_id,uploader_id,purpose,key_hash) DO UPDATE SET file_id=EXCLUDED.file_id`,
+  [file.ownerId, file.createdByUserId, file.purpose, keyHash, requestHash, file.fileId]);
+}
+
+export async function insertPendingUpload(database, file) {
+  const { position, ...row } = fileRow(file, null);
+  const columns = Object.keys(row);
+  const result = await database.query(`INSERT INTO files (${columns.join(',')},position)
+    SELECT ${columns.map((_, i) => `$${i + 1}`).join(',')}, row_count
+    FROM store_collection_counts WHERE name='files'`, Object.values(row));
+  if (!result.rowCount) throw new Error('Missing file append position');
+}
+
+export async function finishPendingUpload(database, file) {
+  const { data } = fileRow(file, null);
+  const result = await database.query(`UPDATE files SET state=$2, object_key=$3, data=$4
+    WHERE file_id=$1 AND state='pending_upload'`, [file.fileId, file.state, file.objectKey, data]);
+  if (!result.rowCount) throw new Error('Pending file changed inside its upload transaction');
+}
+
+export async function appendUploadAudit(database, store, previousFile) {
+  finalizeAuditEntries(store, previousFile ? { files: [previousFile] } : null);
+  for (const entry of store.auditLog) {
+    const { id, at, actorId, actorRole, action, entityType, entityId, orderId, ...data } = entry;
+    const result = await database.query(`INSERT INTO audit_log(id,at,actor_id,actor_role,action,entity_type,entity_id,order_id,position,data)
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,row_count,$9 FROM store_collection_counts WHERE name='audit_log'`,
+    [id, at, actorId, actorRole, action, entityType, entityId, orderId, data]);
+    if (!result.rowCount) throw new Error('Missing audit append position');
+  }
 }
 
 /** The renderer needs only its selected original's immutable source facts. */
@@ -3128,7 +3210,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     if (!references.has(row.file_id)) references.set(row.file_id, []);
     references.get(row.file_id).push({ ...row.data, type: row.reference_type, id: row.reference_id, field: row.field });
   }
-  store.files = ordered(loaded.files).map((row) => ({ ...row.data, fileId: row.file_id, ownerId: row.owner_id, purpose: row.purpose, originalFilename: row.original_filename, declaredContentType: row.declared_content_type, detectedContentType: row.detected_content_type, size: row.size_bytes, state: row.state, objectKey: row.object_key, references: references.get(row.file_id) || [], createdAt: row.created_at }));
+  store.files = ordered(loaded.files).map(row => fileFromRow(row, references.get(row.file_id)));
   store.catalogItemPhotos = orderedBy(loaded.supplier_catalog_item_photos, "catalog_item_id", "sort_order", "file_id").map((row) => ({
     catalogItemId: row.catalog_item_id, fileId: row.file_id, sortOrder: row.sort_order, altText: row.alt_text, createdAt: row.created_at,
   }));
@@ -3231,7 +3313,8 @@ async function deleteMissing(database, table, before, current) {
 
 async function upsertChanged(database, table, before, current) {
   for (const [key, row] of current) {
-    if (before.has(key) && stable(before.get(key)) === stable(row)) continue;
+    const prior = before.get(key);
+    if (prior && stable(prior) === stable(row)) continue;
     if (table.appendOnly && before.has(key)) throw new Error(`${table.name} rows are append-only`);
     const placeholders = table.columns.map((_, index) => `$${index + 1}`).join(", ");
     if (table.appendOnly) {
@@ -3253,6 +3336,17 @@ async function upsertChanged(database, table, before, current) {
       continue;
     }
     const updates = updatable.map((column) => {
+      if (table.name === 'files' && column === 'data' && prior && prior.object_key === row.object_key) {
+        // A dedicated preview transaction may have published after this
+        // domain writer read the file. Preserve only untouched preview keys.
+        let data = 'EXCLUDED.data';
+        for (const key of ['preview', 'previewPages']) {
+          if (stable(prior.data[key]) !== stable(row.data[key])) continue;
+          data = `((${data}) - '${key}') || CASE WHEN files.data ? '${key}'
+            THEN jsonb_build_object('${key}', files.data->'${key}') ELSE '{}'::jsonb END`;
+        }
+        return `data = ${data}`;
+      }
       // A later request must not lose a newer sign-in when an older store snapshot is saved.
       if (table.name === "users" && column === "last_authenticated_at") {
         return `last_authenticated_at = CASE

@@ -380,6 +380,14 @@ import {
   loadClientSavePreflightStore,
   loadStore,
   loadUploadIntakeStore,
+  readFileRecord,
+  saveArtworkPreviewPage,
+  readUploadReplay,
+  recordUploadKey,
+  savedUploadBytes,
+  insertPendingUpload,
+  finishPendingUpload,
+  appendUploadAudit,
   loadColourSourceStore,
   loadColourSaveStore,
   loadClientBootstrapStore,
@@ -409,7 +417,16 @@ validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
 const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
   loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
-const artworkPreviews = createArtworkPreviews({ database, storage: objectStorage, load: () => load(), save: store => save(store), now });
+const artworkPreviews = createArtworkPreviews({
+  database, storage: objectStorage, now,
+  readFile: (fileId, options) => readFileRecord(database, fileId, options),
+  savePage: (file, page, state) => saveArtworkPreviewPage(database, file, page, state),
+  onChange: async file => {
+    const store = await loadDeliveryStore(database, { userIds: [file.ownerId] });
+    queueInvalidate(store, { resource: 'files', id: file.fileId, userIds: [file.ownerId] });
+    await realtimeTransport.enqueue(store, []);
+  },
+});
 // Push is optional configuration, not a startup requirement. A hosted pilot
 // without a usable service-account file must still serve every route — the
 // phones simply fall back to in-app and SSE delivery — because the deploy that
@@ -789,17 +806,60 @@ function now() {
 
 async function compensatePendingFile(fileId, objectKey) {
   try {
+    // A commit may have reached PostgreSQL even if the connection lost its reply.
+    const pending = await readFileRecord(database, fileId);
+    if (pending?.state !== 'pending_upload') return;
     await objectStorage.deleteObject(objectKey);
     await enqueueMutation(async () => {
-      const latestStore = await load();
-      const latestFile = findFile(latestStore, fileId);
+      const latestFile = await readFileRecord(database, fileId);
       if (latestFile?.state !== "pending_upload") return;
       markFileDeleted(latestFile, now());
-      await save(latestStore);
+      await finishPendingUpload(database, latestFile);
     });
   } catch {
     // The pending record is the durable reconciliation marker for the next successful boot.
   }
+}
+
+let previewDrainBusy = false;
+let previewRetryTimer;
+async function drainArtworkPreviews() {
+  if (previewDrainBusy || storageInitializing) return;
+  previewDrainBusy = true;
+  try {
+    for (;;) {
+      const { rows: [job] } = await database.query(
+        'SELECT file_id FROM artwork_preview_queue ORDER BY queued_at, file_id LIMIT 1',
+      );
+      if (!job) break;
+      await artworkPreviews.prewarm(job.file_id);
+      await database.query('DELETE FROM artwork_preview_queue WHERE file_id=$1', [job.file_id]);
+    }
+  } catch (error) {
+    if (error.code === 'preview_busy') {
+      previewRetryTimer ??= setTimeout(() => {
+        previewRetryTimer = undefined;
+        void drainArtworkPreviews();
+      }, 1_000).unref();
+    } else {
+      console.warn('artwork preview queue deferred');
+    }
+  } finally {
+    previewDrainBusy = false;
+  }
+}
+
+function validateUploadKey(value) {
+  if (value === undefined) return;
+  if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(value)) {
+    throw new AttachmentError(400, 'invalid_idempotency_key', 'Use a 1 to 200 character Idempotency-Key.');
+  }
+}
+
+async function measureUploadPhase(timing, phase, work) {
+  const started = performance.now();
+  try { return await work(); }
+  finally { timing[phase] += performance.now() - started; }
 }
 
 function writeJsonResponse(res, status, body) {
@@ -810,6 +870,12 @@ function writeJsonResponse(res, status, body) {
       body.fields && typeof body.fields === "object" ? Object.keys(body.fields) : [];
   }
   const payload = JSON.stringify(body);
+  if (res.gridgoUploadTiming) {
+    const { started, ...phases } = res.gridgoUploadTiming;
+    phases.total = performance.now() - started;
+    res.setHeader('Server-Timing', Object.entries(phases).map(([name, duration]) => `${name};dur=${duration.toFixed(1)}`).join(', '));
+    res.setHeader('Access-Control-Expose-Headers', 'Server-Timing, Retry-After');
+  }
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     ...(res.gridgoCorsHeaders || {}),
@@ -2757,9 +2823,10 @@ async function handleAuditedRequest(req, res) {
       ? await loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req)) : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
     // legacy graph (including checkout) retains its established boundary.
-    if (!scopedClientStore) await expireElapsedIssueWindows();
-    let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
+    const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead) await expireElapsedIssueWindows();
+    let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
@@ -2773,7 +2840,6 @@ async function handleAuditedRequest(req, res) {
         [notificationClaims.claims.sub,notificationClaims.claims.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : '']);
       if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
     }
-    const uploadIntake = req.method === 'POST' && pathname === '/files';
     let store = uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null)
       : notificationRead
@@ -2786,11 +2852,11 @@ async function handleAuditedRequest(req, res) {
         after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
         role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
         sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
-      }) : scopedClientStore || await load();
+      }) : filePreviewRead ? await loadStore(database) : scopedClientStore || await load();
 
     res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
     // These subresources project frozen order facts, never rider wallet balances.
-    if (!(hotRead && (isOrderSubresourceReadPath(pathname) || filePreviewRead))) await hydrateCashWallets(database,store);
+    if (!filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) await hydrateCashWallets(database,store);
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -3976,9 +4042,9 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
-      const { fields, file } = await parseMultipartStream(req, req.headers["content-type"], {
-        tempDir: path.join(ROOT, ".tmp", "uploads"),
-      });
+      const timing = res.gridgoUploadTiming;
+      const { fields, file } = await measureUploadPhase(timing, 'receive', () =>
+        parseMultipartStream(req, req.headers["content-type"], { tempDir: path.join(ROOT, ".tmp", "uploads") }));
       try {
         const unexpectedFields = Object.keys(fields).filter((name) => !['purpose', 'saveToMyFiles'].includes(name));
         if (unexpectedFields.length) {
@@ -3999,72 +4065,88 @@ async function handleAuditedRequest(req, res) {
         if (saveToMyFiles && !['artwork', 'mockup'].includes(purpose)) {
           throw new AttachmentError(400, 'saved_file_purpose_not_allowed', 'Only artwork and design mockups can be saved to My files.');
         }
-        let detectedContentType = await validateUploadFromDisk(file, purpose);
-        if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
-        if (storageInitializing) {
-          throw new AttachmentError(503, "storage_initializing", "MinIO file recovery is still finishing. Wait a moment, then try the file action again.");
-        }
-        const fileId = id("file");
-        const createdAt = now();
-        const datePath = createdAt.slice(0, 10).replaceAll("-", "/");
-        const extension = path.extname(file.originalFilename).toLowerCase();
-        const objectKey = `${purpose}/${datePath}/${fileId}${extension}`;
-        // Read before the bytes leave for storage: this is the one moment the
-        // file is on local disk, and re-downloading it later to measure it
-        // would cost a round trip per upload.
-        const detected = await readArtworkMeasurements(file, detectedContentType, purpose);
-        const artworkCheck = purpose === "artwork" ? await checkArtworkUpload(file, detectedContentType, createdAt) : null;
-        const pending = createPendingFile({
-          fileId,
-          objectKey,
-          user,
-          purpose,
-          file,
-          detectedContentType,
-          detected,
-          at: createdAt,
+        const key = req.headers['idempotency-key'];
+        validateUploadKey(key);
+        const requestHash = key !== undefined && crypto.createHash('sha256').update(JSON.stringify([
+          file.sha256, file.originalFilename, file.declaredContentType ?? null, saveToMyFiles,
+        ])).digest('hex');
+        const pending = await measureUploadPhase(timing, 'check', async () => {
+          let detectedContentType = await validateUploadFromDisk(file, purpose);
+          if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
+          if (storageInitializing) {
+            throw new AttachmentError(503, "storage_initializing", "MinIO file recovery is still finishing. Wait a moment, then try the file action again.");
+          }
+          const createdAt = now();
+          const fileId = id("file");
+          const datePath = createdAt.slice(0, 10).replaceAll("-", "/");
+          const extension = path.extname(file.originalFilename).toLowerCase();
+          const objectKey = `${purpose}/${datePath}/${fileId}${extension}`;
+          const detected = await readArtworkMeasurements(file, detectedContentType, purpose);
+          const record = createPendingFile({ fileId, objectKey, user, purpose, file, detectedContentType, detected, at: createdAt });
+          if (purpose === 'client_shop_chat_attachment') {
+            if (detectedContentType.startsWith('image/')) record.metadataSanitizedAt = createdAt;
+            record.chatSafety = await scanChatMedia(file.tempPath, detectedContentType);
+          }
+          if (purpose === 'artwork') record.artworkCheck = await checkArtworkUpload(file, detectedContentType, createdAt);
+          return record;
         });
-
-        if (purpose === 'client_shop_chat_attachment') {
-          if (detectedContentType.startsWith('image/')) pending.metadataSanitizedAt = createdAt;
-          pending.chatSafety = await scanChatMedia(file.tempPath, detectedContentType);
-        }
-        if (artworkCheck) pending.artworkCheck = artworkCheck;
-
-        await enqueueMutation(async () => {
-          const latestStore = await loadClientSaveStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, '/files', { fileId }) || await load();
+        const { fileId, objectKey, createdAt, detectedContentType } = pending;
+        const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
+        const uploadTransaction = (work) => measureUploadPhase(timing, 'meta', () => enqueueMutation(async () => {
+          const latestStore = await loadUploadIntakeStore(database, clerkSubject);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
+          return work(latestStore, latestUser);
+        }));
+        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+
+        const replay = await uploadTransaction(async (latestStore, latestUser) => {
           if (!latestUser) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
           }
           authorizeFileUpload(latestUser, purpose);
+          if (latestUser.id !== pending.ownerId) {
+            throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
+          }
           pending.createdByUserId = actorUserId(latestUser);
+          const keyHash = key === undefined ? null : crypto.createHash('sha256')
+            .update(JSON.stringify([key, latestUser.actorPinStaffId ?? null])).digest('hex');
+          if (keyHash) {
+            const prior = await readUploadReplay(database, pending.ownerId, pending.createdByUserId, purpose, keyHash);
+            if (prior && prior.requestHash !== requestHash) {
+              throw new AttachmentError(409, 'idempotency_key_conflict', 'Use a new Idempotency-Key for a different upload.');
+            }
+            if (prior?.file.state === 'ready') return prior.file;
+            if (prior?.file.state === 'pending_upload') {
+              res.setHeader('Retry-After', '1');
+              throw new AttachmentError(409, 'upload_in_progress', 'This upload is finishing. Retry with the same key.');
+            }
+            if (prior && (prior.file.state !== 'deleted' || prior.file.readyAt)) {
+              throw new AttachmentError(409, 'idempotency_file_unavailable', 'This upload was removed. Use a new key to upload again.');
+            }
+          }
           latestStore.files.push(pending);
           if (saveToMyFiles) {
+            latestStore.savedFilesPage = { ownerId: latestUser.id, usedBytes: await savedUploadBytes(database, latestUser.id) };
             setFileSaved(latestStore, latestUser, fileId, true, createdAt, { pendingUpload: true });
             audit(latestStore, { actor: latestUser, action: 'file.saved', entityType: 'file', entityId: fileId });
           }
-          await save(latestStore);
+          await insertPendingUpload(database, pending);
+          if (keyHash) await recordUploadKey(database, pending, keyHash, requestHash);
+          if (saveToMyFiles) await appendUploadAudit(database, latestStore);
+          return null;
         });
+        if (replay) return send(res, 200, projectUpload(replay));
 
         try {
-          await objectStorage.ensureBucket();
-          await objectStorage.putObject({
+          await measureUploadPhase(timing, 'store', () => objectStorage.putObject({
             key: objectKey,
             body: fs.createReadStream(file.tempPath),
             contentType: detectedContentType,
             size: file.size,
             privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature"].includes(purpose),
-          });
-        } catch (error) {
-          await compensatePendingFile(fileId, objectKey);
-          throw error;
-        }
-        try {
-          const ready = await enqueueMutation(async () => {
-            const latestStore = await loadClientSaveStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, '/files', { fileId }) || await load();
-            const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
-            const latestFile = findFile(latestStore, fileId);
+          }));
+          const ready = await uploadTransaction(async (latestStore, latestUser) => {
+            const latestFile = await readFileRecord(database, fileId);
             if (!latestUser || latestUser.id !== pending.ownerId || !latestFile) {
               throw new AttachmentError(
                 401,
@@ -4073,28 +4155,26 @@ async function handleAuditedRequest(req, res) {
               );
             }
             authorizeFileUpload(latestUser, purpose);
+            const previous = purpose === 'supplier_invoice' ? { ...latestFile } : null;
             markFileReady(latestFile, now());
-            if (purpose === 'supplier_invoice') {
+            const colour = queueColourRequest(latestFile, sourceColourRequest(latestStore.settings), now());
+            await finishPendingUpload(database, latestFile);
+            if (isPreviewDocument(latestFile)) {
+              await database.query('INSERT INTO artwork_preview_queue(file_id, queued_at) VALUES ($1,$2)', [fileId, latestFile.readyAt]);
+            }
+            if (previous) {
+              latestStore.files.push(latestFile);
               audit(latestStore, { actor: latestUser, action: 'supplier_invoice.scan_uploaded', entityType: 'file', entityId: fileId,
                 detail: { fileId, supplierId: latestUser.id, contentType: latestFile.detectedContentType, size: latestFile.size } });
+              await appendUploadAudit(database, latestStore, previous);
             }
-            queueColourRequest(latestFile, sourceColourRequest(latestStore.settings), now());
-            await save(latestStore);
+            if (colour) database.afterCommit(() => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); });
             return latestFile;
           });
-          if (isPreviewDocument(ready)) {
-            try {
-              await artworkPreviews.resolve(fileId, { sourcePath: file.tempPath,
-                authorize: (current, record) => authorizeFileRead(user, current, record) });
-            } catch (error) {
-              // Original upload remains usable even when rendering/storage fails.
-              logPreviewFailure(fileId, 'upload', error);
-            }
-            try { ready.preview = findFile(await loadHotReadStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, `/files/${fileId}`), fileId)?.preview; }
-            catch (error) { logPreviewFailure(fileId, 'upload_metadata', error); }
-          }
           // A fileId is the readiness signal and is returned only after PutObject and ready metadata both persist.
-          return send(res, 201, { file: publicFile(ready, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+          send(res, 201, projectUpload(ready));
+          if (isPreviewDocument(ready)) setImmediate(() => { void drainArtworkPreviews(); });
+          return;
         } catch (error) {
           await compensatePendingFile(fileId, objectKey);
           throw error;
@@ -4129,7 +4209,7 @@ async function handleAuditedRequest(req, res) {
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
         const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST',
-          loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : undefined });
+          loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : () => loadStore(database) });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
     }
@@ -4482,7 +4562,8 @@ async function handleAuditedRequest(req, res) {
       const unsubscribe = notificationEvents.subscribe(user.id, writeNotification);
       const unsubscribeInvalidate = notificationEvents.subscribeInvalidate(user.id, (payload, committedStore = store) => {
         if (workerSessionLocked(committedStore)) {res.end();return;}
-        if (!invalidateFrameVisible(payload.resource, eventRole)) return;
+        const requiredRole = eventRole || (payload.resource === 'files' ? user.role : undefined);
+        if (!invalidateFrameVisible(payload.resource, requiredRole)) return;
         if (testOperations && !reviewSubject(committedStore, payload)) return;
         if (streamShopId && payload.resource === 'identity') {
           const current = shopMembershipsFor(committedStore, user.id).find(m => m.shopId === streamShopId);
@@ -4491,7 +4572,7 @@ async function handleAuditedRequest(req, res) {
             res.end(); return;
           }
         }
-        if (eventRole && !(eventRole === 'supplier' ? hasSupplierAppAccess(committedStore, user.id) : hasRole(committedStore,user.id,eventRole)) && payload.resource !== 'identity') return;
+        if (requiredRole && !(requiredRole === 'supplier' ? hasSupplierAppAccess(committedStore, user.id) : hasRole(committedStore,user.id,requiredRole)) && payload.resource !== 'identity') return;
         if (payload.resource === 'calls' && !['delivery', 'pickup'].some(pair => callParty(
           { id: user.id, role: eventRole || user.role }, (committedStore.orders || []).find(o => o.id === payload.id), committedStore, pair))) return;
         if (payload.resource === 'location' && payload.id && !canAccessOrder(committedStore,user.id,(committedStore.orders || []).find(o=>o.id===payload.id),{role:eventRole,location:true})) return;
@@ -8468,6 +8549,8 @@ async function handleAuditedRequest(req, res) {
     }
     if (isEarlyAccessRoute(pathname) || isStaffEarlyAccessRoute(pathname)) {
       console.error({ event: 'early_access_request_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
+    } else if (req.method === 'POST' && pathname === '/files') {
+      console.error({ event: 'file_upload_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     } else if (pathname.startsWith('/me/shop-team')) {
       // PostgreSQL errors can include entire invite rows in detail/message.
       // Keep hashes and recipient data out of diagnostics, including failed saves.
@@ -8485,6 +8568,10 @@ async function handleAuditedRequest(req, res) {
 function logHttpRequest(req, res, pathname, started) {
   if (req.method === "GET" && pathname === "/health") return;
   res.on("finish", () => {
+    if (res.gridgoUploadTiming) {
+      console.log(`[gridgo-api] POST /files ${res.statusCode} ${Date.now() - started}ms ${res.getHeader('Server-Timing') || ''}`);
+      return;
+    }
     const claims = req.gridgoVerifiedClaims?.claims;
     let clerk = "clerk=none";
     if (claims?.sub) clerk = `clerk=${String(claims.sub).slice(0, 10)}…`;
@@ -8510,6 +8597,9 @@ const server = http.createServer((req, res) => {
     pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
+  }
+  if (req.method === 'POST' && pathname === '/files') {
+    res.gridgoUploadTiming = { started: performance.now(), receive: 0, check: 0, meta: 0, store: 0 };
   }
   logHttpRequest(req, res, pathname, Date.now());
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
@@ -8882,6 +8972,7 @@ async function runLifecycleWork() {
         });
       },
       drainColourAnalyses,
+      () => { void drainArtworkPreviews(); },
       async () => {
         // Term end, unanswered requests and unclaimed list contacts.
         if (!await memberListWorkDue(database, now())) return;
@@ -8944,6 +9035,7 @@ server.listen(PORT, HOST, () => {
     })
     .finally(() => {
       storageInitializing = false;
+      void drainArtworkPreviews();
       void runFileRetention();
       setInterval(runFileRetention, 24 * 60 * 60 * 1000).unref();
     });
