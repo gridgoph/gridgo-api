@@ -113,7 +113,7 @@ test('staff visibility writes persist per audience with history while active pic
   assert.ok((await ids('client', express)).includes('supplier'));
 });
 
-test('Test Operations can change review-shop visibility and read its own audit entry', {skip}, async t => {
+test('Test Operations can change review shops and read changes by other review staff', {skip}, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -121,6 +121,9 @@ test('Test Operations can change review-shop visibility and read its own audit e
   for (const user of store.users) {
     if (['client', 'ops', 'supplier'].includes(user.id)) user.reviewData = true;
   }
+  store.users.push({...store.users.find(user => user.id === 'ops'), id: 'next_ops', clerkUserId: 'clerk_next_ops',
+    name: 'Second reviewer', email: 'next_ops@example.invalid'});
+  store.userRoleMemberships.push({userId: 'next_ops', role: 'ops_admin', createdAt: AT});
   await db.transaction(() => saveStore(db, store));
   const api = await apiForTest(t, domainClockEnv(AT));
   const list = ok(await api('ops', 'GET', '/ops/shops/map-visibility'));
@@ -131,4 +134,7 @@ test('Test Operations can change review-shop visibility and read its own audit e
   const changed = ok(await api('ops', 'PATCH', detail, {expectedVersion: 1, clients: false}));
   assert.equal(changed.history[0].actorId, 'ops');
   assert.deepEqual(ok(await api('ops', 'GET', detail)), changed);
+  const restored = ok(await api('next_ops', 'PATCH', detail, {expectedVersion: 2, clients: true}));
+  assert.deepEqual(restored.history.map(row => row.actorId), ['next_ops', 'ops']);
+  for (const actor of ['ops', 'next_ops']) assert.deepEqual(ok(await api(actor, 'GET', detail)), restored);
 });
