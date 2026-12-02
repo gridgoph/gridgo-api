@@ -1,5 +1,6 @@
 import { availableDispatch, riderOfferVisible } from './dispatch-policy.js';
-import { eligibleRiderIds, queueInvalidate, queueOrderInvalidate } from './notifications.js';
+import { approvedRole, riderCanReceiveOrder, riderDispatchLevel, starterOrderEligible, queueInvalidate, queueOrderInvalidate } from './notifications.js';
+import { hasStartedRiding, riderCase, starterJobCount, STARTER_JOB_LIMIT } from './rider-starter.js';
 import { notifyAdmins } from './domain-events.js';
 import { sameReviewData } from './review-data.js';
 import { cashCovered, cashAmounts, cashAmountKey } from './cash-policy.js';
@@ -20,14 +21,24 @@ function finish(store, order, status, ctx) {
   queueInvalidate(store, { resource: 'dispatch', id: order.id, userIds: [offer.riderId] });
 }
 
-/** Run only on the complete graph under the domain transaction lock. No pricing or new eligibility filters. */
+/** Run only on the complete graph under the domain transaction lock. */
 export function reconcileDispatchOffers(store, ctx) {
   let changed = false;
-  const riders = eligibleRiderIds(store).map(id => store.users.find(u => u.id === id)).filter(Boolean);
+  const levels = new Map();
+  const users = new Map((store.users || []).map(user => [user.id, user]));
+  for (const member of store.userRoleMemberships || []) {
+    if (member.role !== 'rider' || !users.has(member.userId)) continue;
+    const level = riderDispatchLevel(store, member.userId, ctx.at);
+    if (level) levels.set(member.userId, level);
+  }
+  const riders = [...levels.keys()].map(id => users.get(id));
+  const started = new Set((store.approvalCases || []).filter(row => row.kind === 'rider' && hasStartedRiding(row)).map(row => row.userId));
+  const canOffer = (order, rider) => sameReviewData(order, rider) && cashCovered(store, order, rider.id)
+    && (levels.get(rider.id) === 'approved' || starterOrderEligible(store, order));
   // Close obsolete reservations before allocating, so a hold/assignment releases its slot immediately.
   for (const order of store.orders || []) {
     if (order.dispatchOffer?.status !== 'offered') continue;
-    const recipient = riders.find(r => r.id === order.dispatchOffer.riderId && sameReviewData(order, r) && cashCovered(store,order,r.id)
+    const recipient = riders.find(r => r.id === order.dispatchOffer.riderId && canOffer(order, r)
       && (!order.cash || order.cashProgress?.redelivery?.paidAt || cashAmountKey(order.dispatchOffer.cashAmounts)===cashAmountKey(cashAmounts(order))));
     const status = order.riderId ? (order.riderId === order.dispatchOffer.riderId ? 'accepted' : 'withdrawn')
       : !availableDispatch(order, store, ctx.at) || !recipient ? 'withdrawn'
@@ -37,9 +48,13 @@ export function reconcileDispatchOffers(store, ctx) {
   const busy = new Set(store.orders.filter(o => o.dispatchOffer?.status === 'offered').map(o => o.dispatchOffer.riderId));
   const orders = [...store.orders].sort((a, b) => stableId(a.readyAt || a.createdAt || '', b.readyAt || b.createdAt || '') || stableId(a.id, b.id));
   for (const order of orders) {
-    if (!availableDispatch(order, store, ctx.at) || order.dispatchOffer?.status==='offered' || !order.cash && order.dispatchOffer?.status==='exhausted') continue;
+    if (!availableDispatch(order, store, ctx.at) || order.dispatchOffer?.status==='offered') continue;
     const attempted = new Set((order.dispatchOfferAttempts || []).filter(a => ['declined', 'expired'].includes(a.status)).map(a => a.riderId));
-    const remaining = riders.filter(r => sameReviewData(order, r) && !attempted.has(r.id) && cashCovered(store,order,r.id));
+    const remaining = riders.filter(r => !attempted.has(r.id) && canOffer(order, r));
+    // Starter intake, a returned slot or full approval can make a rider newly
+    // eligible. Never retry a rider who already declined or timed out.
+    if (!order.cash && order.dispatchOffer?.status === 'exhausted'
+      && !remaining.some(rider => started.has(rider.id))) continue;
     const next = remaining.filter(r => !busy.has(r.id)).sort((a, b) => stableId(a.lastDispatchOfferAt || '', b.lastDispatchOfferAt || '') || stableId(a.id, b.id))[0];
     if (!next) {
       const status = remaining.length ? 'waiting' : 'exhausted';
@@ -71,7 +86,9 @@ export function reconcileDispatchOffers(store, ctx) {
 }
 
 export function requireDispatchOffer(store, order, riderId, offerId, at) {
-  if (!order || !availableDispatch(order, store, at) || !riderOfferVisible(order, riderId, at)) fail('not_offerable');
+  if (!order || !availableDispatch(order, store, at) || !riderOfferVisible(order, riderId, at)
+    || !sameReviewData(order, store.users.find(user => user.id === riderId))
+    || !riderCanReceiveOrder(store, riderId, order, at)) fail('not_offerable');
   // Released rider builds can accept their current reservation without knowing its ID.
   if (offerId != null && offerId !== order.dispatchOffer.id) fail('dispatch_offer_stale');
 }
@@ -83,4 +100,28 @@ export function declineDispatchOffer(store, order, riderId, offerId, ctx) {
   finish(store, order, 'declined', ctx);
   reconcileDispatchOffers(store, ctx);
   return true;
+}
+
+export function recordStarterAcceptance(store, order, riderId, { at, id, audit }) {
+  if (approvedRole(store, riderId, 'rider')) return;
+  const approvalCase = riderCase(store, riderId);
+  const starter = approvalCase.riderReview.starter;
+  const attempts = (order.starterRiderAcceptances ||= {});
+  (attempts[riderId] ||= []).push({ acceptedAt: at, offerId: order.dispatchOffer.id });
+  const jobsUsed = starterJobCount(store, riderId);
+  audit(store, { action: 'rider.starter_job_accepted', entityType: 'order', entityId: order.id, orderId: order.id,
+    detail: { riderId, jobsUsed } });
+  queueInvalidate(store, { resource: 'identity', userIds: [riderId] });
+  queueInvalidate(store, { resource: 'approvals', id: approvalCase.id });
+
+  const reminders = (starter.reminders ||= {});
+  if (![3, 4].includes(jobsUsed) || reminders[jobsUsed]) return;
+  reminders[jobsUsed] = at;
+  (store.notifications ||= []).push({ id: id('ntf'), userId: riderId, appRole: 'rider',
+    type: 'rider_starter_documents_reminder', approvalCaseId: approvalCase.id,
+    title: 'Unlock more delivery orders',
+    body: `${STARTER_JOB_LIMIT - jobsUsed} Starter orders left. Upload your OR/CR, motorcycle photo and resume to unlock more orders.`,
+    at, read: false });
+  notifyAdmins(store, 'rider_starter_documents_reminder', 'Starter rider document reminder queued', order,
+    `starter-documents:${riderId}:${jobsUsed}`, { createId: id, at });
 }
