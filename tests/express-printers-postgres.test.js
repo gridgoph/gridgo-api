@@ -87,6 +87,29 @@ test('late A3 evidence is refused; lifecycle expiry commits cancellation, audit,
  for(const userId of ['client','ops','admin'])assert.ok(loaded.notifications.some(n=>n.orderId===orderId&&n.userId===userId));
 });
 
+test('file-aware opt-in lists an approved shop that cannot print the selected paper', {skip}, async t => {
+ const {db,api,request}=await setup(t,'a3');
+ const store=await loadStore(db);
+ const option=store.catalogOptions.find(row=>row.id==='paper_item_replacement');
+ option.label='A4';
+ option.specBinding={fieldCode:'size',value:'A4'};
+ await db.transaction(()=>saveStore(db,store));
+
+ const oldList=ok(await api('client','POST','/express/shops',request));
+ assert.deepEqual(oldList.shops.map(shop=>shop.supplierId),['supplier']);
+ const body={...request,includeUnavailable:true};
+ const list=ok(await api('client','POST','/express/shops',body));
+ assert.deepEqual(list.shops.map(shop=>[shop.supplierId,shop.expressAvailable]),[['supplier',true],['replacement',false]]);
+ assert.deepEqual(list.shops[0].quote,oldList.shops[0].quote);
+ const unavailable=list.shops[1];
+ assert.equal(unavailable.unavailableReason,'product_not_offered');
+ assert.equal(unavailable.selectable,false);
+ assert.equal(unavailable.price,undefined);
+ const draft=await api('client','POST','/express/drafts',{...request,supplierId:'replacement'});
+ assert.equal(draft.status,409);
+ assert.equal((await db.query('SELECT count(*)::int AS n FROM client_carts')).rows[0].n,0);
+});
+
 test('automatic selection permission round trips through PostgreSQL and refuses a later fare above the client cap',{skip},async t=>{
  const {db,api,request}=await setup(t,'a3');
  let store=await loadStore(db);
