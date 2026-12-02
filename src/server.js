@@ -1,3 +1,4 @@
+import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
@@ -508,7 +509,11 @@ async function broadcastPlayOptin({ app, recipientIds, actor, at }) {
   return announcement;
 }
 
-async function save(view, { notificationsOnly = false } = {}) {
+function save(view, options) {
+  return timeRequestPhase('save', () => saveDomain(view, options));
+}
+
+async function saveDomain(view, { notificationsOnly = false } = {}) {
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -717,7 +722,7 @@ async function legalResponse(req, res, url, user = null) {
   if (result.csv != null) {
     res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="legal-acceptances.csv"',
-      'Access-Control-Expose-Headers': 'X-Next-Offset',
+      'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset',
       ...(result.nextOffset != null ? {'X-Next-Offset':String(result.nextOffset)} : {}) });
     res.end(result.csv);
   } else send(res,result.status,result.body);
@@ -804,11 +809,6 @@ async function compensatePendingFile(fileId, objectKey) {
 
 function writeJsonResponse(res, status, body) {
   if (res.writableEnded || res.destroyed) return;
-  if (status >= 400 && body && typeof body === "object") {
-    res.gridgoError = typeof body.error === "string" ? body.error : "";
-    res.gridgoErrorFields =
-      body.fields && typeof body.fields === "object" ? Object.keys(body.fields) : [];
-  }
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -1165,7 +1165,7 @@ async function verifiedClerkClaimsFor(req) {
   const token = m?.[1] || null;
   if (!token) return null;
   if (!req.gridgoVerifiedClaims) {
-    req.gridgoVerifiedClaims = await verifyClerkClaims(token, AUTH);
+    req.gridgoVerifiedClaims = await timeRequestPhase("auth", () => verifyClerkClaims(token, AUTH));
   }
   return req.gridgoVerifiedClaims;
 }
@@ -1184,7 +1184,7 @@ async function testOperationsSession(req) {
 async function authenticateRequest(req, store) {
   const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   const verified = await verifiedClerkClaimsFor(req);
-  const auth = await authenticateBearerToken(m?.[1] || null, store, AUTH, verified);
+  const auth = await timeRequestPhase("auth", () => authenticateBearerToken(m?.[1] || null, store, AUTH, verified));
   if (auth.user) {
     bindShopDeviceRequest(store,req,auth.user);
     setAuditActor(auth.user);
@@ -1285,7 +1285,7 @@ async function recordStaffSignIn(req, store, user) {
  */
 async function verifyClerkBeforeMutation(req, pathname) {
   const verified = await verifiedClerkClaimsFor(req);
-  await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+  await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
   const needsClerkProfile = [
     "/auth/staff/redeem",
     "/auth/shop-invites",
@@ -2000,7 +2000,7 @@ function audit(store, entry) {
  */
 
 async function load() {
-  return hydrateCashWallets(database,await loadStore(database));
+  return timeRequestPhase("load", async () => hydrateCashWallets(database, await loadStore(database)));
 }
 
 async function expireElapsedIssueWindows() {
@@ -2505,7 +2505,9 @@ async function handleAuditedRequest(req, res) {
       res.gridgoCorsHeaders = {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id",
+        "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset",
+        "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
         Vary: "Origin",
       };
@@ -2518,7 +2520,7 @@ async function handleAuditedRequest(req, res) {
     // Mutations also check before provider/preflight work and recheck here under their lock.
     if (hasBearerToken(req) || req.headers['x-gridgo-worker-token']) {
       const verified=await verifiedClerkClaimsFor(req);
-      await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+      await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
     }
 
     if (req.method === 'GET' && pathname.startsWith('/product-template-photos/')) {
@@ -2754,7 +2756,7 @@ async function handleAuditedRequest(req, res) {
 
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
-      ? await loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req)) : null;
+      ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req))) : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
     // legacy graph (including checkout) retains its established boundary.
     if (!scopedClientStore) await expireElapsedIssueWindows();
@@ -2774,7 +2776,7 @@ async function handleAuditedRequest(req, res) {
       if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
     }
     const uploadIntake = req.method === 'POST' && pathname === '/files';
-    let store = uploadIntake
+    let store = await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null)
       : notificationRead
       ? await (pathname === '/notifications' ? loadInboxStore : loadNotificationStore)(database, notificationClaims?.claims?.sub || null, {
@@ -2786,11 +2788,11 @@ async function handleAuditedRequest(req, res) {
         after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
         role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
         sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
-      }) : scopedClientStore || await load();
+      }) : scopedClientStore || await load());
 
     res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
     // These subresources project frozen order facts, never rider wallet balances.
-    if (!(hotRead && (isOrderSubresourceReadPath(pathname) || filePreviewRead))) await hydrateCashWallets(database,store);
+    if (!(hotRead && (isOrderSubresourceReadPath(pathname) || filePreviewRead))) await timeRequestPhase("load", () => hydrateCashWallets(database,store));
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -6489,7 +6491,7 @@ async function handleAuditedRequest(req, res) {
       if (result.csv != null) {
         res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="gridgo-audit.csv"', 'X-Content-Type-Options': 'nosniff',
-          'Access-Control-Expose-Headers': 'X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
+          'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
         return res.end(result.csv);
       }
       return send(res, result.status, result.body);
@@ -8473,7 +8475,8 @@ async function handleAuditedRequest(req, res) {
       // Keep hashes and recipient data out of diagnostics, including failed saves.
       console.error({ event: 'shop_invite_request_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     } else {
-      console.error(err);
+      console.error({ event: 'request_failed', requestId: res.requestTrace?.id,
+        code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     }
     return send(res, 500, {
       error: "server_error",
@@ -8482,25 +8485,34 @@ async function handleAuditedRequest(req, res) {
   }
 }
 
-function logHttpRequest(req, res, pathname, started) {
-  if (req.method === "GET" && pathname === "/health") return;
-  res.on("finish", () => {
-    const claims = req.gridgoVerifiedClaims?.claims;
-    let clerk = "clerk=none";
-    if (claims?.sub) clerk = `clerk=${String(claims.sub).slice(0, 10)}…`;
-    else if (hasBearerToken(req)) clerk = "clerk=unverified";
-    const error = res.gridgoError ? ` error=${res.gridgoError}` : "";
-    const fields =
-      Array.isArray(res.gridgoErrorFields) && res.gridgoErrorFields.length
-        ? ` fields=${res.gridgoErrorFields.join(",")}`
-        : "";
-    console.log(
-      `[gridgo-api] ${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms auth=${hasBearerToken(req) ? "bearer" : "none"} ${clerk}${error}${fields}`,
-    );
-  });
+const loggedPaths = new Set([
+  '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
+  '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
+  '/files', '/me/matches', '/me/matches/next', '/me/express/preview',
+]);
+
+function requestLogPath(pathname) {
+  if (loggedPaths.has(pathname)) return pathname;
+  if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
+  if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
+  return '/:other';
 }
 
-const server = http.createServer((req, res) => {
+function logHttpRequest(req, res, pathname) {
+  const trace = res.requestTrace;
+  const log = aborted => {
+    const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${aborted ? ' aborted=1' : ''}`);
+  };
+  res.once('finish', () => log(false));
+  res.once('close', () => { if (!res.writableFinished) log(true); });
+}
+
+const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
+  traceRequest(req, res, () => dispatchRequest(req, res));
+});
+
+function dispatchRequest(req, res) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
   // would let dot-segment paths reach a route the dispatch classified
@@ -8511,7 +8523,7 @@ const server = http.createServer((req, res) => {
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
   }
-  logHttpRequest(req, res, pathname, Date.now());
+  logHttpRequest(req, res, pathname);
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   // Upload/attach routes queue their own transactions. Deletion commits intent
   // first, then holds the domain lock through the final case check and storage call.
@@ -8668,7 +8680,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   void handleRequest(req, res);
-});
+}
 
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
 
