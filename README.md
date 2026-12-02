@@ -9,6 +9,8 @@ Private rider document uploads, consent, Operations review and per-document re-u
 
 First-delivery commission-free dates, completion snapshots, COD custody credits and read-only wallet/Admin state: [Rider commission-free period](docs/RIDER_COMMISSION_FREE_API.md). The production benefit defaults off pending release approval.
 
+Daily rider settlement, private QR and transfer proof, and wallet payout history: [Rider payouts](docs/RIDER_PAYOUTS_API.md).
+
 Local shop rankings, monthly Top Shop awards and Operations sticker delivery: [Shop leaderboards](docs/SHOP_LEADERBOARDS_API.md).
 
 Structured review tags, private comments and client shop summaries: [Shop ratings](docs/SHOP_RATINGS_API.md).

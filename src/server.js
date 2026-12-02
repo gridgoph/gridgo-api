@@ -9,6 +9,7 @@ import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocume
 import { riderCase, hasStartedRiding, STARTER_JOB_LIMIT, RIDER_PAYOUT_QR_PURPOSE } from './rider-starter.js';
 import { RIDER_PAYOUT_CONSENT, riderPayoutAccountProjection, saveRiderPayoutAccount } from './rider-payout-account.js';
 import { completeRiderCommission, routeRiderCommissionFree, commissionReminderDue, queueCommissionReminders } from './rider-commission-free.js';
+import { creditRiderDelivery, routeRiderPayouts, riderPayoutWorkDue, runRiderPayouts } from './rider-payouts.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { homePrinterResponse, homePrinterStatus, homeSettings, homeProfile, snapshotHomePrinter } from './home-printers.js';
 import { routeHomePrinters } from './home-printer-routes.js';
@@ -3432,6 +3433,12 @@ async function handleAuditedRequest(req, res) {
     if(leaderboardResponse){res.setHeader('Cache-Control','private, no-store');if(leaderboardResponse.mutated)await save(store);return send(res,leaderboardResponse.status,leaderboardResponse.body);}
     const moneyResponse=await routeShopMoney({req,url,store,user,readBody,now,id,database});
     if(moneyResponse){res.setHeader('Cache-Control','private, no-store');if(moneyResponse.mutated)await save(store);return send(res,moneyResponse.status,moneyResponse.body);}
+    const riderPayoutResponse = await routeRiderPayouts({ req, url, db: database, store, user, readBody, now, testOperations, id, audit });
+    if (riderPayoutResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (riderPayoutResponse.mutated) await save(store);
+      return send(res, 200, riderPayoutResponse.body);
+    }
 
     const payoutAccountResponse = await routePayoutAccount({
       req,
@@ -4207,7 +4214,8 @@ async function handleAuditedRequest(req, res) {
     if (req.method === "GET" && /^\/files\/[^/]+$/.test(pathname)) {
       const file = findFile(store, pathname.split("/")[2]);
       authorizeFileRead(user, store, file);
-      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)) res.setHeader("Cache-Control", "private, no-store, max-age=0");
+      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
+          || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       return send(res, 200, { file: publicFile(file, user) });
     }
 
@@ -4248,7 +4256,8 @@ async function handleAuditedRequest(req, res) {
         stream.pipe(res);
         return;
       }
-      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose);
+      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
+        || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'));
       if (privateFinancial) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial });
       if (['artwork', 'mockup'].includes(file.purpose)) {
@@ -6313,6 +6322,7 @@ async function handleAuditedRequest(req, res) {
       notifyShopPayoutHeld(store, order, { createId: id, at: ts });
       notifyOpsIssueReported(store, order, { createId: id, at: ts });
       queueOrderInvalidate(store, order, ["orders", "claims"]);
+      if (order.deliveryEvidence?.riderId) queueInvalidate(store, { resource: 'payouts', id: order.id, userIds: [order.deliveryEvidence.riderId] });
       await save(store);
       return send(res, 201, { issue: publicIssue(issue, user), claim });
     }
@@ -6428,6 +6438,7 @@ async function handleAuditedRequest(req, res) {
       });
       if (order) queueOrderInvalidate(store, order, ["orders", "claims"]);
       else queueInvalidate(store, { resource: "claims", id: issue.orderId });
+      if (order?.deliveryEvidence?.riderId) queueInvalidate(store, { resource: 'payouts', id: order.id, userIds: [order.deliveryEvidence.riderId] });
       await save(store);
       return send(res, 200, { issue: publicIssue(issue, user) });
     }
@@ -8414,6 +8425,7 @@ async function handleAuditedRequest(req, res) {
       recordDeliveryProof(order, evidenceFileId, store.files);
       if (carriedToOffice(order)) {
         await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
+        await creditRiderDelivery(database, store, order, user, { at: deliveredAt, audit });
         order.state = "awaiting_collection";
         order.awaitingCollectionAt = deliveredAt;
         order.updatedAt = deliveredAt;
@@ -8439,6 +8451,7 @@ async function handleAuditedRequest(req, res) {
       recordAcknowledgementSignature({ store, order, user, receipt, signature: body.acknowledgementSignature,
         at: deliveredAt, id, audit, digitalRequired: body.receiptMode === 'digital' });
       await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
+      await creditRiderDelivery(database, store, order, user, { at: deliveredAt, audit });
       if (order.cashProgress?.redelivery?.paidAt) await settleCashRedelivery({db:database,store,order,user,at:deliveredAt,id,audit});
       completeHandover(store, order, { actor: user, at: deliveredAt, id,
         note: body.evidenceType === 'photo' ? 'Delivery completed with photo evidence' : 'Delivery completed with signature evidence', fileId: evidenceFileId,
@@ -8846,6 +8859,19 @@ async function runLifecycleWork() {
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
       async () => {if(await shopMoneyWorkDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(sweepShopMoney(s,{at:now(),id}))await save(s);});},
+      async () => {
+        if (!await riderPayoutWorkDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          const at = now();
+          let changed = false;
+          for (const reviewData of [false, true]) {
+            const result = await runRiderPayouts(database, store, { at, reviewData, id, audit });
+            changed ||= result.mutated;
+          }
+          if (changed) await save(store);
+        });
+      },
       sweepRescheduleRequests,
       async () => {
         const candidate=await database.query(`SELECT 1 FROM orders o JOIN order_payments p ON p.order_id=o.id AND p.code='initial' WHERE ${activeOrderSql('o.id')} AND o.state='awaiting_initial_payment'

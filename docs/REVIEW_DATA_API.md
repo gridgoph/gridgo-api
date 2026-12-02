@@ -204,6 +204,8 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
   `GET /ops/orders/:id/location-diagnostics`, `GET /ops/hub` (hub record and SOP), `GET /ops/hub/*`, `GET /ops/shop-failures`,
   `/ops/colour-price-checks`, `/ops/special-instructions`, `/ops/reschedule-requests`,
   `/ops/client-shop-chats`, `GET /ops/shops[/:id]/hours|performance`;
+- [simulated rider payouts](RIDER_PAYOUTS_API.md#review-accounts): `GET /ops/rider-payouts`,
+  `POST /ops/rider-payouts/run`, `POST /ops/rider-payouts/:id/mark-paid|mark-failed`;
 - accounts and listings: `GET /users[/:id[/verification-documents|/production-lapses]]`,
   `GET /approval-cases[/:id]` and `POST /approval-cases/:id/approve|reject|suspend|restore|needs-reupload`
   (rider document details and signed file reads remain scoped to review riders),
@@ -225,8 +227,8 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
 
 The allowlist grants no role. Each route keeps its own authorization, so Super
 Admin-only work such as approval-case decisions and listing take-downs still returns
-`403 forbidden`; the Super Admin approves the testers' shop and rider. Finance,
-payouts, milestone releases, refund money, credits, vouchers, settings writes (`PATCH /settings`), the payment
+`403 forbidden`; the Super Admin approves the testers' shop and rider. Live
+finance, shop payouts, milestone releases, refund money, credits, vouchers, settings writes (`PATCH /settings`), the payment
 QR, pricing and fee previews (`/settings/service-fee/preview`), announcements, privacy and account-deletion requests, issue
 reports, the tracker, every `/admin/*` route, audit reads and exports, role, account
 standing and review-data changes, organization partnership/perk writes and staff directories stay

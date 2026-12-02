@@ -1,6 +1,6 @@
 import { refundFail as fail, refundMinor } from './refund-policy.js';
 import { publicIssue } from './issue-evidence.js';
-import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 
 export const FAULT_APPROVAL_LIMIT_MINOR = 100000;
 const reasonText = value => {
@@ -66,5 +66,6 @@ export async function routeIssueDecisions({ req, url, store, user, readBody, now
   }
   const order = store.orders.find(row => row.id === issue.orderId);
   if (order) queueOrderInvalidate(store, order, ['orders', 'claims']);
+  if (order?.deliveryEvidence?.riderId) queueInvalidate(store, { resource: 'payouts', id: order.id, userIds: [order.deliveryEvidence.riderId] });
   return { status: 200, mutated: true, body: { issue: publicIssue(issue, user) } };
 }

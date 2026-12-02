@@ -375,6 +375,7 @@ const GET_ROUTES = [
   '/escalations', '/escalations?includeReviewData=1', '/refund-requests', '/refund-requests?includeReviewData=1', '/refund-requests/{refund}',
   '/refund-requests/{refund}/settlement-preview', '/dispatch/offers', '/dispatch/{order}/location',
   '/ops/riders/{user}/commission-free', '/ops/riders/locations', '/ops/riders/locations?includeReviewData=1', '/ops/orders/{order}/location-diagnostics',
+  '/ops/rider-payouts', '/ops/rider-payouts?includeReviewData=1', '/me/rider-payouts',
   '/ops/hub', '/ops/hub/escalations', '/ops/hub/receipt-scans', '/ops/hub/unclaimed', '/ops/hub/handouts', '/ops/shop-failures',
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',
