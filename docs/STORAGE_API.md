@@ -153,6 +153,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 | `supplier_shop_image` | supplier | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `verification_document` | supplier, including pending | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `supplier_payout_qr` | supplier, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
+| `rider_payout_qr` | rider, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_logo` | ops/super | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_card_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `promotion_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
@@ -413,6 +414,8 @@ Operations supplier reassignment transfers the former supplier's jobs in the sam
 For older order-level references, the API uses the line snapshots when available. Unattributed artwork/mockups retain legacy access on a single-shop order. On multi-shop orders they are omitted from supplier/rider lists and return `403 forbidden` for metadata and signed URLs; client/staff access remains available. Riders assigned multiple jobs can read all of those jobs' attributed files, preserving combined-delivery access without granting access to unassigned jobs. Current order-read authorization still selects one active rider; this file rule does not broaden order access.
 
 Auth for `verification_document` is intentionally stricter and never inherits order/service visibility: only the supplier owner, `ops_admin`, or `super_admin` may read metadata or request a download URL. Another supplier, client, and rider always receive `403 forbidden`, even if a malformed legacy reference points at one of their orders/services. Supplier document lists use `GET /users/:id/verification-documents` as specified in `docs/OPERATIONAL_MODEL_V2_API.md`.
+
+`rider_payout_qr` is bound through [the rider payout account](RIDER_ONBOARDING_API.md#private-rider-payout-qr). Only the rider owner and Operations/Super Admin can read it.
 
 `rider_verification_document` is likewise private to its rider owner and Operations/Super Admin. It never inherits order or service visibility.
 

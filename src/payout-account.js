@@ -1,3 +1,4 @@
+import { readyPayoutQr, payoutQrProjection, changePayoutQrReference } from "./payout-qr.js";
 import { identityHasMembership } from "./authorization-context.js";
 import { findFile } from "./attachments.js";
 import { philippineMobileNumber } from "./phone.js";
@@ -78,17 +79,7 @@ export function payoutAccountFor(store, supplierId) {
 function readyQrFile(store, account) {
   if (!account?.qrFileId) return null;
   const file = findFile(store, account.qrFileId);
-  if (
-    !file
-    || file.purpose !== PAYOUT_QR_PURPOSE
-    || file.state !== "ready"
-    || file.deletedAt
-    || file.deleteRequestedAt
-    || !file.objectKey
-  ) {
-    return null;
-  }
-  return file;
+  return readyPayoutQr(file, PAYOUT_QR_PURPOSE) ? file : null;
 }
 
 /**
@@ -107,15 +98,7 @@ export function payoutAccountProjection(store, account) {
     accountName: account.accountName,
     accountNumber: account.accountNumber ?? null,
     institution: account.institution ?? null,
-    qr: file
-      ? {
-        fileId: file.fileId,
-        originalFilename: file.originalFilename ?? null,
-        detectedContentType: file.detectedContentType ?? null,
-        size: file.size ?? null,
-        readyAt: file.readyAt ?? null,
-      }
-      : null,
+    qr: payoutQrProjection(file),
     version: account.version || 1,
     updatedAt: account.updatedAt,
     ...(policy||guided?{holder:policy?.holder??null,consent:policy?.consent??null,payoutStatus:supplierPayoutStatus(store,account.supplierId)}:{}),
@@ -167,21 +150,11 @@ function institutionValue(value) {
   return text || null;
 }
 
-function stripQrReference(store, account) {
-  if (!account?.qrFileId) return null;
-  const previous = findFile(store, account.qrFileId);
-  if (previous) {
-    previous.references = (previous.references || []).filter(
-      (reference) => !(reference.type === PAYOUT_QR_REFERENCE_TYPE && reference.id === account.supplierId),
-    );
-  }
-  account.qrFileId = null;
-  return previous;
-}
-
 function retireQrFile(store, account) {
-  // Unlink now; the daily retention worker owns deletion of unused bytes.
-  stripQrReference(store, account);
+  if (!account?.qrFileId) return;
+  // The daily retention worker owns deletion of unused bytes.
+  changePayoutQrReference(findFile(store, account.qrFileId), null, PAYOUT_QR_REFERENCE_TYPE, account.supplierId);
+  account.qrFileId = null;
 }
 
 /**
@@ -193,15 +166,7 @@ function retireQrFile(store, account) {
 function resolveQrFile(store, current, fileId, user) {
   if (current?.qrFileId === fileId) return null;
   const file = findFile(store, fileId);
-  if (
-    !file
-    || file.purpose !== PAYOUT_QR_PURPOSE
-    || file.ownerId !== user.id
-    || file.state !== "ready"
-    || file.deletedAt
-    || file.deleteRequestedAt
-    || !file.objectKey
-  ) {
+  if (!readyPayoutQr(file, PAYOUT_QR_PURPOSE, user.id)) {
     fail(
       400,
       "invalid_payout_qr",
@@ -217,10 +182,8 @@ function resolveQrFile(store, current, fileId, user) {
   return file;
 }
 
-function bindQrFile(store, account, file, user, at) {
-  retireQrFile(store, account, user, at);
-  if (!Array.isArray(file.references)) file.references = [];
-  file.references.push({ type: PAYOUT_QR_REFERENCE_TYPE, id: account.supplierId, field: "qr" });
+function bindQrFile(store, account, file) {
+  changePayoutQrReference(findFile(store, account.qrFileId), file, PAYOUT_QR_REFERENCE_TYPE, account.supplierId);
   account.qrFileId = file.fileId;
 }
 
@@ -277,7 +240,7 @@ export async function routePayoutAccount({ req, url, store, user, readBody, now,
     if (!current) return { status: 200, body: { payoutAccount: null } };
     assertExpectedVersion(req, {}, "payout_account_stale", current.version || 1, url);
     if(current.qrFileId||policy?.consent)pause();
-    retireQrFile(store, current, user, at);
+    retireQrFile(store, current);
     store.supplierPayoutAccounts = store.supplierPayoutAccounts.filter((row) => row !== current);
     auditChange(audit, store, user, "payout_account.delete", { provider: current.provider });
     return { status: 200, body: { payoutAccount: null }, mutated: true };
@@ -346,8 +309,8 @@ export async function routePayoutAccount({ req, url, store, user, readBody, now,
     bumpVersion(account, at);
   }
   if (hasQr) {
-    if (qrFile) bindQrFile(store, account, qrFile, user, at);
-    else if (!qrFileId) retireQrFile(store, account, user, at);
+    if (qrFile) bindQrFile(store, account, qrFile);
+    else if (!qrFileId) retireQrFile(store, account);
   }
   auditChange(audit, store, user, current ? "payout_account.update" : "payout_account.create", {
     provider: account.provider,

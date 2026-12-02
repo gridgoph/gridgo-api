@@ -1,3 +1,4 @@
+import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
 import { verificationLedgerTable, verificationLedgerRows, loadVerificationLedgerRows } from "./supplier-verification-store.js";
@@ -125,6 +126,7 @@ const TABLES = [
   { name: "listing_starter_groups", keys: ["id"], columns: ["id", "starter_id", "name", "kind", "help_text", "required", "sort_order"] },
   { name: "listing_starter_options", keys: ["id"], columns: ["id", "starter_group_id", "label", "price_modifier_minor", "price_multiplier_bps", "spec_binding", "sort_order"] },
   { name: "files", keys: ["file_id"], columns: ["file_id", "owner_id", "purpose", "original_filename", "declared_content_type", "detected_content_type", "size_bytes", "state", "object_key", "created_at", "position", "data"] },
+  { name: "rider_payout_accounts", keys: ["rider_id"], columns: ["rider_id", "qr_file_id", "account_name", "holder", "consent_wording", "version", "updated_at"] },
   { name: "orders", keys: ["id"], columns: ["review_data", "id", "client_id", "supplier_id", "rider_id", "product_id", "state", "zone_code", "supplier_subtotal_minor", "subtotal_minor", "service_fee_rate_bps", "service_fee_minor", "delivery_fee_minor", "rider_commission_bps", "total_minor", "fulfillment_mode", "payment_plan", "quote_version", "supplier_downpayment_rate_bps", "online_due_minor", "direct_store_due_minor", "supplier_platform_payout_minor", "commercial_committed_at", "money_model_version", "payout_plan_version", "payout_hold", "pickup_lat", "pickup_lng", "pickup_label", "dropoff_lat", "dropoff_lng", "dropoff_label", "issue_window_opened_at", "issue_window_expires_at", "ready_by", "ready_at", "cancelled_at", "cancelled_by", "cancellation_reason", "created_at", "updated_at", "position", "data"] },
   sampleBatchTable,
   performanceTable,
@@ -213,6 +215,7 @@ export function emptyStore() {
     supplierPayoutPolicies: [],
     supplierPaymentTerms: [],
     riderProfiles: [],
+    riderPayoutAccounts: [],
     approvalCases: [],
     approvalCaseEvents: [],
     catalog: [],
@@ -418,6 +421,10 @@ function rowsFromStore(store) {
   for (const profile of (store.riderProfiles || [])) {
     rows.rider_profiles.push({ user_id: profile.userId, vehicle_type: profile.vehicleType, plate_number: profile.plateNumber, license_number: profile.licenseNumber ?? null, version: profile.version || 1, updated_at: profile.updatedAt });
   }
+  rows.rider_payout_accounts = (store.riderPayoutAccounts || []).map(account => ({
+    rider_id: account.riderId, qr_file_id: account.qrFileId, account_name: account.accountName,
+    holder: account.holder, consent_wording: account.consentWording, version: account.version, updated_at: account.updatedAt,
+  }));
   for (const approvalCase of (store.approvalCases || [])) {
     rows.approval_cases.push({
       id: approvalCase.id, user_id: approvalCase.userId, kind: approvalCase.kind, status: approvalCase.status,
@@ -1051,6 +1058,7 @@ function readGraph(database) {
   function finish(options = {}) {
     const store = storeFromRows(loaded, { ...options, writable: false });
     if (graph.staffPage) store[STAFF_LIST_PAGE] = { ...graph.staffPage, ...(graph.rescheduleTotal == null ? {} : { totalRequests: graph.rescheduleTotal }) };
+    if (graph.starterOrderFacts) store.starterOrderFacts = graph.starterOrderFacts;
     notificationReadStores.add(store);
     return store;
   }
@@ -1063,6 +1071,26 @@ async function readIdentity(graph, userIds) {
   await graph.read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
   const pendingSuppliers=graph.loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending').map(row=>row.user_id);
   if(pendingSuppliers.length)await graph.read('supplier_verification_ledger', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
+}
+
+async function readRiderStarterContext(database, graph, riderIds, { orderHistory = true } = {}) {
+  if (!riderIds.length) return;
+  const { loaded, read } = graph;
+  await read('rider_profiles', 'WHERE user_id = ANY($1::text[])', [riderIds]);
+  await read('rider_documents', 'WHERE rider_id = ANY($1::text[]) AND is_current', [riderIds]);
+  await read('rider_payout_accounts', 'WHERE rider_id = ANY($1::text[])', [riderIds]);
+  const fileIds = [...loaded.rider_documents.map(row => row.file_id), ...loaded.rider_payout_accounts.map(row => row.qr_file_id)];
+  await read('files', 'WHERE file_id = ANY($1::text[])', [[...loaded.files.map(row => row.file_id), ...fileIds]]);
+  if (orderHistory && loaded.approval_cases.some(row => riderIds.includes(row.user_id) && row.rider_review?.starter?.startedAt)) {
+    const { rows } = await database.query(`SELECT orders.id, state, client_id, supplier_id, cancelled_by, review_data,
+      data->'starterRiderAcceptances' AS acceptances, data->>'starterCancellationRole' AS cancellation_role
+      FROM orders WHERE ${activeOrderSql('orders.id')} AND data ? 'starterRiderAcceptances'
+        AND (data->'starterRiderAcceptances') ?| $1::text[]`, [riderIds]);
+    graph.starterOrderFacts = rows.map(row => ({
+      id: row.id, state: row.state, clientId: row.client_id, supplierId: row.supplier_id, cancelledBy: row.cancelled_by,
+      reviewData: row.review_data, starterRiderAcceptances: row.acceptances, starterCancellationRole: row.cancellation_role,
+    }));
+  }
 }
 
 /** What prices a client's member perk: their memberships, those organizations' live
@@ -1085,7 +1113,19 @@ async function readMemberPerkContext(graph, clientId, { all = false, also: extra
   await also('member_perk_uses', "WHERE organization_user_id = ANY($1::text[]) AND status <> 'returned'", [organizations]);
 }
 
-async function readNotificationContext(graph, { orderIds = [], caseIds = [], activeRiderIds = [] } = {}) {
+async function readStarterOfferNotificationContext(database, graph) {
+  const { loaded, read } = graph;
+  const starterIds = new Set(loaded.approval_cases.filter(row => row.kind === 'rider' && row.status === 'pending'
+    && row.rider_review?.starter?.startedAt).map(row => row.user_id));
+  const offered = new Set(loaded.orders.filter(row => row.data?.dispatchOffer?.status === 'offered').map(row => row.id));
+  const notifications = loaded.notifications.filter(row => row.type === 'dispatch_available' && starterIds.has(row.user_id)
+    && offered.has(row.order_id));
+  if (!notifications.length) return;
+  await readRiderStarterContext(database, graph, [...new Set(notifications.map(row => row.user_id))]);
+  await read('order_change_payments', 'WHERE order_id = ANY($1::text[])', [[...new Set(notifications.map(row => row.order_id))]]);
+}
+
+async function readNotificationContext(database, graph, { orderIds = [], caseIds = [], activeRiderIds = [] } = {}) {
   const { loaded, read } = graph;
   await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [loaded.users.map(row => row.id)]);
   await read('shop_team_member_settings', 'WHERE user_id=ANY($1::text[])',[loaded.users.map(row=>row.id)]);
@@ -1104,6 +1144,7 @@ async function readNotificationContext(graph, { orderIds = [], caseIds = [], act
     }
   }
   await read('platform_settings', 'WHERE singleton');
+  await readStarterOfferNotificationContext(database, graph);
 }
 
 /** Only the committed notification, its recipients, and current visibility facts. */
@@ -1128,7 +1169,7 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
       await read('order_basket_groups', 'WHERE basket_id = $1', [subjectId]);
       orderIds.push(...loaded.order_basket_groups.map(row => row.order_id));
     }
-    await readNotificationContext(graph, { orderIds, caseIds, activeRiderIds: activeRiders ? userIds : [] });
+    await readNotificationContext(database, graph, { orderIds, caseIds, activeRiderIds: activeRiders ? userIds : [] });
     const ownerIds = [...new Set([...loaded.users.map(row => row.id), ...loaded.supplier_catalog_items.map(row => row.supplier_id), ...loaded.supplier_services.map(row => row.supplier_id)])];
     await read('users', 'WHERE id = ANY($1::text[])', [ownerIds]);
     const demandShops = loaded.notifications.filter(row => row.type === 'printer_demand').map(row => row.data?.shopId || row.user_id);
@@ -1584,7 +1625,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -1664,7 +1705,7 @@ async function readOperationsQueue(graph, ids, pathname, params, role) {
 /** Legacy directory responses remain complete. Opt-in pages select users
  * before hydrating their role profiles and exact detail's private files.
  */
-async function readUserDirectory(graph, ids, pathname, params, role) {
+async function readUserDirectory(database, graph, ids, pathname, params, role) {
   const { loaded, read } = graph;
   const identity = graph.finish(), raw = identity.users[0];
   if (!raw || (role && !hasRole(identity, raw.id, role))) return identity;
@@ -1687,8 +1728,15 @@ async function readUserDirectory(graph, ids, pathname, params, role) {
       ${reviewOnly ? `AND (review_data OR id=$${values.length})` : ''}${testerSql}`, values);
     // Keep the actor available for authenticateRequest without adding it to
     // the selected directory page. staffPageBody uses only the selected IDs.
-    const pageUsers = loaded.users;
-    await read('users', 'WHERE id = ANY($1::text[])', [[...ids, ...pageUsers.map(row => row.id)]]);
+    if (directoryRole === 'rider') {
+      // Status counts describe the entire filtered sign-up list.
+      await read('users', `WHERE id = ANY($1::text[]) OR (
+        id IN (SELECT user_id FROM user_role_memberships WHERE role='rider')
+        ${reviewOnly ? 'AND review_data' : ''})`, [ids]);
+    } else {
+      const pageUsers = loaded.users;
+      await read('users', 'WHERE id = ANY($1::text[])', [[...ids, ...pageUsers.map(row => row.id)]]);
+    }
   }
   else await read('users', `WHERE (id = ANY($1::text[]) OR ${directoryRole ? 'id IN (SELECT user_id FROM user_role_memberships WHERE role = $2)' : 'TRUE'})
     ${reviewOnly ? 'AND (review_data OR id = ANY($1::text[]))' : ''}`, directoryRole ? [ids, sqlReadText(directoryRole)] : [ids]);
@@ -1696,7 +1744,10 @@ async function readUserDirectory(graph, ids, pathname, params, role) {
   await readIdentity(graph, users);
   if (!target) {
     if (directoryRole === 'supplier') await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [users]);
-    if (directoryRole === 'rider') await read('rider_profiles', 'WHERE user_id = ANY($1::text[])', [users]);
+    if (directoryRole === 'rider') {
+      const riderIds = loaded.user_role_memberships.filter(row => row.role === 'rider').map(row => row.user_id);
+      await readRiderStarterContext(database, graph, riderIds);
+    }
     await read('founding_testers', 'WHERE client_id = ANY($1::text[])', [users]);
   } else if (pathname.endsWith('/payout-account')) {
     await read('supplier_profiles', 'WHERE user_id = $1', [target]);
@@ -1815,6 +1866,10 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
       ...loaded.order_jobs.flatMap(row => [row.supplier_id, row.rider_id]), ...loaded.refund_requests.map(row => row.client_id),
       ...loaded.refund_settlements.map(row => row.created_by)].filter(Boolean))]);
   }
+  if (selected === 'rider' && starterWorkActive(identityStore, raw.id)) {
+    await readRiderStarterContext(database, graph, [raw.id]);
+    for (const name of ['order_payments', 'order_change_payments']) await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
+  }
   const candidates = graph.finish();
   const policyStore = reviewOnly ? testOperationsView(candidates, actor) : candidates;
   const visible = new Set(policyStore.orders.filter(order => candidateIds && !pagePolicy ? true : dispatch
@@ -1885,7 +1940,7 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   };
   for (const rows of Object.values(loaded)) collect(rows);
   await read('file_references', "WHERE reference_type = 'order' AND reference_id = ANY($1::text[])", [orderIds]);
-  await read('files', 'WHERE file_id = ANY($1::text[])', [[...strings, ...loaded.file_references.map(row => row.file_id)]]);
+  await read('files', 'WHERE file_id = ANY($1::text[])', [[...strings, ...loaded.files.map(row => row.file_id), ...loaded.file_references.map(row => row.file_id)]]);
   await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
 
   // Reused legacy artwork can still point only at its earlier order. Load
@@ -2525,10 +2580,10 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (BASKET_READ.test(pathname)) return readBasketGraph(database, graph, ids, pathname, searchParams, { role, includeReviewData });
     if (isStaffDeskRead(pathname)) {
       if (pathname === '/staff/me' && sessionHash) await read('audit_log', "WHERE actor_id = ANY($1::text[]) AND action = 'staff.sign_in' AND data->'detail'->>'sessionHash' = $2 LIMIT 1", [ids, sessionHash]);
-      return readStaffDesk(database, graph, ids, pathname, searchParams, { role, readIdentity, readCatalogItemContext, readCatalogueGraph, parseStaffCatalogQuery, newGraph: () => readGraph(database) });
+      return readStaffDesk(database, graph, ids, pathname, searchParams, { role, readIdentity, readCatalogItemContext, readCatalogueGraph, parseStaffCatalogQuery, newGraph: () => readGraph(database), readRiderStarterContext });
     }
     if (OPS_QUEUE_READ.test(pathname)) return readOperationsQueue(graph, ids, pathname, searchParams, role);
-    if (USER_READ.test(pathname)) return readUserDirectory(graph, ids, pathname, searchParams, role);
+    if (USER_READ.test(pathname)) return readUserDirectory(database, graph, ids, pathname, searchParams, role);
     if (AUDIT_READ.test(pathname)) {
       if (pathname !== '/audit') await read('orders', 'WHERE id = $1', [pathname.split('/')[2]]);
       return graph.finish();
@@ -2556,12 +2611,17 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (QUOTE_READ.test(pathname)) return readQuoteGraph(graph, ids, pathname, status);
     if (pathname === '/dispatch/offers' || pathname === '/orders' || pathname === '/jobs' || ORDER_DETAIL_READ.test(pathname)) {
       return readOrderGraph(database, graph, pathname, { role, includeReviewData, searchParams });
+    } else if (pathname === '/me/rider/payout-account') {
+      if (loaded.user_role_memberships.some(row => row.role === 'rider')) {
+        await readRiderStarterContext(database, graph, ids, { orderHistory: false });
+      }
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');
       for (const name of ['client_profiles', 'supplier_profiles', 'rider_profiles', 'organization_accounts']) await read(name, 'WHERE user_id = ANY($1::text[])', [ids]);
-      await read('rider_documents', 'WHERE rider_id = ANY($1::text[])', [ids]);
+      if (pathname === '/auth/me/rider') await readRiderStarterContext(database, graph, ids);
+      else await read('rider_documents', 'WHERE rider_id = ANY($1::text[])', [ids]);
       if (pathname === '/auth/me/supplier') {
         await readCatalogueGraph(graph, ids, { supplierIds: ids, ratings: false });
         await read('orders', 'WHERE supplier_id = ANY($1::text[])', [ids]);
@@ -2693,7 +2753,7 @@ export async function loadInboxStore(database, clerkSubject, { limit, role } = {
       const page = loaded.notifications;
       candidates.push(...page);
       loaded.notifications = candidates;
-      await readNotificationContext(graph, {
+      await readNotificationContext(database, graph, {
         orderIds: candidates.map(row => row.order_id).filter(Boolean),
         caseIds: candidates.map(row => row.data?.approvalCaseId).filter(Boolean),
       });
@@ -2709,11 +2769,8 @@ export async function loadInboxStore(database, clerkSubject, { limit, role } = {
 /** Caller-scoped read graph. Keep visibility policy in notifications.js, not SQL. */
 export async function loadNotificationStore(database, clerkSubject, { lastEventId = null, replay = false } = {}) {
   return database.snapshot(async () => {
-    const loaded = Object.fromEntries(TABLES.map(table => [table.name, []]));
-    async function read(name, where = '', values = []) {
-      const table = TABLES.find(table => table.name === name);
-      loaded[name] = (await database.query(orderReadQuery(table, where), values)).rows;
-    }
+    const graph = readGraph(database);
+    const { loaded, read } = graph;
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     if (loaded.users.length === 1) {
       const userId = loaded.users[0].id;
@@ -2742,12 +2799,11 @@ export async function loadNotificationStore(database, clerkSubject, { lastEventI
           await read(table, 'WHERE order_id = ANY($1::text[])', [orderIds]);
         }
         // Dispatch offer visibility uses the current operating calendar and refund holds.
-        await read('platform_settings');
+        await read('platform_settings', 'WHERE singleton');
+        await readStarterOfferNotificationContext(database, graph);
       }
     }
-    const store = storeFromRows(loaded, { writable: false });
-    notificationReadStores.add(store);
-    return store;
+    return graph.finish();
   });
 }
 
@@ -2873,6 +2929,10 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     present(item, "licenseNumber", row.license_number);
     return item;
   });
+  store.riderPayoutAccounts = loaded.rider_payout_accounts.map(row => ({
+    riderId: row.rider_id, qrFileId: row.qr_file_id, accountName: row.account_name,
+    holder: row.holder, consentWording: row.consent_wording, version: row.version, updatedAt: row.updated_at,
+  }));
   store.approvalCases = orderedBy(loaded.approval_cases, "created_at", "id").map((row) => {
     const item = { id: row.id, userId: row.user_id, kind: row.kind, status: row.status, version: row.version, applicationRevision: row.application_revision, createdAt: row.created_at, updatedAt: row.updated_at };
     if (row.business_permit_required) item.businessPermitRequired = true;

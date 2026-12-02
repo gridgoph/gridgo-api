@@ -1,3 +1,6 @@
+import { STARTER_JOB_LIMIT, STARTER_MAX_TOTAL_MINOR, starterJobCount, starterMissing, starterWorkActive } from './rider-starter.js';
+import { effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
+import { supplementTotals } from './order-change-policy.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { sameReviewData } from './review-data.js';
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
@@ -358,6 +361,36 @@ export function approvedRole(store, userId, role) {
   // Explicit migration-era fallback only where a case is absent.
   return approval ? approval.status === 'approved' : (store.users || []).some(u => u.id === userId && u.role === role && u.verificationStatus === 'approved');
 }
+export function riderCanWork(store, userId) {
+  return approvedRole(store, userId, 'rider') || starterWorkActive(store, userId);
+}
+
+export function riderDispatchLevel(store, riderId, at) {
+  if (approvedRole(store, riderId, 'rider')) return 'approved';
+  if (starterWorkActive(store, riderId) && starterJobCount(store, riderId) < STARTER_JOB_LIMIT
+    && !starterMissing(store, riderId, at).length) return 'starter';
+  return null;
+}
+
+export function starterOrderEligible(store, order) {
+  if (!order || order.cash || order.directStoreDueMinor > 0) return false;
+  const total = order.totalMinor + effectiveDeliveryFeeMinor(order) - (order.deliveryFeeMinor || 0)
+    + supplementTotals(store, order).totalMinor;
+  if (!Number.isSafeInteger(total) || total < 0 || total > STARTER_MAX_TOTAL_MINOR) return false;
+  const initial = order.payments?.initial ?? order.payments?.downpayment;
+  const final = order.payments?.final_online ?? order.payments?.balance;
+  if (!paymentSettled(initial) || initial.method?.startsWith('cash')
+    || (final && (!paymentSettled(final) || final.method?.startsWith('cash')))) return false;
+  const collected = (initial.status === 'confirmed' ? initial.amountMinor : 0)
+    + (final?.status === 'confirmed' ? final.amountMinor : 0);
+  return Number.isSafeInteger(collected) && collected >= order.totalMinor;
+}
+
+export function riderCanReceiveOrder(store, riderId, order, at = new Date().toISOString()) {
+  const level = riderDispatchLevel(store, riderId, at);
+  return level === 'approved' || (level === 'starter' && starterOrderEligible(store, order));
+}
+
 export function eligibleRiderIds(store) {
   return [...new Set((store.userRoleMemberships || []).filter(m => m.role === 'rider' && approvedRole(store,m.userId,'rider')).map(m => m.userId))];
 }
@@ -374,9 +407,9 @@ export function canAccessOrder(store, userId, order, {role, location = false, of
     if (!hasRole(store,userId,r)) return false;
     if (r === 'ops_admin' || r === 'super_admin') return true;
     if (r === 'client') return order.clientId === userId && (!location || order.fulfillmentMode !== 'pickup');
-    if (r === 'supplier' ? !supplierCanWork(store,userId) : !approvedRole(store,userId,r)) return false;
+    if (r === 'supplier' ? !supplierCanWork(store,userId) : !riderCanWork(store,userId)) return false;
     if (r === 'supplier') return supplierArtworkReleased(order) && (order.supplierId === userId || (!location && !order.supplierId && (store.orderJobs || []).filter(j=>j.orderId===order.id&&j.state!=='cancelled').length>1 && (store.orderJobs || []).some(j => j.orderId === order.id && j.supplierId === userId && j.state !== 'cancelled')));
-    return r === 'rider' && (order.riderId === userId || (!location && offer && sameReviewData(order, store.users?.find(u => u.id === userId)) && availableDispatch(order, store) && riderOfferVisible(order, userId)));
+    return r === 'rider' && (order.riderId === userId || (!location && offer && sameReviewData(order, store.users?.find(u => u.id === userId)) && availableDispatch(order, store) && riderOfferVisible(order, userId) && riderCanReceiveOrder(store, userId, order)));
   });
 }
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {

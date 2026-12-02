@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { activeOrderSql } from './order-removal.js';
 import { deliveryChatParty, deliveryChatWindow } from "./delivery-chat.js";
 import { pickupChatParty, pickupChatWindow } from "./pickup-chat.js";
-import { approvedRole, canAccessOrder, queueInvalidate } from "./notifications.js";
+import { riderCanWork, canAccessOrder, queueInvalidate } from "./notifications.js";
 import { notifyAdmins } from "./domain-events.js";
 
 const ROUTE = /^\/orders\/([^/]+)\/calls(?:\/([^/]+)(?:\/(accept|decline|cancel|end|heartbeat|signals|ice))?)?$/;
@@ -17,7 +17,7 @@ export function callParty(user, order, store, pair) {
   if (pair === "pickup") return pickupChatParty(user, order, store);
   if (pair !== "delivery" || !deliveryChatParty(user, order)) return null;
   if (!canAccessOrder(store, user.id, order, { role: user.role })) return null;
-  if (user.role === "rider" && !approvedRole(store, user.id, "rider")) return null;
+  if (user.role === "rider" && !riderCanWork(store, user.id)) return null;
   return user.role;
 }
 export function callWindow(order, pair, at) {

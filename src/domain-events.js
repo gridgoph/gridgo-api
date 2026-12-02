@@ -731,6 +731,8 @@ export function deriveDomainEvents(store, before, { createId, at }) {
   for (const n of store.notifications || [])
     if (changed(oldNotifications.get(n.id), n)) {
       hint("notifications", null, [n.userId]);
-      if (!oldNotificationIds.has(n.id) && n.userId === actor && !n.type?.startsWith('group_')) n.push = false;
+      // A Starter reminder is a follow-up even when the rider accepted the triggering job.
+      if (!oldNotificationIds.has(n.id) && n.userId === actor && !n.type?.startsWith('group_')
+        && n.type !== 'rider_starter_documents_reminder') n.push = false;
     }
 }

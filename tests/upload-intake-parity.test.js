@@ -237,6 +237,34 @@ test('a compensated failed write permits retrying the same upload key', { skip }
   assert.equal(replay.body.file.fileId, retry.body.file.fileId);
 });
 
+test('rider payout QR uploads retain private storage, reads and idempotent replay', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  const storageWrites = [];
+  const api = await saveParityApi(t, false, {
+    storageHandler: (req, res) => {
+      if (req.method === 'PUT') storageWrites.push(req.headers['cache-control']);
+      uploadStorage(req, res);
+    },
+  });
+  const key = 'starter-rider-payout-qr';
+  const upload = () => api('rider', 'POST', '/files', form(false, 'rider_payout_qr'), { key });
+  const created = await upload();
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.file.state, 'ready');
+  assert.deepEqual(storageWrites, ['private, no-store, max-age=0']);
+  const metadata = `/files/${created.body.file.fileId}`;
+  const own = await api('rider', 'GET', metadata);
+  assert.equal(own.status, 200);
+  assert.equal(own.headers.get('cache-control'), 'private, no-store, max-age=0');
+  assert.equal((await api('client', 'GET', metadata)).status, 403);
+  const replay = await upload();
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body, created.body);
+  assert.equal(storageWrites.length, 1);
+});
+
 test(
   'upload intake and client save graphs avoid unrelated inbox, audit, ping and outbox history',
   { skip },
