@@ -105,6 +105,8 @@ test('client and selected-shop profile patches stay scoped and preserve audit an
     const api = await saveParityApi(t, false, { legacyRouteScope, traceInvalidates: true, traceLoads: true, onOutput: text => { log += text; } });
     const client = { headers: { 'X-GRIDGO-Role': 'client' } };
     const shop = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
+    const unauthenticated = await api(null, 'PATCH', '/me', { expectedVersion: 1, name: 'Fixture untouched' }, client);
+    assert.equal(unauthenticated.status, 401);
     const edited = await api('dual', 'PATCH', '/me', { expectedVersion: 1, name: 'Fixture new name' }, client);
     assert.equal(edited.status, 200, JSON.stringify(edited.body));
     assert.equal(edited.body.user.name, 'Fixture new name');
@@ -139,7 +141,7 @@ test('client and selected-shop profile patches stay scoped and preserve audit an
     if (legacyRouteScope) assert.match(log, /benchmark_full_store_load/);
     else assert.doesNotMatch(log, /benchmark_full_store_load/);
     return {
-      responses: [edited, changed, stale, email, removed, held].map(({ status, body }) => ({ status, body })),
+      responses: [unauthenticated, edited, changed, stale, email, removed, held].map(({ status, body }) => ({ status, body })),
       rows: await saveRows(db),
       profiles: (await db.query("SELECT to_jsonb(p) AS row FROM supplier_profiles p ORDER BY user_id")).rows,
       accounts: (await db.query("SELECT to_jsonb(u) - 'last_authenticated_at' AS row FROM users u ORDER BY id")).rows,

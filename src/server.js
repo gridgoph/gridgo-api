@@ -2765,7 +2765,7 @@ async function handleAuditedRequest(req, res) {
       ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
         profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
       }))
-      : isProfileSavePath(req.method, pathname)
+      : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
         ? await timeRequestPhase("load", () => loadHotReadStore(database, null, pathname))
         : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
