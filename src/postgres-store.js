@@ -1572,6 +1572,7 @@ const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-accou
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
 const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
+export const isOrderDetailReadPath = pathname => ORDER_DETAIL_READ.test(pathname);
 // Exact GET surfaces only. Calls reconcile global state before answering and
 // remain on the complete writable graph; action/preview paths are excluded.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
@@ -2391,7 +2392,7 @@ async function readTeamRoute(graph, ids, pathname) {
   return graph.finish();
 }
 
-export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
+export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, orderTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -2412,6 +2413,19 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
         return store;
       }
       return readFileGraph(graph, ids, pathname, { fileLoaded: true });
+    }
+    if (orderTeamContext && ids.length && isOrderDetailReadPath(pathname)) {
+      const { shopId, hasWorkerToken } = orderTeamContext;
+      const asClient = role === 'client' || (!role && !shopId && loaded.users[0].role === 'client');
+      // Client requests do not select a shop, even when the identity owns or
+      // works at one. Check binding in the same snapshot as the order graph.
+      const { rows: [team] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id=$1 AND session_hash=$2 AND expires_at IS NOT NULL) AS bound,
+        ($3::boolean AND EXISTS (SELECT 1 FROM shop_memberships WHERE user_id=$1
+          AND (shop_id<>user_id OR status<>'active' OR role<>'owner'))) AS needs_team`,
+      [ids[0], sessionHash, !asClient]);
+      if (team.bound || team.needs_team || hasWorkerToken) return loadStore(database);
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);

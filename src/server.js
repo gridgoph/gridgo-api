@@ -375,7 +375,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isOrderDetailReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
   loadHotReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -2764,10 +2764,11 @@ async function handleAuditedRequest(req, res) {
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
+    const orderDetailRead = hotRead && isOrderDetailReadPath(pathname);
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !isTeamReadPath(pathname)) {
+    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !orderDetailRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -2787,6 +2788,9 @@ async function handleAuditedRequest(req, res) {
         at: now(),
         after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
         role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+        orderTeamContext: orderDetailRead ? {
+          shopId: req.headers['x-gridgo-shop-id'], hasWorkerToken: Boolean(req.headers['x-gridgo-worker-token']),
+        } : null,
         sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
       }) : scopedClientStore || await load());
 
