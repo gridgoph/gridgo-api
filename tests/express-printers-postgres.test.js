@@ -110,6 +110,38 @@ test('file-aware opt-in lists an approved shop that cannot print the selected pa
  assert.equal((await db.query('SELECT count(*)::int AS n FROM client_carts')).rows[0].n,0);
 });
 
+test('Express map and Nearest use the selected product family on file-aware POST and GET', {skip}, async t => {
+ const {db,api,request}=await setup(t,'a3');
+ const store=await loadStore(db);
+ Object.assign(store.catalogItems.find(row=>row.id==='item_replacement'), {
+  subcategoryCode:'blueprint_cad_plotting', pricingUnit:'per_unit',
+ });
+ store.supplierServices.find(row=>row.id==='service_replacement').categoryCode='specialized_prototyping';
+ const planSize=store.catalogOptions.find(row=>row.id==='paper_item_replacement');
+ Object.assign(planSize,{label:'A2',specBinding:{fieldCode:'size',value:'A2'}});
+ const docSize=store.catalogOptions.find(row=>row.id==='paper_item_supplier');
+ store.catalogOptions.push({...docSize,id:'paper_a4_supplier',label:'A4',specBinding:{fieldCode:'size',value:'A4'},sortOrder:1});
+
+ for(const status of ['open','express_off']) {
+  for(const item of store.catalogItems)item.express=status==='open';
+  await db.transaction(()=>saveStore(db,store));
+  for(const [productType,paper,supplierId] of [
+   ['documents','a4','supplier'],['documents','a3','supplier'],['plans','a2','replacement'],
+  ])await t.test(`${productType} ${paper}, Express ${status}`,async()=>{
+   const files=[{...request.files[0],paper}];
+   const body={...request,productType,files,includeUnavailable:true};
+   const params=new URLSearchParams({lat:String(request.location.lat),lng:String(request.location.lng),
+    sort:'nearest',productType,files:JSON.stringify(files),includeUnavailable:'true'});
+   const map=ok(await api('client','POST','/express/shops',body));
+   const nearest=ok(await api('client','GET',`/express/shops?${params}`));
+   const available=status==='open';
+   assert.deepEqual(map.shops.map(shop=>[shop.supplierId,shop.selectable,shop.expressAvailable,shop.unavailableReason]),
+    [[supplierId,available,available,available?undefined:'express_off']]);
+   assert.deepEqual(nearest,map);
+  });
+ }
+});
+
 test('automatic selection permission round trips through PostgreSQL and refuses a later fare above the client cap',{skip},async t=>{
  const {db,api,request}=await setup(t,'a3');
  let store=await loadStore(db);
