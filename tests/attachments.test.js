@@ -135,6 +135,22 @@ test("streams Expo multipart to disk without retaining the file body", async () 
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
+test("refuses an oversized multipart envelope without reading from the request", async () => {
+  let read = false;
+  const input = Readable.from(async function* () {
+    read = true;
+    yield Buffer.from("unexpected body");
+  }());
+  await expectErrorAsync(
+    () => parseMultipartStream(input, "multipart/form-data; boundary=upload", {
+      contentLength: MAX_FILE_SIZE + 1024 * 1024 + 1,
+    }),
+    413,
+    "file_too_large",
+  );
+  assert.equal(read, false);
+});
+
 test("accepts an omitted iOS part MIME when extension and magic agree", async () => {
   const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
   const request = multipart([{ name: "file", filename: "camera.jpg", contentType: null, data: bytes }]);

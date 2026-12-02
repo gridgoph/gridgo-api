@@ -4116,8 +4116,20 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
+      const authorizePurpose = purpose => {
+        assertStaffFile(user, store, null, { upload: true, purpose });
+        authorizeFileUpload(user, purpose);
+      };
       const { fields, file } = await timeRequestPhase('receive', () =>
-        parseMultipartStream(req, req.headers["content-type"], { tempDir: path.join(ROOT, ".tmp", "uploads") }));
+        parseMultipartStream(req, req.headers["content-type"], {
+          tempDir: path.join(ROOT, ".tmp", "uploads"),
+          contentLength: Number(req.headers["content-length"]),
+          authorizePurpose,
+          onReady: req.headers.expect?.toLowerCase() === "100-continue" ? () => res.writeContinue() : undefined,
+        })).catch(error => {
+        if (!req.readableEnded) res.setHeader("Connection", "close");
+        throw error;
+      });
       try {
         const unexpectedFields = Object.keys(fields).filter((name) => !['purpose', 'saveToMyFiles'].includes(name));
         if (unexpectedFields.length) {
@@ -4129,8 +4141,7 @@ async function handleAuditedRequest(req, res) {
           );
         }
         const purpose = String(fields.purpose || "");
-        assertStaffFile(user, store, null, { upload: true, purpose });
-        authorizeFileUpload(user, purpose);
+        authorizePurpose(purpose);
         if (fields.saveToMyFiles !== undefined && !['true', 'false'].includes(fields.saveToMyFiles)) {
           throw new AttachmentError(400, 'invalid_saved_file_choice', 'Send saveToMyFiles as true or false.');
         }
@@ -8669,11 +8680,11 @@ function logHttpRequest(req, res, pathname) {
   res.once('close', () => { if (!res.writableFinished) log(true); });
 }
 
-const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
-  traceRequest(req, res, () => dispatchRequest(req, res));
-});
+const server = http.createServer({ ServerResponse: TimedResponse });
+server.on('request', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res)));
+server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
 
-function dispatchRequest(req, res) {
+function dispatchRequest(req, res, expectContinue = false) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
   // would let dot-segment paths reach a route the dispatch classified
@@ -8685,6 +8696,7 @@ function dispatchRequest(req, res) {
     // handleRequest fails the same parse and answers 500 itself.
   }
   res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
+  if (expectContinue && !res.requestTrace.upload) res.writeContinue();
   logHttpRequest(req, res, pathname);
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   // Upload/attach routes queue their own transactions. Deletion commits intent

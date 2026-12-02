@@ -12,7 +12,7 @@ This is the authoritative contract for all three mobile apps. It covers client a
 
 GRIDGO uses the API as the **control plane** and MinIO as the **download data plane**:
 
-1. `POST /files` streams multipart bytes through the API. The API counts bytes, captures only signature bytes in memory, writes the upload to a temporary file, validates magic bytes, and then streams that file to MinIO. It never buffers the complete upload in RAM.
+1. `POST /files` streams file bytes from the multipart request to a temporary file and retains signature bytes for validation. After validation the API reads the spool into the MinIO SDK. The SDK buffers single PUTs up to 64 MiB and sends larger originals in bounded parts.
 2. The API creates a durable `pending_upload` file record **before** `PutObject`. A successful response is sent only after MinIO confirms the put and the record is durably changed to `ready`.
 3. `POST /files/:fileId/attach` separately binds a ready file to a domain record. It rechecks lifecycle state, uploader, purpose, detected media type, target ownership/state, metadata integrity, and MinIO object existence and byte size.
 4. `GET /files/:fileId/download-url` authorizes the caller from current domain relationships, checks the object, and returns a short-lived presigned GET. MinIO serves the bytes.
@@ -237,6 +237,16 @@ const response = await fetch(`${apiUrl}/files`, {
 ```
 
 Do not manually set the request `Content-Type`; React Native supplies the multipart boundary. The native fetch body streams from the file URI. Do not read the URI into base64 or a JavaScript buffer.
+
+Put `purpose` before `file` when the uploader controls part order. That lets the
+API enforce the purpose and DOCX limits while receiving the file. Native
+uploaders that put the file first still work. A declared multipart request over
+201 MiB gets `413 file_too_large` before the API reads its body, including when
+the request uses `Expect: 100-continue`. Once the API has the purpose and file
+headers, the declared request may be at most the file limit plus 1 MiB for
+multipart framing. The API also counts actual file bytes, including when the
+request has no declared length. Use the selected file's own size together with
+the response's `maxBytes` for a precise size message.
 
 Success: `201 { "file": File }`; returned `file.state` is always `ready`, `references` is initially `[]`, and `objectKey` is absent.
 
@@ -573,7 +583,7 @@ The retired states `supplier_proof_review`, `supplier_proof_changes_requested`, 
 | 409 | `transition_not_allowed` | Requested order step is not reachable from the current state/role; refresh and use an available action. |
 | 409 | `storage_object_missing` | Ready metadata has no MinIO object; upload and attach a replacement. |
 | 409 | `storage_object_mismatch` | MinIO byte size differs from metadata; upload and attach a replacement. |
-| 413 | `file_too_large` | Purpose limit exceeded; choose a smaller file. Response includes `purpose`, `maxBytes`, `maxMiB` when known. |
+| 413 | `file_too_large` | The file or multipart request exceeds the applicable limit. Response includes `maxBytes`, `maxMiB` and `purpose` when known. |
 | 413 | `request_body_too_large` | Non-file JSON exceeds 1 MiB; remove extra data. |
 | 415 | `multipart_required` | Upload is not multipart; send `FormData`. |
 | 415 | `invalid_file_type` | Unsupported, mismatched, or purpose-ineligible format. Response includes a plain `message`, `purpose`, `allowedContentTypes`, and `reason`: `content_type_not_allowed`, `file_type_mismatch`, `purpose_media_type_not_allowed`, or `heic_not_supported`. Export to an accepted format. |
@@ -594,7 +604,7 @@ No file route returns raw SDK exceptions, stack traces, credentials, or standalo
 | Persist signed/raw URLs as identity | Prohibited; persist only `fileId`. URLs are ephemeral response data. |
 | Rewrite host after signing | Prohibited; signer uses fixed `MINIO_PUBLIC_URL`. |
 | Trust extension or declared MIME alone | Prohibited; extension, optional specific declared MIME, and magic bytes must agree. |
-| Turn 200 MiB into multiple buffers | Avoided; multipart is streamed to disk, with only parser tail/signature bytes retained, then disk is streamed to MinIO. |
+| Turn 200 MiB into multiple whole-file buffers | Multipart intake retains the parser tail and signature bytes while spooling to disk. The MinIO SDK uses bounded multipart buffers for a large transfer. |
 | Assume object put + database commit are atomic | Avoided; pending record first, ready commit second, compensating delete, and boot reconciliation. |
 | Delete referenced evidence on uploader request | Only Super Admin with a reason, or a client’s own artwork after completion; open cases always block. |
 | API uses root credentials | Prohibited; Compose provisions a separate bucket-policy API user. Root credentials are init/console only. |
