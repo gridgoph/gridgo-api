@@ -1,3 +1,5 @@
+import { PAYOUT_QR_CONTENT_TYPES, PAYOUT_QR_MAX_BYTES } from './payout-qr.js';
+import { RIDER_PAYOUT_QR_PURPOSE, starterWorkActive } from './rider-starter.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { teamPhotoReadable } from './shop-team-work.js';
 import { activeAcknowledgementHandover } from './acknowledgement-receipts.js';
@@ -50,6 +52,7 @@ const KINDS = new Set([
   "announcement_image",
   "payment_qr",
   "supplier_payout_qr",
+  RIDER_PAYOUT_QR_PURPOSE,
   "refund_qr", "refund_receipt", "refund_evidence",
   "payout_receipt",
   "verification_document",
@@ -142,11 +145,8 @@ export const PURPOSE_POLICIES = Object.freeze({
   refund_qr: { roles: ["client"], maxBytes: 5 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
   refund_receipt: { roles: ["ops_admin", "super_admin"], maxBytes: 15 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
   refund_evidence: { roles: ["client", "ops_admin", "super_admin"], maxBytes: 15 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
-  supplier_payout_qr: {
-    roles: ["supplier"],
-    maxBytes: 5 * 1024 * 1024,
-    contentTypes: ["image/jpeg", "image/png", "image/webp"],
-  },
+  supplier_payout_qr: { roles: ['supplier'], maxBytes: PAYOUT_QR_MAX_BYTES, contentTypes: PAYOUT_QR_CONTENT_TYPES },
+  [RIDER_PAYOUT_QR_PURPOSE]: { roles: ['rider'], maxBytes: PAYOUT_QR_MAX_BYTES, contentTypes: PAYOUT_QR_CONTENT_TYPES },
   // The wallet receipt Operations keeps after paying a shop, bound at release.
   payout_receipt: {
     roles: ["ops_admin", "super_admin"],
@@ -197,7 +197,7 @@ export const PURPOSE_POLICIES = Object.freeze({
     contentTypes: ["image/jpeg", "image/png", "image/webp"],
   },
 });
-export const RIDER_DOCUMENT_TYPES = Object.freeze(["drivers_license", "drivers_license_back", "or_cr", "selfie", "motorcycle_photo", "resume"]);
+export const RIDER_DOCUMENT_TYPES = Object.freeze(["drivers_license", "drivers_license_back", "plate_photo", "or_cr", "selfie", "motorcycle_photo", "resume"]);
 const RIDER_DOCUMENT_TYPE_SET = new Set(RIDER_DOCUMENT_TYPES);
 const GENERIC_CONTENT_TYPES = new Set(["", "application/octet-stream"]);
 const EXTENSION_CONTENT_TYPES = new Map([
@@ -746,7 +746,7 @@ export function invalidateRiderDocumentsForFile(store, file, at) {
           (candidate) => candidate.fileId === document.fileId && candidate.state === "ready",
         ),
     );
-    if (hasReadyLicense && !invalidated.some(d => d.riderId === riderId && ['drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume'].includes(d.kind))) continue;
+    if (hasReadyLicense && !invalidated.some(d => d.riderId === riderId && ['drivers_license_back', 'plate_photo', 'or_cr', 'motorcycle_photo', 'resume'].includes(d.kind))) continue;
     const approvalCase = (store.approvalCases || []).find(
       (candidate) => candidate.userId === riderId && candidate.kind === "rider",
     );
@@ -833,6 +833,9 @@ export function resolveFileTarget(store, purpose, body, user = null) {
     );
   }
   if(purpose==='supplier_price_list')fail(400,'supplier_price_list_not_attachable','Send price-list file IDs to POST /me/supplier-signup/setup-help.');
+  if (purpose === RIDER_PAYOUT_QR_PURPOSE) {
+    fail(400, 'rider_payout_qr_not_attachable', 'Save the QR through PATCH /me/rider/payout-account.');
+  }
   if (purpose === "supplier_payout_qr") {
     fail(
       400,
@@ -1110,6 +1113,7 @@ export function authorizeFileAttachOwner(user, file) {
 function hasApprovedWorkRole(user, role, store) {
   if (!hasRole(user, role)) return false;
   const approval = approvalCaseFor(authorizationContextFor(user), role);
+  if (role === "rider" && starterWorkActive(store || {}, user.id)) return true;
   if(role === "supplier") {
     if(Array.isArray(store?.userRoleMemberships) && store.approvalCases?.some(c=>c.userId===user.id&&c.kind==='supplier')) return supplierCanWork(store,user.id);
     if(approval?.status==='pending')return (user.accountStatus??'active')==='active';
@@ -1231,7 +1235,7 @@ export function authorizeFileAttach(user, file, target, store = null) {
   }
   if (file.purpose === "rider_verification_document") {
     if (target?.type !== "rider_document" || !hasRole(user, "rider") || target.record.id !== user.id) forbidden();
-    if (['drivers_license', 'drivers_license_back', 'motorcycle_photo'].includes(target.kind)
+    if (['drivers_license', 'drivers_license_back', 'plate_photo', 'motorcycle_photo'].includes(target.kind)
       && !['image/jpeg', 'image/png', 'image/webp'].includes(file.detectedContentType)) {
       fail(400, 'invalid_document_content_type', 'Upload an image for this document.');
     }
@@ -1442,6 +1446,13 @@ export function authorizeFileRead(user, store, file) {
     fail(404, "file_not_found", "That ready file no longer exists. Refresh the record and try again.");
   }
   if (!user) forbidden();
+  const riderReceipt = file.purpose === 'payout_receipt'
+    ? (file.references || []).find(ref => ref.type === 'rider_payout' && ref.field === 'receipt') : null;
+  if (riderReceipt || file.purpose === RIDER_PAYOUT_QR_PURPOSE) {
+    if (hasRole(user, 'rider') && user.id === (riderReceipt?.riderId ?? file.ownerId)) return;
+    if (['ops_admin', 'super_admin'].includes(user.role) && hasRole(user, user.role)) return;
+    forbidden();
+  }
   if (file.purpose === 'product_setup') {
     if (file.ownerId === user.id || ['ops_admin', 'super_admin'].some(role => identityHasMembership(user, role))) return;
     forbidden();

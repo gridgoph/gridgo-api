@@ -3,7 +3,7 @@ import { appendAudit } from './audit.js';
 import { tooManyRequests } from "./support-rate-limit.js";
 import { activeOrderSql } from './order-removal.js';
 import { notifyAdmins } from "./domain-events.js";
-import { approvedRole, canAccessOrder, queueInvalidate } from "./notifications.js";
+import { approvedRole, riderCanWork, canAccessOrder, queueInvalidate } from "./notifications.js";
 import { parseDeliveryMessage, parseDeliveryPhotoIds } from "./delivery-chat.js";
 
 // Shop <-> assigned rider, keyed by order and rider. Includes the trip to
@@ -51,7 +51,7 @@ export function pickupChatWindow(order, at = new Date().toISOString()) {
 /** Only the approved assigned shop identity and approved assigned rider. */
 export function pickupChatParty(user, order, store) {
   if (!user || !order?.supplierId || !store) return null;
-  if (!["supplier", "rider"].includes(user.role) || !approvedRole(store, user.id, user.role)) return null;
+  if (!["supplier", "rider"].includes(user.role) || !(user.role === 'rider' ? riderCanWork(store, user.id) : approvedRole(store, user.id, user.role))) return null;
   if (!canAccessOrder(store, user.id, order, { role: user.role })) return null;
   if (user.role === "supplier" && order.supplierId === user.id) return "supplier";
   if (user.role === "rider" && order.riderId === user.id) return "rider";

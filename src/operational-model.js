@@ -1,4 +1,5 @@
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
@@ -1510,6 +1511,8 @@ export function publicOrderFor(order, user, store = null) {
   if (order.fulfillmentMode === "delivery") publicRecord.dropoff = structuredClone(deliveryDestination(order));
   const ops = user && ["ops_admin", "super_admin"].includes(user.role);
   delete publicRecord.dispatchOfferAttempts;
+  delete publicRecord.starterRiderAcceptances;
+  delete publicRecord.starterCancellationRole;
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
@@ -1915,7 +1918,13 @@ export function publicOrderFor(order, user, store = null) {
     .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
     .map(row => ({ id: row.id, at: row.at, action: row.action, actor: { userId: row.actorUserId, name: row.actorName, role: row.actorRole, ...(row.actorPinStaffId ? {pinStaffId:row.actorPinStaffId} : {}) } }));
   if (['staff','manager'].includes(user?.shopRole)) return staffOrderProjection(publicRecord);
-  return homePrinterResponse(store, owningClient && order.orderType === "express" ? expressClientProjection(publicRecord) : publicRecord, user);
+  const projected = homePrinterResponse(store, owningClient && order.orderType === "express" ? expressClientProjection(publicRecord) : publicRecord, user);
+  if (rider && !relatedRider && !shopVisibleTo(store?.supplierProfiles?.find(row => row.userId === order.supplierId), user)) {
+    // A job can keep its offer without publishing the shop's pickup pin before acceptance.
+    projected.pickup = null;
+    for (const field of ['supplierId', 'supplierName', 'supplierContact']) delete projected[field];
+  }
+  return projected;
 }
 
 export function issueWindowExpiresAt(openedAt, issueWindowHours) {

@@ -350,6 +350,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
       order.state = 'cancelled';
       recordFileCheckTransition(order, from, 'cancelled', user, at, eventReason);
       order.cancelledAt = at; order.cancelledBy = user.id; order.cancellationReason = eventReason;
+      if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
       for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
     } else {
       order.state = 'completed';

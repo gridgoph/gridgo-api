@@ -142,16 +142,14 @@ test('Operations sticker list is scoped to the awarded month with audited, idemp
   await assert.rejects(call('ops_admin','GET','/ops/top-shop-stickers?month=2026-99'),e=>e.status===400);
 });
 
-test('monthly badges boost only Nearest aliases; closed shops and all other sort keys keep priority', async () => {
+test('file-aware Nearby keeps the monthly boost and Nearest uses distance', async () => {
   const { expressPrinterOrder }=await import('../src/express-printers.js');
-  const { nearestTopShopOrder }=await import('../src/shop-leaderboard-months.js');
   const store=fixture(),location=store.supplierProfiles[0].shop;
   const near={supplierId:'aster',selectable:true,readyAt:'2026-11-27T05:00:00Z',rating:{average:5},jobsAhead:0,price:{totalMinor:100},quote:{clientItemSubtotalMinor:100}};
   const winner={supplierId:'birch',selectable:true,topShopBadge:{month:'2026-10'},readyAt:'2026-11-27T06:00:00Z',rating:{average:4},jobsAhead:2,price:{totalMinor:200},quote:{clientItemSubtotalMinor:200}};
-  for(const sort of ['nearest','nearby'])assert.deepEqual([near,winner].sort(expressPrinterOrder(store,location,sort)).map(row=>row.supplierId),['birch','aster']);
-  for(const sort of ['all_davao','fastest','ready_soonest','top_rated','lowest_price','cheapest','fewest_jobs']) {
+  assert.deepEqual([near,winner].sort(expressPrinterOrder(store,location,'nearby')).map(row=>row.supplierId),['birch','aster']);
+  for(const sort of ['nearest','all_davao','fastest','ready_soonest','top_rated','lowest_price','cheapest','fewest_jobs']) {
     assert.deepEqual([near,winner].sort(expressPrinterOrder(store,location,sort)).map(row=>row.supplierId),['aster','birch'],sort);
-    assert.equal(nearestTopShopOrder(sort,near,winner),0);
   }
   winner.selectable=false;
   assert.equal([near,winner].sort(expressPrinterOrder(store,location,'nearest'))[0],near);

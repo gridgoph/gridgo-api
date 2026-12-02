@@ -37,7 +37,7 @@ export async function setupSaveParity(db) {
   });
 }
 
-export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, timer = null } = {}) {
+export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, legacyRouteScope = false, traceInvalidates = false, timer = null, previewRender = null, env = {} } = {}) {
   if (timer && !['sweepCalls', 'sweepDispatchOffers', 'sweepExpressAcceptFirst', 'sweepSaveUpkeep'].includes(timer)) throw new Error('Unsupported test timer');
   const injected = `async function query(text, values) { if (text.includes(${JSON.stringify(failSql)})) throw new Error("injected_sql_failure");`;
   const hook = `
@@ -58,17 +58,29 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       if(url.endsWith('/src/server.js')) {
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
+        ${legacyRouteScope ? `source=source
+          .replace('&& isClientSavePath(req.method, pathname);', '&& isClientSavePath(req.method, pathname) && !["/me", "/me/supplier-profile"].includes(pathname);')
+          .replace('await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname))', 'await load()');` : ''}
         source=source.replaceAll('void runLifecycleWork();','').replaceAll('void runFileRetention();','').replaceAll('await fileRetention.reconcile();','void 0;').replaceAll('void fileRetention.reconcile()', 'void Promise.resolve()');
         source=source.replace(/setInterval\\((runLifecycleWork|sweepCalls|sweepSaveUpkeep|runFileRetention|sweepDispatchOffers|sweepExpressAcceptFirst),/g,'setInterval(() => {},');
         ${upkeep ? `source=source.replace('const lifecycleTimer =', 'setTimeout(() => sweepSaveUpkeep(), 100).unref(); const lifecycleTimer =');` : ''}
       }
       ${timer ? `if(url.endsWith('/src/server.js')) source=source.replace('const lifecycleTimer =', 'setTimeout(async () => { await ${timer}(${timer === 'sweepDispatchOffers' ? 'true' : ''}); console.log(\"fixture_timer_completed\"); }, 100).unref(); const lifecycleTimer =');` : ''}
       ${disableColour ? `if(url.endsWith('/src/colour-worker.js')) source=source.replace('return async function drain() {','return async function drain() { return;');` : ''}
-      ${traceLoads ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace('export async function loadStore(database) {', 'export async function loadStore(database) { console.log("benchmark_full_store_load");');` : ''}
+      ${full && previewRender ? `if(url.endsWith('/src/postgres-store.js')) source=source
+        .replace(/export function isHotReadPath\\(pathname\\) \\{[^}]+\\}/,'export function isHotReadPath() { return false; }')
+        .replace(/export function isFilePreviewReadPath\\(method, pathname\\) \\{[^}]+\\}/,'export function isFilePreviewReadPath() { return false; }');` : ''}
+      ${previewRender ? `if(url.endsWith('/src/artwork-preview-renderer.js')) source=source.replace(
+        "export async function renderArtworkPreview(source, type, {paperColour='white', page=1} = {}) {",
+        "export async function renderArtworkPreview(source, type, {paperColour='white', page=1} = {}) { ${previewRender === 'failed' ? "throw previewError('preview_rasterization_failed',503);" : 'return Buffer.alloc(100);'}");` : ''}
+      ${legacyRouteScope ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace(/const asClient = .*;/, 'const asClient = false;');` : ''}
+      ${traceLoads ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace('export async function loadStore(database) {', 'export async function loadStore(database) { if (database.inTransaction()) console.log("benchmark_full_store_load");');` : ''}
+      ${traceInvalidates ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {',
+        'async function query(text, values) { if (text === "SELECT pg_notify($1,$2)") { const { origin, ...event } = JSON.parse(values[1]); console.log("fixture_realtime " + JSON.stringify(event)); }');` : ''}
       ${failSql ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {', ${JSON.stringify(injected)});` : ''}
       return { ...result, source };
     } });`;
-  const api = await apiForTest(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid' }, { onOutput, storageHandler });
+  const api = await apiForTest(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid', ...env }, { onOutput, storageHandler });
   return (who, method, pathname, body, opts = {}) => api(who, method, pathname, body, { ...opts,
     claims: { iat: (timing ? Date.now()/1000 : SAVE_AT/1000)-5, nbf: (timing ? Date.now()/1000 : SAVE_AT/1000)-5, exp: (timing ? Date.now()/1000 : SAVE_AT/1000)+3600, ...opts.claims } });
 }

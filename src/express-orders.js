@@ -25,6 +25,7 @@ import { privilegedAdminMemberships, queueOrderInvalidate } from './notification
 import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
 import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
 
 export const EXPRESS_ACCEPT_MS = 5 * 60_000;
 /** Accept-first refusals are routed by express-accept-first.js, registered at load
@@ -58,6 +59,11 @@ export function expressPoint(point) {
   if(!point || !Number.isFinite(point.lat)||!Number.isFinite(point.lng)||Math.abs(point.lat)>90||Math.abs(point.lng)>180) expressFail(400,'invalid_express_location');
   return {lat:point.lat,lng:point.lng,...(typeof point.label==='string'?{label:point.label.slice(0,500)}:{})};
 }
+export function expressProductListing(item, productType) {
+  return productType === 'plans'
+    ? ['per_page', 'per_unit'].includes(item.pricingUnit) && item.subcategoryCode === 'blueprint_cad_plotting' && !item.pricedByColour
+    : item.pricingUnit === 'per_page' && item.subcategoryCode === 'document_printing';
+}
 /** Shop cards use the fastest listing; an actual job must fit its selected work. */
 export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode, at) {
   const store=approvedCatalogView(source),profile=store.supplierProfiles.find(p=>p.userId===supplierId);
@@ -67,13 +73,14 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   const {projection}=projectListingGroup(store,lines,{now:at});
   if(fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents'}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',discovery=true}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
+    if(discovery && !shopVisibleTo(profile,user))continue;
     const supplierId=profile.userId, supplier=store.users.find(u=>u.id===supplierId);
     if(profile.homePrinter&&(productType!=='documents'||homePrinterStatus(store,profile,at).newOrdersPaused
       ||fulfillmentMode==='pickup'&&!homePrinterStatus(store,profile,at).allowHomePickup))continue;
@@ -84,8 +91,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && item.express===true
-      && (productType==='plans'?['per_page','per_unit'].includes(item.pricingUnit)&&item.subcategoryCode==='blueprint_cad_plotting'&&!item.pricedByColour
-        :item.pricingUnit==='per_page' && item.subcategoryCode==='document_printing') && publicCatalogItem(listingStore,item,{at}));
+      && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at}));
     if(!listings.length) continue;
     if(productType==='plans'&&availability?.nightWindow)continue;
     const jobsAhead=shopJobsAhead(store,supplierId);
@@ -220,7 +226,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   const sameZone=shop=>distanceZoneForDistance(distanceMetersBetween(
     store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop,
     order.fulfillmentMode==='delivery'?order.dropoff:e.location),zoneSettings).key===originalZone;
-  const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
+  const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode,discovery:false},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
     && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at)
     && sameZone(shop));
   if(replacement) {

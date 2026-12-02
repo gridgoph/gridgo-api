@@ -63,7 +63,7 @@ const keyed = (rows) =>
     ]),
   );
 /** Derive effects from the transaction's before/after domain snapshots. Never from request recipients. */
-export function deriveDomainEvents(store, before, { createId, at }) {
+export function deriveDomainEvents(store, before, { createId, at, catalogueAudience = null }) {
   if (!before) return;
   const admins = privilegedAdminMemberships(store);
   const oldNotificationIds = new Set(
@@ -681,7 +681,7 @@ export function deriveDomainEvents(store, before, { createId, at }) {
     hint(
       "catalog",
       null,
-      (store.users || []).map((u) => u.id),
+      (catalogueAudience || store.users || []).map((u) => u.id),
     );
   if (
     changed(before.settings, store.settings) ||
@@ -692,7 +692,7 @@ export function deriveDomainEvents(store, before, { createId, at }) {
     hint(
       "catalog",
       null,
-      (store.users || []).map((u) => u.id),
+      (catalogueAudience || store.users || []).map((u) => u.id),
     );
   }
   if (
@@ -703,8 +703,8 @@ export function deriveDomainEvents(store, before, { createId, at }) {
     hint(
       "availability",
       null,
-      (store.users || [])
-        .filter((u) => hasRole(store, u.id, "supplier"))
+      (catalogueAudience || store.users || [])
+        .filter((u) => catalogueAudience ? u.supplier : hasRole(store, u.id, "supplier"))
         .map((u) => u.id),
     );
   if (changed(before.credits, store.credits))
@@ -731,6 +731,8 @@ export function deriveDomainEvents(store, before, { createId, at }) {
   for (const n of store.notifications || [])
     if (changed(oldNotifications.get(n.id), n)) {
       hint("notifications", null, [n.userId]);
-      if (!oldNotificationIds.has(n.id) && n.userId === actor && !n.type?.startsWith('group_')) n.push = false;
+      // A Starter reminder is a follow-up even when the rider accepted the triggering job.
+      if (!oldNotificationIds.has(n.id) && n.userId === actor && !n.type?.startsWith('group_')
+        && n.type !== 'rider_starter_documents_reminder') n.push = false;
     }
 }

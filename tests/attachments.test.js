@@ -434,7 +434,7 @@ test("rider licence attachment preserves evidence without submitting enrollment"
     id: "rider-document-old",
     field: "fileId",
   }]);
-  assert.deepEqual(RIDER_DOCUMENT_TYPES, ["drivers_license", "drivers_license_back", "or_cr", "selfie", "motorcycle_photo", "resume"]);
+  assert.deepEqual(RIDER_DOCUMENT_TYPES, ["drivers_license", "drivers_license_back", "plate_photo", "or_cr", "selfie", "motorcycle_photo", "resume"]);
 
   const replacement = readyFile("rider_verification_document", {
     fileId: "rider-license-new",
@@ -477,6 +477,15 @@ test("rider licence attachment preserves evidence without submitting enrollment"
     400,
     "invalid_rider_document_type",
   );
+});
+
+test("rider plate evidence must be a photo", () => {
+  const store = { users: [rider], riderDocuments: [], approvalCases: [] };
+  const image = readyFile("rider_verification_document", { ownerId: rider.id });
+  const target = resolveFileTarget(store, image.purpose, { riderDocumentType: "plate_photo" }, rider);
+  assert.doesNotThrow(() => authorizeFileAttach(rider, image, target, store));
+  const pdf = { ...image, detectedContentType: "application/pdf" };
+  expectError(() => authorizeFileAttach(rider, pdf, target, store), 400, "invalid_document_content_type");
 });
 
 test("deleting rider licence evidence reverts a pending submission to intake", () => {

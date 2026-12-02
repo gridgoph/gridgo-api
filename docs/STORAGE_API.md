@@ -153,6 +153,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 | `supplier_shop_image` | supplier | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `verification_document` | supplier, including pending | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `supplier_payout_qr` | supplier, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
+| `rider_payout_qr` | rider, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_logo` | ops/super | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_card_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `promotion_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
@@ -203,7 +204,7 @@ registry's uploadable types); clients must permit entering `measurement.pages`
 when a DOCX's detected count is null. This API change does not update any app.
 
 
-The upload request timeout defaults to 15 minutes. Clients may show transfer progress, but progress reaching 100% is **not success**. Only a `201` response containing `file.fileId` means MinIO storage and `ready` metadata both completed. Retry after any lost connection or non-201 response; never invent or reuse a guessed ID.
+The upload request timeout defaults to 15 minutes. Clients may show transfer progress. Wait for a successful response containing `file.fileId` before using the file. That response confirms both MinIO storage and `ready` metadata.
 
 ## POST /files — streamed upload
 
@@ -238,6 +239,10 @@ const response = await fetch(`${apiUrl}/files`, {
 Do not manually set the request `Content-Type`; React Native supplies the multipart boundary. The native fetch body streams from the file URI. Do not read the URI into base64 or a JavaScript buffer.
 
 Success: `201 { "file": File }`; returned `file.state` is always `ready`, `references` is initially `[]`, and `objectKey` is absent.
+
+An optional `Idempotency-Key` header accepts 1–200 letters, digits, dots, underscores, colons, or hyphens. Generate one key per upload and reuse it after a lost response, with the same file bytes, filename, MIME type, purpose, and saved-files choice. A matching ready upload returns `200 { "file": File }` with its original ID. Keys are scoped to the authorized uploader, file owner, and purpose. Reusing a key with changed upload details returns `409 idempotency_key_conflict`. While the original attempt is pending, the API returns `409 upload_in_progress` with `Retry-After: 1`. A compensated attempt that never became ready may be retried with its key. A file removed after it became ready returns `409 idempotency_file_unavailable`; start a new upload with a new key.
+
+Upload `Server-Timing` adds `receive`, `check`, `meta`, `store`, and `total` in milliseconds. The metadata phase combines both transactions, including lock waits. The request log records the phases with an opaque request ID.
 
 For an opted-in upload, quota is reserved in the same transaction that creates `pending_upload`, before MinIO receives bytes. Concurrent uploads/saves cannot overspend it. A failed upload's durable pending row counts until compensation or normal unused-upload cleanup tombstones it; opt-in retention protects only ready files, not abandoned uploads. Saving payment, invoice, verification, delivery or any other evidence is refused with `400 saved_file_purpose_not_allowed`. Invalid save-flag text is `400 invalid_saved_file_choice`.
 
@@ -409,6 +414,8 @@ Operations supplier reassignment transfers the former supplier's jobs in the sam
 For older order-level references, the API uses the line snapshots when available. Unattributed artwork/mockups retain legacy access on a single-shop order. On multi-shop orders they are omitted from supplier/rider lists and return `403 forbidden` for metadata and signed URLs; client/staff access remains available. Riders assigned multiple jobs can read all of those jobs' attributed files, preserving combined-delivery access without granting access to unassigned jobs. Current order-read authorization still selects one active rider; this file rule does not broaden order access.
 
 Auth for `verification_document` is intentionally stricter and never inherits order/service visibility: only the supplier owner, `ops_admin`, or `super_admin` may read metadata or request a download URL. Another supplier, client, and rider always receive `403 forbidden`, even if a malformed legacy reference points at one of their orders/services. Supplier document lists use `GET /users/:id/verification-documents` as specified in `docs/OPERATIONAL_MODEL_V2_API.md`.
+
+`rider_payout_qr` is bound through [the rider payout account](RIDER_ONBOARDING_API.md#private-rider-payout-qr). Only the rider owner and Operations/Super Admin can read it.
 
 `rider_verification_document` is likewise private to its rider owner and Operations/Super Admin. It never inherits order or service visibility.
 
@@ -630,9 +637,13 @@ Progress images use the same private read gate as artwork. The client gallery an
 
 ## Artwork visual previews
 
-PDF artwork has a **first-page PNG rendition**, generated once
-when the upload becomes ready. Existing ready files are rendered lazily on the
-first preview request. JPEG/PNG/WebP use their original image bytes. Original
+PDF artwork has a **first-page PNG rendition**. `POST /files` returns the ready
+original with `file.preview.status: "pending"`, then the API renders the first
+page in the background. Read `GET /files/:fileId` for the updated state or use
+`preview.downloadUrlPath` to resolve and sign the preview. That route renders
+on demand if needed, including for older ready uploads. An owning client
+stream receives a `files` invalidation when the preview state changes.
+JPEG/PNG/WebP use their original image bytes. Original
 upload/download behavior, inspection measurements, page-count metadata and
 Operations' print-readiness decision are unchanged. A preview is advisory,
 not a print-ready conversion. Word previews are deferred to a separate isolated

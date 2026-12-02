@@ -19,7 +19,7 @@ export function topShopBadge(store,supplierId,at) {
   return { type: 'top_shop', month, validFrom: result.validFrom, validUntil: result.validUntil };
 }
 
-/** Both names are aliases of the Nearest UI choice; no other matching sort changes. */
+/** Monthly placement boost for explicit Nearby and legacy Nearest ranking. */
 export function nearestTopShopOrder(sort,a,b) {
   return ['nearest','nearby'].includes(sort) ? Number(Boolean(b.topShopBadge))-Number(Boolean(a.topShopBadge)) : 0;
 }
