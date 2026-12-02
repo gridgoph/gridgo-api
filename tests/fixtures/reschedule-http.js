@@ -70,10 +70,12 @@ export async function apiForTest(t, env = {}, { storageHandler, onOutput } = {})
       }
       assert.match(output, /MinIO ready:|MinIO unavailable;/);
     }
+    const authorization = key ? { Authorization: `Bearer ${token(key, opts.claims)}` } : {};
+    if (opts.sendRequest) return opts.sendRequest(origin, authorization);
     // A FormData body is an upload: fetch writes its own multipart boundary.
     const form = body instanceof FormData;
     const res = await fetch(`${origin}${path}`, { method, signal: opts.signal,
-      headers: { ...(key ? { Authorization: `Bearer ${token(key, opts.claims)}` } : {}),
+      headers: { ...authorization,
         ...(form ? {} : { 'Content-Type': 'application/json' }), 'Idempotency-Key': opts.key || id('httpkey'), ...opts.headers },
       ...(body ? { body: form ? body : JSON.stringify(body) } : {}) });
     if (opts.stream) return res;

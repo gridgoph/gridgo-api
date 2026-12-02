@@ -49,14 +49,16 @@ test('file-aware default Nearest finds distant eligible printers at the actual d
   assert.deepEqual((await call('POST', '/express/shops', {...input, sort: 'nearby'})).body.shops, []);
 });
 
-test('the file-aware map can append unpriced, unavailable catalogue shops without widening legacy reads', async () => {
+test('the file-aware map appends only relevant unavailable catalogue shops', async () => {
   const {store, call} = setup();
   const profile = id => store.supplierProfiles.find(row => row.userId === id);
   const item = id => store.catalogItems.find(row => row.supplierId === id);
   const service = id => store.supplierServices.find(row => row.supplierId === id);
   item('shop_b').express = false;
-  Object.assign(item('shop_c'), {subcategoryCode: 'flyers', pricingUnit: 'per_unit', express: false});
+  Object.assign(item('shop_c'), {subcategoryCode: 'tarpaulins_outdoor_banners', pricingUnit: 'per_unit',
+    printerMaxWidthFeet: 8, express: false});
   service('shop_c').categoryCode = 'marketing_collateral';
+  profile('shop_c').expressEnabled = false;
   profile('shop_d').isClosed = true;
   profile('shop_e').mapVisibility = {clients: false, shops: true, riders: true, version: 2};
   addShop(store, 'unapproved');
@@ -79,7 +81,7 @@ test('the file-aware map can append unpriced, unavailable catalogue shops withou
   assert.equal(listing[0].expressAvailable, true);
   assert.equal(listing[0].selectable, true);
   assert.deepEqual(Object.fromEntries(listing.slice(1).map(shop => [shop.supplierId, shop.unavailableReason])), {
-    shop_b: 'express_off', shop_c: 'product_not_offered', shop_d: 'closed_now',
+    shop_b: 'express_off', shop_d: 'closed_now',
   });
   for (const shop of listing.slice(1)) {
     assert.equal(shop.selectable, false);
@@ -97,7 +99,7 @@ test('the file-aware map can append unpriced, unavailable catalogue shops withou
   await assert.rejects(call('POST', '/express/shops', {...input, includeUnavailable: 'true'}), {code: 'invalid_express_filter'});
   item('shop_a').express = false;
   const unavailableOnly = (await call('POST', '/express/shops', {...input, includeUnavailable: true})).body.shops;
-  assert.equal(unavailableOnly.length, 4);
+  assert.deepEqual(unavailableOnly.map(shop => shop.supplierId), ['shop_a', 'shop_b', 'shop_d']);
   assert.ok(unavailableOnly.every(shop => shop.expressAvailable === false && shop.selectable === false));
 });
 
@@ -153,6 +155,30 @@ test('Just print it chooses fastest capable printer within fare permission and n
   assert.notEqual(draft.body.shop.supplierId,'shop_c');
   await assert.rejects(call('POST','/express/drafts',{...request,selection:'just_print_it'}),e=>e.code==='invalid_express_fare_limit');
 });
+
+test('a hidden Express map pin remains eligible for direct and automatic ordering', async () => {
+  const {store, call} = setup();
+  const supplierId = 'shop_a';
+  const point = store.supplierProfiles.find(profile => profile.userId === supplierId);
+  point.mapVisibility = {clients: false, shops: true, riders: true, version: 2};
+  for (const item of store.catalogItems) item.express = item.supplierId === supplierId;
+
+  const input = {location, fulfillmentMode: 'pickup', files};
+  const map = await call('POST', '/express/shops', {...input, sort: 'nearest', includeUnavailable: true});
+  assert.ok(map.body.shops.every(shop => shop.supplierId !== supplierId));
+
+  for (const selection of [{supplierId}, {selection: 'just_print_it', fareLimit: 'any'}]) {
+    const draft = await call('POST', '/express/drafts', {...input, ...selection, acceptFirst: true});
+    assert.equal(draft.status, 201);
+    assert.equal(draft.body.shop.supplierId, supplierId);
+    const sent = await call('POST', `/me/carts/${draft.body.cartId}/checkout`, {
+      looksRight: true, expressConfirmation: draft.body.confirmation,
+    });
+    assert.equal(sent.status, 201);
+    assert.equal(store.orders.find(order => order.id === sent.body.order.id).supplierId, supplierId);
+  }
+});
+
 test('pickup estimates and home privacy are explicit; shop and verification filters apply',async()=>{
   const {store,client,call}=setup();
   Object.assign(store.supplierProfiles[0],{supplierType:'home',barangay:'Sample barangay',shopName:'Private name'});

@@ -15,7 +15,7 @@ import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
 import { appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
-import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES, shopDiscoveryCatalogView } from './review-data.js';
+import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
 import { parseQuantityMode } from './colour-pricing.js';
@@ -1805,7 +1805,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
       fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
     }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
-    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType,discovery:false},at).find(s=>s.supplierId===lines[0]?.supplierId);
+    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType},at).find(s=>s.supplierId===lines[0]?.supplierId);
     if(!shop || lines.some(line=>!line.expressPrint || !shop.catalogItemIds.includes(line.catalogItemId) || line.supplierId!==shop.supplierId)) fail(409,'express_shop_unavailable','Choose an open Express shop.');
     const permission=lines[0]?.expressPrint?.selection;
     if(permission) {
@@ -2121,7 +2121,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};
   }
   if (pathname === '/express/shops' && req.method === 'POST') {
-    return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now()),mutated:false};
+    return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now(),{forMap:true}),mutated:false};
   }
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
@@ -2136,12 +2136,12 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       let files;try{files=JSON.parse(url.searchParams.get('files'));}catch{fail(400,'invalid_express_files');}
       const productType=url.searchParams.get('productType')||'documents';
       const dropoff=options.fulfillmentMode==='delivery'?{...options.location,label:'Delivery destination'}:undefined;
-      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now()),mutated:false};
+      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now(),{forMap:true}),mutated:false};
     }
     // Released clients do not understand disabled cards or automatic widening.
     // Keep their three legacy sorts open-only; the file-aware POST opts in.
     const body=['nearest','top_rated','fewest_jobs'].includes(options.sort)
-      ?{shops:expressShopList(store,user,options,now()).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
+      ?{shops:expressShopList(store,user,{...options,forMap:true},now()).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
       :expressPrinterChoices(store,user,options,now());
     return {status:200,body:{...body,expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
       awayShopCount:body.awayShopCount??body.shops.filter(shop=>shop.selectable&&['B','C'].includes(shop.zone?.code)).length},mutated:false};
@@ -2153,7 +2153,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   if(pathname==='/express/drafts' && req.method==='POST') return createExpressDraft(store,user,record(await readBody(req)),id,now());
   if (req.method === "POST" && pathname === "/me/catalog-quotes") {
     const body = record(await readBody(req));
-    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === body.catalogItemId);
+    const item = (store.catalogItems || []).find((row) => row.id === body.catalogItemId);
     if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
       fail(404, "catalog_item_not_found", "That listing is no longer available.");
     }
@@ -2285,7 +2285,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const days = Math.min(126, Math.max(7, Number(url.searchParams.get("days")) || 120));
     return {
       status: 200,
-      body: deadlineDays(shopDiscoveryCatalogView(store, user), { subcategoryCode, now: now(), days }),
+      body: deadlineDays(store, { subcategoryCode, now: now(), days }),
     };
   }
   if (req.method === "POST" && ["/me/matches", "/me/matches/next"].includes(pathname)) {
@@ -2332,7 +2332,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       optionIds: body.optionIds, widthFeet: body.widthFeet, cartLines: cartLines.map(line => ({ ...line, deadline: lineDeadline(matchCart, line) })),
     };
     const offered = new Map();
-    const match = clientFacingMatch(matchShop(shopDiscoveryCatalogView(store, user), { ...input, onOffer: (id, projection) => offered.set(id, projection) }));
+    const match = clientFacingMatch(matchShop(store, { ...input, onOffer: (id, projection) => offered.set(id, projection) }));
     if (requestFulfillment) {
       match.requestFulfillment = structuredClone(requestFulfillment);
       if (requestFulfillment.fulfillmentMode === "pickup") match.hubPickup = publicHubPickup(store.settings);
@@ -2474,7 +2474,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     // The warnings and preview figures for a product before it is in a cart:
     // the same check a cart line carries, for the options and files on screen.
     requireClient(user);
-    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === text(url.searchParams.get("catalogItemId"), "catalogItemId", 120));
+    const item = (store.catalogItems || []).find((row) => row.id === text(url.searchParams.get("catalogItemId"), "catalogItemId", 120));
     if (!item || !publicCatalogItem(store, item)) fail(409, "catalog_item_stale", "That listing changed or is no longer public.");
     const list = (name) => url.searchParams.getAll(name).flatMap((value) => String(value).split(",")).map((value) => value.trim()).filter(Boolean);
     const optionIds = list("optionIds");
@@ -2496,7 +2496,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const suppliers = [...new Set(lines.map(line => line.supplierId))];
     return { status: 200, mutated: false, body: {
       groupId, label: shopLabel(suppliers.indexOf(group.supplierId)), deadline: group.deadline,
-      ...cartGroupListings(shopDiscoveryCatalogView(store, user), { supplierId: group.supplierId, deadline: group.deadline, deliveryKey: group.deliveryKey,
+      ...cartGroupListings(store, { supplierId: group.supplierId, deadline: group.deadline, deliveryKey: group.deliveryKey,
         cartLines: lines.map(line => ({ ...line, deadline: lineDeadline(cart, line) })), now: now() }),
     } };
   }
@@ -2619,7 +2619,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const body = { ...record(await readBody(req)) };
     const selection = resolveMatchSelection(store, user, cart, body, now());
     assertRequestFulfillment(cart, body);
-    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === text(body.catalogItemId, "catalogItemId", 120));
+    const item = (store.catalogItems || []).find((row) => row.id === text(body.catalogItemId, "catalogItemId", 120));
     if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
       fail(409, "catalog_item_stale", "That listing changed or is no longer public.");
     }
@@ -2944,18 +2944,19 @@ function expressRouting(body,productType) {
 
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
-export function quotedExpressPrinters(store,user,body,at) {
+export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
  if(Object.hasOwn(body,'includeUnavailable')&&typeof body.includeUnavailable!=='boolean')fail(400,'invalid_express_filter');
+ const includeUnavailable=forMap&&body.includeUnavailable;
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
- const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType},at);
+ const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType,forMap},at);
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
  for(const shop of rows) {
-  if(body.includeUnavailable && outsideNearbyDelivery(body,shop))continue;
+  if(includeUnavailable && outsideNearbyDelivery(body,shop))continue;
   // Legacy reads keep their closed cards. Opted-in reads append them after the quotes.
   if(!shop.selectable) {
-   if(!body.includeUnavailable)quoted.push(shop);
+   if(!includeUnavailable)quoted.push(shop);
    continue;
   }
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
@@ -2976,5 +2977,5 @@ export function quotedExpressPrinters(store,user,body,at) {
  }
  const options={...body,location};
  const read=expressPrinterChoices(store,user,options,at,quoted);
- return body.includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted) : read;
+ return includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted) : read;
 }

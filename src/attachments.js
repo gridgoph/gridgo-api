@@ -32,7 +32,8 @@ import { MAX_PROOFS_PER_MILESTONE, addStageProof, distinctProofIds, stageListsPr
 import { publicCatalogMediaFile, publicSupplierShop } from "./supplier-catalog.js";
 
 export const MAX_FILE_SIZE = 200 * 1024 * 1024;
-export const MAX_MULTIPART_SIZE = MAX_FILE_SIZE + 1024 * 1024;
+const MAX_MULTIPART_OVERHEAD = 1024 * 1024;
+export const MAX_MULTIPART_SIZE = MAX_FILE_SIZE + MAX_MULTIPART_OVERHEAD;
 
 const KINDS = new Set([
   "artwork",
@@ -235,6 +236,15 @@ function fail(status, code, message, details) {
   throw new AttachmentError(status, code, message, details);
 }
 
+function rejectOversizeFile(maxBytes, purpose) {
+  const maxMiB = maxBytes / 1024 / 1024;
+  fail(413, "file_too_large", `This file exceeds the ${maxMiB} MiB limit. Choose a smaller file and try again.`, {
+    maxBytes,
+    maxMiB,
+    ...(purpose && { purpose }),
+  });
+}
+
 function parseDisposition(value) {
   const result = {};
   for (const match of value.matchAll(/(?:^|;)\s*([^=;]+)="((?:\\.|[^"])*)"/g)) {
@@ -263,8 +273,9 @@ function multipartBoundary(contentType) {
 export async function parseMultipartStream(stream, contentType, options = {}) {
   const boundary = multipartBoundary(contentType);
   const tempDir = options.tempDir || path.join(process.cwd(), ".tmp", "uploads");
-  const maxFileSize = options.maxFileSize || MAX_FILE_SIZE;
-  const maxRequestSize = maxFileSize + 1024 * 1024;
+  const maxFileSize = options.maxFileSize ?? MAX_FILE_SIZE;
+  const maxRequestSize = maxFileSize + MAX_MULTIPART_OVERHEAD;
+  if (options.contentLength > maxRequestSize) rejectOversizeFile(maxFileSize);
   const firstDelimiter = Buffer.from(`--${boundary}`);
   const delimiter = Buffer.from(`\r\n--${boundary}`);
   const headerSeparator = Buffer.from("\r\n\r\n");
@@ -280,6 +291,7 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
   let partCount = 0;
 
   await fs.mkdir(tempDir, { recursive: true });
+  options.onReady?.();
 
   async function cleanup() {
     if (fileHandle) {
@@ -308,6 +320,13 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
       if (disposition.name !== "file" || file || fileHandle) {
         fail(400, "file_required", "Upload one file at a time using the `file` form field.");
       }
+      const { purpose } = fields;
+      const policy = Object.hasOwn(PURPOSE_POLICIES, purpose) ? PURPOSE_POLICIES[purpose] : null;
+      if (purpose !== undefined) options.authorizePurpose?.(purpose);
+      const isArtworkDocx = purpose === "artwork" && path.extname(disposition.filename).toLowerCase() === ".docx";
+      const limit = Math.min(maxFileSize, policy?.maxBytes ?? maxFileSize, isArtworkDocx ? DOCX_MAX_BYTES : maxFileSize);
+      // The request length includes framing and optional trailing fields.
+      if (options.contentLength > limit + MAX_MULTIPART_OVERHEAD) rejectOversizeFile(limit, policy ? purpose : undefined);
       tempPath = path.join(
         tempDir,
         `upload-${Date.now()}-${crypto.randomBytes(8).toString("hex")}.part`,
@@ -317,6 +336,8 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
         type: "file",
         originalFilename: disposition.filename,
         declaredContentType: String(headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase(),
+        maxBytes: limit,
+        purpose: policy ? purpose : undefined,
         size: 0,
         sniffBytes: Buffer.alloc(0),
         // Hashed while it streams, so finding the same picture uploaded twice
@@ -347,18 +368,13 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
       return;
     }
     current.size += bytes.length;
-    if (current.size > maxFileSize) {
-      fail(413, "file_too_large", "The selected file is larger than 200 MiB. Choose a smaller file and try again.", {
-        maxBytes: MAX_FILE_SIZE,
-        maxMiB: 200,
-      });
-    }
+    if (current.size > current.maxBytes) rejectOversizeFile(current.maxBytes, current.purpose);
     if (current.sniffBytes.length < 32) {
       const needed = 32 - current.sniffBytes.length;
       current.sniffBytes = Buffer.concat([current.sniffBytes, bytes.subarray(0, needed)]);
     }
     current.hash.update(bytes);
-    await fileHandle.write(bytes);
+    await fileHandle.writeFile(bytes);
   }
 
   async function finishPart() {
@@ -440,15 +456,12 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
   }
 
   try {
-    for await (const chunk of stream) {
+    // Let HTTP send a JSON refusal before closing an unread request.
+    for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
       requestSize += chunk.length;
-      if (requestSize > maxRequestSize) {
-        fail(413, "file_too_large", "The selected file is larger than 200 MiB. Choose a smaller file and try again.", {
-          maxBytes: MAX_FILE_SIZE,
-          maxMiB: 200,
-        });
-      }
-      buffer = Buffer.concat([buffer, chunk]);
+      if (requestSize > maxRequestSize) rejectOversizeFile(maxFileSize);
+      if (complete) continue;
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
       await processBuffer();
     }
     await processBuffer();
@@ -492,14 +505,7 @@ export function validateUpload(file, purpose = "artwork") {
   if (file.size === 0) {
     fail(400, "file_empty", "The selected file is empty. Choose a file that contains an image or PDF and try again.");
   }
-  if (file.size > policy.maxBytes) {
-    const maxMiB = policy.maxBytes / 1024 / 1024;
-    fail(413, "file_too_large", `The selected ${purpose} file is larger than ${maxMiB} MiB. Choose a smaller file and try again.`, {
-      purpose,
-      maxBytes: policy.maxBytes,
-      maxMiB,
-    });
-  }
+  if (file.size > policy.maxBytes) rejectOversizeFile(policy.maxBytes, purpose);
   const originalFilename = String(file.originalFilename || "").trim();
   if (!originalFilename) {
     fail(400, "filename_required", "The selected file has no filename. Rename it and try again.");
@@ -623,14 +629,14 @@ function manilaDate(value = new Date()) {
 // File registry contract. Parent records contain only opaque file IDs; object keys never cross the API boundary.
 export function authorizeFileUpload(user, purpose) {
   assertStaffFile(user, null, null, { upload: true, purpose });
-  const policy = PURPOSE_POLICIES[purpose];
-  if (!policy) {
+  if (!Object.hasOwn(PURPOSE_POLICIES, purpose)) {
     fail(400, "invalid_file_purpose", "Choose a supported file purpose, including rider_verification_document for rider evidence.", {
       allowedPurposes: Object.entries(PURPOSE_POLICIES)
         .filter(([, candidate]) => candidate.roles.some(role => hasRole(user, role)))
         .map(([name]) => name),
     });
   }
+  const policy = PURPOSE_POLICIES[purpose];
   if (!user || !policy.roles.some((role) => hasRole(user, role))) forbidden();
 }
 

@@ -231,16 +231,20 @@ query booleans `shopsOnly=true|false`, `verifiedOnly=true|false` are supported.
 It cannot quote `lowest_price`. The new screen should use the POST read with its
 files to avoid counting printers that cannot accept that Preview.
 
-The Clients switch filters both printer reads and new Express picks. See
+The Clients switch filters map responses from `GET /express/shops` and
+`POST /express/shops`. Express drafts, checkout and reroutes use ordinary
+ordering eligibility. See
 [Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
 
 ### Unavailable shops on the Express map
 
 Send `includeUnavailable: true` to the file-aware POST or
 `includeUnavailable=true` on GET with `files`. The opted-in response appends
-approved shops with a live, public catalogue listing after the Express
-choices. The client map switch and review-data scope also apply to these shops.
-Older requests receive the existing response.
+approved shops with a live, public listing in the requested product family
+after the Express choices. Send `productType: "plans"` for Plans and
+`productType: "documents"` for document printing, including A3. Documents are
+the default. The client map switch and review-data scope also apply to these
+shops. Older requests receive the existing response.
 
 Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
 `catalogItemIds` array, and one `unavailableReason` value.
@@ -248,7 +252,7 @@ Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
 | Reason | Meaning |
 | --- | --- |
 | `express_off` | The shop or the relevant listing has Express switched off. |
-| `product_not_offered` | The shop cannot take the requested product or print settings through Express. |
+| `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
 | `closed_now` | The shop or requested service is temporarily unavailable. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 

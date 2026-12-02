@@ -241,7 +241,7 @@ import { defaultShopSchedule, projectFinish } from "./availability.js";
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
-import { reviewCatalogView, shopDiscoveryCatalogView } from './review-data.js';
+import { reviewCatalogView } from './review-data.js';
 import { ratingTags, reviewTags, visibleReviewComment, reviewPrivateLabels, shopRatingsSummary } from './shop-rating.js';
 import {
   applyForBusiness,
@@ -883,6 +883,7 @@ function writeJsonResponse(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    ...(res.requestTrace?.upload && { "Content-Length": Buffer.byteLength(payload) }),
     ...(res.gridgoCorsHeaders || {}),
   });
   res.end(payload);
@@ -2566,11 +2567,11 @@ async function custodyAppUpdateRequired(req, pathname) {
   return riderPacksUpdateRequired(database, app, req.method, pathname, body);
 }
 
-function handleRequest(req, res) {
-  return withAuditRequest(req, () => handleAuditedRequest(req, res));
+function handleRequest(req, res, expectContinue = false) {
+  return withAuditRequest(req, () => handleAuditedRequest(req, res, expectContinue));
 }
 
-async function handleAuditedRequest(req, res) {
+async function handleAuditedRequest(req, res, expectContinue) {
   let pathname = "/";
   try {
     const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin : null;
@@ -3647,7 +3648,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === 'GET' && /^\/shops\/[^/]+\/ratings$/.test(pathname)) {
       if (user.role !== 'client') return send(res, 403, { error: 'forbidden' });
       const supplierId = decodeURIComponent(pathname.split('/')[2]);
-      const catalog = shopDiscoveryCatalogView(reviewCatalogView(approvedCatalogView(store), user), user);
+      const catalog = reviewCatalogView(approvedCatalogView(store), user);
       if (!publicSupplierShop(catalog, supplierId)) return send(res, 404, { error: 'shop_not_found' });
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, 200, { summary: shopRatingsSummary(store, supplierId, now()) });
@@ -4116,8 +4117,34 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
+      let continued = false;
+      const authorizePurpose = purpose => {
+        assertStaffFile(user, store, null, { upload: true, purpose });
+        authorizeFileUpload(user, purpose);
+      };
       const { fields, file } = await timeRequestPhase('receive', () =>
-        parseMultipartStream(req, req.headers["content-type"], { tempDir: path.join(ROOT, ".tmp", "uploads") }));
+        parseMultipartStream(req, req.headers["content-type"], {
+          tempDir: path.join(ROOT, ".tmp", "uploads"),
+          contentLength: Number(req.headers["content-length"]),
+          authorizePurpose,
+          onReady: expectContinue ? () => {
+            res.writeContinue();
+            continued = true;
+          } : undefined,
+        })).catch(error => {
+        if (expectContinue && !continued) {
+          res.setHeader("Connection", "close");
+        } else if (!req.readableEnded) {
+          // Let a sending client read the refusal before closing the socket.
+          res.once("finish", () => {
+            if (req.destroyed || req.readableEnded) return;
+            const drainTimeout = setTimeout(() => req.destroy(), 1_000).unref();
+            req.once("close", () => clearTimeout(drainTimeout));
+            req.resume();
+          });
+        }
+        throw error;
+      });
       try {
         const unexpectedFields = Object.keys(fields).filter((name) => !['purpose', 'saveToMyFiles'].includes(name));
         if (unexpectedFields.length) {
@@ -4129,8 +4156,7 @@ async function handleAuditedRequest(req, res) {
           );
         }
         const purpose = String(fields.purpose || "");
-        assertStaffFile(user, store, null, { upload: true, purpose });
-        authorizeFileUpload(user, purpose);
+        authorizePurpose(purpose);
         if (fields.saveToMyFiles !== undefined && !['true', 'false'].includes(fields.saveToMyFiles)) {
           throw new AttachmentError(400, 'invalid_saved_file_choice', 'Send saveToMyFiles as true or false.');
         }
@@ -8672,8 +8698,9 @@ function logHttpRequest(req, res, pathname) {
 const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
   traceRequest(req, res, () => dispatchRequest(req, res));
 });
+server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
 
-function dispatchRequest(req, res) {
+function dispatchRequest(req, res, expectContinue = false) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
   // would let dot-segment paths reach a route the dispatch classified
@@ -8685,6 +8712,7 @@ function dispatchRequest(req, res) {
     // handleRequest fails the same parse and answers 500 itself.
   }
   res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
+  if (expectContinue && !res.requestTrace.upload) res.writeContinue();
   logHttpRequest(req, res, pathname);
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   // Upload/attach routes queue their own transactions. Deletion commits intent
@@ -8700,7 +8728,7 @@ function dispatchRequest(req, res) {
     return;
   }
   if (isSelfQueuedFileMutation) {
-    void handleRequest(req, res);
+    void handleRequest(req, res, expectContinue);
     return;
   }
   // Auth is checked before the release handler enters its domain transaction.
