@@ -8695,8 +8695,9 @@ function logHttpRequest(req, res, pathname) {
   res.once('close', () => { if (!res.writableFinished) log(true); });
 }
 
-const server = http.createServer({ ServerResponse: TimedResponse });
-server.on('request', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res)));
+const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
+  traceRequest(req, res, () => dispatchRequest(req, res));
+});
 server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
 
 function dispatchRequest(req, res, expectContinue = false) {
