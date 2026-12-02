@@ -157,7 +157,8 @@ test('streamed upload limits, concurrent intake, and retries over HTTP', { skip:
     ]) {
       const result = await sendUpload(api, upload.actor, { ...upload, prefixOnly: true });
       assertTooLarge(result, upload.limit, upload.purpose);
-      assert.equal(result.headers.connection, 'close');
+      assert.equal(result.headers.connection, 'keep-alive');
+      assert.equal(Number(result.headers['content-length']), Buffer.byteLength(JSON.stringify(result.body)));
     }
     assert.equal(writes.size, 0);
   });

@@ -883,6 +883,7 @@ function writeJsonResponse(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    ...(res.requestTrace?.upload && { "Content-Length": Buffer.byteLength(payload) }),
     ...(res.gridgoCorsHeaders || {}),
   });
   res.end(payload);
@@ -2566,11 +2567,11 @@ async function custodyAppUpdateRequired(req, pathname) {
   return riderPacksUpdateRequired(database, app, req.method, pathname, body);
 }
 
-function handleRequest(req, res) {
-  return withAuditRequest(req, () => handleAuditedRequest(req, res));
+function handleRequest(req, res, expectContinue = false) {
+  return withAuditRequest(req, () => handleAuditedRequest(req, res, expectContinue));
 }
 
-async function handleAuditedRequest(req, res) {
+async function handleAuditedRequest(req, res, expectContinue) {
   let pathname = "/";
   try {
     const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin : null;
@@ -4116,6 +4117,7 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
+      let continued = false;
       const authorizePurpose = purpose => {
         assertStaffFile(user, store, null, { upload: true, purpose });
         authorizeFileUpload(user, purpose);
@@ -4125,9 +4127,22 @@ async function handleAuditedRequest(req, res) {
           tempDir: path.join(ROOT, ".tmp", "uploads"),
           contentLength: Number(req.headers["content-length"]),
           authorizePurpose,
-          onReady: req.headers.expect?.toLowerCase() === "100-continue" ? () => res.writeContinue() : undefined,
+          onReady: expectContinue ? () => {
+            res.writeContinue();
+            continued = true;
+          } : undefined,
         })).catch(error => {
-        if (!req.readableEnded) res.setHeader("Connection", "close");
+        if (expectContinue && !continued) {
+          res.setHeader("Connection", "close");
+        } else if (!req.readableEnded) {
+          // Let a sending client read the refusal before closing the socket.
+          res.once("finish", () => {
+            if (req.destroyed || req.readableEnded) return;
+            const drainTimeout = setTimeout(() => req.destroy(), 1_000).unref();
+            req.once("close", () => clearTimeout(drainTimeout));
+            req.resume();
+          });
+        }
         throw error;
       });
       try {
@@ -8712,7 +8727,7 @@ function dispatchRequest(req, res, expectContinue = false) {
     return;
   }
   if (isSelfQueuedFileMutation) {
-    void handleRequest(req, res);
+    void handleRequest(req, res, expectContinue);
     return;
   }
   // Auth is checked before the release handler enters its domain transaction.

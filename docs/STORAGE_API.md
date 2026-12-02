@@ -247,6 +247,9 @@ headers, the declared request may be at most the file limit plus 1 MiB for
 multipart framing. The API also counts actual file bytes, including when the
 request has no declared length. Use the selected file's own size together with
 the response's `maxBytes` for a precise size message.
+If a client is already sending, the API sends the refusal and briefly discards
+incoming bytes without spooling them, so an immediate socket close does not
+hide the response.
 
 Success: `201 { "file": File }`; returned `file.state` is always `ready`, `references` is initially `[]`, and `objectKey` is absent.
 
