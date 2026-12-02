@@ -16,10 +16,7 @@ export function outsideNearbyDelivery(options, shop) {
 }
 
 function unavailableReason(store, profile, listings, options, at, candidate, blockers) {
-  if (profile.expressEnabled === false) return 'express_off';
-  const offered = listings.filter(item => expressProductListing(item, options.productType));
-  if (!offered.length) return 'product_not_offered';
-  if (!offered.some(item => item.express === true)) return 'express_off';
+  if (profile.expressEnabled === false || !listings.some(item => item.express === true)) return 'express_off';
   const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
   if (home && options.fulfillmentMode !== 'delivery' && !home.allowHomePickup) return 'product_not_offered';
   if (home?.newOrdersPaused || candidate?.selectable === false || !expressAvailability(profile, store.settings, at, options.fulfillmentMode)
@@ -29,7 +26,7 @@ function unavailableReason(store, profile, listings, options, at, candidate, blo
   return candidate && outsideNearbyDelivery(options, candidate) ? 'too_far_for_delivery' : 'product_not_offered';
 }
 
-/** These pins advertise the ordinary catalogue. They carry no Express quote or listing IDs. */
+/** These pins advertise public listings in the requested product family. */
 export function appendUnavailableExpressShops(source, user, options, at, read, candidates, quoted) {
   const store = approvedCatalogView(source);
   const available = read.shops.map(shop => ({ ...shop, expressAvailable: true }));
@@ -50,7 +47,8 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
     const home = Boolean(profile.homePrinter) || profile.supplierType === 'home';
     const verified = supplierVerified(store, supplierId);
     if ((options.shopsOnly && home) || (options.verifiedOnly && !verified)) continue;
-    const listings = (store.catalogItems || []).filter(item => item.supplierId === supplierId && !isQuoteListing(item)
+    const listings = (store.catalogItems || []).filter(item => item.supplierId === supplierId
+      && expressProductListing(item, options.productType) && !isQuoteListing(item)
       && !catalogItemBlockers(store, item, { publicOnly: true, at }).length);
     if (!listings.length) continue;
 
