@@ -126,6 +126,7 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
       if (!collected) {
         if (Object.values(order.payments || {}).some((row) => row.status === 'pending_confirmation')) fail(409, 'refund_collection_reconciliation_required');
         order.state = 'cancelled'; order.cancelledAt = at; order.cancelledBy = user.id;
+        if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = 'Client declined replacement; no collected funds.';
         for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
         recordRecoveryRefundChoice(order, null);

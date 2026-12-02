@@ -1510,6 +1510,8 @@ export function publicOrderFor(order, user, store = null) {
   if (order.fulfillmentMode === "delivery") publicRecord.dropoff = structuredClone(deliveryDestination(order));
   const ops = user && ["ops_admin", "super_admin"].includes(user.role);
   delete publicRecord.dispatchOfferAttempts;
+  delete publicRecord.starterRiderAcceptances;
+  delete publicRecord.starterCancellationRole;
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
