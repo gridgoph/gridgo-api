@@ -1,6 +1,6 @@
 import { clientInvoice } from './invoice-projection.js';
 import { basketForOrder } from './baskets.js';
-import { approvedRole, privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { riderCanWork, privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { paymentSettled } from './operational-model.js';
 import { textDocumentPdf } from './text-document-pdf.js';
 import { assignmentTime } from './rider-tracking.js';
@@ -160,7 +160,7 @@ export async function routeAcknowledgement(args) {
   if (!user) fail('unauthorized', 401);
   const order = store.orders.find(row => row.id === match[1]);
   if (!order) fail('order_not_found', 404);
-  const rider = activeAcknowledgementHandover(order, user) && approvedRole(store, user.id, 'rider');
+  const rider = activeAcknowledgementHandover(order, user) && riderCanWork(store, user.id);
   const owner = user.role === 'client' && order.clientId === user.id;
   if (!staff(user) && !owner && !rider) fail('forbidden', 403);
   if (req.method === 'POST' && !match[2]) {

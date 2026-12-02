@@ -79,7 +79,7 @@ export const TEST_OPERATIONS_ROUTES = [
   // Shop and rider approval, service lines and listing review.
   route('GET', `/ops/riders/${ID}/commission-free`),
   route('GET', `/approval-cases(?:/${ID})?`),
-  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload)`),
+  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload|remind)`),
   route('GET', `/users(?:/${ID}(?:/verification-documents|/production-lapses)?)?`),
   route('GET', `/supplier-services(?:/${ID})?`),
   route('POST', `/supplier-services/${ID}/(?:verify|suspend)`),
@@ -143,6 +143,7 @@ export function testOperationsView(store, viewer) {
   const keep = (key, row) => {
     if (key === 'users') return visible.users.has(row.id);
     if (key === 'orders') return visible.orders.has(row.id);
+    if (key === 'starterOrderFacts') return isReviewData(row);
     if (key === 'userRoleMemberships') return visible.users.has(row.userId) || PRIVILEGED.has(row.role);
     // Shared desk configuration is readable, but only Super Admin can write it.
     if (key === 'memberPerkSettings' && row.id === 'standard') return true;

@@ -4,7 +4,10 @@ import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
 import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
-import { riderVerification, requestRiderReupload, notifyRiderReview } from './rider-onboarding.js';
+import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
+  resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
+import { riderCase, hasStartedRiding, STARTER_JOB_LIMIT, RIDER_PAYOUT_QR_PURPOSE } from './rider-starter.js';
+import { RIDER_PAYOUT_CONSENT, riderPayoutAccountProjection, saveRiderPayoutAccount } from './rider-payout-account.js';
 import { completeRiderCommission, routeRiderCommissionFree, commissionReminderDue, queueCommissionReminders } from './rider-commission-free.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { homePrinterResponse, homePrinterStatus, homeSettings, homeProfile, snapshotHomePrinter } from './home-printers.js';
@@ -38,7 +41,7 @@ import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js'
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
-import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, offerTimeoutSeconds } from './dispatch-offers.js';
+import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, recordStarterAcceptance, offerTimeoutSeconds } from './dispatch-offers.js';
 import { routeCash, collectCash, cashRequest, settleCashRedelivery } from './cash-routes.js';
 import { hydrateCashWallets, reserveCash } from './cash-ledger.js';
 import { cashAmounts, cashCovered, cashFail, cashSettings } from './cash-policy.js';
@@ -149,7 +152,7 @@ import { clientSaveScope, isClientSavePath, saveMaintenanceView } from './save-s
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
 import { TEST_OPERATIONS_FORBIDDEN, isTestOperationsUser, mergeTestOperationsView, reviewSubject, testOperationsRouteAllowed, testOperationsView } from "./test-operations.js";
-import { hasRole, hasSupplierAppAccess, approvedRole, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible } from "./notifications.js";
+import { hasRole, hasSupplierAppAccess, approvedRole, riderCanWork, riderCanReceiveOrder, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible } from "./notifications.js";
 import { availableDispatch, dispatchWorkHeld, riderOfferVisible } from "./dispatch-policy.js";
 import { requireShopDispatchHours } from './shop-dispatch-hours.js';
 import http from "node:http";
@@ -610,6 +613,12 @@ async function save(view, { notificationsOnly = false } = {}) {
     // physical readiness transition; unrelated saves never activate the gate.
     if (before.get(order.id)?.state !== order.state && ['ready_for_dispatch', 'awaiting_collection'].includes(order.state)) {
       prepareHandover(store, order, { at: now() });
+    }
+    if (order.state === 'cancelled' && before.get(order.id)?.state !== 'cancelled' && order.starterRiderAcceptances) {
+      for (const riderId of Object.keys(order.starterRiderAcceptances)) {
+        queueInvalidate(store, { resource: 'identity', userIds: [riderId] });
+        queueInvalidate(store, { resource: 'approvals', id: riderCase(store, riderId)?.id });
+      }
     }
   }
   syncSupplierPerformance(store, { at: now(), id, clockStore: originalDomainStore(store) || store,
@@ -1609,6 +1618,8 @@ function approvalCaseDetail(store, approvalCase) {
       riderProfile: riderProfileProjection(store, approvalCase.userId),
       riderDocuments: riderDocumentsForApproval(store, approvalCase.userId),
       riderVerification: riderVerification(store, approvalCase),
+      riderPayoutAccount: riderPayoutAccountProjection(store, approvalCase.userId),
+      ...riderDocumentReview(store, approvalCase.userId, now()),
     };
   }
   const services = (store.supplierServices || [])
@@ -1682,7 +1693,10 @@ function approvalQueue(store, url) {
     status: 200,
     approvalCases: page.map((approvalCase) => ({
       ...approvalCaseForApprover(store, approvalCase),
-      ...(approvalCase.kind === "rider" ? { riderVerification: riderVerification(store, approvalCase) } : {}),
+      ...(approvalCase.kind === "rider" ? {
+        riderVerification: riderVerification(store, approvalCase),
+        ...riderDocumentReview(store, approvalCase.userId, now()),
+      } : {}),
       ...(approvalCase.kind === "supplier" ? {verification:verificationSummary(store,approvalCase.userId,now()),verificationDocuments:verificationDocumentsFor(store,store.users.find(u=>u.id===approvalCase.userId))}:{}),
       applicant: publicIdentity(
         (store.users || []).find((candidate) => candidate.id === approvalCase.userId),
@@ -1733,7 +1747,9 @@ function fixedAuthProjection(store, auth, role) {
   if (role === "rider") {
     const approvalCase = approvalCaseFor(context, "rider");
     const documents = currentRiderDocuments(store, auth.user.id);
-    const approved = approvalCase?.status === "approved";
+    const approved = approvalCase?.status === "approved" && approvedRole(store, auth.user.id, 'rider');
+    const review = riderDocumentReview(store, auth.user.id, now());
+    const canTakeWork = approved || (review.starter.active && !review.starter.missing.length && review.starter.jobsUsed < STARTER_JOB_LIMIT);
     return {
       ...base,
       riderProfile: riderProfileProjection(store, auth.user.id),
@@ -1741,12 +1757,14 @@ function fixedAuthProjection(store, auth, role) {
       onboardingIncomplete: approvalCase?.status === "pending" && approvalCase.submittedAt == null,
       documents,
       riderVerification: riderVerification(store, approvalCase),
+      riderPayoutAccount: riderPayoutAccountProjection(store, auth.user.id),
+      ...review,
       capabilities: {
         maintainProfile: true,
         uploadDocuments: true,
-        receiveDispatchOffers: approved,
-        acceptAssignments: approved,
-        startTracking: approved,
+        receiveDispatchOffers: canTakeWork,
+        acceptAssignments: canTakeWork,
+        startTracking: approved || review.starter.active,
       },
     };
   }
@@ -3146,7 +3164,7 @@ async function handleAuditedRequest(req, res) {
         user = selectActorRole(store, user, selectedRole, { restrictMemberships: Boolean(eventRole) });
       }
       if (/^\/(orders|jobs|dispatch|payouts|claims|issues|escalations|refund-requests)(\/|$)/.test(pathname)) {
-        if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !approvedRole(store,user.id,user.role)))) return send(res,403,{error:'forbidden'});
+        if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !riderCanWork(store,user.id)))) return send(res,403,{error:'forbidden'});
       }
     }
 
@@ -3260,7 +3278,8 @@ async function handleAuditedRequest(req, res) {
       || pathname.startsWith("/me/supplier-services")
       || pathname.startsWith("/me/catalog-items")
       || pathname.startsWith("/me/catalog-option-groups");
-    if (!user && (privateCatalogRoute || isPrivateRiderProfileRoute(pathname) || isPrivatePayoutAccountRoute(pathname))) {
+    if (!user && (privateCatalogRoute || isPrivateRiderProfileRoute(pathname) || isPrivatePayoutAccountRoute(pathname)
+      || pathname === '/me/rider/start' || pathname === '/me/rider/payout-account')) {
       return send(res, 401, {
         error: "unauthorized",
         message: "Sign in to GRIDGO, then retry this request with the new access token.",
@@ -3351,6 +3370,28 @@ async function handleAuditedRequest(req, res) {
         await decorateCatalogPhotoUrls(store, catalogResponse.body);
       }
       return send(res, catalogResponse.status, catalogResponse.body);
+    }
+
+    if (pathname === '/me/rider/payout-account' && ['GET', 'PATCH'].includes(req.method)) {
+      if (!hasRole(store, user.id, 'rider') || (eventRole && eventRole !== 'rider')) return send(res, 403, { error: 'forbidden' });
+      res.setHeader('Cache-Control', 'private, no-store');
+      const current = riderPayoutAccountProjection(store, user.id);
+      if (req.method === 'GET') return send(res, 200, { payoutAccount: current, consentWording: RIDER_PAYOUT_CONSENT });
+      const body = await readBody(req);
+      const at = now();
+      if (saveRiderPayoutAccount(store, user, body, { at, id, audit })) {
+        if (current?.qr?.fileId !== body.qrFileId) {
+          resubmitRejectedRider(store, user, { id: body.qrFileId, kind: 'payout_qr' }, { at, id });
+        }
+        await save(store);
+      }
+      return send(res, current ? 200 : 201, { payoutAccount: riderPayoutAccountProjection(store, user.id), consentWording: RIDER_PAYOUT_CONSENT });
+    }
+    if (req.method === 'POST' && pathname === '/me/rider/start') {
+      if (!hasRole(store, user.id, 'rider') || (eventRole && eventRole !== 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (startRiding(store, user, await readBody(req), { at: now(), id, audit })) await save(store);
+      res.setHeader('Cache-Control', 'private, no-store');
+      return send(res, 200, { approvalCase: approvalCaseSummary(riderCase(store, user.id)), ...riderDocumentReview(store, user.id, now()) });
     }
 
     const riderProfileResponse = await routeRiderProfile({
@@ -3697,7 +3738,7 @@ async function handleAuditedRequest(req, res) {
       if (refundGuard && !["issues", "physical-invoice"].includes(refundGuard[2])) {
         const guardedOrder = store.orders.find((order) => order.id === refundGuard[1]);
         if (pathname.startsWith("/dispatch/") && refundGuard[2] === "accept"
-          && user.role === "rider" && approvedRole(store, user.id, "rider")
+          && user.role === "rider" && riderCanWork(store, user.id)
           && guardedOrder?.state === "ready_for_dispatch" && !guardedOrder.riderId
           && !isContainedPickup(guardedOrder) && dispatchWorkHeld(store, guardedOrder)) {
           return send(res, 409, { error: "dispatch_paused",
@@ -3875,7 +3916,11 @@ async function handleAuditedRequest(req, res) {
       if (!isOps(user)) return send(res, 403, { error: "forbidden" });
       const [, , caseId, action] = pathname.split("/");
       const targetCase = store.approvalCases.find(c => c.id === caseId);
-      if (!isSuper(user) && (targetCase?.kind !== 'rider' || action !== 'approve')) return send(res, 403, { error: 'forbidden' });
+      const opsRiderDecision = targetCase?.kind === 'rider' && (
+        action === 'approve' || (action === 'reject' && !testOperations && targetCase.submittedAt)
+        || (action === 'suspend' && hasStartedRiding(targetCase) && targetCase.status !== 'approved')
+      );
+      if (!isSuper(user) && !opsRiderDecision) return send(res, 403, { error: 'forbidden' });
       if (!APPROVAL_DECISIONS.has(action)) return send(res, 404, { error: "not_found", path: pathname });
       const input = approvalDecisionInput(action, await readBody(req));
       if (input.error) {
@@ -3914,6 +3959,14 @@ async function handleAuditedRequest(req, res) {
         restoredServiceIds: outcome.restoredServiceIds,
         replayed: outcome.replayed,
       });
+    }
+
+    if (req.method === 'POST' && /^\/approval-cases\/[^/]+\/remind$/.test(pathname)) {
+      if (!isOps(user)) return send(res, 403, { error: 'forbidden' });
+      const approvalCase = store.approvalCases.find(row => row.id === pathname.split('/')[2]);
+      const sent = remindRider(store, approvalCase, user, await readBody(req), { at: now(), id, audit });
+      if (sent) await save(store);
+      return send(res, 200, { ok: true, replayed: !sent });
     }
 
     if (req.method === 'POST' && /^\/approval-cases\/[^/]+\/needs-reupload$/.test(pathname)) {
@@ -4061,7 +4114,7 @@ async function handleAuditedRequest(req, res) {
             body: fs.createReadStream(file.tempPath),
             contentType: detectedContentType,
             size: file.size,
-            privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature"].includes(purpose),
+            privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
           });
         } catch (error) {
           await compensatePendingFile(fileId, objectKey);
@@ -4144,7 +4197,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === "GET" && /^\/files\/[^/]+$/.test(pathname)) {
       const file = findFile(store, pathname.split("/")[2]);
       authorizeFileRead(user, store, file);
-      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature"].includes(file.purpose)) res.setHeader("Cache-Control", "private, no-store, max-age=0");
+      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       return send(res, 200, { file: publicFile(file, user) });
     }
 
@@ -4185,7 +4238,7 @@ async function handleAuditedRequest(req, res) {
         stream.pipe(res);
         return;
       }
-      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature"].includes(file.purpose);
+      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose);
       if (privateFinancial) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial });
       if (['artwork', 'mockup'].includes(file.purpose)) {
@@ -4267,6 +4320,7 @@ async function handleAuditedRequest(req, res) {
             documentId: id("rdoc"),
             at: attachedAt,
           });
+          resubmitRejectedRider(latestStore, latestUser, attached.document, { at: attachedAt, id });
           audit(latestStore, { actor: latestUser, action: 'rider.document_attached', entityType: 'rider_document',
             entityId: attached.document.id, detail: { kind: attached.document.kind } });
           queueInvalidate(latestStore, { resource: 'approvals', id: attached.approvalCase?.id });
@@ -5015,6 +5069,16 @@ async function handleAuditedRequest(req, res) {
       list = list.map(u => u.role === 'client' ? { ...u, foundingTester: publicFoundingTester(store, u.id, now()).label !== null } : u);
       if (testerFilter != null) list = list.filter(u => u.role === 'client' && u.foundingTester === (testerFilter === 'true'));
       res.setHeader('Cache-Control', 'private, no-store');
+      if (role === 'rider') {
+        const at = now();
+        const documentStatusCounts = Object.fromEntries(RIDER_DOCUMENT_STATUSES.map(status => [status, 0]));
+        list = list.map(row => {
+          const { documentStatus, starter } = riderDocumentReview(store, row.id, at);
+          documentStatusCounts[documentStatus] += 1;
+          return { ...row, approvalCaseId: riderCase(store, row.id)?.id ?? null, documentStatus, starter };
+        });
+        return send(res, 200, staffPageBody(store, url, { users: list, documentStatusCounts }));
+      }
       return send(res, 200, staffPageBody(store, url, { users: list }));
     }
 
@@ -7218,7 +7282,7 @@ async function handleAuditedRequest(req, res) {
       }
       if (order.handover && ['delivered', 'issue_window_open', 'completed', 'payout_released'].includes(next)
           && !order.handover.consumedAt) return send(res, 409, { error: 'handover_verification_required' });
-      if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !approvedRole(store,user.id,user.role)))) return send(res,403,{error:'forbidden'});
+      if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !riderCanWork(store,user.id)))) return send(res,403,{error:'forbidden'});
       if (body.paymentMethod != null && String(body.paymentMethod).trim().toLowerCase() !== "qr_manual") {
         return send(res, 400, {
           error: "payment_method_not_allowed",
@@ -7309,8 +7373,8 @@ async function handleAuditedRequest(req, res) {
             message: "That rider account no longer exists. Refresh approved riders and choose another.",
           });
         }
-        if (!approvedRole(store,rider.id,"rider")) {
-          return send(res, user.role === "rider" ? 403 : 409, {
+        if (user.role !== "rider" && !approvedRole(store,rider.id,"rider")) {
+          return send(res, 409, {
             error: "rider_not_approved",
             message: "Operations must approve this rider profile before dispatch assignment.",
             verificationStatus: rider.verificationStatus || "unverified",
@@ -7330,6 +7394,7 @@ async function handleAuditedRequest(req, res) {
         // has.
         order.cancelledAt = now();
         order.cancelledBy = user.id;
+        if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }
 
@@ -7683,6 +7748,7 @@ async function handleAuditedRequest(req, res) {
       if (next === "rider_assigned") {
         order.riderId = user.role === "rider" ? user.id : body.riderId || order.riderId;
         order.riderAssignedAt = now();
+        if (user.role === 'rider') recordStarterAcceptance(store, order, user.id, { at: order.riderAssignedAt, id, audit });
         delete order.riderProgress;
       }
       // The moment the shop's own work is done. Its on-time record is measured
@@ -7779,7 +7845,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/arrived-packed$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(row => row.id === pathname.split('/')[2] && row.riderId === user.id);
       if (!order) return send(res, 404, { error: 'order_not_found' });
       if (!riderPackingFlow(order) || order.state !== 'rider_assigned' || currentInspection(order)) return send(res, 409, { error: 'arrived_packed_not_available' });
@@ -7803,18 +7869,12 @@ async function handleAuditedRequest(req, res) {
       if (user.role !== "rider" && user.role !== "ops_admin" && user.role !== "super_admin") {
         return send(res, 403, { error: "forbidden" });
       }
-      if (user.role === "rider" && user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before dispatch offers become available.",
-        });
-      }
       // A collected order is offered too. It is carried from the shop to
       // GRIDGO Office rather than to the client's door, which is a different
       // destination and not a different job. Only the unfinished
       // counter-collection shape has no journey to offer.
       const offers = store.orders.filter(
-        (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || riderOfferVisible(o, user.id))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
+        (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || (riderOfferVisible(o, user.id) && riderCanReceiveOrder(store, user.id, o)))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
           && o.state === "rider_assigned" && o.riderId === user.id),
       );
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
@@ -7829,7 +7889,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/decline$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(o => o.id === pathname.split('/')[2]);
       const body = await readBody(req);
       if (declineDispatchOffer(store, order, user.id, body.offerId, { at: now(), id, audit })) await save(store);
@@ -7837,13 +7897,8 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/accept$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
-      if (user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before the rider can accept a dispatch.",
-        });
-      }
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
+
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((o) => o.id === orderId);
       const acceptBody = await readBody(req);
@@ -7874,6 +7929,7 @@ async function handleAuditedRequest(req, res) {
       }
       order.riderId = user.id;
       order.riderAssignedAt = now();
+      recordStarterAcceptance(store, order, user.id, { at: order.riderAssignedAt, id, audit });
       delete order.riderProgress;
       order.state = "rider_assigned";
       order.updatedAt = now();
@@ -7890,13 +7946,8 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/(pickup-checklist|pickup-confirm)$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
-      if (user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before pickup checks can begin.",
-        });
-      }
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
+
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((candidate) => candidate.id === orderId && candidate.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });
@@ -8161,7 +8212,7 @@ async function handleAuditedRequest(req, res) {
 
     // Rider-reported progress never advances the governed pickup or delivery state.
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/milestones$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(row => row.id === pathname.split('/')[2] && row.riderId === user.id);
       if (!order) return send(res, 404, { error: 'order_not_found' });
       const { milestone } = await readBody(req);
@@ -8196,7 +8247,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/location$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((o) => o.id === orderId && o.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });
@@ -8270,7 +8321,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/delivery$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((candidate) => candidate.id === orderId && candidate.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });

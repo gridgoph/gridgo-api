@@ -2,7 +2,7 @@ import { setShopExtras, applyShopExtras } from './express-chat-extras.js';
 import { homeProfile, homePrinterStatus, recordHomeOffer, recordHomeGiveBack } from './home-printers.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { notifyAdmins } from './domain-events.js';
-import { queueInvalidate, queueOrderInvalidate, approvedRole } from './notifications.js';
+import { queueInvalidate, queueOrderInvalidate, riderCanWork } from './notifications.js';
 import { clientOnMyWay, riderOnMyWay, resetPickupPin, checkPinAttempt, pickupPinOrder } from './pickup-pin.js';
 import { actorUserId, isShopStaff } from './shop-team.js';
 import { createInviteCode, publicTesterInvites } from './tester-invites.js';
@@ -74,7 +74,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
      if(order.clientId!==user.id)fail(403,'forbidden');
      clientOnMyWay(store,order,body,{at,id,audit,user});
    } else if(user?.role==='rider') {
-     if(!approvedRole(store,user.id,'rider'))fail(403,'forbidden');
+     if(!riderCanWork(store,user.id))fail(403,'forbidden');
      riderOnMyWay(store,order,user,{at,id,audit});
    } else fail(403,'forbidden');
    return {status:200,body:{orderId:order.id,state:order.state,expressOrder:publicExpress(order,user)},mutated:true};

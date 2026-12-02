@@ -1,5 +1,5 @@
 import { documentPagesFor } from './document-pages.js';
-import { approvedRole } from './notifications.js';
+import { riderCanWork } from './notifications.js';
 import { createGroup, joinGroup, removeGroupMember, lookupGroupInvite, groupMembers, assertGroupHost, assertGroupMember, assertGroupEditable, openGroupCheckout, cancelGroup, groupAmounts, groupNotice, groupTracking, backupReceiver, formatGroupMinor } from './express-groups.js';
 import { createExpressDraft, checkoutBasket, expressConfirmation, clientCartQuote, cartVoucherPlan } from './order-match-routes.js';
 import { expressFail as fail, expressShopList, expressLinePrice, expressStatus, expressRates } from './express-orders.js';
@@ -105,7 +105,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
   if(backup) {
     const order=store.orders.find(o=>o.id===backup[1]&&o.groupOrder);
     if(!order)fail(404,'order_not_found');
-    if(user?.role!=='rider'||user.id!==order.riderId||!approvedRole(store,user.id,'rider'))fail(403,'forbidden');
+    if(user?.role!=='rider'||user.id!==order.riderId||!riderCanWork(store,user.id))fail(403,'forbidden');
     if(backup[2]==='group-arrival-estimate'&&req.method==='POST') {
       const body=await readBody(req),at=now();
       if(!['picked_up','out_for_delivery'].includes(order.state))fail(409,'group_delivery_not_active');

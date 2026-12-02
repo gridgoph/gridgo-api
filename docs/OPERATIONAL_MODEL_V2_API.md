@@ -22,7 +22,7 @@ Authenticated domain requests may send `X-GRIDGO-Role` with one of the caller's 
 
 Without the header, primary-role compatibility remains, except `/dispatch/offers` and `POST /dispatch/*` infer a held rider membership for non-Operations actors, and `/jobs` infers a held supplier membership. Location GET does not infer rider. Explicit role selection also limits approval-decision audit authority to that role; requests without it keep existing administrator precedence. Account-profile routes, including `POST /me/business-apply`, still require a persisted client primary row during the compatibility window (`409 client_profile_unavailable` otherwise).
 
-Supplier/rider order and dispatch access requires current approval. Order reads expose assigned work and, for approved riders, unassigned eligible dispatch offers; other riders' active jobs are excluded. Reassignment removes the former assignee's access. File rules are in [Storage API](STORAGE_API.md#post-filesfileidattach--bind-to-a-domain-record).
+Supplier order access follows shop verification policy. Rider order and dispatch access requires approval or active [Starter status](RIDER_ONBOARDING_API.md#start-riding-and-dispatch). Rider order reads expose assigned work and eligible dispatch offers; other riders' active jobs are excluded. Reassignment removes the former assignee's access. File rules are in [Storage API](STORAGE_API.md#post-filesfileidattach--bind-to-a-domain-record).
 
 `GET /users?role=` remains a membership directory filter, not an actor selector. It includes secondary memberships and projects that role's profile/approval; without the filter it retains the primary-user directory.
 
@@ -1283,7 +1283,7 @@ The transition endpoint accepts only these role edges. A role label means the re
 | `production` | `ready_for_dispatch` | assigned supplier; ops/super correction | production photo required for supplier; offers and notifications go to approved riders; joint pickup QC still required |
 | `production` | `supplier_self_qc` | assigned supplier; ops/super correction | production photo required for supplier; legacy client/portal compatibility; new supplier flow skips this step |
 | `supplier_self_qc` | `ready_for_dispatch` | assigned supplier; ops/super correction | production photo required for supplier; legacy work can advance to the same rider handoff |
-| `ready_for_dispatch` | `rider_assigned` | approved rider/ops/super | normally dispatch accept; rider must be approved |
+| `ready_for_dispatch` | `rider_assigned` | approved or Starter rider, ops/super | riders need an eligible reservation; staff manually assign approved riders |
 | `picked_up` | `out_for_delivery` | assigned rider | checklist already passed |
 | `completed` | `payout_released` | ops/super | only when all milestones released/no hold |
 

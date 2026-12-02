@@ -6,7 +6,7 @@ import { cashAmounts, cashSettings, cashFail as fail } from './cash-policy.js';
 import { readCommissionFree } from './rider-commission-free.js';
 import { adjustedDeliverySplit, effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { cashFingerprint, cashWallet, postCash, reconcileCash, releaseCash } from './cash-ledger.js';
-import { privilegedAdminMemberships, approvedRole, queueOrderInvalidate } from './notifications.js';
+import { privilegedAdminMemberships, approvedRole, riderCanWork, queueOrderInvalidate } from './notifications.js';
 import { basketForOrder } from './baskets.js';
 import { activeAcknowledgementHandover, issueAcknowledgement } from './acknowledgement-receipts.js';
 import { deliverySplit, deliveryFeeForDistance, distanceMetersBetween } from './operational-model.js';
@@ -117,7 +117,8 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
   if (!walletPath && !topupPath && !decision && !riderAction && !opsAction && !clientAction && !detail && !topupList && !recon && !incidentList && !evidence) return null;
   if (!user) fail('unauthorized',401);
   if ((decision || opsAction || topupList || recon || incidentList || evidence) && !staff(user)) fail('forbidden',403);
-  if ((walletPath || topupPath) && (user.role !== 'rider' || !approvedRole(store,user.id,'rider'))) fail('forbidden',403);
+  if (walletPath && (user.role !== 'rider' || !riderCanWork(store, user.id))) fail('forbidden', 403);
+  if (topupPath && (user.role !== 'rider' || !approvedRole(store, user.id, 'rider'))) fail('forbidden', 403);
   const targetId = (riderAction || opsAction || clientAction || detail || evidence)?.[1];
   const order = targetId && store.orders.find(o => o.id===targetId && o.cash);
   if (targetId && !order) fail('order_not_found',404);

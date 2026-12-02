@@ -6,13 +6,12 @@ The existing trip, pickup, payment, handover and pricing contracts still apply.
 
 ## Offer pool and rotation
 
-`GET /dispatch/offers` requires an approved rider membership (Operations/Super
-Admin retain the dispatch overview). A rider receives at most one **unaccepted**
+`GET /dispatch/offers` requires an approved rider or active [Starter rider](RIDER_ONBOARDING_API.md#start-riding-and-dispatch) (Operations/Super Admin retain the dispatch overview). A rider receives at most one **unaccepted**
 offer, exclusive to that rider. Already assigned `rider_assigned` jobs remain in
 the response for released apps; use their state to separate the active trip from
 a new offer. This does not introduce an active-job eligibility filter.
 
-For each ready order the server chooses the approved rider who least recently
+For each ready order the server chooses the eligible rider who least recently
 received an offer, with lexicographic user ID as the stable tie breaker. Never
 offered riders go first. Review-data pools remain separate. Orders competing
 for available reservation slots use oldest ready/created time, then order ID.
@@ -27,8 +26,7 @@ who already declined or timed out for this order. A temporarily withdrawn offer
 (e.g. an order hold) is not a decline. When all eligible riders have declined or
 expired, or the pool is empty, `dispatchOffer.status` becomes `exhausted` and one
 `dispatch_offer_exhausted` inbox row is written to **each** current Operations
-and Super Admin membership. There is no automatic restart after exhaustion;
-Operations can use its existing audited rider assignment transition. If the
+and Super Admin membership. Starter intake, a returned slot or full approval can make that rider newly eligible for an exhausted order. Operations can use its existing audited rider assignment transition. If the
 remaining riders are reserved by other offers, the order waits instead of
 escalating. No rider assignment or money changes merely because an offer exists.
 
