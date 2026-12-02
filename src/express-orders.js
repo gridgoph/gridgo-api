@@ -59,6 +59,11 @@ export function expressPoint(point) {
   if(!point || !Number.isFinite(point.lat)||!Number.isFinite(point.lng)||Math.abs(point.lat)>90||Math.abs(point.lng)>180) expressFail(400,'invalid_express_location');
   return {lat:point.lat,lng:point.lng,...(typeof point.label==='string'?{label:point.label.slice(0,500)}:{})};
 }
+export function expressProductListing(item, productType) {
+  return productType === 'plans'
+    ? ['per_page', 'per_unit'].includes(item.pricingUnit) && item.subcategoryCode === 'blueprint_cad_plotting' && !item.pricedByColour
+    : item.pricingUnit === 'per_page' && item.subcategoryCode === 'document_printing';
+}
 /** Shop cards use the fastest listing; an actual job must fit its selected work. */
 export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode, at) {
   const store=approvedCatalogView(source),profile=store.supplierProfiles.find(p=>p.userId===supplierId);
@@ -86,8 +91,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && item.express===true
-      && (productType==='plans'?['per_page','per_unit'].includes(item.pricingUnit)&&item.subcategoryCode==='blueprint_cad_plotting'&&!item.pricedByColour
-        :item.pricingUnit==='per_page' && item.subcategoryCode==='document_printing') && publicCatalogItem(listingStore,item,{at}));
+      && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at}));
     if(!listings.length) continue;
     if(productType==='plans'&&availability?.nightWindow)continue;
     const jobsAhead=shopJobsAhead(store,supplierId);
