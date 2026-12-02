@@ -153,6 +153,30 @@ test('Just print it chooses fastest capable printer within fare permission and n
   assert.notEqual(draft.body.shop.supplierId,'shop_c');
   await assert.rejects(call('POST','/express/drafts',{...request,selection:'just_print_it'}),e=>e.code==='invalid_express_fare_limit');
 });
+
+test('a hidden Express map pin remains eligible for direct and automatic ordering', async () => {
+  const {store, call} = setup();
+  const supplierId = 'shop_a';
+  const point = store.supplierProfiles.find(profile => profile.userId === supplierId);
+  point.mapVisibility = {clients: false, shops: true, riders: true, version: 2};
+  for (const item of store.catalogItems) item.express = item.supplierId === supplierId;
+
+  const input = {location, fulfillmentMode: 'pickup', files};
+  const map = await call('POST', '/express/shops', {...input, sort: 'nearest', includeUnavailable: true});
+  assert.ok(map.body.shops.every(shop => shop.supplierId !== supplierId));
+
+  for (const selection of [{supplierId}, {selection: 'just_print_it', fareLimit: 'any'}]) {
+    const draft = await call('POST', '/express/drafts', {...input, ...selection, acceptFirst: true});
+    assert.equal(draft.status, 201);
+    assert.equal(draft.body.shop.supplierId, supplierId);
+    const sent = await call('POST', `/me/carts/${draft.body.cartId}/checkout`, {
+      looksRight: true, expressConfirmation: draft.body.confirmation,
+    });
+    assert.equal(sent.status, 201);
+    assert.equal(store.orders.find(order => order.id === sent.body.order.id).supplierId, supplierId);
+  }
+});
+
 test('pickup estimates and home privacy are explicit; shop and verification filters apply',async()=>{
   const {store,client,call}=setup();
   Object.assign(store.supplierProfiles[0],{supplierType:'home',barangay:'Sample barangay',shopName:'Private name'});

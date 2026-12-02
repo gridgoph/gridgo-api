@@ -3,7 +3,6 @@ import { shopLeaderboard } from './shop-leaderboard.js';
 import { previousLeaderboardMonth } from './shop-leaderboard-months.js';
 import { appendAudit } from './audit.js';
 import { isShopStaff } from './shop-team.js';
-import { shopDiscoveryCatalogView } from './review-data.js';
 
 const fail = (code,status) => { throw Object.assign(new Error(code),{code,status}); };
 const validMonth = month => typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month);
@@ -13,7 +12,7 @@ export async function routeShopLeaderboard({req,url,store,user,now,id,readBody})
   if (req.method==='GET' && path==='/me/shop-leaderboard') {
     if (user?.role!=='supplier') fail('forbidden',403);
     if (isShopStaff(user)) fail('shop_owner_required',403);
-    return { status:200,body:shopLeaderboard(shopDiscoveryCatalogView(store,user),user.id,url.searchParams.get('period') || 'week',now()) };
+    return { status:200,body:shopLeaderboard(store,user.id,url.searchParams.get('period') || 'week',now()) };
   }
   const delivery=/^\/ops\/top-shop-stickers\/([^/]+)\/([^/]+)\/deliver$/.exec(path);
   if (!(req.method==='GET' && path==='/ops/top-shop-stickers') && !(req.method==='POST' && delivery)) return null;

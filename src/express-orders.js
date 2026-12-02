@@ -73,14 +73,14 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   const {projection}=projectListingGroup(store,lines,{now:at});
   if(fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',discovery=true}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
-    if(discovery && !shopVisibleTo(profile,user))continue;
+    if(forMap && !shopVisibleTo(profile,user))continue;
     const supplierId=profile.userId, supplier=store.users.find(u=>u.id===supplierId);
     if(profile.homePrinter&&(productType!=='documents'||homePrinterStatus(store,profile,at).newOrdersPaused
       ||fulfillmentMode==='pickup'&&!homePrinterStatus(store,profile,at).allowHomePickup))continue;
@@ -226,7 +226,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   const sameZone=shop=>distanceZoneForDistance(distanceMetersBetween(
     store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop,
     order.fulfillmentMode==='delivery'?order.dropoff:e.location),zoneSettings).key===originalZone;
-  const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode,discovery:false},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
+  const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
     && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at)
     && sameZone(shop));
   if(replacement) {

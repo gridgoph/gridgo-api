@@ -393,6 +393,7 @@ test('accept-first rerouting preserves older Nearest ranking and uses distance i
     ctx.store.shopLeaderboardMonths=[{month:'2026-08',validFrom:'2026-08-31T16:00:00.000Z',validUntil:'2026-09-30T16:00:00.000Z',winners:[{supplierId:'shop_c'}]}];
     const {order}=await send(ctx,{sort});
     if(legacy)delete order.expressOrder.routing.nearestByDistance;
+    ctx.store.supplierProfiles.find(row=>row.userId===expected).mapVisibility={clients:false,shops:true,riders:true,version:2};
     await ctx.express('decline',ctx.shop('shop_a'),order.id,{reason:'Capacity reached'});
     assert.equal(current(ctx.store,order).supplierId,expected,sort);
   }
