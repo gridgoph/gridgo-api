@@ -13,7 +13,7 @@ export function isTestOperationsUser(store, userId) {
 const ID = '[^/]+';
 const route = (methods, pattern) => ({ methods: methods.split(' '), pattern: new RegExp(`^${pattern}$`) });
 // Default deny. Every other route answers 403 test_operations_forbidden before routing:
-// finance, payouts, refund money, settings writes, privacy, issue reports, tracker, admin, audit,
+// live finance, shop payouts, refund money, settings writes, privacy, issue reports, tracker, admin, audit,
 // exports, role and review-data changes, vouchers, credits and organization money writes.
 export const TEST_OPERATIONS_ROUTES = [
   // Identity, own devices, legal acceptance, reference data, public settings and the viewer-scoped catalogue.
@@ -70,6 +70,8 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', `/dispatch/${ID}/location`),
   // Operations queues, already filtered to the review view.
   route('GET', '/ops/riders/locations'),
+  route('GET', '/ops/rider-payouts'),
+  route('POST', `/ops/rider-payouts/(?:run|${ID}/(?:mark-paid|mark-failed))`),
   route('GET', `/ops/orders/${ID}/location-diagnostics`),
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),
   route('GET', '/ops/(?:shop-failures|colour-price-checks|special-instructions|reschedule-requests|client-shop-chats)'),
@@ -156,6 +158,11 @@ export function testOperationsView(store, viewer) {
     // Staff inbox rows without a review order or case are about unmarked activity.
     if (key === 'notifications' && !row.approvalCaseId && PRIVILEGED.has(row.appRole)) return false;
     if (key === 'files') {
+      const riderPayouts = (row.references || []).filter(ref => ref.type === 'rider_payout');
+      if (riderPayouts.length) {
+        return riderPayouts.some(ref => ref.reviewData === true)
+          || (row.references || []).some(ref => ref.type === 'rider_payout_account' && visible.users.has(ref.id));
+      }
       return visible.users.has(row.ownerId) || (row.references || []).some(ref => visible[FILE_REFERENCES[ref.type]]?.has(ref.id));
     }
     const refs = [];

@@ -14,6 +14,7 @@ import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-che
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
+import { appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES, shopDiscoveryCatalogView } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
@@ -2125,7 +2126,8 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
     const filters={};
-    for(const key of ['shopsOnly','verifiedOnly','acceptFirst'])if(url.searchParams.has(key)) {
+    const flags = ['shopsOnly','verifiedOnly','acceptFirst', ...(url.searchParams.has('files') ? ['includeUnavailable'] : [])];
+    for(const key of flags)if(url.searchParams.has(key)) {
       if(!['true','false'].includes(url.searchParams.get(key)))fail(400,'invalid_express_filter');
       filters[key]=url.searchParams.get(key)==='true';
     }
@@ -2944,13 +2946,18 @@ function expressRouting(body,productType) {
  * vouchers, notifications or IDs are persisted by the printer-list read. */
 export function quotedExpressPrinters(store,user,body,at) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
+ if(Object.hasOwn(body,'includeUnavailable')&&typeof body.includeUnavailable!=='boolean')fail(400,'invalid_express_filter');
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
  const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType},at);
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
  for(const shop of rows) {
-  // Closed cards remain visible but cannot manufacture a current checkout quote.
-  if(!shop.selectable){quoted.push(shop);continue;}
+  if(body.includeUnavailable && outsideNearbyDelivery(body,shop))continue;
+  // Legacy reads keep their closed cards. Opted-in reads append them after the quotes.
+  if(!shop.selectable) {
+   if(!body.includeUnavailable)quoted.push(shop);
+   continue;
+  }
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
    const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true}).body;
@@ -2967,5 +2974,7 @@ export function quotedExpressPrinters(store,user,body,at) {
    if(!['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit'].includes(error.code))throw error;
   }
  }
- return expressPrinterChoices(store,user,{...body,location},at,quoted);
+ const options={...body,location};
+ const read=expressPrinterChoices(store,user,options,at,quoted);
+ return body.includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted) : read;
 }

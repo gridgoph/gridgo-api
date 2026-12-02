@@ -48,6 +48,91 @@ test('file-aware default Nearest finds distant eligible printers at the actual d
   }
   assert.deepEqual((await call('POST', '/express/shops', {...input, sort: 'nearby'})).body.shops, []);
 });
+
+test('the file-aware map can append unpriced, unavailable catalogue shops without widening legacy reads', async () => {
+  const {store, call} = setup();
+  const profile = id => store.supplierProfiles.find(row => row.userId === id);
+  const item = id => store.catalogItems.find(row => row.supplierId === id);
+  const service = id => store.supplierServices.find(row => row.supplierId === id);
+  item('shop_b').express = false;
+  Object.assign(item('shop_c'), {subcategoryCode: 'flyers', pricingUnit: 'per_unit', express: false});
+  service('shop_c').categoryCode = 'marketing_collateral';
+  profile('shop_d').isClosed = true;
+  profile('shop_e').mapVisibility = {clients: false, shops: true, riders: true, version: 2};
+  addShop(store, 'unapproved');
+  store.approvalCases.find(row => row.userId === 'unapproved').status = 'rejected';
+  addShop(store, 'not_live');
+  service('not_live').state = 'draft';
+  addShop(store, 'review_shop');
+  store.users.find(row => row.id === 'review_shop').reviewData = true;
+
+  const input = {location, fulfillmentMode: 'pickup', files};
+  const legacy = (await call('POST', '/express/shops', input)).body;
+  assert.deepEqual(legacy.shops.map(shop => shop.supplierId), ['shop_a', 'shop_d']);
+  assert.ok(legacy.shops.every(shop => !Object.hasOwn(shop, 'expressAvailable')));
+  assert.deepEqual((await call('POST', '/express/shops', {...input, includeUnavailable: false})).body, legacy);
+  const before = structuredClone(store);
+  const read = (await call('POST', '/express/shops', {...input, includeUnavailable: true})).body;
+  const listing = read.shops;
+  assert.equal(read.filterData.printers, 1);
+  assert.equal(listing[0].supplierId, 'shop_a');
+  assert.equal(listing[0].expressAvailable, true);
+  assert.equal(listing[0].selectable, true);
+  assert.deepEqual(Object.fromEntries(listing.slice(1).map(shop => [shop.supplierId, shop.unavailableReason])), {
+    shop_b: 'express_off', shop_c: 'product_not_offered', shop_d: 'closed_now',
+  });
+  for (const shop of listing.slice(1)) {
+    assert.equal(shop.selectable, false);
+    assert.equal(shop.expressAvailable, false);
+    assert.deepEqual(shop.catalogItemIds, []);
+    for (const field of ['quote', 'price', 'paymentTiming', 'deliveryFareMinor']) assert.equal(Object.hasOwn(shop, field), false);
+    await assert.rejects(call('POST', '/express/drafts', {...input, supplierId: shop.supplierId}),
+      {code: 'express_shop_unavailable'});
+  }
+  assert.deepEqual(store, before);
+  const params = new URLSearchParams({
+    lat: String(location.lat), lng: String(location.lng), files: JSON.stringify(files), includeUnavailable: 'true',
+  });
+  assert.deepEqual((await call('GET', `/express/shops?${params}`)).body.shops, listing);
+  await assert.rejects(call('POST', '/express/shops', {...input, includeUnavailable: 'true'}), {code: 'invalid_express_filter'});
+  item('shop_a').express = false;
+  const unavailableOnly = (await call('POST', '/express/shops', {...input, includeUnavailable: true})).body.shops;
+  assert.equal(unavailableOnly.length, 4);
+  assert.ok(unavailableOnly.every(shop => shop.expressAvailable === false && shop.selectable === false));
+});
+
+test('only a requested Nearby delivery scope marks a distant Express shop unavailable', async () => {
+  const {call} = setup();
+  const far = {lat: 14.6, lng: 120.98};
+  const input = {...request, location: far, dropoff: {...far, label: 'Destination'}, includeUnavailable: true};
+  const nearest = (await call('POST', '/express/shops', input)).body.shops;
+  assert.ok(nearest.length);
+  assert.ok(nearest.every(shop => shop.selectable && shop.expressAvailable && shop.zone.key === 'out_of_zone'));
+  const nearby = (await call('POST', '/express/shops', {...input, sort: 'nearby'})).body.shops;
+  assert.equal(nearby.length, nearest.length);
+  assert.ok(nearby.every(shop => shop.expressAvailable === false && shop.selectable === false
+    && shop.unavailableReason === 'too_far_for_delivery' && !Object.hasOwn(shop, 'price')));
+});
+
+test('unavailable home printers keep their private pins and obey the shop-only filter', async () => {
+  const {store, call} = setup();
+  const profile = store.supplierProfiles.find(row => row.userId === 'shop_a');
+  Object.assign(profile, {homePrinter: {startedAt: AT, barangay: 'Sample area', online: false},
+    shopName: 'Private printer', expressEnabled: false});
+  const input = {location, fulfillmentMode: 'pickup', files, includeUnavailable: true};
+  const reply = (await call('POST', '/express/shops', input)).body;
+  const home = reply.shops.find(shop => shop.supplierId === 'shop_a');
+  assert.equal(home.unavailableReason, 'express_off');
+  assert.equal(home.name, 'Sample area');
+  assert.equal(home.address, 'Sample area');
+  assert.equal(home.distanceMeters, 500);
+  assert.equal(home.location, null);
+  assert.equal(home.logo, null);
+  for (const filter of [{shopsOnly: true}, {verifiedOnly: true}]) {
+    const shops = (await call('POST', '/express/shops', {...input, ...filter})).body.shops;
+    assert.ok(shops.every(shop => shop.supplierId !== 'shop_a'));
+  }
+});
 test('Just print it chooses fastest capable printer within fare permission and never selects closed shops',async()=>{
   const {store,call}=setup();
   store.supplierServices.find(s=>s.supplierId==='shop_c').turnaroundHours=0.25;

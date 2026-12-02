@@ -234,6 +234,30 @@ files to avoid counting printers that cannot accept that Preview.
 The Clients switch filters both printer reads and new Express picks. See
 [Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
 
+### Unavailable shops on the Express map
+
+Send `includeUnavailable: true` to the file-aware POST or
+`includeUnavailable=true` on GET with `files`. The opted-in response appends
+approved shops with a live, public catalogue listing after the Express
+choices. The client map switch and review-data scope also apply to these shops.
+Older requests receive the existing response.
+
+Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
+`catalogItemIds` array, and one `unavailableReason` value.
+
+| Reason | Meaning |
+| --- | --- |
+| `express_off` | The shop or the relevant listing has Express switched off. |
+| `product_not_offered` | The shop cannot take the requested product or print settings through Express. |
+| `closed_now` | The shop or requested service is temporarily unavailable. |
+| `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
+
+Use these cards to show the shop on the map and offer the regular ordering
+path. They carry no Express quote, payment option or fare. The usual home
+printer pin and name privacy applies. Existing Express choices carry
+`expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
+prompt for Deliver where applicable.
+
 ## Files, Preview and Pay
 
 Upload through the existing Files API or reuse an owned ready artwork file.
