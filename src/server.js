@@ -145,7 +145,7 @@ import { createTokenValidator } from "./push-token-validation.js";
 import { pushStats } from "./push-stats.js";
 import { deriveDomainEvents, notifyAdmins } from "./domain-events.js";
 import { originalDomainStore } from "./postgres-store.js";
-import { clientSaveScope, isClientSavePath, saveMaintenanceView } from './save-scope.js';
+import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceView } from './save-scope.js';
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
 import { TEST_OPERATIONS_FORBIDDEN, isTestOperationsUser, mergeTestOperationsView, reviewSubject, testOperationsRouteAllowed, testOperationsView } from "./test-operations.js";
@@ -636,7 +636,12 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   deriveMissingAudit(store, originalDomainStore(store));
   recordOrderActions(store, originalDomainStore(store));
   await syncShopChatEvents(database, store, originalDomainStore(store), now());
-  deriveDomainEvents(store, originalDomainStore(store), {createId:id,at:now()});
+  // Shop details invalidate the public catalogue and every supplier's
+  // availability. Resolve those audiences without hydrating their accounts.
+  const catalogueAudience = scope?.supplierProfileSave ? (await database.query(`SELECT u.id, EXISTS (
+    SELECT 1 FROM user_role_memberships m WHERE m.user_id=u.id AND m.role='supplier'
+  ) AS supplier FROM users u ORDER BY u.position`)).rows : null;
+  deriveDomainEvents(store, originalDomainStore(store), { createId: id, at: now(), catalogueAudience });
   sweepGroups(store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
@@ -2757,7 +2762,12 @@ async function handleAuditedRequest(req, res) {
 
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
-      ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req))) : null;
+      ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
+      }))
+      : isProfileSavePath(req.method, pathname)
+        ? await timeRequestPhase("load", () => loadHotReadStore(database, null, pathname))
+        : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
     // legacy graph (including checkout) retains its established boundary.
     if (!scopedClientStore) await expireElapsedIssueWindows();
@@ -8493,13 +8503,16 @@ async function handleAuditedRequest(req, res) {
 const loggedPaths = new Set([
   '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
   '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
-  '/files', '/me/matches', '/me/matches/next', '/me/express/preview',
+  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/me/carts',
 ]);
 
 function requestLogPath(pathname) {
   if (loggedPaths.has(pathname)) return pathname;
   if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
   if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
+  if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
+  if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
+  if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
   return '/:other';
 }
 

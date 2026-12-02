@@ -9,7 +9,7 @@ import { shopTeamTables, emptyShopTeam, shopTeamRows, loadShopTeamRows, ensureSh
 import { STAFF_LIST_PAGE, readStaffPage, staffPageRequested, staffListPlan, parseStaffPage, encodeStaffCursor } from './staff-list-pages.js';
 import { orderReadQuery, activeOrderSql, attachOrderRemovalContext } from './order-removal.js';
 import { createHash } from 'node:crypto';
-import { bindClientSaveScope, clientSaveScope } from './save-scope.js';
+import { bindClientSaveScope, clientSaveScope, isProfileSavePath } from './save-scope.js';
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
@@ -2105,7 +2105,7 @@ export async function loadClientSavePreflightStore(database, clerkSubject, pathn
   return database.snapshot(() => loadClientSaveStore(database, clerkSubject, pathname, body, { preflight: true }));
 }
 
-export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false } = {}) {
+export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false, profileActor = null } = {}) {
   if (preflight ? !database.inTransaction() : !database.inWriteTransaction()) throw new Error('Client save graph requires an active write transaction');
   if (!preflight && (await database.query('SELECT dirty FROM store_production_normalization WHERE singleton')).rows[0]?.dirty !== false) return null;
   const graph = readGraph(database), { loaded } = graph;
@@ -2142,42 +2142,61 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   };
   const { read } = graph;
   await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
-  const actor = loaded.users[0];
-  if (!actor) return null;
-  if (['removed','suspended'].includes(actor.account_status)) return null;
-  const clientId = actor.id;
-  await readIdentity(graph, [clientId]);
+  const profileSave = isProfileSavePath('PATCH', pathname);
+  const identity = loaded.users[0];
+  if (!identity) return profileSave ? graph.finish() : null;
+  const supplierProfileSave = profileSave && pathname === '/me/supplier-profile';
+  let clientId = identity.id;
+  await readIdentity(graph, [identity.id]);
   // Shared-device authorization is needed for this write graph, not every public/read-only identity graph.
-  await read('shop_worker_sessions','WHERE user_id=$1',[clientId]);
-  // Retain established nonclient/multirole policy on the legacy path.
-  if (!loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
+  await read('shop_worker_sessions','WHERE user_id=$1',[identity.id]);
+  if (['removed','suspended'].includes(identity.account_status)) return profileSave ? graph.finish() : null;
+  let profilePeople = [];
+  if (profileSave) {
+    await read('shop_memberships', 'WHERE user_id=$1', [identity.id]);
+    profilePeople = [...new Set([identity.id, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await readIdentity(graph, profilePeople);
+    await read('shop_team_member_settings', 'WHERE user_id=$1', [identity.id]);
+    await read('shop_pin_staff', 'WHERE id=ANY($1::text[])', [loaded.shop_worker_sessions.map(row => row.pin_staff_id)]);
+    if (supplierProfileSave && profileActor) {
+      const context = graph.finish();
+      clientId = profileActor(context, context.users.find(user => user.id === identity.id))?.id || identity.id;
+    }
+    await read('supplier_shop_media', 'WHERE supplier_id=$1', [clientId]);
+  }
+  // Retain established nonclient/multirole policy on the legacy cart path.
+  if (!profileSave && !loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
+  const actor = loaded.users.find(row => row.id === clientId);
   if (pathname === '/files' && (actor.role !== 'client' || loaded.user_role_memberships.some(row => row.user_id === clientId && row.role !== 'client'))) return null;
   await readClientHomeGraph(graph, [clientId]);
   const ownOrders = loaded.orders.map(row => row.id);
-  let cartId = pathname.startsWith('/me/carts/') ? pathname.split('/')[3] : body?.cartId == null ? null : String(body.cartId);
-  try { if (pathname.startsWith('/me/carts/')) cartId = decodeURIComponent(cartId); } catch { cartId = null; }
-  if (cartId && !cartId.includes('\0')) {
-    await read('client_carts', 'WHERE id=$1', [cartId]);
-    if (loaded.client_carts.some(row => row.id === cartId && row.client_id === clientId)) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+  if (!profileSave) {
+    let cartId = pathname.startsWith('/me/carts/') ? pathname.split('/')[3] : body?.cartId == null ? null : String(body.cartId);
+    try { if (pathname.startsWith('/me/carts/')) cartId = decodeURIComponent(cartId); } catch { cartId = null; }
+    if (cartId && !cartId.includes('\0')) {
+      await read('client_carts', 'WHERE id=$1', [cartId]);
+      if (loaded.client_carts.some(row => row.id === cartId && row.client_id === clientId)) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    }
+    await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
+    await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
+    const token = pathname.startsWith('/me/carts/') && typeof body?.selectToken === 'string'
+      ? createHash('sha256').update(body.selectToken).digest('hex') : null;
+    await read('client_match_selections', 'WHERE client_id=$1 OR token_hash=$2', [clientId, token]);
+    const selectedItemId = loaded.client_match_selections.find(row => row.token_hash === token)?.selection?.catalogItemId;
+    const itemIds = [...new Set([...loaded.client_cart_lines.map(row => row.catalog_item_id),
+      ...(typeof selectedItemId === 'string' ? [selectedItemId] : []),
+      ...(typeof body?.catalogItemId === 'string' && !body.catalogItemId.includes('\0') ? [body.catalogItemId.trim()] : [])])];
+    const code = pathname.startsWith('/me/matches') ? sqlReadText(String(body?.subcategoryCode || '').trim()) : null;
+    await readCatalogueGraph(graph, [clientId], code ? { subcategoryCode: code } : { itemIds });
+    if (code && itemIds.length) await readCatalogueGraph(graph, [clientId], { itemIds });
   }
-  await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
-  await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
-  const token = pathname.startsWith('/me/carts/') && typeof body?.selectToken === 'string'
-    ? createHash('sha256').update(body.selectToken).digest('hex') : null;
-  await read('client_match_selections', 'WHERE client_id=$1 OR token_hash=$2', [clientId, token]);
-  const selectedItemId = loaded.client_match_selections.find(row => row.token_hash === token)?.selection?.catalogItemId;
-  const itemIds = [...new Set([...loaded.client_cart_lines.map(row => row.catalog_item_id),
-    ...(typeof selectedItemId === 'string' ? [selectedItemId] : []),
-    ...(typeof body?.catalogItemId === 'string' && !body.catalogItemId.includes('\0') ? [body.catalogItemId.trim()] : [])])];
-  const code = pathname.startsWith('/me/matches') ? sqlReadText(String(body?.subcategoryCode || '').trim()) : null;
-  await readCatalogueGraph(graph, [clientId], code ? { subcategoryCode: code } : { itemIds });
-  if (code && itemIds.length) await readCatalogueGraph(graph, [clientId], { itemIds });
   const suppliers = [...new Set([...loaded.supplier_profiles.map(row => row.user_id),
     ...loaded.orders.flatMap(row => [row.supplier_id,
       ...(row.data?.shopFailureEvents || []).map(event => event.supplierId),
       ...(row.data?.shopHandover?.arrivedPacked || []).map(event => event.supplierId)]).filter(Boolean)])];
-  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [suppliers]);
-  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
+  const profileIds = [...new Set([...suppliers, ...profilePeople])];
+  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [profileIds]);
+  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [profileIds]);
   await readShopWork(graph, suppliers);
   // A moved/failed shop can have an unmaterialized incident even when neither
   // the current order nor its current job is assigned to that shop anymore.
@@ -2274,7 +2293,8 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   if (pathname.endsWith('/lines') && foundingTesterEligible(store, clientId)
     && !store.foundingTesters.find(row => row.clientId === clientId)?.awardedAt
     && !progress.missions.added && progress.completedCount === 4) return null;
-  return bindClientSaveScope(store, { clientId, allowFileAppend: pathname === '/files', rawRows: structuredClone(loaded) });
+  return bindClientSaveScope(store, { clientId, supplierProfileSave,
+    allowFileAppend: pathname === '/files', rawRows: structuredClone(loaded) });
 }
 
 /** Missing survey/failure and unavailable-change candidates for the 1s upkeep

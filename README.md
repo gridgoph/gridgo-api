@@ -211,8 +211,8 @@ Rendering success or failure still acquires the domain lock and reloads the
 complete writable graph before saving. Audited artwork downloads, attachment,
 deletion/retention and upload-triggered rendering retain their full maintenance,
 audit, inbox and outbox boundary. The positive-work dispatch/Express/upkeep/call
-timers and checkout are unchanged; narrowing those writers still needs full
-shared-maintenance parity, including unrelated invitations and money guards.
+timers and the checkout writer still use the full save boundary. Checkout
+artwork preflight uses a read-only cart snapshot. See [Scoped saves](docs/SCOPED_SAVES.md).
 
 Run `scripts/benchmark-file-preview-reads.mjs` only against a private migrated
 test database. It replaces synthetic fixtures and compares complete and targeted
