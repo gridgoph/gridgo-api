@@ -3169,7 +3169,7 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
   const objects = new Map(); let writes = 0;
   let releaseFirstRender;
   const firstRenderBarrier = new Promise(resolve => { releaseFirstRender = resolve; });
-  let firstRender = true;
+  t.after(releaseFirstRender);
   const storage = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://storage');
     if (url.searchParams.has('location')) { res.writeHead(200, { 'content-type': 'application/xml' }); res.end('<LocationConstraint></LocationConstraint>'); return; }
@@ -3181,8 +3181,8 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     if (['/gridgo-uploads/', '/gridgo-uploads'].includes(url.pathname)) { res.writeHead(200); res.end(); return; }
     const bytes = objects.get(url.pathname);
     if (!bytes) { res.writeHead(404); res.end(); return; }
-    if (firstRender && req.method === 'GET' && url.pathname.endsWith('.pdf')) {
-      firstRender = false;
+    // Colour analysis and the preview worker each read the stored original.
+    if (req.method === 'GET' && url.pathname.endsWith('.pdf')) {
       await firstRenderBarrier;
     }
     res.writeHead(200, { 'Content-Length': bytes.length }); res.end(req.method === 'HEAD' ? undefined : bytes);
@@ -3220,6 +3220,8 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
         headers: { Authorization: `Bearer ${token('clerk_client')}` }, signal: AbortSignal.timeout(10_000),
       });
       assert.equal(stream.status, 200);
+      const metadata = await call(`/files/${file.fileId}`);
+      assert.equal(metadata.body.file.preview.status, 'pending');
       refresh = (async () => {
         const reader = stream.body.getReader();
         const want = `"resource":"files","id":"${file.fileId}"`;
