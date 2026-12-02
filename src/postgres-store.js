@@ -3338,9 +3338,10 @@ export async function saveStore(database, store) {
     }
     await upsertChanged(database, table, before, current);
   }
-  for (const row of currentRows.order_line_items || []) {
-    if (row.snapshot_finalized) {
-      if (scope && baselineRows.order_line_items.some(old => old.id === row.id && old.snapshot_finalized)) continue;
+  // Finalize new snapshots only after their children have been written.
+  const lines = maps.get("order_line_items");
+  for (const [key, row] of lines.current) {
+    if (row.snapshot_finalized && !lines.before.get(key)?.snapshot_finalized) {
       await database.query("UPDATE order_line_items SET snapshot_finalized = true WHERE id = $1", [row.id]);
     }
   }

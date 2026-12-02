@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { instrument } from './fixtures/order-reads.js';
 import { setupSaveParity, saveParityApi } from './fixtures/save-parity.js';
 import { AT } from './fixtures/reschedule.js';
 
@@ -25,4 +27,31 @@ test('order detail keeps a client with another shop membership on the targeted r
     assert.equal((await api('dual', 'GET', '/orders/missing', null, { headers })).status, 404);
   }
   assert.equal(fullLoads, 0);
+});
+
+test('a full save finalizes newly inserted lines after their options and skips finalized historical lines', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  const { db: traced, queries } = instrument(db);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const old = store.orderLineItems.find(line => line.orderId === 'a_active');
+    store.orderLineItems.push({
+      ...old, id: 'new_snapshot', sortOrder: old.sortOrder + 1, artworkFileId: null,
+      baseUnitPriceMinor: 1200, effectiveUnitPriceMinor: 1400, lineSubtotalMinor: 1400 * old.quantity,
+    });
+    store.orderLineItemOptions.push({
+      id: 'new_snapshot_option', orderLineItemId: 'new_snapshot',
+      groupNameSnapshot: 'Fixture group', optionLabelSnapshot: 'Fixture choice',
+      priceModifierMinor: 200, sortOrder: 0,
+    });
+    await saveStore(traced, store);
+  });
+  const sql = queries.map(query => query.sql);
+  const finalized = queries.filter(query => query.sql.startsWith('UPDATE order_line_items SET snapshot_finalized'));
+  assert.deepEqual(finalized.map(query => query.values[0]), ['new_snapshot']);
+  assert.ok(sql.findIndex(statement => statement.startsWith('INSERT INTO order_line_item_options')) <
+    sql.findIndex(statement => statement.startsWith('UPDATE order_line_items SET snapshot_finalized')));
+  assert.equal((await db.query("SELECT snapshot_finalized FROM order_line_items WHERE id='new_snapshot'")).rows[0].snapshot_finalized, true);
 });
