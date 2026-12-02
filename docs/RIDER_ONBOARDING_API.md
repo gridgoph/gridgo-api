@@ -156,8 +156,8 @@ Starter limits.
   `{expectedVersion,requestId,documents:[{kind,reason}]}`, with one reason
   per requested current document slot, up to 1,000 characters each.
 - `POST /approval-cases/:caseId/reject` and `/suspend` take
-  `{expectedVersion,requestId,reason}`. Operations can reject a submitted
-  rider application or suspend a pending Starter. Suspension stops Starter
+  `{expectedVersion,requestId,reason}`. Regular Operations can reject a
+  submitted rider application. Operations can suspend a pending Starter. Suspension stops Starter
   dispatch and trip actions. Super Admin can restore a Starter to their
   previous pending level. Existing approved-rider and other case-kind staff
   permissions still apply.

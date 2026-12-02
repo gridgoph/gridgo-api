@@ -3910,7 +3910,7 @@ async function handleAuditedRequest(req, res) {
       const [, , caseId, action] = pathname.split("/");
       const targetCase = store.approvalCases.find(c => c.id === caseId);
       const opsRiderDecision = targetCase?.kind === 'rider' && (
-        action === 'approve' || (action === 'reject' && targetCase.submittedAt)
+        action === 'approve' || (action === 'reject' && !testOperations && targetCase.submittedAt)
         || (action === 'suspend' && hasStartedRiding(targetCase) && targetCase.status !== 'approved')
       );
       if (!isSuper(user) && !opsRiderDecision) return send(res, 403, { error: 'forbidden' });
