@@ -86,11 +86,13 @@ exact `quote` and `paymentTiming`. Do not add display prices to estimate checkou
 
 Optional fields:
 
-- `sort`: `nearby` (default; `nearest` is an alias), `all_davao`, `fastest`,
+- `sort`: `nearest` (default), `nearby`, `all_davao`, `fastest`,
   `ready_soonest`, `top_rated`, `cheapest`, `lowest_price`, or the retained
   `fewest_jobs`. `ready_soonest` orders by `readyAt` (the same order as
   `fastest`). `cheapest` orders by the card's `price.totalMinor`, so delivery is
   included on Deliver; it is available for every paper and product type.
+  Nearest lists eligible printers in every zone by distance, with selectable
+  printers first. Only an explicit Nearby sort applies zone expansion.
 - `shopsOnly`, `verifiedOnly`: booleans, default false. Filtering precedes
   expansion. `lowest_price` compares the complete printing subtotal and is
   available for A3 and plans.
@@ -104,7 +106,7 @@ Optional fields:
   in ordinary ordering. Plans use daytime scheduling.
 
 The response is `{shops,sort,expanded,expandedZones,expansionReason,fareBands,
-walkingEstimateSource}`. Nearby starts with zone A, adds B if fewer than three
+walkingEstimateSource}`. Explicit Nearby starts with zone A, adds B if fewer than three
 selectable printers remain, then C if still fewer than three. It never fabricates
 three printers or expands beyond C. `expandedZones` contains the added letters;
 `expansionReason:"fewer_than_three_open_printers"` supports the widening notice.
@@ -157,8 +159,8 @@ Closed or unquoted cards omit `price`. All cards (POST and GET) also carry:
 - `topShop`: whether this printer holds the current monthly Top Shop award.
 - `topShopBadge`: `{type:"top_shop",month:"YYYY-MM",validFrom,validUntil}` or
   `null`. The month is the earned month; the badge is valid during the following
-  Manila calendar month. Only Nearest (including the `nearby` alias) receives
-  the placement boost. See [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
+  Manila calendar month. Explicit Nearby and the legacy file-free GET Nearest
+  list retain the monthly placement boost. See [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
   No ranks, scores or score parts appear on client printer cards.
 - Existing `rating` (`{average,count}` or `null`), `jobsAhead`, `readyAt`,
   `verified`, `isOpenNow` and the home-printer privacy fields are unchanged.
@@ -202,7 +204,7 @@ saved settings are preserved. Beyond C is `out_of_zone` (null letter), using the
 existing editable `baseFeeMinor + perKmMinor × ceil(distanceMeters/1000)` formula.
 Super Admin reads `GET /settings` and patches the complete `deliveryFeeBands`
 array with `expectedVersion` and `reason`; no new fee table, seed or migration is
-needed. “All Davao”/“Any” can show that out-of-zone charge. Nearby never does.
+needed. Nearest, All Davao and Any can show that out-of-zone charge.
 
 For **Just print it**, call **`POST /express/drafts`** with that same preview body,
 `selection:"just_print_it"` and a required `fareLimit`, omitting `supplierId`:
@@ -228,6 +230,9 @@ Explicit new sorts (`nearby | all_davao | fastest | ready_soonest`) opt into the
 query booleans `shopsOnly=true|false`, `verifiedOnly=true|false` are supported.
 It cannot quote `lowest_price`. The new screen should use the POST read with its
 files to avoid counting printers that cannot accept that Preview.
+
+The Clients switch filters both printer reads and new Express picks. See
+[Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
 
 ## Files, Preview and Pay
 

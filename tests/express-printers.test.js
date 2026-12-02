@@ -20,17 +20,33 @@ const files=[{fileId:'file_art',copies:1,colour:'bw',paper:'a4',sides:'one',layo
 const request={location,fulfillmentMode:'delivery',dropoff:{...location,label:'Destination'},files};
 test('Nearby expands to B then C only while fewer than three open printers qualify',async()=>{
   const {store,call}=setup();
-  let answer=await call('POST','/express/shops',request);
+  let answer=await call('POST','/express/shops',{...request,sort:'nearby'});
   assert.deepEqual(answer.body.expandedZones,['B']);
   assert.deepEqual(answer.body.shops.map(s=>s.zone.code),['A','A','B']);
   store.supplierProfiles.find(p=>p.userId==='shop_b').isClosed=true;
-  answer=await call('POST','/express/shops',request);
+  answer=await call('POST','/express/shops',{...request,sort:'nearby'});
   assert.deepEqual(answer.body.expandedZones,['B','C']);
   assert.equal(answer.body.shops.filter(s=>s.isOpenNow).length,3);
   assert.equal(answer.body.shops.find(s=>s.supplierId==='shop_b').selectable,false);
   assert.equal(answer.body.shops.find(s=>s.supplierId==='shop_c').deliveryFeeMinor,14900);
   assert.equal(answer.body.shops.find(s=>s.supplierId==='shop_d').deliveryFeeMinor,22900);
   assert.equal(answer.body.shops.some(s=>s.supplierId==='shop_e'),false);
+});
+test('file-aware default Nearest finds distant eligible printers at the actual distance', async () => {
+  const {store, call} = setup();
+  store.approvalCases.find(row => row.userId === 'shop_a').status = 'rejected';
+  store.supplierServices.find(row => row.supplierId === 'shop_b').state = 'draft';
+  store.catalogItems.find(row => row.supplierId === 'shop_d').express = false;
+  const far = {lat: 14.6, lng: 120.98};
+  const input = {...request, location: far, dropoff: {...far, label: 'Destination'}};
+  for (const sort of [undefined, 'nearest']) {
+    const {body} = await call('POST', '/express/shops', {...input, sort});
+    assert.equal(body.sort, 'nearest');
+    assert.deepEqual(body.shops.map(shop => shop.supplierId), ['shop_e', 'shop_c']);
+    assert.ok(body.shops.every(shop => shop.selectable && shop.zone.key === 'out_of_zone'));
+    assert.deepEqual(body.expandedZones, []);
+  }
+  assert.deepEqual((await call('POST', '/express/shops', {...input, sort: 'nearby'})).body.shops, []);
 });
 test('Just print it chooses fastest capable printer within fare permission and never selects closed shops',async()=>{
   const {store,call}=setup();
@@ -143,10 +159,10 @@ test('Nearby remains in A with three open printers; filters count Starter eligib
  const pending=store.approvalCases.find(c=>c.userId==='shop_a');pending.status='pending';pending.createdAt=new Date().toISOString();
  store.supplierPayoutAccounts=[{supplierId:'shop_a',qrFileId:'payout'}];
  store.files.push({fileId:'payout',ownerId:'shop_a',purpose:'supplier_payout_qr',state:'ready'});
- let answer=await call('POST','/express/shops',request);
+ let answer=await call('POST','/express/shops',{...request,sort:'nearby'});
  assert.deepEqual(answer.body.expandedZones,[]);assert.equal(answer.body.shops.length,3);
  assert.equal(answer.body.shops.find(s=>s.supplierId==='shop_a').verificationLevel,'starter');
- answer=await call('POST','/express/shops',{...request,verifiedOnly:true});
+ answer=await call('POST','/express/shops',{...request,sort:'nearby',verifiedOnly:true});
  assert.equal(answer.body.shops.some(s=>s.supplierId==='shop_a'),false);
  assert.deepEqual(answer.body.expandedZones,['B','C']);
 });

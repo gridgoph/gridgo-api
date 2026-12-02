@@ -13,6 +13,8 @@ import { bindClientSaveScope, clientSaveScope } from './save-scope.js';
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
+import { shopMapVisibility } from './shop-map-visibility.js';
+import { isShopMapVisibilityPath } from './shop-map-visibility-routes.js';
 import { isStaffDeskRead, readStaffDesk } from './staff-desk-reads.js';
 import { notificationVisible, parseNotificationListLimit, canAccessOrder, hasRole } from './notifications.js';
 import { isTestOperationsUser, testOperationsView } from './test-operations.js';
@@ -86,7 +88,7 @@ const TABLES = [
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
-  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at"] },
+  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
   { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
@@ -369,7 +371,9 @@ function rowsFromStore(store) {
     });
   }
   for (const profile of (store.supplierProfiles || [])) {
-    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt });
+    const visibility = shopMapVisibility(profile);
+    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
+      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version });
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
   rows.supplier_payout_policies=(store.supplierPayoutPolicies||[]).map(p=>({supplier_id:p.supplierId,holder:p.holder??null,consent:p.consent??null,paused_until:p.pausedUntil??null,updated_at:p.updatedAt}));
@@ -1583,7 +1587,7 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname); }
+export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2415,6 +2419,21 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (isShopMapVisibilityPath(pathname)) {
+      const staff = loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role));
+      if (!staff) return graph.finish();
+      const reviewOnly = isTestOperationsUser(graph.finish(), ids[0]);
+      const segment = pathname.split('/').length === 5 ? pathname.split('/')[3] : null;
+      let supplierId = null;
+      try { supplierId = segment ? sqlReadText(decodeURIComponent(segment)) : null; } catch { return graph.finish(); }
+      if (segment && supplierId == null) return graph.finish();
+      await read('supplier_profiles', supplierId ? 'WHERE user_id=$1' : '', supplierId ? [supplierId] : []);
+      if (reviewOnly) await read('users', 'WHERE id=ANY($1::text[])', [[...ids, ...loaded.supplier_profiles.map(row => row.user_id)]]);
+      if (supplierId) await read('audit_log', `WHERE action='shop_map_visibility.update' AND entity_id=$1
+        ${reviewOnly ? 'AND actor_id=ANY($2::text[])' : ''} ORDER BY at DESC, position DESC LIMIT 100`,
+      reviewOnly ? [supplierId, loaded.users.filter(row => row.review_data || ids.includes(row.id)).map(row => row.id)] : [supplierId]);
+      return graph.finish();
+    }
     // These handlers query their own legal/chat rows. They need only the
     // current caller's membership context from the compatibility graph.
     if (['/me/legal/pending', '/support-chat/me', '/api/support-chat/me'].includes(pathname)) return graph.finish();
@@ -2750,6 +2769,9 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   }));
   store.supplierProfiles = orderedBy(loaded.supplier_profiles, "user_id").map((row) => {
     const item = { userId: row.user_id, shopName: row.shop_name, contactName: row.contact_name, shop: { lat: row.shop_lat, lng: row.shop_lng, label: row.shop_label }, pickupAvailable: row.pickup_available, expressEnabled: row.express_enabled !== false, version: row.version || 1, updatedAt: row.updated_at };
+    if (row.map_visibility_version > 1 || row.visible_to_clients === false || row.visible_to_shops === false || row.visible_to_riders === false) item.mapVisibility = {
+      clients: row.visible_to_clients, shops: row.visible_to_shops, riders: row.visible_to_riders, version: row.map_visibility_version,
+    };
     if (row.home_printer) { item.homePrinter = row.home_printer; item.supplierType = 'home'; item.barangay = row.home_printer.barangay;
       if(Object.hasOwn(row,'home_verification_types'))Object.defineProperty(item,'homeVerificationTypes',{value:row.home_verification_types||[]});
     }

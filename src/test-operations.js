@@ -74,6 +74,8 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),
   route('GET', '/ops/(?:shop-failures|colour-price-checks|special-instructions|reschedule-requests|client-shop-chats)'),
   route('GET', `/ops/shops(?:/${ID})?/(?:hours|performance)`),
+  route('GET', `/ops/shops(?:/${ID})?/map-visibility`),
+  route('PATCH', `/ops/shops/${ID}/map-visibility`),
   // Shop and rider approval, service lines and listing review.
   route('GET', `/ops/riders/${ID}/commission-free`),
   route('GET', `/approval-cases(?:/${ID})?`),
@@ -145,6 +147,9 @@ export function testOperationsView(store, viewer) {
     // Shared desk configuration is readable, but only Super Admin can write it.
     if (key === 'memberPerkSettings' && row.id === 'standard') return true;
     if (key === 'approvalCaseEvents' && row.actorUserId && !visible.users.has(row.actorUserId)) return false;
+    if (key === 'auditLog' && row.action === 'shop_map_visibility.update') {
+      return visible.users.has(row.entityId) && visible.users.has(row.actorId);
+    }
     if (key === 'baskets') return (row.orderIds || []).length > 0 && row.orderIds.every(id => visible.orders.has(id));
     if (key === 'notifications' && row.orderId) return visible.orders.has(row.orderId);
     // Staff inbox rows without a review order or case are about unmarked activity.

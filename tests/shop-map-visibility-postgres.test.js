@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { fixture, AT } from './fixtures/reschedule.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+
+const skip = !process.env.DATABASE_URL;
+const detail = '/ops/shops/supplier/map-visibility';
+const map = '/catalog/shops';
+const express = '/express/shops?lat=14.6&lng=120.98&sort=nearest';
+const visible = {clients: true, shops: true, riders: true, version: 1};
+
+function ok(result) {
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  return result.body;
+}
+
+test('staff visibility writes persist per audience with history while active pickup and staff assignment stay available', {skip}, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store = fixture();
+  const order = store.orders[0];
+  order.state = 'rider_assigned';
+  order.riderId = 'rider';
+  const offer = {...structuredClone(order), id: 'offer', state: 'ready_for_dispatch', riderId: null};
+  store.orders.push(offer);
+  store.approvalCases.push({...store.approvalCases[0], id: 'case_rider', userId: 'rider', kind: 'rider'});
+  store.taxonomy = defaultTaxonomy();
+  store.supplierServices.push({...store.supplierServices[0], id: 'service_documents',
+    categoryCode: 'document_publication', turnaroundHours: 1, standardTurnaroundHours: 1});
+  store.supplierServiceFileFormats.push({supplierServiceId: 'service_documents', formatCode: 'pdf'});
+  const documents = {...store.catalogItems[0], id: 'documents', supplierServiceId: 'service_documents', subcategoryCode: 'document_printing',
+    pricingUnit: 'per_page', express: true, printLayouts: ['fit_to_paper']};
+  store.catalogItems.push(documents);
+  store.files.push({...store.files[0], fileId: 'photo_documents', objectKey: 'private/photo_documents'});
+  store.catalogItemPhotos.push({...store.catalogItemPhotos[0], catalogItemId: documents.id, fileId: 'photo_documents'});
+  await db.transaction(() => saveStore(db, store));
+  const api = await apiForTest(t, domainClockEnv(AT));
+  const ids = async (actor, path = map) => ok(await api(actor, 'GET', path)).shops.map(shop => shop.supplierId);
+
+  assert.equal((await api(null, 'GET', detail)).status, 401);
+  for (const actor of ['client', 'supplier', 'rider']) {
+    assert.equal((await api(actor, 'GET', detail)).status, 403);
+    assert.equal((await api(actor, 'PATCH', detail, {expectedVersion: 1, clients: false})).status, 403);
+  }
+  assert.deepEqual(ok(await api('ops', 'GET', detail)).mapVisibility, visible);
+  assert.deepEqual(ok(await api('admin', 'GET', '/ops/shops/map-visibility')).shops.find(shop => shop.supplierId === 'supplier').mapVisibility, visible);
+  for (const actor of [null, 'client', 'replacement', 'rider']) assert.ok((await ids(actor)).includes('supplier'));
+  assert.ok((await ids('client', express)).includes('supplier'));
+  const clientOrder = ok(await api('client', 'GET', '/orders/order')).order;
+  const cart = await api('client', 'POST', '/me/carts', {});
+  assert.equal(cart.status, 201);
+  const selection = ok(await api('client', 'POST', '/me/matches', {
+    subcategoryCode: 'flyers', cartId: cart.body.cart.id, excludedSupplierIds: ['replacement'],
+  }));
+
+  const hiddenFromClients = ok(await api('ops', 'PATCH', detail, {
+    expectedVersion: 1, clients: false, reason: '  Map pilot  ',
+  }));
+  assert.deepEqual(hiddenFromClients.mapVisibility, {...visible, clients: false, version: 2});
+  assert.deepEqual(hiddenFromClients.history.map(({actorId, actorRole, at, reason, before, after}) =>
+    ({actorId, actorRole, at, reason, before, after})), [
+    {actorId: 'ops', actorRole: 'ops_admin', at: AT, reason: 'Map pilot', before: visible, after: hiddenFromClients.mapVisibility},
+  ]);
+  assert.equal((await api('admin', 'PATCH', detail, {expectedVersion: 1, clients: true})).status, 409);
+  assert.equal((await api('admin', 'PATCH', detail, {expectedVersion: 2, clients: 'false'})).status, 400);
+  for (const actor of [null, 'client']) assert.deepEqual(await ids(actor), ['replacement']);
+  assert.deepEqual(await ids('client', express), []);
+  assert.equal((await api('client', 'GET', map + '/supplier')).status, 404);
+  assert.equal((await api('client', 'GET', '/catalog/items/item_supplier')).status, 404);
+  assert.equal((await api('client', 'POST', '/me/catalog-quotes', {catalogItemId: 'item_supplier', quantity: 1})).status, 404);
+  const stalePick = await api('client', 'POST', `/me/carts/${cart.body.cart.id}/lines`, {
+    selectToken: selection.listings[0].selectToken, matchRequestId: selection.matchRequestId, optionIds: [], quantity: 1,
+  });
+  assert.equal(stalePick.body.error, 'catalog_item_stale');
+  const matched = ok(await api('client', 'POST', '/me/matches', {subcategoryCode: 'flyers'}));
+  assert.deepEqual(matched.listings.map(listing => listing.id), ['item_replacement']);
+  for (const actor of ['replacement', 'rider', 'ops']) assert.ok((await ids(actor)).includes('supplier'));
+
+  const allHidden = ok(await api('admin', 'PATCH', detail, {
+    expectedVersion: 2, shops: false, riders: false,
+  }));
+  assert.deepEqual(allHidden.mapVisibility, {clients: false, shops: false, riders: false, version: 3});
+  assert.deepEqual(allHidden.history.map(row => [row.actorRole, row.reason]), [['super_admin', null], ['ops_admin', 'Map pilot']]);
+  for (const actor of ['replacement', 'rider']) assert.deepEqual(await ids(actor), ['replacement']);
+  assert.ok((await ids('supplier')).includes('supplier'));
+  assert.ok((await ids('ops', '/ops/catalog/shops')).includes('supplier'));
+  assert.deepEqual(ok(await api('rider', 'GET', '/orders/order')).order.pickup, order.pickup);
+  const dispatch = ok(await api('rider', 'GET', '/dispatch/offers')).offers;
+  assert.deepEqual(dispatch.find(row => row.id === order.id).pickup, order.pickup);
+  const unaccepted = dispatch.find(row => row.id === offer.id);
+  assert.equal(unaccepted.pickup, null);
+  assert.equal(unaccepted.supplierId, undefined);
+  assert.equal(ok(await api('rider', 'GET', '/orders/offer')).order.pickup, null);
+  const accepted = ok(await api('rider', 'POST', '/dispatch/offer/accept', {offerId: unaccepted.dispatchOffer.id}));
+  assert.deepEqual(accepted.order.pickup, order.pickup);
+  assert.deepEqual(ok(await api('client', 'GET', '/orders/order')).order, clientOrder);
+  const assignment = ok(await api('ops', 'GET', '/orders/order/eligible-suppliers'));
+  assert.ok(assignment.candidates.some(row => row.supplier.id === order.supplierId && row.eligible));
+
+  const restored = ok(await api('admin', 'PATCH', detail, {
+    expectedVersion: 3, clients: true, shops: true, riders: true,
+  }));
+  assert.deepEqual(restored.mapVisibility, {...visible, version: 4});
+  const unchanged = ok(await api('ops', 'PATCH', detail, {expectedVersion: 4, clients: true}));
+  assert.deepEqual(restored, unchanged);
+  assert.deepEqual(ok(await api('ops', 'GET', detail)), restored);
+  assert.equal((await loadStore(db)).auditLog.filter(row => row.action === 'shop_map_visibility.update').length, 3);
+  assert.ok((await ids('client', express)).includes('supplier'));
+});
+
+test('Test Operations can change review-shop visibility and read its own audit entry', {skip}, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store = fixture();
+  for (const user of store.users) {
+    if (['client', 'ops', 'supplier'].includes(user.id)) user.reviewData = true;
+  }
+  await db.transaction(() => saveStore(db, store));
+  const api = await apiForTest(t, domainClockEnv(AT));
+  const list = ok(await api('ops', 'GET', '/ops/shops/map-visibility'));
+  assert.deepEqual(list.shops.map(shop => shop.supplierId), ['supplier']);
+  const other = '/ops/shops/replacement/map-visibility';
+  assert.equal((await api('ops', 'GET', other)).status, 404);
+  assert.equal((await api('ops', 'PATCH', other, {expectedVersion: 1, clients: false})).status, 404);
+  const changed = ok(await api('ops', 'PATCH', detail, {expectedVersion: 1, clients: false}));
+  assert.equal(changed.history[0].actorId, 'ops');
+  assert.deepEqual(ok(await api('ops', 'GET', detail)), changed);
+});

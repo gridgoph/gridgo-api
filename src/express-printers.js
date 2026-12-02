@@ -13,7 +13,7 @@ export const EXPRESS_PRINTER_SORTS=['nearby','nearest','all_davao','fastest','re
 export function expressPrinterOrder(store,location,sort) {
  const distance=row=>homeDistance(location,store.supplierProfiles.find(p=>p.userId===row.supplierId)?.shop);
  return (a,b)=>Number(b.selectable)-Number(a.selectable)
-  ||nearestTopShopOrder(sort,a,b)
+  ||(sort==='nearby'?nearestTopShopOrder(sort,a,b):0)
   ||(sort==='fastest'||sort==='ready_soonest'?Date.parse(a.readyAt||'9999-01-01')-Date.parse(b.readyAt||'9999-01-01')
    :sort==='top_rated'?(b.rating?.average||0)-(a.rating?.average||0)
    :sort==='lowest_price'?(a.quote?.clientItemSubtotalMinor??Infinity)-(b.quote?.clientItemSubtotalMinor??Infinity)
@@ -25,7 +25,7 @@ export function expressPrinterOrder(store,location,sort) {
 /** Filter/expand after capability and exact-file quotes, so closed or incapable
  * printers never satisfy the minimum three open choices. */
 export function expressPrinterChoices(store,user,options,at,quotedRows=null) {
- const {location,fulfillmentMode='pickup',sort='nearby',shopsOnly=false,verifiedOnly=false}=options;
+ const {location,fulfillmentMode='pickup',sort='nearest',shopsOnly=false,verifiedOnly=false}=options;
  if(!EXPRESS_PRINTER_SORTS.includes(sort))expressFail(400,'invalid_express_sort');
  for(const value of [shopsOnly,verifiedOnly])if(typeof value!=='boolean')expressFail(400,'invalid_express_filter');
  if(!['documents','plans'].includes(options.productType||'documents'))expressFail(400,'invalid_express_product_type');
@@ -33,7 +33,7 @@ export function expressPrinterChoices(store,user,options,at,quotedRows=null) {
  const all=quotedRows||expressShopList(store,user,{location,fulfillmentMode,includeClosed:true,productType:options.productType},at);
  let rows=all.filter(row=>(!shopsOnly||row.printerType==='shop')&&(!verifiedOnly||row.verified));
  const expandedZones=[];let zones=null;
- if(sort==='nearby'||sort==='nearest') {
+ if(sort==='nearby') {
   zones=['A'];
   for(const code of ['B','C']) {
    if(rows.filter(row=>row.selectable&&zones.includes(row.zone.code)).length>=3)break;

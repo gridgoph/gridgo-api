@@ -14,7 +14,7 @@ import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-che
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
-import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
+import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES, shopDiscoveryCatalogView } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
 import { parseQuantityMode } from './colour-pricing.js';
@@ -1804,7 +1804,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
       fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
     }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
-    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType},at).find(s=>s.supplierId===lines[0]?.supplierId);
+    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType,discovery:false},at).find(s=>s.supplierId===lines[0]?.supplierId);
     if(!shop || lines.some(line=>!line.expressPrint || !shop.catalogItemIds.includes(line.catalogItemId) || line.supplierId!==shop.supplierId)) fail(409,'express_shop_unavailable','Choose an open Express shop.');
     const permission=lines[0]?.expressPrint?.selection;
     if(permission) {
@@ -2151,7 +2151,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   if(pathname==='/express/drafts' && req.method==='POST') return createExpressDraft(store,user,record(await readBody(req)),id,now());
   if (req.method === "POST" && pathname === "/me/catalog-quotes") {
     const body = record(await readBody(req));
-    const item = (store.catalogItems || []).find((row) => row.id === body.catalogItemId);
+    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === body.catalogItemId);
     if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
       fail(404, "catalog_item_not_found", "That listing is no longer available.");
     }
@@ -2283,7 +2283,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const days = Math.min(126, Math.max(7, Number(url.searchParams.get("days")) || 120));
     return {
       status: 200,
-      body: deadlineDays(store, { subcategoryCode, now: now(), days }),
+      body: deadlineDays(shopDiscoveryCatalogView(store, user), { subcategoryCode, now: now(), days }),
     };
   }
   if (req.method === "POST" && ["/me/matches", "/me/matches/next"].includes(pathname)) {
@@ -2330,7 +2330,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       optionIds: body.optionIds, widthFeet: body.widthFeet, cartLines: cartLines.map(line => ({ ...line, deadline: lineDeadline(matchCart, line) })),
     };
     const offered = new Map();
-    const match = clientFacingMatch(matchShop(store, { ...input, onOffer: (id, projection) => offered.set(id, projection) }));
+    const match = clientFacingMatch(matchShop(shopDiscoveryCatalogView(store, user), { ...input, onOffer: (id, projection) => offered.set(id, projection) }));
     if (requestFulfillment) {
       match.requestFulfillment = structuredClone(requestFulfillment);
       if (requestFulfillment.fulfillmentMode === "pickup") match.hubPickup = publicHubPickup(store.settings);
@@ -2472,7 +2472,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     // The warnings and preview figures for a product before it is in a cart:
     // the same check a cart line carries, for the options and files on screen.
     requireClient(user);
-    const item = (store.catalogItems || []).find((row) => row.id === text(url.searchParams.get("catalogItemId"), "catalogItemId", 120));
+    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === text(url.searchParams.get("catalogItemId"), "catalogItemId", 120));
     if (!item || !publicCatalogItem(store, item)) fail(409, "catalog_item_stale", "That listing changed or is no longer public.");
     const list = (name) => url.searchParams.getAll(name).flatMap((value) => String(value).split(",")).map((value) => value.trim()).filter(Boolean);
     const optionIds = list("optionIds");
@@ -2494,7 +2494,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const suppliers = [...new Set(lines.map(line => line.supplierId))];
     return { status: 200, mutated: false, body: {
       groupId, label: shopLabel(suppliers.indexOf(group.supplierId)), deadline: group.deadline,
-      ...cartGroupListings(store, { supplierId: group.supplierId, deadline: group.deadline, deliveryKey: group.deliveryKey,
+      ...cartGroupListings(shopDiscoveryCatalogView(store, user), { supplierId: group.supplierId, deadline: group.deadline, deliveryKey: group.deliveryKey,
         cartLines: lines.map(line => ({ ...line, deadline: lineDeadline(cart, line) })), now: now() }),
     } };
   }
@@ -2617,7 +2617,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const body = { ...record(await readBody(req)) };
     const selection = resolveMatchSelection(store, user, cart, body, now());
     assertRequestFulfillment(cart, body);
-    const item = (store.catalogItems || []).find((row) => row.id === text(body.catalogItemId, "catalogItemId", 120));
+    const item = shopDiscoveryCatalogView(store, user).catalogItems.find((row) => row.id === text(body.catalogItemId, "catalogItemId", 120));
     if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
       fail(409, "catalog_item_stale", "That listing changed or is no longer public.");
     }
@@ -2937,7 +2937,7 @@ function expressRouting(body,productType) {
  const sort=body.sort??'nearest';
  if(!ROUTING_SORTS.includes(sort))fail(400,'invalid_express_sort');
  for(const key of ['shopsOnly','verifiedOnly'])if(body[key]!=null&&typeof body[key]!=='boolean')fail(400,'invalid_express_filter');
- return {sort,shopsOnly:body.shopsOnly===true,verifiedOnly:body.verifiedOnly===true,productType,roundAsked:1,round:1};
+ return {sort,...(sort==='nearest'?{nearestByDistance:true}:{}),shopsOnly:body.shopsOnly===true,verifiedOnly:body.verifiedOnly===true,productType,roundAsked:1,round:1};
 }
 
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,

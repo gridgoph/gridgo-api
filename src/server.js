@@ -3,6 +3,7 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview } from './rider-onboarding.js';
 import { completeRiderCommission, routeRiderCommissionFree, commissionReminderDue, queueCommissionReminders } from './rider-commission-free.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
@@ -235,7 +236,7 @@ import { defaultShopSchedule, projectFinish } from "./availability.js";
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
-import { reviewCatalogView } from './review-data.js';
+import { reviewCatalogView, shopDiscoveryCatalogView } from './review-data.js';
 import { ratingTags, reviewTags, visibleReviewComment, reviewPrivateLabels, shopRatingsSummary } from './shop-rating.js';
 import {
   applyForBusiness,
@@ -3266,7 +3267,7 @@ async function handleAuditedRequest(req, res) {
       });
     }
 
-    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview"
+    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview" || pathname === "/express/shops"
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
@@ -3327,6 +3328,12 @@ async function handleAuditedRequest(req, res) {
       res.setHeader("Cache-Control", "private, no-store");
       if (organizationResponse.mutated) await save(store);
       return send(res, organizationResponse.status, organizationResponse.body);
+    }
+    const mapVisibilityResponse = await routeShopMapVisibility({ req, url, store, user, readBody, now, id });
+    if (mapVisibilityResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (mapVisibilityResponse.mutated) await save(store);
+      return send(res, mapVisibilityResponse.status, mapVisibilityResponse.body);
     }
     const catalogResponse = await routeSupplierCatalog({
       req,
@@ -3519,7 +3526,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === 'GET' && /^\/shops\/[^/]+\/ratings$/.test(pathname)) {
       if (user.role !== 'client') return send(res, 403, { error: 'forbidden' });
       const supplierId = decodeURIComponent(pathname.split('/')[2]);
-      const catalog = reviewCatalogView(approvedCatalogView(store), user);
+      const catalog = shopDiscoveryCatalogView(reviewCatalogView(approvedCatalogView(store), user), user);
       if (!publicSupplierShop(catalog, supplierId)) return send(res, 404, { error: 'shop_not_found' });
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, 200, { summary: shopRatingsSummary(store, supplierId, now()) });
