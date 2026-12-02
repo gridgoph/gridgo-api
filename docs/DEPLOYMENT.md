@@ -318,6 +318,24 @@ curl -si -H 'Origin: https://not-gridgo.example' https://gridgo-api.talasora.com
 
 The first response echoes the dashboard origin; the second is `403 origin_not_allowed`.
 
+### Request correlation
+
+The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.
+It generates a UUID for missing or invalid values. Send the same opaque ID
+through the client and proxy and use `request_id` to find the API log entry.
+Logs use fixed route names or templates and record timings, status and whether
+the response closed early. Compare the API entry to the caller's time to first
+byte and body completion to isolate time outside the API.
+
+`Server-Timing` reports milliseconds through the first response headers.
+`auth` covers verification and authorization preparation, `pool` and `lock`
+cover transaction connection checkout and advisory lock acquisition, `load`
+and `save` cover store work, and `commit` covers SQL commits. Load and save
+can include transaction phases. `work` is the remaining time, including
+body parsing, routing, projection and signing. The log's total measures
+through response finish or early close. Deferred operations after headers
+are outside the header timings. Allowed browser origins can use both headers.
+
 ## 8. PostgreSQL backup
 
 Back up PostgreSQL and MinIO together closely enough to meet the captain's recovery-point objective. A database file-metadata record without its matching object (or vice versa) requires reconciliation.
@@ -566,6 +584,12 @@ the domain lock and initializes the marker dirty, so existing compatibility
 duration corrections run through the next full audited request or the one-second
 upkeep sweep. Only a complete synchronized writer clears it. Apply this migration
 before the revised scoped-save code; it adds no index or new duration formula.
+Migration `1796188800000_shop_profile_duration_invalidation` keeps the profile
+trigger focused on changes that can affect duration, including the calendar.
+Migration `1796188900000_checkout_home_work_read` builds the Home Express order
+event index concurrently. It supports the checkout preflight's weekly acceptance
+count even when a job has since changed shops. Use the interrupted index-build
+procedure above if `orders_express_events_checkout_idx` is invalid.
 Migration `1794190500000_staff_list_pages` adds the opt-in staff list keyset/filter
 indexes with the same individual concurrent build procedure. See
 [staff pagination](STAFF_LIST_PAGINATION_API.md) for route coverage and legacy compatibility.

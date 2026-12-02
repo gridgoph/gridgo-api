@@ -17,7 +17,12 @@ export function saveMaintenanceView(store) {
   };
 }
 
+export function isProfileSavePath(method, pathname) {
+  return method === 'PATCH' && ['/me', '/me/supplier-profile'].includes(pathname);
+}
+
 export function isClientSavePath(method, pathname) {
+  if (isProfileSavePath(method, pathname)) return true;
   return method === 'POST' && ['/me/matches', '/me/matches/next'].includes(pathname)
     || method === 'POST' && /^\/me\/carts\/[^/]+\/lines$/.test(pathname)
     || ['PATCH', 'DELETE'].includes(method) && /^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname);

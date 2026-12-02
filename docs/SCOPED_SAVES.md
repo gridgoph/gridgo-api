@@ -1,7 +1,11 @@
-# Matching and cart-line save boundary
+# Profile, matching and cart-line save boundaries
 
-Issue 307's hybrid save scope applies to `POST /me/matches`,
-`POST /me/matches/next`, and `POST`, `PATCH` and `DELETE` cart-line mutations.
+Issue 307's hybrid save scope applies to `PATCH /me`, `PATCH /me/supplier-profile`,
+`POST /me/matches`, `POST /me/matches/next`, and `POST`, `PATCH` and `DELETE`
+cart-line mutations. Profile edits use the same version check, account standing,
+role selection and audit as the full writer. The supplier edit reads the selected
+shop's profile and private media. Its catalogue and availability invalidations
+look up their full recipient audiences without loading those accounts.
 They retain the domain transaction and transaction-scoped advisory lock. The
 compatibility decoder hydrates the caller's own order/cart/verification facts,
 the requested catalogue family or selected listings and relevant shop workload,
@@ -38,7 +42,7 @@ and thrown errors/rollback.
 
 ## Upkeep timing
 
-Unrelated upkeep no longer waits for the next **scoped** matching/cart-line save.
+Existing lifecycle sweeps handle unrelated upkeep after scoped profile, matching and cart-line saves.
 A one-second candidate sweep handles removed accounts' saved-file closure,
 cancelled voucher reservations, tester/promotion invite attribution, unavailable
 change closure, failure-based survey gaps and production-duration normalization.
@@ -78,8 +82,9 @@ read-only projection stores and only changes the hydrated delta.
 The scoped decoder keeps its pre-synchronization baseline. Any load-time
 normalization delta retains the full writer so legacy global row positions are
 preserved. The `store_production_normalization` singleton is invalidated in the
-same transaction as every shop-profile, service, catalogue item/tier, starter,
-order-line or job write (including deletes/truncates). Migration initializes it
+same transaction as shop-profile inserts, deletes, truncates and calendar or
+owner changes, and every service, catalogue item/tier, starter, order-line or
+job write. Migration initializes it
 dirty for existing rows. A dirty/missing marker forces the full request path and
 is also a one-second upkeep candidate, including facts outside the requested
 family. Only a complete full graph proven synchronized after its mutation can
@@ -88,12 +93,15 @@ Shop-hours updates therefore cannot erase pending
 compatibility work by resetting their own baseline; rollback also rolls back
 invalidation. This adds no new duration or immutable order promise calculation.
 
-`POST /me/carts/:id/checkout` and its artwork preflight retain the full store and
-money boundary. A rare first cart-line addition that would complete all five
+`POST /me/carts/:id/checkout` uses a read-only snapshot of the cart and its listing
+context before artwork link probes. It loads only the parent for a foreign cart
+to preserve the ownership refusal. The independent locked checkout retains the
+full writer, money calculation and artwork fingerprint recheck. A rare first
+cart-line addition that would complete all five
 missions for a legacy client with four missions but no recorded added step also
 retains the full reward/budget/referral graph. It is not replaced with a partial
-money calculation. Non-active accounts, other nonclient/unsupported write graphs and the historical
-layout fallbacks above retain their legacy path. In particular, the full fallbacks still run legacy global maintenance.
+money calculation. Unsupported write graphs and the historical layout fallbacks above retain their
+legacy path. In particular, the full fallbacks still run legacy global maintenance.
 
 Request time can still depend on the caller's relevant history and the candidate
 shops' workload/catalogue; this release adds no response pagination or limits.
