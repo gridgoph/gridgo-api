@@ -59,7 +59,7 @@ export function saveRiderPayoutAccount(store, user, body, { at, id, audit }) {
     (store.notifications ||= []).push({
       id: id('ntf'), userId: membership.userId, appRole: membership.role, type: 'rider_payout_account_changed',
       approvalCaseId: approvalCase?.id, title: 'Rider payout account changed',
-      body: 'Open the rider review to see the updated payout details.', at, read: false,
+      body: 'The updated payout details apply to the next rider payout.', at, read: false,
     });
   }
   audit(store, { actor: user, action: current ? 'rider.payout_account_updated' : 'rider.payout_account_created',

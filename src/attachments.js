@@ -1446,6 +1446,13 @@ export function authorizeFileRead(user, store, file) {
     fail(404, "file_not_found", "That ready file no longer exists. Refresh the record and try again.");
   }
   if (!user) forbidden();
+  const riderReceipt = file.purpose === 'payout_receipt'
+    ? (file.references || []).find(ref => ref.type === 'rider_payout' && ref.field === 'receipt') : null;
+  if (riderReceipt || file.purpose === RIDER_PAYOUT_QR_PURPOSE) {
+    if (hasRole(user, 'rider') && user.id === (riderReceipt?.riderId ?? file.ownerId)) return;
+    if (['ops_admin', 'super_admin'].includes(user.role) && hasRole(user, user.role)) return;
+    forbidden();
+  }
   if (file.purpose === 'product_setup') {
     if (file.ownerId === user.id || ['ops_admin', 'super_admin'].some(role => identityHasMembership(user, role))) return;
     forbidden();
@@ -1551,7 +1558,7 @@ export function authorizeFileRead(user, store, file) {
     if (hasRole(user, "supplier") && file.ownerId === user.id) return;
     forbidden();
   }
-  if (file.purpose === "rider_verification_document" || file.purpose === RIDER_PAYOUT_QR_PURPOSE) {
+  if (file.purpose === "rider_verification_document") {
     if (hasRole(user, "rider") && file.ownerId === user.id) return;
     forbidden();
   }
