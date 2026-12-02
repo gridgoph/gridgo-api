@@ -125,6 +125,7 @@ test('signed deliveries earn the commission-free share and the shared cutoff exc
   assert.equal((await due('other', 'GET', '/files/qr')).status, 403);
   assert.equal((await due('other', 'GET', '/files/receipt')).status, 403);
   const stored = await loadStore(db);
+  assert.equal(stored.auditLog.find(entry => entry.action === 'rider.payout_prepared' && entry.entityId === row.id)?.actorId, 'ops');
   const notices = stored.notifications.filter(n => n.type === 'rider_payout_paid');
   assert.equal(notices.filter(n => n.userId === 'rider' && n.body === 'GRIDGO paid you ₱20.00 for 2 deliveries. Ref: TRANSFER-1.').length, 1);
   responseBody(await prepare(next));

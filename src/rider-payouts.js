@@ -87,7 +87,7 @@ function payoutNotice(store, { row, order, type, title, body, at, id }) {
   queueInvalidate(store, { resource: 'payouts', id: order?.id, userIds: [row.rider_id] });
 }
 
-export async function runRiderPayouts(db, store, { at, reviewData, id, audit }) {
+export async function runRiderPayouts(db, store, { at, reviewData, id, audit, actor }) {
   if (!db.inWriteTransaction()) throw new Error('rider_payout_requires_transaction');
   const plan = cutoff(store.settings, at);
   const existing = await readRun(db, plan.date, reviewData);
@@ -121,7 +121,7 @@ export async function runRiderPayouts(db, store, { at, reviewData, id, audit }) 
       SELECT $1, e.order_id, e.review_data, e.rider_id FROM rider_delivery_earnings e WHERE e.order_id=ANY($2::text[])`, [payoutId, orderIds]);
     await db.query('UPDATE rider_delivery_earnings SET last_payout_id=$1 WHERE order_id=ANY($2::text[])', [payoutId, orderIds]);
     if (qr) (qr.references ||= []).push({ type: 'rider_payout', id: payoutId, field: 'qr', riderId: rider, reviewData });
-    audit(store, { action: 'rider.payout_prepared', entityType: 'rider_payout', entityId: payoutId,
+    audit(store, { actor, action: 'rider.payout_prepared', entityType: 'rider_payout', entityId: payoutId,
       orderId: orderIds[0], detail: { riderId: rider, amountMinor: row.amount_minor, deliveryCount: deliveries.length,
         cutoffAt: plan.cutoffAt, status: row.status, failureCode: row.failure_code, simulated: reviewData } });
     payoutNotice(store, { row, order, at, id, type: qr ? 'rider_payout_ready' : 'rider_payout_failed',
@@ -289,7 +289,7 @@ export async function routeRiderPayouts({ req, url, db, store, user, readBody, n
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_rider_payout');
   if (run) {
     if (Object.keys(body).length) fail(400, 'invalid_rider_payout_run');
-    const result = await runRiderPayouts(db, store, { at, reviewData: testOperations, id, audit });
+    const result = await runRiderPayouts(db, store, { at, reviewData: testOperations, id, audit, actor: user });
     return { mutated: result.mutated, body: { run: result.run } };
   }
   return decidePayout(db, store, user, { match, body, at, testOperations, id, audit });
