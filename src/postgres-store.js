@@ -2088,7 +2088,8 @@ export async function loadCheckoutPreflightStore(database, clerkSubject, pathnam
     if (homeSuppliers.length) {
       // An accepted Express job still counts if it has since moved shops.
       const accepted = homeSuppliers.map(supplierId => JSON.stringify([{ state: 'accepted', supplierId }]));
-      await read('orders', "WHERE data #> '{expressOrder,events}' @> ANY($1::jsonb[])", [accepted]);
+      await read('orders', `WHERE data #> '{expressOrder,events}' IS NOT NULL
+        AND data #> '{expressOrder,events}' @> ANY($1::jsonb[])`, [accepted]);
     }
     const store = graph.finish();
     // The complete path derives overdue status from the event records. Reuse

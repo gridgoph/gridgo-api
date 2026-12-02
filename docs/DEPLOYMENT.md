@@ -584,6 +584,12 @@ the domain lock and initializes the marker dirty, so existing compatibility
 duration corrections run through the next full audited request or the one-second
 upkeep sweep. Only a complete synchronized writer clears it. Apply this migration
 before the revised scoped-save code; it adds no index or new duration formula.
+Migration `1796188800000_shop_profile_duration_invalidation` keeps the profile
+trigger focused on changes that can affect duration, including the calendar.
+Migration `1796188900000_checkout_home_work_read` builds the Home Express order
+event index concurrently. It supports the checkout preflight's weekly acceptance
+count even when a job has since changed shops. Use the interrupted index-build
+procedure above if `orders_express_events_checkout_idx` is invalid.
 Migration `1794190500000_staff_list_pages` adds the opt-in staff list keyset/filter
 indexes with the same individual concurrent build procedure. See
 [staff pagination](STAFF_LIST_PAGINATION_API.md) for route coverage and legacy compatibility.
