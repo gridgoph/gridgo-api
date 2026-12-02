@@ -32,8 +32,8 @@ export function reviewCatalogView(store, viewer, all = false) {
   return filterCatalog(store, supplierId => marked.has(supplierId) === isReviewData(viewer));
 }
 
-/** Discovery only. Order parties and Operations assignment use the original graph. */
-export function shopDiscoveryCatalogView(store, viewer) {
+/** Shop map index, before projecting or paginating pins. */
+export function shopMapCatalogView(store, viewer) {
   const hidden = new Set((store.supplierProfiles || []).filter(profile => !shopVisibleTo(profile, viewer)).map(profile => profile.userId));
   return hidden.size ? filterCatalog(store, supplierId => !hidden.has(supplierId)) : store;
 }

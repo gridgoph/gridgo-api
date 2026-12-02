@@ -241,7 +241,7 @@ import { defaultShopSchedule, projectFinish } from "./availability.js";
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
-import { reviewCatalogView, shopDiscoveryCatalogView } from './review-data.js';
+import { reviewCatalogView } from './review-data.js';
 import { ratingTags, reviewTags, visibleReviewComment, reviewPrivateLabels, shopRatingsSummary } from './shop-rating.js';
 import {
   applyForBusiness,
@@ -3647,7 +3647,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === 'GET' && /^\/shops\/[^/]+\/ratings$/.test(pathname)) {
       if (user.role !== 'client') return send(res, 403, { error: 'forbidden' });
       const supplierId = decodeURIComponent(pathname.split('/')[2]);
-      const catalog = shopDiscoveryCatalogView(reviewCatalogView(approvedCatalogView(store), user), user);
+      const catalog = reviewCatalogView(approvedCatalogView(store), user);
       if (!publicSupplierShop(catalog, supplierId)) return send(res, 404, { error: 'shop_not_found' });
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, 200, { summary: shopRatingsSummary(store, supplierId, now()) });

@@ -61,6 +61,15 @@ test('rank eligibility counts accepted orders, groups by radius and includes pri
   assert.deepEqual(under.rows.map(row=>row.supplierId),['birch']);
 });
 
+test('a peer hidden on the other-shops map still appears in the leaderboard', async () => {
+  const {routeShopLeaderboard} = await import('../src/shop-leaderboard-routes.js');
+  const store = fixture();
+  store.supplierProfiles.find(row => row.userId === 'birch').mapVisibility = {clients: true, shops: false, riders: true, version: 2};
+  const response = await routeShopLeaderboard({req: {method: 'GET'}, url: new URL('http://test/me/shop-leaderboard?period=month'),
+    store, user: {id: 'aster', role: 'supplier'}, now: () => AT});
+  assert.deepEqual(response.body.rows.map(row => row.supplierId), ['aster', 'birch']);
+});
+
 test('missing evidence is not success; review, removed, future facts and out-of-period reviews do not inflate scores', () => {
   const store=fixture(); const period=board.leaderboardPeriod('month',AT);
   store.orders.find(row=>row.id==='aster_0').reviewData=true;

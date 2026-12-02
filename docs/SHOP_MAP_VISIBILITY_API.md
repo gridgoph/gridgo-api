@@ -1,9 +1,9 @@
 # Shop map visibility
 
-Operations and Super Admin control whether each shop appears in discovery for
-Clients, Other shops and Riders. All three switches default to shown. Shop
+Operations and Super Admin control whether each shop's pin appears on the maps
+for Clients, Other shops and Riders. All three switches default to shown. Shop
 approval, listing approval, account standing, availability and Express
-capability still determine which surfaces can show the shop.
+capability still determine which shops qualify for each map.
 
 Apply migration `1796187600000_shop_map_visibility` before serving these routes.
 
@@ -42,13 +42,16 @@ Malformed bodies return `400 invalid_shop_map_visibility`.
 
 ## App behavior
 
-- Catalogue shop lists, details, items and media use the authenticated app
-  role. Anonymous catalogue requests use the Clients switch. Suppliers can
-  still read their own shop. Staff catalogue views retain staff access.
-- Express printer GET and POST, Featured Prints, match results and new
-  catalogue selections obey the audience switches. A client working from an
-  already prepared cart can complete it through the existing eligibility gates.
-- Supplier leaderboard peers respect the Other shops switch.
+- `GET /catalog/shops` feeds the shop maps. It applies the switch for the
+  authenticated app role, or the Clients switch for anonymous requests.
+  Suppliers can still see their own shop. Staff catalogue views retain staff
+  access.
+- `GET /express/shops` and `POST /express/shops` apply the Clients switch to
+  Express map results, including Nearest and unavailable pins.
+- Catalogue shop detail, listing and media links, shop ratings, Featured Prints,
+  and the supplier leaderboard follow their existing access rules. Regular
+  matching, quotes, cart edits and checkout, and Express ordering use their
+  existing eligibility rules.
 - A rider can still accept an order already offered through dispatch. The
   pickup pin and supplier details of a hidden shop are withheld until the
   rider is assigned. Once assigned, the rider receives the order's saved
@@ -56,5 +59,5 @@ Malformed bodies return `400 invalid_shop_map_visibility`.
 - Existing orders and staff assignment or reassignment use their existing
   access and eligibility rules.
 
-The API filters discovery results before pagination and filter counts. The
+The API filters map results before pagination and filter counts. The
 shop switches and staff history are available on the dashboard routes only.

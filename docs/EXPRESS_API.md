@@ -231,7 +231,9 @@ query booleans `shopsOnly=true|false`, `verifiedOnly=true|false` are supported.
 It cannot quote `lowest_price`. The new screen should use the POST read with its
 files to avoid counting printers that cannot accept that Preview.
 
-The Clients switch filters both printer reads and new Express picks. See
+The Clients switch filters map responses from `GET /express/shops` and
+`POST /express/shops`. Express drafts, checkout and reroutes use ordinary
+ordering eligibility. See
 [Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
 
 ### Unavailable shops on the Express map
