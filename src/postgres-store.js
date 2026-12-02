@@ -1349,7 +1349,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  * Approved snapshots can retain photos and a service absent from the draft.
  * Keep JS visibility/cursor policy authoritative, including review-only shops.
  */
-async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false } = {}) {
+async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false, pendingDocumentItems = false } = {}) {
   const { loaded, read } = graph;
   if (fileId) {
     await read('supplier_catalog_item_photos', 'WHERE file_id = $1', [fileId]);
@@ -1360,7 +1360,11 @@ async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds
       OR supplier_id = ANY($3::text[])`, [loaded.supplier_catalog_item_photos.map(row => row.catalog_item_id),
       JSON.stringify({ catalogItemPhotos: [{ fileId }] }), [...(supplierIds || []), ...loaded.supplier_shop_media.map(row => row.supplier_id)]]);
   } else if (subcategoryCode) await read('supplier_catalog_items', "WHERE subcategory_code = $1 OR approved_snapshot #>> '{item,subcategoryCode}' = $1", [subcategoryCode]);
-  else if (itemIds) await read('supplier_catalog_items', 'WHERE id = ANY($1::text[])', [itemIds]);
+  else if (itemIds) await read('supplier_catalog_items', `WHERE id = ANY($1::text[])
+    ${pendingDocumentItems ? `OR ((subcategory_code = 'document_printing' OR approved_snapshot #>> '{item,subcategoryCode}' = 'document_printing')
+      AND supplier_id IN (SELECT item.supplier_id FROM supplier_catalog_items item WHERE item.id = ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id = item.supplier_id
+          AND approval.kind = 'supplier' AND approval.status = 'approved')))` : ''}`, [itemIds]);
   else if (supplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
@@ -2045,6 +2049,53 @@ export async function loadColourSaveStore(database, file) {
   const store = await loadClientSaveStore(database, owner.clerk_user_id, '/files', { fileId: file.fileId });
   if (!store || store.files.find(row => row.fileId === file.fileId)?.ownerId !== file.ownerId) return loadStore(database);
   return store;
+}
+
+/** Fresh link checks run after this read-only snapshot closes. The locked
+ * writer still owns pricing, current artwork and the final cart verdict.
+ */
+export async function loadCheckoutPreflightStore(database, clerkSubject, pathname) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
+    const userId = loaded.users[0]?.id;
+    if (!userId) return graph.finish();
+    await readIdentity(graph, [userId]);
+    await read('shop_worker_sessions', 'WHERE user_id=$1', [userId]);
+
+    let cartId;
+    try { cartId = sqlReadText(decodeURIComponent(pathname.split('/')[3])); } catch { return graph.finish(); }
+    if (!cartId) return graph.finish();
+    // The parent alone preserves 403 for another client's cart. Never load
+    // its lines or listings. prepareArtworkCheckout owns the refusal order.
+    await read('client_carts', 'WHERE id=$1', [cartId]);
+    const cart = loaded.client_carts[0];
+    if (!cart || cart.client_id !== userId || cart.state !== 'draft') return graph.finish();
+
+    await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    const itemIds = [...new Set(loaded.client_cart_lines.map(line => line.catalog_item_id))];
+    if (!itemIds.length) return graph.finish();
+    await readCatalogueGraph(graph, [userId], { itemIds, ratings: false, pendingDocumentItems: true });
+
+    const pending = loaded.supplier_profiles.filter(profile => !loaded.approval_cases.some(approval =>
+      approval.user_id === profile.user_id && approval.kind === 'supplier' && approval.status === 'approved'));
+    const policySuppliers = [...new Set([...pending, ...loaded.supplier_profiles.filter(profile => profile.home_printer)].map(row => row.user_id))];
+    if (policySuppliers.length) {
+      await read('supplier_verification_ledger', 'WHERE supplier_id=ANY($1::text[])', [policySuppliers]);
+      await read('shop_money_events', "WHERE supplier_id=ANY($1::text[]) AND kind IN ('pay_request','pay_confirmed','pay_offset')", [policySuppliers]);
+    }
+    const homeSuppliers = pending.filter(profile => profile.home_printer).map(row => row.user_id);
+    if (homeSuppliers.length) {
+      // An accepted Express job still counts if it has since moved shops.
+      const accepted = homeSuppliers.map(supplierId => JSON.stringify([{ state: 'accepted', supplierId }]));
+      await read('orders', "WHERE data #> '{expressOrder,events}' @> ANY($1::jsonb[])", [accepted]);
+    }
+    const store = graph.finish();
+    // The complete path derives overdue status from the event records. Reuse
+    // identical timestamp and close/offset rules for the checkout preflight.
+    store.shopMoneyDeadlines.clear();
+    return store;
+  });
 }
 
 /** A write graph for match tokens, draft lines and eligible upload/colour metadata. Checkout stays full.

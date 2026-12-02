@@ -55,3 +55,25 @@ test('a full save finalizes newly inserted lines after their options and skips f
     sql.findIndex(statement => statement.startsWith('UPDATE order_line_items SET snapshot_finalized')));
   assert.equal((await db.query("SELECT snapshot_finalized FROM order_line_items WHERE id='new_snapshot'")).rows[0].snapshot_finalized, true);
 });
+
+test('checkout preflight preserves foreign, missing and already checked-out cart refusals without a full load', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  let log = '';
+  const api = await saveParityApi(t, false, { traceLoads: true, onOutput: text => { log += text; } });
+  for (const [who, path, status, error] of [
+    ['other', '/me/carts/save_cart/checkout', 403, 'forbidden'],
+    ['client', '/me/carts/missing/checkout', 404, 'cart_not_found'],
+    ['client', '/me/carts/%00/checkout', 404, 'cart_not_found'],
+  ]) {
+    const response = await api(who, 'POST', path, {});
+    assert.equal(response.status, status);
+    assert.equal(response.body.error, error);
+  }
+  await db.query("UPDATE client_carts SET state='checked_out', checked_out_order_id='a_active', checked_out_at=updated_at WHERE id='save_cart'");
+  const checkedOut = await api('client', 'POST', '/me/carts/save_cart/checkout', {});
+  assert.equal(checkedOut.status, 409);
+  assert.equal(checkedOut.body.error, 'cart_checked_out');
+  assert.doesNotMatch(log, /benchmark_full_store_load/);
+});

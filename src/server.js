@@ -379,6 +379,7 @@ import {
   loadHotReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
+  loadCheckoutPreflightStore,
   loadStore,
   loadUploadIntakeStore,
   loadColourSourceStore,
@@ -8657,7 +8658,7 @@ function dispatchRequest(req, res) {
           }
         }
         if (isArtworkCheckout(req.method, pathname)) {
-          const store = await load();
+          const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
           const auth = await authenticateRequest(req, store);
           if (auth.user && !accountHoldDenial(auth.user)) {
             const role = req.headers["x-gridgo-role"];
