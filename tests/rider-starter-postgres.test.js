@@ -80,6 +80,8 @@ test('Starter intake requires photos, plate, current expiry, private payout dest
   assert.equal((await api('client', 'GET', payoutPath)).status, 403);
   assert.ok(initial.missingDocuments.includes('plate_photo'));
   assert.ok(initial.missingDocuments.includes('payout_qr'));
+  assert.equal((await api('ops', 'POST', casePath + '/reject',
+    { expectedVersion: 1, requestId: 'test-early-reject', reason: 'No submitted application' })).status, 403);
   const body = { expectedVersion: 1, consent: { accepted: true, version: 1 } };
   assert.equal((await api('rider', 'POST', startPath, body)).body.error, 'rider_documents_incomplete');
   assert.equal((await api('rider', 'GET', '/dispatch/offers')).status, 403);

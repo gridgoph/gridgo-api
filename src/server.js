@@ -3909,10 +3909,11 @@ async function handleAuditedRequest(req, res) {
       if (!isOps(user)) return send(res, 403, { error: "forbidden" });
       const [, , caseId, action] = pathname.split("/");
       const targetCase = store.approvalCases.find(c => c.id === caseId);
-      if (!isSuper(user) && (targetCase?.kind !== 'rider'
-        || !(['approve', 'reject'].includes(action) || (action === 'suspend' && hasStartedRiding(targetCase)
-          && targetCase.status !== 'approved')))) return send(res, 403, { error: 'forbidden' });
-      if (action === 'reject' && !isSuper(user) && !targetCase.submittedAt) return send(res, 409, { error: 'approval_state_conflict' });
+      const opsRiderDecision = targetCase?.kind === 'rider' && (
+        action === 'approve' || (action === 'reject' && targetCase.submittedAt)
+        || (action === 'suspend' && hasStartedRiding(targetCase) && targetCase.status !== 'approved')
+      );
+      if (!isSuper(user) && !opsRiderDecision) return send(res, 403, { error: 'forbidden' });
       if (!APPROVAL_DECISIONS.has(action)) return send(res, 404, { error: "not_found", path: pathname });
       const input = approvalDecisionInput(action, await readBody(req));
       if (input.error) {
