@@ -10,10 +10,12 @@ import { shopTeamTables, emptyShopTeam, shopTeamRows, loadShopTeamRows, ensureSh
 import { STAFF_LIST_PAGE, readStaffPage, staffPageRequested, staffListPlan, parseStaffPage, encodeStaffCursor } from './staff-list-pages.js';
 import { orderReadQuery, activeOrderSql, attachOrderRemovalContext } from './order-removal.js';
 import { createHash } from 'node:crypto';
-import { bindClientSaveScope, clientSaveScope } from './save-scope.js';
+import { bindClientSaveScope, clientSaveScope, isProfileSavePath } from './save-scope.js';
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
+import { shopMapVisibility } from './shop-map-visibility.js';
+import { isShopMapVisibilityPath } from './shop-map-visibility-routes.js';
 import { isStaffDeskRead, readStaffDesk } from './staff-desk-reads.js';
 import { notificationVisible, parseNotificationListLimit, canAccessOrder, hasRole } from './notifications.js';
 import { isTestOperationsUser, testOperationsView } from './test-operations.js';
@@ -87,7 +89,7 @@ const TABLES = [
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
-  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at"] },
+  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
   { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
@@ -372,7 +374,9 @@ function rowsFromStore(store) {
     });
   }
   for (const profile of (store.supplierProfiles || [])) {
-    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt });
+    const visibility = shopMapVisibility(profile);
+    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
+      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version });
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
   rows.supplier_payout_policies=(store.supplierPayoutPolicies||[]).map(p=>({supplier_id:p.supplierId,holder:p.holder??null,consent:p.consent??null,paused_until:p.pausedUntil??null,updated_at:p.updatedAt}));
@@ -1410,7 +1414,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  * Approved snapshots can retain photos and a service absent from the draft.
  * Keep JS visibility/cursor policy authoritative, including review-only shops.
  */
-async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false } = {}) {
+async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false, pendingDocumentItems = false } = {}) {
   const { loaded, read } = graph;
   if (fileId) {
     await read('supplier_catalog_item_photos', 'WHERE file_id = $1', [fileId]);
@@ -1421,7 +1425,11 @@ async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds
       OR supplier_id = ANY($3::text[])`, [loaded.supplier_catalog_item_photos.map(row => row.catalog_item_id),
       JSON.stringify({ catalogItemPhotos: [{ fileId }] }), [...(supplierIds || []), ...loaded.supplier_shop_media.map(row => row.supplier_id)]]);
   } else if (subcategoryCode) await read('supplier_catalog_items', "WHERE subcategory_code = $1 OR approved_snapshot #>> '{item,subcategoryCode}' = $1", [subcategoryCode]);
-  else if (itemIds) await read('supplier_catalog_items', 'WHERE id = ANY($1::text[])', [itemIds]);
+  else if (itemIds) await read('supplier_catalog_items', `WHERE id = ANY($1::text[])
+    ${pendingDocumentItems ? `OR ((subcategory_code = 'document_printing' OR approved_snapshot #>> '{item,subcategoryCode}' = 'document_printing')
+      AND supplier_id IN (SELECT item.supplier_id FROM supplier_catalog_items item WHERE item.id = ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id = item.supplier_id
+          AND approval.kind = 'supplier' AND approval.status = 'approved')))` : ''}`, [itemIds]);
   else if (supplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
@@ -1631,6 +1639,7 @@ const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-accou
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
 const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
+export const isOrderDetailReadPath = pathname => ORDER_DETAIL_READ.test(pathname);
 // Exact GET surfaces only. Calls reconcile global state before answering and
 // remain on the complete writable graph; action/preview paths are excluded.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
@@ -1642,7 +1651,7 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname); }
+export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2183,6 +2192,54 @@ export async function loadColourSaveStore(database, file) {
   return store;
 }
 
+/** Fresh link checks run after this read-only snapshot closes. The locked
+ * writer still owns pricing, current artwork and the final cart verdict.
+ */
+export async function loadCheckoutPreflightStore(database, clerkSubject, pathname) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
+    const userId = loaded.users[0]?.id;
+    if (!userId) return graph.finish();
+    await readIdentity(graph, [userId]);
+    await read('shop_worker_sessions', 'WHERE user_id=$1', [userId]);
+
+    let cartId;
+    try { cartId = sqlReadText(decodeURIComponent(pathname.split('/')[3])); } catch { return graph.finish(); }
+    if (!cartId) return graph.finish();
+    // The parent alone preserves 403 for another client's cart. Never load
+    // its lines or listings. prepareArtworkCheckout owns the refusal order.
+    await read('client_carts', 'WHERE id=$1', [cartId]);
+    const cart = loaded.client_carts[0];
+    if (!cart || cart.client_id !== userId || cart.state !== 'draft') return graph.finish();
+
+    await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    const itemIds = [...new Set(loaded.client_cart_lines.map(line => line.catalog_item_id))];
+    if (!itemIds.length) return graph.finish();
+    await readCatalogueGraph(graph, [userId], { itemIds, ratings: false, pendingDocumentItems: true });
+
+    const pending = loaded.supplier_profiles.filter(profile => !loaded.approval_cases.some(approval =>
+      approval.user_id === profile.user_id && approval.kind === 'supplier' && approval.status === 'approved'));
+    const policySuppliers = [...new Set([...pending, ...loaded.supplier_profiles.filter(profile => profile.home_printer)].map(row => row.user_id))];
+    if (policySuppliers.length) {
+      await read('supplier_verification_ledger', 'WHERE supplier_id=ANY($1::text[])', [policySuppliers]);
+      await read('shop_money_events', "WHERE supplier_id=ANY($1::text[]) AND kind IN ('pay_request','pay_confirmed','pay_offset')", [policySuppliers]);
+    }
+    const homeSuppliers = pending.filter(profile => profile.home_printer).map(row => row.user_id);
+    if (homeSuppliers.length) {
+      // An accepted Express job still counts if it has since moved shops.
+      const accepted = homeSuppliers.map(supplierId => JSON.stringify([{ state: 'accepted', supplierId }]));
+      await read('orders', `WHERE data #> '{expressOrder,events}' IS NOT NULL
+        AND data #> '{expressOrder,events}' @> ANY($1::jsonb[])`, [accepted]);
+    }
+    const store = graph.finish();
+    // The complete path derives overdue status from the event records. Reuse
+    // identical timestamp and close/offset rules for the checkout preflight.
+    store.shopMoneyDeadlines.clear();
+    return store;
+  });
+}
+
 /** A write graph for match tokens, draft lines and eligible upload/colour metadata. Checkout stays full.
  * All reads run after the same domain advisory lock as the legacy writer.
  */
@@ -2190,7 +2247,7 @@ export async function loadClientSavePreflightStore(database, clerkSubject, pathn
   return database.snapshot(() => loadClientSaveStore(database, clerkSubject, pathname, body, { preflight: true }));
 }
 
-export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false } = {}) {
+export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false, profileActor = null } = {}) {
   if (preflight ? !database.inTransaction() : !database.inWriteTransaction()) throw new Error('Client save graph requires an active write transaction');
   if (!preflight && (await database.query('SELECT dirty FROM store_production_normalization WHERE singleton')).rows[0]?.dirty !== false) return null;
   const graph = readGraph(database), { loaded } = graph;
@@ -2227,42 +2284,61 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   };
   const { read } = graph;
   await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
-  const actor = loaded.users[0];
-  if (!actor) return null;
-  if (['removed','suspended'].includes(actor.account_status)) return null;
-  const clientId = actor.id;
-  await readIdentity(graph, [clientId]);
+  const profileSave = isProfileSavePath('PATCH', pathname);
+  const identity = loaded.users[0];
+  if (!identity) return profileSave ? graph.finish() : null;
+  const supplierProfileSave = profileSave && pathname === '/me/supplier-profile';
+  let clientId = identity.id;
+  await readIdentity(graph, [identity.id]);
   // Shared-device authorization is needed for this write graph, not every public/read-only identity graph.
-  await read('shop_worker_sessions','WHERE user_id=$1',[clientId]);
-  // Retain established nonclient/multirole policy on the legacy path.
-  if (!loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
+  await read('shop_worker_sessions','WHERE user_id=$1',[identity.id]);
+  if (['removed','suspended'].includes(identity.account_status)) return profileSave ? graph.finish() : null;
+  let profilePeople = [];
+  if (profileSave) {
+    await read('shop_memberships', 'WHERE user_id=$1', [identity.id]);
+    profilePeople = [...new Set([identity.id, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await readIdentity(graph, profilePeople);
+    await read('shop_team_member_settings', 'WHERE user_id=$1', [identity.id]);
+    await read('shop_pin_staff', 'WHERE id=ANY($1::text[])', [loaded.shop_worker_sessions.map(row => row.pin_staff_id)]);
+    if (supplierProfileSave && profileActor) {
+      const context = graph.finish();
+      clientId = profileActor(context, context.users.find(user => user.id === identity.id))?.id || identity.id;
+    }
+    await read('supplier_shop_media', 'WHERE supplier_id=$1', [clientId]);
+  }
+  // Retain established nonclient/multirole policy on the legacy cart path.
+  if (!profileSave && !loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
+  const actor = loaded.users.find(row => row.id === clientId);
   if (pathname === '/files' && (actor.role !== 'client' || loaded.user_role_memberships.some(row => row.user_id === clientId && row.role !== 'client'))) return null;
   await readClientHomeGraph(graph, [clientId]);
   const ownOrders = loaded.orders.map(row => row.id);
-  let cartId = pathname.startsWith('/me/carts/') ? pathname.split('/')[3] : body?.cartId == null ? null : String(body.cartId);
-  try { if (pathname.startsWith('/me/carts/')) cartId = decodeURIComponent(cartId); } catch { cartId = null; }
-  if (cartId && !cartId.includes('\0')) {
-    await read('client_carts', 'WHERE id=$1', [cartId]);
-    if (loaded.client_carts.some(row => row.id === cartId && row.client_id === clientId)) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+  if (!profileSave) {
+    let cartId = pathname.startsWith('/me/carts/') ? pathname.split('/')[3] : body?.cartId == null ? null : String(body.cartId);
+    try { if (pathname.startsWith('/me/carts/')) cartId = decodeURIComponent(cartId); } catch { cartId = null; }
+    if (cartId && !cartId.includes('\0')) {
+      await read('client_carts', 'WHERE id=$1', [cartId]);
+      if (loaded.client_carts.some(row => row.id === cartId && row.client_id === clientId)) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    }
+    await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
+    await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
+    const token = pathname.startsWith('/me/carts/') && typeof body?.selectToken === 'string'
+      ? createHash('sha256').update(body.selectToken).digest('hex') : null;
+    await read('client_match_selections', 'WHERE client_id=$1 OR token_hash=$2', [clientId, token]);
+    const selectedItemId = loaded.client_match_selections.find(row => row.token_hash === token)?.selection?.catalogItemId;
+    const itemIds = [...new Set([...loaded.client_cart_lines.map(row => row.catalog_item_id),
+      ...(typeof selectedItemId === 'string' ? [selectedItemId] : []),
+      ...(typeof body?.catalogItemId === 'string' && !body.catalogItemId.includes('\0') ? [body.catalogItemId.trim()] : [])])];
+    const code = pathname.startsWith('/me/matches') ? sqlReadText(String(body?.subcategoryCode || '').trim()) : null;
+    await readCatalogueGraph(graph, [clientId], code ? { subcategoryCode: code } : { itemIds });
+    if (code && itemIds.length) await readCatalogueGraph(graph, [clientId], { itemIds });
   }
-  await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
-  await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
-  const token = pathname.startsWith('/me/carts/') && typeof body?.selectToken === 'string'
-    ? createHash('sha256').update(body.selectToken).digest('hex') : null;
-  await read('client_match_selections', 'WHERE client_id=$1 OR token_hash=$2', [clientId, token]);
-  const selectedItemId = loaded.client_match_selections.find(row => row.token_hash === token)?.selection?.catalogItemId;
-  const itemIds = [...new Set([...loaded.client_cart_lines.map(row => row.catalog_item_id),
-    ...(typeof selectedItemId === 'string' ? [selectedItemId] : []),
-    ...(typeof body?.catalogItemId === 'string' && !body.catalogItemId.includes('\0') ? [body.catalogItemId.trim()] : [])])];
-  const code = pathname.startsWith('/me/matches') ? sqlReadText(String(body?.subcategoryCode || '').trim()) : null;
-  await readCatalogueGraph(graph, [clientId], code ? { subcategoryCode: code } : { itemIds });
-  if (code && itemIds.length) await readCatalogueGraph(graph, [clientId], { itemIds });
   const suppliers = [...new Set([...loaded.supplier_profiles.map(row => row.user_id),
     ...loaded.orders.flatMap(row => [row.supplier_id,
       ...(row.data?.shopFailureEvents || []).map(event => event.supplierId),
       ...(row.data?.shopHandover?.arrivedPacked || []).map(event => event.supplierId)]).filter(Boolean)])];
-  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [suppliers]);
-  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
+  const profileIds = [...new Set([...suppliers, ...profilePeople])];
+  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [profileIds]);
+  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [profileIds]);
   await readShopWork(graph, suppliers);
   // A moved/failed shop can have an unmaterialized incident even when neither
   // the current order nor its current job is assigned to that shop anymore.
@@ -2359,7 +2435,8 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   if (pathname.endsWith('/lines') && foundingTesterEligible(store, clientId)
     && !store.foundingTesters.find(row => row.clientId === clientId)?.awardedAt
     && !progress.missions.added && progress.completedCount === 4) return null;
-  return bindClientSaveScope(store, { clientId, allowFileAppend: pathname === '/files', rawRows: structuredClone(loaded) });
+  return bindClientSaveScope(store, { clientId, supplierProfileSave,
+    allowFileAppend: pathname === '/files', rawRows: structuredClone(loaded) });
 }
 
 /** Missing survey/failure and unavailable-change candidates for the 1s upkeep
@@ -2528,7 +2605,7 @@ async function readTeamRoute(graph, ids, pathname) {
   return graph.finish();
 }
 
-export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
+export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, orderTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -2550,8 +2627,38 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       }
       return readFileGraph(graph, ids, pathname, { fileLoaded: true });
     }
+    if (orderTeamContext && ids.length && isOrderDetailReadPath(pathname)) {
+      const { shopId, hasWorkerToken } = orderTeamContext;
+      const asClient = role === 'client' || (!role && !shopId && loaded.users[0].role === 'client');
+      // Client requests do not select a shop, even when the identity owns or
+      // works at one. Check binding in the same snapshot as the order graph.
+      const { rows: [team] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id=$1 AND session_hash=$2 AND expires_at IS NOT NULL) AS bound,
+        ($3::boolean AND EXISTS (SELECT 1 FROM shop_memberships WHERE user_id=$1
+          AND (shop_id<>user_id OR status<>'active' OR role<>'owner'))) AS needs_team`,
+      [ids[0], sessionHash, !asClient]);
+      if (team.bound || team.needs_team || hasWorkerToken) return loadStore(database);
+    }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (isShopMapVisibilityPath(pathname)) {
+      const staff = loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role));
+      if (!staff) return graph.finish();
+      const reviewOnly = isTestOperationsUser(graph.finish(), ids[0]);
+      const segment = pathname.split('/').length === 5 ? pathname.split('/')[3] : null;
+      let supplierId = null;
+      try { supplierId = segment ? sqlReadText(decodeURIComponent(segment)) : null; } catch { return graph.finish(); }
+      if (segment && supplierId == null) return graph.finish();
+      await read('supplier_profiles', supplierId ? 'WHERE user_id=$1' : '', supplierId ? [supplierId] : []);
+      if (supplierId) await read('audit_log', `WHERE action='shop_map_visibility.update' AND entity_id=$1
+        ${reviewOnly ? 'AND actor_id IN (SELECT id FROM users WHERE review_data OR id=ANY($2::text[]))' : ''}
+        ORDER BY at DESC, position DESC LIMIT 100`, reviewOnly ? [supplierId, ids] : [supplierId]);
+      if (reviewOnly) await read('users', 'WHERE id=ANY($1::text[])', [[
+        ...ids, ...loaded.supplier_profiles.map(row => row.user_id), ...loaded.audit_log.map(row => row.actor_id),
+      ]]);
+      return graph.finish();
+    }
     // These handlers query their own legal/chat rows. They need only the
     // current caller's membership context from the compatibility graph.
     if (['/me/legal/pending', '/support-chat/me', '/api/support-chat/me'].includes(pathname)) return graph.finish();
@@ -2888,6 +2995,9 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   }));
   store.supplierProfiles = orderedBy(loaded.supplier_profiles, "user_id").map((row) => {
     const item = { userId: row.user_id, shopName: row.shop_name, contactName: row.contact_name, shop: { lat: row.shop_lat, lng: row.shop_lng, label: row.shop_label }, pickupAvailable: row.pickup_available, expressEnabled: row.express_enabled !== false, version: row.version || 1, updatedAt: row.updated_at };
+    if (row.map_visibility_version > 1 || row.visible_to_clients === false || row.visible_to_shops === false || row.visible_to_riders === false) item.mapVisibility = {
+      clients: row.visible_to_clients, shops: row.visible_to_shops, riders: row.visible_to_riders, version: row.map_visibility_version,
+    };
     if (row.home_printer) { item.homePrinter = row.home_printer; item.supplierType = 'home'; item.barangay = row.home_printer.barangay;
       if(Object.hasOwn(row,'home_verification_types'))Object.defineProperty(item,'homeVerificationTypes',{value:row.home_verification_types||[]});
     }
@@ -3478,9 +3588,10 @@ export async function saveStore(database, store) {
     }
     await upsertChanged(database, table, before, current);
   }
-  for (const row of currentRows.order_line_items || []) {
-    if (row.snapshot_finalized) {
-      if (scope && baselineRows.order_line_items.some(old => old.id === row.id && old.snapshot_finalized)) continue;
+  // Finalize new snapshots only after their children have been written.
+  const lines = maps.get("order_line_items");
+  for (const [key, row] of lines.current) {
+    if (row.snapshot_finalized && !lines.before.get(key)?.snapshot_finalized) {
       await database.query("UPDATE order_line_items SET snapshot_finalized = true WHERE id = $1", [row.id]);
     }
   }

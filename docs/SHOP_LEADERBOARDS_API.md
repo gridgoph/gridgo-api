@@ -1,8 +1,7 @@
 # Shop leaderboards and monthly Top Shop awards
 
 Report reference: 862A3564. Supplier owners can compare service within their
-local area. Clients receive the monthly badge only. Ordinary catalogue matching,
-regular-order ranking and every Express sort except Nearest are unchanged.
+local area. Clients receive the monthly badge on Express printer cards.
 
 ## Settings
 
@@ -148,12 +147,11 @@ Express GET and quoted POST printer cards expose only:
 stars alone no longer make a Top Shop. Existing public star summaries retain their
 five-review threshold. The filter count follows the same monthly badge.
 
-Within the eligible Nearest candidate set, selectable award holders sort ahead
-of selectable nonholders; distance remains the next key. `nearby` is the legacy
-alias of Nearest. Closed/incapable printers never gain selection eligibility.
-Accept-first reroutes use the same boost only when the saved client sort was
-Nearest. Cheapest, Top rated, Fewest jobs, Ready soonest, all-area distance,
-fastest automatic choice and regular matching receive no boost.
+Explicit Nearby and the file-free legacy GET Nearest list sort selectable
+award holders ahead of selectable nonholders, followed by distance. The
+file-aware Nearest sort uses distance for all selectable printers. New
+accept-first Nearest requests carry this order into reroutes, while existing
+requests keep their saved ranking.
 
 Closing writes the awards, one pending sticker per winner, audit and durable
 inbox notifications for each winning shop and every current Operations/Super

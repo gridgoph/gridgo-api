@@ -140,8 +140,11 @@ test('upload retries replay only the same scoped request and object', { skip }, 
   await setupSaveParity(db);
   let puts = 0;
   let bucketChecks = 0;
+  let output = '';
   const api = await saveParityApi(t, false, {
     disableColour: true,
+    env: { CORS_ALLOWED_ORIGINS: 'http://localhost:19006' },
+    onOutput: chunk => { output += chunk; },
     storageHandler: (req, res) => {
       if (req.method === 'PUT') puts++;
       if (req.method === 'HEAD' && /^\/reschedule-test\/?$/.test(req.url)) bucketChecks++;
@@ -149,7 +152,10 @@ test('upload retries replay only the same scoped request and object', { skip }, 
     },
   });
   const key = 'upload-retry';
-  const initial = await api('client', 'POST', '/files', form(true), { key });
+  const requestId = '9d59a788-2b0e-4406-9f08-968794278aa7';
+  const initial = await api('client', 'POST', '/files', form(true), {
+    key, headers: { Origin: 'http://localhost:19006', 'X-Request-Id': requestId },
+  });
   assert.equal(initial.status, 201, JSON.stringify(initial.body));
   const replay = await api('client', 'POST', '/files', form(true), { key });
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
@@ -167,7 +173,11 @@ test('upload retries replay only the same scoped request and object', { skip }, 
   assert.equal(otherOwner.status, 201, JSON.stringify(otherOwner.body));
   assert.notEqual(otherOwner.body.file.fileId, initial.body.file.fileId);
   assert.equal(bucketChecks, 1, 'only startup checks the bucket');
-  assert.match(initial.headers.get('server-timing') || '', /^receive;dur=.*check;dur=.*meta;dur=.*store;dur=.*total;dur=/);
+  assert.match(initial.headers.get('server-timing') || '', /auth;dur=.*receive;dur=.*check;dur=.*meta;dur=.*store;dur=.*total;dur=/);
+  assert.match(initial.headers.get('access-control-expose-headers') || '', /Retry-After/);
+  assert.equal(initial.headers.get('x-request-id'), requestId);
+  assert.match(output, new RegExp(`POST /files 201 .*request_id=${requestId}.*receive=.*check=.*meta=.*store=.*total=`));
+  assert.doesNotMatch(output, /phone\.jpg|upload-retry|clerk_client/);
 });
 
 test('concurrent retries leave one file and one storage write for an upload key', { skip }, async t => {

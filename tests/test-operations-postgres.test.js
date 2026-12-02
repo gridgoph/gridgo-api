@@ -378,6 +378,7 @@ const GET_ROUTES = [
   '/ops/hub', '/ops/hub/escalations', '/ops/hub/receipt-scans', '/ops/hub/unclaimed', '/ops/hub/handouts', '/ops/shop-failures',
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',
+  '/ops/shops/map-visibility', '/ops/shops/{shop}/map-visibility',
   '/ops/finance/supplier-invoices', '/ops/organizations', '/ops/organizations/{user}', '/ops/organizations/{user}/statements',
   '/ops/organization-partners', '/ops/organization-partners/{user}', '/ops/member-perk',
   '/ops/account-deletion-requests', '/ops/issue-reports', '/ops/vouchers', '/ops/founding-testers', '/ops/catalog-items', '/ops/catalog-items/{item}',
@@ -409,6 +410,10 @@ test('every GET route as test operations exposes no unmarked id, email, phone or
   // An unmarked staff peer thread with the test operations account stays hidden too.
   const staffThread = checked(await api(`${REAL}ops`, 'POST', '/support-chat/threads', { userId: 'ops', role: 'ops_admin' })).thread.id;
   checked(await api(`${REAL}ops`, 'POST', `/support-chat/threads/${staffThread}/messages`, { body: `${REAL} staff note` }), 201);
+  checked(await api(`${REAL}ops`, 'PATCH', '/ops/shops/supplier/map-visibility', {
+    expectedVersion: 1, clients: false, reason: `${REAL} staff reason`,
+  }));
+  checked(await api('ops', 'PATCH', '/ops/shops/supplier/map-visibility', { expectedVersion: 2, clients: true }));
   const ids = {
     order: ['order', `${REAL}order`], shop: ['supplier', `${REAL}shop`], item: ['item_supplier', `item_${REAL}shop`],
     photo: ['photo_supplier', `photo_${REAL}shop`], user: ['client', 'supplier', 'rider', 'org', 'mixedorg', `${REAL}org`, `${REAL}client`, `${REAL}shop`, `${REAL}rider`, `${REAL}ops`, `${REAL}admin`],

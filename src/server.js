@@ -1,8 +1,10 @@
+import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
   resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
 import { riderCase, hasStartedRiding, STARTER_JOB_LIMIT, RIDER_PAYOUT_QR_PURPOSE } from './rider-starter.js';
@@ -147,7 +149,7 @@ import { createTokenValidator } from "./push-token-validation.js";
 import { pushStats } from "./push-stats.js";
 import { deriveDomainEvents, notifyAdmins } from "./domain-events.js";
 import { originalDomainStore } from "./postgres-store.js";
-import { clientSaveScope, isClientSavePath, saveMaintenanceView } from './save-scope.js';
+import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceView } from './save-scope.js';
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
 import { TEST_OPERATIONS_FORBIDDEN, isTestOperationsUser, mergeTestOperationsView, reviewSubject, testOperationsRouteAllowed, testOperationsView } from "./test-operations.js";
@@ -238,7 +240,7 @@ import { defaultShopSchedule, projectFinish } from "./availability.js";
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
-import { reviewCatalogView } from './review-data.js';
+import { reviewCatalogView, shopDiscoveryCatalogView } from './review-data.js';
 import { ratingTags, reviewTags, visibleReviewComment, reviewPrivateLabels, shopRatingsSummary } from './shop-rating.js';
 import {
   applyForBusiness,
@@ -377,10 +379,11 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isOrderDetailReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
   loadHotReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
+  loadCheckoutPreflightStore,
   loadStore,
   loadUploadIntakeStore,
   readFileRecord,
@@ -528,7 +531,11 @@ async function broadcastPlayOptin({ app, recipientIds, actor, at }) {
   return announcement;
 }
 
-async function save(view, { notificationsOnly = false } = {}) {
+function save(view, options) {
+  return timeRequestPhase('save', () => saveDomain(view, options));
+}
+
+async function saveDomain(view, { notificationsOnly = false } = {}) {
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -656,7 +663,12 @@ async function save(view, { notificationsOnly = false } = {}) {
   deriveMissingAudit(store, originalDomainStore(store));
   recordOrderActions(store, originalDomainStore(store));
   await syncShopChatEvents(database, store, originalDomainStore(store), now());
-  deriveDomainEvents(store, originalDomainStore(store), {createId:id,at:now()});
+  // Shop details invalidate the public catalogue and every supplier's
+  // availability. Resolve those audiences without hydrating their accounts.
+  const catalogueAudience = scope?.supplierProfileSave ? (await database.query(`SELECT u.id, EXISTS (
+    SELECT 1 FROM user_role_memberships m WHERE m.user_id=u.id AND m.role='supplier'
+  ) AS supplier FROM users u ORDER BY u.position`)).rows : null;
+  deriveDomainEvents(store, originalDomainStore(store), { createId: id, at: now(), catalogueAudience });
   sweepGroups(store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
@@ -743,7 +755,7 @@ async function legalResponse(req, res, url, user = null) {
   if (result.csv != null) {
     res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="legal-acceptances.csv"',
-      'Access-Control-Expose-Headers': 'X-Next-Offset',
+      'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset',
       ...(result.nextOffset != null ? {'X-Next-Offset':String(result.nextOffset)} : {}) });
     res.end(result.csv);
   } else send(res,result.status,result.body);
@@ -865,26 +877,9 @@ function validateUploadKey(value) {
   }
 }
 
-async function measureUploadPhase(timing, phase, work) {
-  const started = performance.now();
-  try { return await work(); }
-  finally { timing[phase] += performance.now() - started; }
-}
-
 function writeJsonResponse(res, status, body) {
   if (res.writableEnded || res.destroyed) return;
-  if (status >= 400 && body && typeof body === "object") {
-    res.gridgoError = typeof body.error === "string" ? body.error : "";
-    res.gridgoErrorFields =
-      body.fields && typeof body.fields === "object" ? Object.keys(body.fields) : [];
-  }
   const payload = JSON.stringify(body);
-  if (res.gridgoUploadTiming) {
-    const { started, ...phases } = res.gridgoUploadTiming;
-    phases.total = performance.now() - started;
-    res.setHeader('Server-Timing', Object.entries(phases).map(([name, duration]) => `${name};dur=${duration.toFixed(1)}`).join(', '));
-    res.setHeader('Access-Control-Expose-Headers', 'Server-Timing, Retry-After');
-  }
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     ...(res.gridgoCorsHeaders || {}),
@@ -1240,7 +1235,7 @@ async function verifiedClerkClaimsFor(req) {
   const token = m?.[1] || null;
   if (!token) return null;
   if (!req.gridgoVerifiedClaims) {
-    req.gridgoVerifiedClaims = await verifyClerkClaims(token, AUTH);
+    req.gridgoVerifiedClaims = await timeRequestPhase("auth", () => verifyClerkClaims(token, AUTH));
   }
   return req.gridgoVerifiedClaims;
 }
@@ -1259,7 +1254,7 @@ async function testOperationsSession(req) {
 async function authenticateRequest(req, store) {
   const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   const verified = await verifiedClerkClaimsFor(req);
-  const auth = await authenticateBearerToken(m?.[1] || null, store, AUTH, verified);
+  const auth = await timeRequestPhase("auth", () => authenticateBearerToken(m?.[1] || null, store, AUTH, verified));
   if (auth.user) {
     bindShopDeviceRequest(store,req,auth.user);
     setAuditActor(auth.user);
@@ -1360,7 +1355,7 @@ async function recordStaffSignIn(req, store, user) {
  */
 async function verifyClerkBeforeMutation(req, pathname) {
   const verified = await verifiedClerkClaimsFor(req);
-  await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+  await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
   const needsClerkProfile = [
     "/auth/staff/redeem",
     "/auth/shop-invites",
@@ -2084,7 +2079,7 @@ function audit(store, entry) {
  */
 
 async function load() {
-  return hydrateCashWallets(database,await loadStore(database));
+  return timeRequestPhase("load", async () => hydrateCashWallets(database, await loadStore(database)));
 }
 
 async function expireElapsedIssueWindows() {
@@ -2589,7 +2584,9 @@ async function handleAuditedRequest(req, res) {
       res.gridgoCorsHeaders = {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id",
+        "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset" + (res.requestTrace.upload ? ", Retry-After" : ""),
+        "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
         Vary: "Origin",
       };
@@ -2602,7 +2599,7 @@ async function handleAuditedRequest(req, res) {
     // Mutations also check before provider/preflight work and recheck here under their lock.
     if (hasBearerToken(req) || req.headers['x-gridgo-worker-token']) {
       const verified=await verifiedClerkClaimsFor(req);
-      await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+      await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
     }
 
     if (req.method === 'GET' && pathname.startsWith('/product-template-photos/')) {
@@ -2838,7 +2835,12 @@ async function handleAuditedRequest(req, res) {
 
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
-      ? await loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req)) : null;
+      ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
+      }))
+      : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
+        ? await timeRequestPhase("load", () => loadHotReadStore(database, null, pathname))
+        : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
     // legacy graph (including checkout) retains its established boundary.
     const uploadIntake = req.method === 'POST' && pathname === '/files';
@@ -2847,10 +2849,11 @@ async function handleAuditedRequest(req, res) {
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
+    const orderDetailRead = hotRead && isOrderDetailReadPath(pathname);
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !isTeamReadPath(pathname)) {
+    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !orderDetailRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -2858,7 +2861,7 @@ async function handleAuditedRequest(req, res) {
         [notificationClaims.claims.sub,notificationClaims.claims.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : '']);
       if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
     }
-    let store = uploadIntake
+    let store = await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null)
       : notificationRead
       ? await (pathname === '/notifications' ? loadInboxStore : loadNotificationStore)(database, notificationClaims?.claims?.sub || null, {
@@ -2869,12 +2872,17 @@ async function handleAuditedRequest(req, res) {
         at: now(),
         after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
         role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+        orderTeamContext: orderDetailRead ? {
+          shopId: req.headers['x-gridgo-shop-id'], hasWorkerToken: Boolean(req.headers['x-gridgo-worker-token']),
+        } : null,
         sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
-      }) : filePreviewRead ? await loadStore(database) : scopedClientStore || await load();
+      }) : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
 
     res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
-    // These subresources project frozen order facts, never rider wallet balances.
-    if (!filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) await hydrateCashWallets(database,store);
+    // Files and these order subresources use their own persisted facts.
+    if (!filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+      await timeRequestPhase("load", () => hydrateCashWallets(database, store));
+    }
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -3351,7 +3359,7 @@ async function handleAuditedRequest(req, res) {
       });
     }
 
-    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview"
+    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview" || pathname === "/express/shops"
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
@@ -3412,6 +3420,12 @@ async function handleAuditedRequest(req, res) {
       res.setHeader("Cache-Control", "private, no-store");
       if (organizationResponse.mutated) await save(store);
       return send(res, organizationResponse.status, organizationResponse.body);
+    }
+    const mapVisibilityResponse = await routeShopMapVisibility({ req, url, store, user, readBody, now, id });
+    if (mapVisibilityResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (mapVisibilityResponse.mutated) await save(store);
+      return send(res, mapVisibilityResponse.status, mapVisibilityResponse.body);
     }
     const catalogResponse = await routeSupplierCatalog({
       req,
@@ -3626,7 +3640,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === 'GET' && /^\/shops\/[^/]+\/ratings$/.test(pathname)) {
       if (user.role !== 'client') return send(res, 403, { error: 'forbidden' });
       const supplierId = decodeURIComponent(pathname.split('/')[2]);
-      const catalog = reviewCatalogView(approvedCatalogView(store), user);
+      const catalog = shopDiscoveryCatalogView(reviewCatalogView(approvedCatalogView(store), user), user);
       if (!publicSupplierShop(catalog, supplierId)) return send(res, 404, { error: 'shop_not_found' });
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, 200, { summary: shopRatingsSummary(store, supplierId, now()) });
@@ -4095,8 +4109,7 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
-      const timing = res.gridgoUploadTiming;
-      const { fields, file } = await measureUploadPhase(timing, 'receive', () =>
+      const { fields, file } = await timeRequestPhase('receive', () =>
         parseMultipartStream(req, req.headers["content-type"], { tempDir: path.join(ROOT, ".tmp", "uploads") }));
       try {
         const unexpectedFields = Object.keys(fields).filter((name) => !['purpose', 'saveToMyFiles'].includes(name));
@@ -4123,7 +4136,7 @@ async function handleAuditedRequest(req, res) {
         const requestHash = key !== undefined && crypto.createHash('sha256').update(JSON.stringify([
           file.sha256, file.originalFilename, file.declaredContentType ?? null, saveToMyFiles,
         ])).digest('hex');
-        const pending = await measureUploadPhase(timing, 'check', async () => {
+        const pending = await timeRequestPhase('check', async () => {
           let detectedContentType = await validateUploadFromDisk(file, purpose);
           if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
           if (storageInitializing) {
@@ -4145,7 +4158,7 @@ async function handleAuditedRequest(req, res) {
         });
         const { fileId, objectKey, createdAt, detectedContentType } = pending;
         const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
-        const uploadTransaction = (work) => measureUploadPhase(timing, 'meta', () => enqueueMutation(async () => {
+        const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
           const latestStore = await loadUploadIntakeStore(database, clerkSubject);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);
@@ -4191,7 +4204,7 @@ async function handleAuditedRequest(req, res) {
         if (replay) return send(res, 200, projectUpload(replay));
 
         try {
-          await measureUploadPhase(timing, 'store', () => objectStorage.putObject({
+          await timeRequestPhase('store', () => objectStorage.putObject({
             key: objectKey,
             body: fs.createReadStream(file.tempPath),
             contentType: detectedContentType,
@@ -6634,7 +6647,7 @@ async function handleAuditedRequest(req, res) {
       if (result.csv != null) {
         res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="gridgo-audit.csv"', 'X-Content-Type-Options': 'nosniff',
-          'Access-Control-Expose-Headers': 'X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
+          'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
         return res.end(result.csv);
       }
       return send(res, result.status, result.body);
@@ -8607,7 +8620,8 @@ async function handleAuditedRequest(req, res) {
       // Keep hashes and recipient data out of diagnostics, including failed saves.
       console.error({ event: 'shop_invite_request_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     } else {
-      console.error(err);
+      console.error({ event: 'request_failed', requestId: res.requestTrace?.id,
+        code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     }
     return send(res, 500, {
       error: "server_error",
@@ -8616,29 +8630,37 @@ async function handleAuditedRequest(req, res) {
   }
 }
 
-function logHttpRequest(req, res, pathname, started) {
-  if (req.method === "GET" && pathname === "/health") return;
-  res.on("finish", () => {
-    if (res.gridgoUploadTiming) {
-      console.log(`[gridgo-api] POST /files ${res.statusCode} ${Date.now() - started}ms ${res.getHeader('Server-Timing') || ''}`);
-      return;
-    }
-    const claims = req.gridgoVerifiedClaims?.claims;
-    let clerk = "clerk=none";
-    if (claims?.sub) clerk = `clerk=${String(claims.sub).slice(0, 10)}…`;
-    else if (hasBearerToken(req)) clerk = "clerk=unverified";
-    const error = res.gridgoError ? ` error=${res.gridgoError}` : "";
-    const fields =
-      Array.isArray(res.gridgoErrorFields) && res.gridgoErrorFields.length
-        ? ` fields=${res.gridgoErrorFields.join(",")}`
-        : "";
-    console.log(
-      `[gridgo-api] ${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms auth=${hasBearerToken(req) ? "bearer" : "none"} ${clerk}${error}${fields}`,
-    );
-  });
+const loggedPaths = new Set([
+  '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
+  '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
+  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/me/carts',
+]);
+
+function requestLogPath(pathname) {
+  if (loggedPaths.has(pathname)) return pathname;
+  if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
+  if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
+  if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
+  if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
+  if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
+  return '/:other';
 }
 
-const server = http.createServer((req, res) => {
+function logHttpRequest(req, res, pathname) {
+  const trace = res.requestTrace;
+  const log = aborted => {
+    const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${aborted ? ' aborted=1' : ''}`);
+  };
+  res.once('finish', () => log(false));
+  res.once('close', () => { if (!res.writableFinished) log(true); });
+}
+
+const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
+  traceRequest(req, res, () => dispatchRequest(req, res));
+});
+
+function dispatchRequest(req, res) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
   // would let dot-segment paths reach a route the dispatch classified
@@ -8649,10 +8671,8 @@ const server = http.createServer((req, res) => {
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
   }
-  if (req.method === 'POST' && pathname === '/files') {
-    res.gridgoUploadTiming = { started: performance.now(), receive: 0, check: 0, meta: 0, store: 0 };
-  }
-  logHttpRequest(req, res, pathname, Date.now());
+  res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
+  logHttpRequest(req, res, pathname);
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   // Upload/attach routes queue their own transactions. Deletion commits intent
   // first, then holds the domain lock through the final case check and storage call.
@@ -8782,7 +8802,7 @@ const server = http.createServer((req, res) => {
           }
         }
         if (isArtworkCheckout(req.method, pathname)) {
-          const store = await load();
+          const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
           const auth = await authenticateRequest(req, store);
           if (auth.user && !accountHoldDenial(auth.user)) {
             const role = req.headers["x-gridgo-role"];
@@ -8809,7 +8829,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   void handleRequest(req, res);
-});
+}
 
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
 

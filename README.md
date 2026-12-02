@@ -212,7 +212,8 @@ Preview publication locks the original file row, writes one page's metadata
 and sends a refetch event to the owning client. The existing upkeep timer
 continues to process unrelated lifecycle work with its audit and inbox writes.
 Audited artwork downloads, attachment, and deletion/retention retain their
-existing domain transactions.
+existing domain transactions. Checkout artwork preflight uses a read-only cart
+snapshot. See [Scoped saves](docs/SCOPED_SAVES.md).
 
 Run `scripts/benchmark-file-preview-reads.mjs` only against a private migrated
 test database. It replaces synthetic fixtures and compares complete and targeted
@@ -220,4 +221,4 @@ preview graphs and local HTTP at `PERF_HISTORY_COUNTS` and ten times those
 notification/audit/location counts, asserting flat targeted query/row budgets.
 `PERF_SAMPLES` defaults to seven; `PERF_SOURCE_REF` optionally selects the original
 HTTP source revision. Local synthetic timings do not establish hosted-production
-request-log acceptance. This slice needs no migration or new index.
+request-log acceptance. Upload keys and queued previews use a forward migration.
