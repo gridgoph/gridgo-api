@@ -380,6 +380,7 @@ const GET_ROUTES = [
   '/ops/hub', '/ops/hub/escalations', '/ops/hub/receipt-scans', '/ops/hub/unclaimed', '/ops/hub/handouts', '/ops/shop-failures',
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
   '/ops/express/price-changes', '/ops/express/price-changes?includeReviewData=1',
+  '/ops/express/file-replacements', '/ops/express/file-replacements?includeReviewData=1',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',
   '/ops/shops/map-visibility', '/ops/shops/{shop}/map-visibility',
   '/ops/finance/supplier-invoices', '/ops/organizations', '/ops/organizations/{user}', '/ops/organizations/{user}/statements',

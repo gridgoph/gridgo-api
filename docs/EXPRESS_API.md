@@ -1805,7 +1805,7 @@ The API rollout covers unpaid re-send and paid same- or lower-cost replacements.
 Keep `expressFileReplacementEnabled` and
 `expressFileReplacementAcknowledgementRequired` off until the companion apps
 support this contract. Both booleans default to `false`. Super Admin sets them
-through the existing versioned `PATCH /settings`; authenticated apps read them
+through the existing versioned `PATCH /settings`. Authenticated apps read them
 from `GET /settings`. Disabling rollout prevents new requests. A pending shop
 decision can still resolve and applied replacements remain effective.
 
@@ -1851,7 +1851,7 @@ change the product code and its manual selection policy.
   `paidTotalMinor`, `quotedTotalMinor`, `differenceMinor` and, if blocked,
   `error`. An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
   with the order, line and original count. The shop prices it in the existing
-  Ask price flow. Preview writes no order state and reserves no price; send
+  Ask price flow. Preview writes no order state and reserves no price. Send
   validates and prices again.
 - `POST /orders/:id/express/file-replacement` requires an `Idempotency-Key`
   (at most 200 characters). Exact retries of a recorded send return the current

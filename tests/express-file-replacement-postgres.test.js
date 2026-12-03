@@ -10,12 +10,20 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 
 const skip = !process.env.DATABASE_URL;
+const resetTables = 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE';
+
+test.after(async () => {
+  if (skip) return;
+  // The next suite may supply its own taxonomy IDs for the same category codes.
+  const db = createDatabase(process.env);
+  try { await resetDatabase(db, resetTables); } finally { await db.close(); }
+});
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
 async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  await resetDatabase(db, resetTables);
   const store = fixture();
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   const plans = productType === 'plans';
