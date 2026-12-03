@@ -10,7 +10,8 @@ import { parseSampleListing } from './sample-first.js';
 import { routeShopHours } from './shop-hours.js';
 import { productionDuration, productionProjection, shopProductionDayMinutes } from "./production-days.js";
 import { listingSnapshot, sensitiveSnapshot, startListingReview, retainApprovedPhotos } from "./catalog-review-state.js";
-import { parsePrintLayouts } from "./print-layout.js";
+import { parsePrintLayouts, PRINT_LAYOUTS } from "./print-layout.js";
+import { documentExpressNeedsLayout } from "./express.js";
 import { routeCatalogReview, catalogReviewNotice } from "./catalog-review-routes.js";
 import {
   MEASURE_UNITS,
@@ -52,6 +53,14 @@ import {
 
 function fail(status, code, message, details = {}) {
   throw new CatalogError(status, code, message, details);
+}
+
+function assertExpressPrintLayouts(express, subcategoryCode, printLayouts) {
+  if (express && documentExpressNeedsLayout({ subcategoryCode, printLayouts })) {
+    fail(400, "express_requires_print_layout", "Choose at least one print layout to take Express document orders.", {
+      field: "printLayouts", allowed: [...PRINT_LAYOUTS],
+    });
+  }
 }
 
 function integer(value, field, { min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER } = {}) {
@@ -1081,6 +1090,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
       createdAt: at,
       updatedAt: at,
     };
+    assertExpressPrintLayouts(item.express, item.subcategoryCode, item.printLayouts);
     Object.assign(item, parseColourListing(body, item));
     if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing);
     Object.assign(item, parseSampleListing(body, item, fail));
@@ -1128,14 +1138,22 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (req.method !== "PATCH") return null;
     const productionBefore = productionTimeAudit(item);
     const service = ownService(store, user, item.supplierServiceId);
+    const subcategoryCode = body.subcategoryCode == null ? item.subcategoryCode : subcategoryForService(store, service, body.subcategoryCode);
+    const writesLayouts = Object.hasOwn(body, "printLayouts");
+    const printLayouts = writesLayouts ? parsePrintLayouts(body.printLayouts, fail) : item.printLayouts;
+    const expressBefore = item.express === true;
+    const express = body.express == null ? expressBefore : booleanValue(body.express, "express");
+    if (body.express === true || writesLayouts || subcategoryCode !== item.subcategoryCode) {
+      assertExpressPrintLayouts(express, subcategoryCode, printLayouts);
+    }
     if (body.name != null) item.name = requiredText(body.name, "name", 120);
     if (body.description != null) item.description = optionalText(body.description, "description", 4000);
     if (body.basePriceMinor != null) item.basePriceMinor = moneyMinor(body.basePriceMinor, "basePriceMinor");
-    if (body.subcategoryCode != null) item.subcategoryCode = subcategoryForService(store, service, body.subcategoryCode);
+    if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;
     Object.assign(item, pricingFields(body, item, shopProductionDayMinutes(store, item.supplierId)));
     Object.assign(item, printerCapFields(body, item, item.subcategoryCode));
     // Which layouts the shop prints, replaced as a set like the tiers below.
-    if (Object.hasOwn(body, "printLayouts")) item.printLayouts = parsePrintLayouts(body.printLayouts, fail);
+    if (writesLayouts) item.printLayouts = printLayouts;
     Object.assign(item, parseColourListing(body, item));
     if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing);
     // Tiers are small ordered sets a shop edits as a whole -- add a break,
@@ -1155,8 +1173,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (body.sortOrder != null) item.sortOrder = integer(body.sortOrder, "sortOrder", { min: 0 });
     // Express applies at once, like turnaround: it is the shop's own promise
     // about time, not what the client buys or pays (docs/EXPRESS_API.md).
-    const expressBefore = item.express === true;
-    if (body.express != null) item.express = booleanValue(body.express, "express");
+    if (body.express != null) item.express = express;
     // A sample offer applies at once, like Express; it never reopens review and
     // never changes a batch price already held for a client (docs/SAMPLE_FIRST_API.md).
     const sampleBefore = { sampleAvailable: item.sampleAvailable === true, samplePriceMinor: item.samplePriceMinor ?? null };
