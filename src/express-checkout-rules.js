@@ -10,6 +10,11 @@ export const EXPRESS_CHECKOUT_DEFAULTS = Object.freeze({
   manualQrInstantMaxMinor: 30000, manualQrReviewMinutes: 3,
   manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00',
 });
+export const expressAskPriceDefaults = Object.freeze({
+  expressAskPriceVisible: false,
+  expressAskPriceAutoLive: false,
+});
+
 /** Legacy request defaults and fixed client decision/payment timings. */
 export const EXPRESS_ACCEPT_FIRST_MS = 60_000;
 export const EXPRESS_PAY_WINDOW_MS = 5 * 60_000;

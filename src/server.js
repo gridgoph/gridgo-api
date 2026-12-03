@@ -37,7 +37,7 @@ import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './sho
 import { isExpressDocumentOrder } from './express-offers.js';
 import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
-import { expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
@@ -1096,6 +1096,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
+    ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, settings[key] ?? false])),
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
@@ -2355,7 +2356,7 @@ function materialMatches(orderMaterial, materialCodes, taxonomy) {
 }
 
 function serviceCoversOrder(service, order, product, taxonomy) {
-  if (service.state !== "live") return { ok: false, reason: "service_not_live" };
+  if (service.state !== "live" || service.expressAskPriceOnly) return { ok: false, reason: "service_not_live" };
   const family = product?.family;
   if (family && Array.isArray(service.productFamilyIds) && service.productFamilyIds.length) {
     if (!service.productFamilyIds.includes(family)) {
@@ -3934,7 +3935,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     });
     if (orderMatchResponse) {
       if (orderMatchResponse.mutated) await save(store);
-      if (isArtworkCheckout(req.method, pathname) && orderMatchResponse.status < 400) {
+      if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
         const orders = result.basket
@@ -4918,6 +4919,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
+        ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -7170,7 +7172,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       const referenceCandidates = [(product?.basePriceMinor || 10000) * qty];
       for (const service of store.supplierServices || []) {
-        if (service.state !== "live" || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
+        if (service.state !== "live" || service.expressAskPriceOnly || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
         if (Array.isArray(service.productFamilyIds) && service.productFamilyIds.includes(product?.family)) {
           referenceCandidates.push(Number(service.referenceRateMinor) * qty);
         }
@@ -8680,7 +8682,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
 const loggedPaths = new Set([
   '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
   '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
-  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/me/carts',
+  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/express/ask-price', '/me/carts',
 ]);
 
 function requestLogPath(pathname) {

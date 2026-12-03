@@ -1,10 +1,11 @@
+import { askPriceShops, notifyAskPriceMissed } from './express-ask-price.js';
 import { nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { expressPrinterOrder } from './express-printers.js';
 import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress, expressEvent } from './express-orders.js';
 import { PICKUP_PIN_VERSION } from './pickup-pin.js';
-import { createExpressDraft, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
+import { createExpressDraft, createAskPriceOrder, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
@@ -48,6 +49,11 @@ export function beginAcceptFirst(store, order, { at, createId }) {
   order.fileCheck = { status: 'passed', requestedAt: at, reviewedAt: at, reviewedBy: null, reason: null, checklist: null, automatic: true };
   order.state = 'supplier_assigned';
   startExpressAcceptance(order, at, store.settings);
+  if (e.askPrice) {
+    e.priceDiscussion = { status: 'awaiting_prices', source: 'ask_price', supplierId: order.supplierId,
+      startedAt: at, deadlineAt: order.shopAcceptance.deadlineAt, listedPrintingMinor: 0, product: e.product };
+    audit(store, order, 'ask_price_sent', { at, id: createId, actorId: order.clientId, detail: { productCode: e.product.code } });
+  }
   order.timeline.push({ at, state: 'supplier_assigned', by: 'system', note: `Sent to the shop. It has ${order.shopAcceptance.windowSeconds} seconds to accept; the client pays after it accepts.` });
   // Files are cleared automatically, so the job is ready for the shop the moment it accepts.
   for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'approved_for_production'; job.updatedAt = at; }
@@ -172,13 +178,18 @@ function moveTo(store, order, supplierId, ctx, options) {
   else if (options.maximumTotalMinor != null) fail(409, 'express_shop_unavailable');
   return performMove(store, order, supplierId, ctx, options);
 }
-function performMove(store, order, supplierId, ctx, { consent, newRound, approval, expectedTotalMinor, deliveryAllowanceMinor, maximumTotalMinor }) {
+function performMove(store, order, supplierId, ctx, { consent, newRound, approval, expectedTotalMinor, deliveryAllowanceMinor, maximumTotalMinor, askPrice }) {
   const { at, id } = ctx, e = order.expressOrder, client = clientOf(store, order);
   if (!client) fail(409, 'express_client_unavailable');
   const oldCart = (store.carts || []).find(cart => cart.checkedOutOrderId === order.id);
   releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
   const next = withClientCatalog(store, client, () => {
+    if (askPrice) {
+      const request = createAskPriceOrder(store, client, { ...draftBody(order), supplierId, looksRight: true, approval,
+        ...(e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {}) }, id, at, { method: 'POST', headers: {} });
+      return store.orders.find(row => row.id === request.body.order.id);
+    }
     const draft = createExpressDraft(store, client, { ...draftBody(order), supplierId }, id, at).body;
     const cart = store.carts.find(row => row.id === draft.cartId);
     const choice = oldCart && (store.voucherCartChoices || []).find(row => row.id === oldCart.id);
@@ -188,7 +199,7 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at, { method: 'POST', headers: {} });
     return store.orders.find(row => row.id === result.order.id);
   });
-  const afterDiscussion = ['disagreed', 'timed_out'].includes(priceDiscussion(order)?.status);
+  const afterDiscussion = ['disagreed', 'timed_out'].includes(priceDiscussion(order)?.status) || e.askPrice;
   if (afterDiscussion && next.payments.initial.status !== 'not_submitted') fail(409, 'express_payment_not_due');
   if ((expectedTotalMinor != null && next.totalMinor !== expectedTotalMinor)
     || (maximumTotalMinor != null && next.totalMinor > maximumTotalMinor)) {
@@ -263,7 +274,13 @@ function endPriceDiscussion(store, order, status, ctx) {
   return order;
 }
 
+export function refuseAskPrice(store, order, status, ctx) {
+  if (!ctx.pricesInReview) notifyAskPriceMissed(store, order, ctx);
+  return endPriceDiscussion(store, order, status, ctx);
+}
+
 function advancePriceDiscussion(store, order, ctx, consent) {
+  if (order.expressOrder.askPrice) return priceMap(store, order, ctx);
   const routing = order.expressOrder.routing;
   if ((routing.roundAsked ?? 1) >= expressRoutingRules(order).shopsPerRound || approvalPolicy(store.settings).required) {
     return priceMap(store, order, ctx);
@@ -288,6 +305,8 @@ function advancePriceDiscussion(store, order, ctx, consent) {
 }
 
 function refusal(store, order, { at, id, kind, actorId }) {
+  if (order.expressOrder.askPrice) return refuseAskPrice(store, order, kind, { at, id,
+    actor: actorId ? { id: actorId, role: 'supplier' } : null });
   // The timeout transition already applied the missed-offer availability policy.
   audit(store, order, kind, { at, id, actorId, detail: { supplierId: order.supplierId } });
   order.expressOrder.reroute = { status: 'searching', at };
@@ -325,8 +344,12 @@ function rerouteAction(store, user, order, body, ctx) {
       deliveryAllowanceMinor: Math.max(r.deliveryAllowanceMinor || 0, e.reroute.candidate.deliveryFeeMinor) });
   }
   if (action === 'pick') {
-    if (typeof body.supplierId !== 'string' || !Number.isSafeInteger(body.expectedTotalMinor)) fail(400, 'invalid_express_reroute');
+    if (typeof body.supplierId !== 'string') fail(400, 'invalid_express_reroute');
     if ((r.triedSupplierIds || []).includes(body.supplierId)) fail(409, 'express_shop_already_asked');
+    if (body.askPrice === true && status === 'discussion_map' && body.expectedTotalMinor == null) {
+      return moveTo(store, order, body.supplierId, { ...ctx, actor: user }, { consent: 'client', newRound: true, approval: body.approval, askPrice: true });
+    }
+    if (!Number.isSafeInteger(body.expectedTotalMinor) || body.askPrice != null) fail(400, 'invalid_express_reroute');
     const row = quotedCandidates(store, order, ctx.at, { forMap: status === 'discussion_map' })
       .find(item => item.supplierId === body.supplierId);
     if (!row) fail(409, 'express_shop_unavailable');
@@ -356,7 +379,7 @@ function cancelRequest(store, user, order, ctx) {
   closeAttempt(store, order, ctx, { reason: 'The client cancelled the request. Nothing was charged.', by: user.id,
     reroute: order.expressOrder.reroute && HELD.includes(order.expressOrder.reroute.status) ? { ...order.expressOrder.reroute, status: 'cancelled' } : order.expressOrder.reroute });
   audit(store, order, 'client_cancelled', { ...ctx, actorId: user.id });
-  if (discussionActive(order)) resolvePriceDiscussion(store, order, 'cancelled', { ...ctx, actor: user });
+  if (discussionActive(order) || priceDiscussion(order)?.status === 'awaiting_prices') resolvePriceDiscussion(store, order, 'cancelled', { ...ctx, actor: user });
   if (['pending', 'discussing'].includes(order.shopAcceptance?.status)) order.shopAcceptance.status = 'withdrawn';
   if (order.shopAcceptance?.status === 'accepted') {
     (store.notifications ||= []).push({ id: ctx.id('ntf'), at: ctx.at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
@@ -469,7 +492,13 @@ export async function routeAcceptFirst({ req, url, store, user, readBody, id, no
       fail(409, 'express_reroute_not_waiting');
     }
     const excluded = new Set(order.expressOrder.routing.triedSupplierIds || [order.supplierId]);
-    const shops = quotedCandidates(store, order, at, { forMap: true }).filter(shop => !excluded.has(shop.supplierId));
+    const priced = quotedCandidates(store, order, at, { forMap: true });
+    const draft = draftBody(order);
+    const client = clientOf(store, order);
+    const ask = client && (order.expressOrder.askPrice || url.searchParams.get('acceptFirst') === 'true')
+      ? askPriceShops(store, client, { ...draft, location: draft.dropoff ?? draft.location }, at) : [];
+    const pricedIds = new Set(priced.map(shop => shop.supplierId));
+    const shops = [...priced, ...ask.filter(shop => !pricedIds.has(shop.supplierId))].filter(shop => !excluded.has(shop.supplierId));
     return { status: 200, body: { orderId: order.id, shops } };
   }
   const body = await readBody(req);

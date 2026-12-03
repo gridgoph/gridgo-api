@@ -314,7 +314,7 @@ export function projectMatchCandidate(project) {
 
 /** Selected tiers are resolved from the approved catalogue, never request money. */
 export function listingTiming(store, item, line = {}) {
-  const listing = publicCatalogItem(store, item);
+  const listing = publicCatalogItem(store, item, { express: Boolean(line.expressPrint) });
   if (!listing) throw new MatchError(409, 'catalog_item_stale', 'This listing is no longer available.');
   const tier = line.speedTierId == null ? null : listing.speedTiers.find(row => row.id === line.speedTierId);
   if (line.speedTierId != null && !tier) throw new MatchError(409, 'speed_tier_unavailable', 'Choose a current listed speed tier.');

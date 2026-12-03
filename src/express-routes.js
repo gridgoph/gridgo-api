@@ -1,3 +1,4 @@
+import { askPriceFields, askPriceStatus, saveAskPrices } from './express-ask-price.js';
 import { setShopExtras, applyShopExtras } from './express-chat-extras.js';
 import { homeProfile, homePrinterStatus, recordHomeOffer, recordHomeGiveBack } from './home-printers.js';
 import { supplierCanWork } from "./supplier-verification.js";
@@ -14,11 +15,11 @@ import { completeHandover } from './hub-handover.js';
 import { claimBlocksHandover } from './shop-handover.js';
 import { acknowledgeInstructions } from './special-instructions.js';
 import { isReviewData } from './review-data.js';
-import { routeAcceptFirst, commitExpressAcceptance, acceptFirstPickupPayment } from './express-accept-first.js';
+import { routeAcceptFirst, commitExpressAcceptance, acceptFirstPickupPayment, refuseAskPrice } from './express-accept-first.js';
 import { recordCounterCash } from './shop-money.js';
 import { confirmVoucher } from './vouchers.js';
 import {supplierMatchBlockersFor} from './supplier-eligibility.js';
-import { assertDiscussionOpen, discussionActive, priceDiscussion, publicPriceDiscussion, resolvePriceDiscussion,
+import { assertAskPriceOpen, assertDiscussionOpen, discussionActive, priceDiscussion, publicPriceDiscussion, resolvePriceDiscussion,
   sendPriceOffer, startPriceDiscussion } from './express-price-discussion.js';
 
 export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit,database}) {
@@ -26,7 +27,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    if(user?.role!=='supplier' || isShopStaff(user))fail(403,'shop_owner_required');
    const profile=store.supplierProfiles.find(profile=>profile.userId===user.id);
    if(!profile)fail(404,'shop_not_found');
-   const response=()=>({expressEnabled:profile.expressEnabled!==false,version:profile.version||1});
+   const response=()=>({expressEnabled:profile.expressEnabled!==false,version:profile.version||1,askPrice:askPriceStatus(store,user.id,now())});
    if(req.method==='GET')return {status:200,body:response()};
    const body=await readBody(req);
    if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!['expressEnabled','expectedVersion'].includes(key))
@@ -54,17 +55,50 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    const changes = store.orders.flatMap(order => {
      const discussion = priceDiscussion(order);
      if (!discussion || order.removedAt
-       || !['agreed', 'disagreed', 'timed_out'].includes(discussion.status)) return [];
+       || (!['agreed', 'disagreed', 'timed_out'].includes(discussion.status) && !(discussion.source === 'ask_price' && discussion.status === 'declined'))) return [];
      const { offer } = discussion;
      return [{ at: discussion.resolvedAt, orderId: order.id, orderNumber: order.orderNumber ?? order.id,
        supplierId: discussion.supplierId, shopName: shops.get(discussion.supplierId) ?? 'Print shop',
-       source: offer?.source ?? 'discussion', product: discussion.product, listedPrintingMinor: discussion.listedPrintingMinor,
+       source: offer?.source ?? discussion.source ?? 'discussion', product: discussion.product, listedPrintingMinor: discussion.source === 'ask_price' ? null : discussion.listedPrintingMinor,
        newPrintingMinor: offer?.newPrice.printingMinor ?? null, reason: offer?.reason ?? null, note: offer?.note ?? null,
        result: discussion.status, chat: { path: `/orders/${encodeURIComponent(order.id)}/client-shop-chat`,
-         messageId: offer?.id ?? discussion.messageId } }];
+         messageId: offer?.id ?? discussion.messageId ?? null } }];
    }).sort((a,b) => b.at.localeCompare(a.at) || b.orderId.localeCompare(a.orderId));
    return { status: 200, body: { priceChanges: changes.slice(offset, offset + limit),
      nextOffset: changes.length > offset + limit ? offset + limit : null } };
+ }
+ const askAction = /^\/orders\/([^/]+)\/express\/ask-price(?:\/(not-now))?$/.exec(url.pathname);
+ if (askAction && ['GET', 'POST'].includes(req.method)) {
+   if (!user) fail(401, 'unauthorized');
+   if (user.role !== 'supplier' || isShopStaff(user)) fail(403, 'shop_owner_required');
+   const order = store.orders.find(row => row.id === decodeURIComponent(askAction[1]));
+   if (!order?.expressOrder?.askPrice) fail(404, 'order_not_found');
+   if (order.supplierId !== user.id) fail(403, 'forbidden');
+   if (!supplierCanWork(store, user.id)) fail(403, 'supplier_not_approved');
+   const ctx = { at: now(), id, actor: user };
+   assertRefundWorkAllowed(store, order);
+   assertAskPriceOpen(order, ctx.at);
+   if (req.method === 'GET' && !askAction[2]) return { status: 200, body: { orderId: order.id,
+     acceptBy: order.shopAcceptance.deadlineAt, product: order.expressOrder.product,
+     priceGroups: askPriceFields(store, order), printSettings: publicExpress(order, user).printSettings } };
+   if (req.method !== 'POST') fail(405, 'method_not_allowed');
+   const body = await readBody(req);
+   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
+   let saved;
+   if (askAction[2]) {
+     if (Object.keys(body).length) fail(400, 'invalid_request');
+     refuseAskPrice(store, order, 'declined', ctx);
+   } else {
+     if (Object.keys(body).some(key => !['pricesMinor', 'specialInstructionsRead'].includes(key))) fail(400, 'invalid_express_ask_prices');
+     if (order.fileCheck?.status !== 'passed') fail(409, 'artwork_file_check_required');
+     acknowledgeInstructions(store, order, user, body, ctx.at, audit);
+     const { printingMinor, ...result } = saveAskPrices(store, order, user, body.pricesMinor, ctx);
+     saved = result;
+     if (saved.listingStatus === 'live') {
+       await sendPriceOffer(database, store, order, user, { printingMinor }, ctx, 'ask_price');
+     } else refuseAskPrice(store, order, 'declined', { ...ctx, pricesInReview: true });
+   }
+   return { status: 200, mutated: true, body: { orderId: order.id, state: order.state, expressOrder: publicExpress(order, user), ...saved } };
  }
  const priceAction = /^\/orders\/([^/]+)\/express\/(price-discussion|price-offer)$/.exec(url.pathname);
  if (priceAction && (req.method === 'POST' || (req.method === 'GET' && priceAction[2] === 'price-discussion'))) {
@@ -211,6 +245,15 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    .some(code=>['shop_payment_overdue','shop_missed_jobs'].includes(code)))fail(409,'shop_new_jobs_paused');
  if(order.state!=='supplier_assigned')fail(409,'express_acceptance_not_pending');
  if(!order.shopAcceptance)startExpressAcceptance(order,at,store.settings);
+ if (order.expressOrder.askPrice) {
+   if (action === 'accept') fail(409, 'express_ask_price_required');
+   if (priceDiscussion(order)?.status === 'awaiting_prices') {
+     const status = Date.parse(at) >= Date.parse(order.shopAcceptance.deadlineAt) ? 'timed_out' : 'declined';
+     refuseAskPrice(store, order, status, { at, id, actor: user });
+     return response();
+   }
+   if (discussionActive(order)) fail(409, 'express_price_discussion_active');
+ }
  if (discussionActive(order)) {
    assertDiscussionOpen(order, at);
    if (action === 'accept') fail(409, 'express_price_discussion_active');

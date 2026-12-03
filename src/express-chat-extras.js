@@ -29,7 +29,7 @@ export function publicShopExtras(order) {
 }
 export async function setShopExtras(database, store, user, order, body, { at, id }) {
   if (user?.role !== 'supplier' || order.supplierId !== user.id) fail(403, 'forbidden');
-  if (!isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
+  if (order.expressOrder?.askPrice || !isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
     || !Number.isFinite(Date.parse(order.shopAcceptance.deadlineAt)) || Date.parse(at) >= Date.parse(order.shopAcceptance.deadlineAt)
     || order.basketId || order.groupOrder) fail(409, 'express_extras_not_pending');
   if (!body || !Number.isSafeInteger(body.expectedVersion) || !Array.isArray(body.items) || body.items.length > 20

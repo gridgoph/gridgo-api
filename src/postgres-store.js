@@ -2651,6 +2651,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       try { supplierId = segment ? sqlReadText(decodeURIComponent(segment)) : null; } catch { return graph.finish(); }
       if (segment && supplierId == null) return graph.finish();
       await read('supplier_profiles', supplierId ? 'WHERE user_id=$1' : '', supplierId ? [supplierId] : []);
+      if (!supplierId) await readCatalogueGraph(graph, ids, { supplierIds: loaded.supplier_profiles.map(row => row.user_id), ratings: false });
       if (supplierId) await read('audit_log', `WHERE action='shop_map_visibility.update' AND entity_id=$1
         ${reviewOnly ? 'AND actor_id IN (SELECT id FROM users WHERE review_data OR id=ANY($2::text[]))' : ''}
         ORDER BY at DESC, position DESC LIMIT 100`, reviewOnly ? [supplierId, ids] : [supplierId]);

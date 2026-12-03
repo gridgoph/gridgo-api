@@ -20,7 +20,7 @@ export function expressPreviewState(store,file,input,productType) {
  if(analysis.status==='ready'&&!ready)expressFail(409,'express_preview_required');
  return {request,key,analysis,output,ready};
 }
-export function expressV2Selection(store,item,input,productType,file,at) {
+export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false}={}) {
  const {request,key,analysis,output,ready}=expressPreviewState(store,file,input,productType);
  const print=request.express;
  const fallbackColour=productType==='plans'?print.ink:print.colourMode==='all_bw'?'bw':'colour';
@@ -28,9 +28,11 @@ export function expressV2Selection(store,item,input,productType,file,at) {
  const requiresColour=pages?.some(p=>p.printColour==='colour')??fallbackColour==='colour';
  const colour=productType==='plans'?print.colour:requiresColour?'colour':'bw';
  const choice={...input,productType,printVersion:2,colour};
- const standard=expressCatalogOptions(store,item,choice);
+ const standard=expressCatalogOptions(store,item,choice,{unpriced});
  let prices,rateMinor;
- if(productType==='plans'){
+ if(unpriced){
+  rateMinor=0;prices={bw:0,light:0,full:0};
+ }else if(productType==='plans'){
   rateMinor=item.expressPricing?.plans?.[print.planType]?.[print.paper]?.[print.ink];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }else{
@@ -39,7 +41,7 @@ export function expressV2Selection(store,item,input,productType,file,at) {
    const priceFor=mode=>{
     const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&row.express&&row.subcategoryCode==='document_printing')];
     for(const candidate of candidates)try{
-     if(!publicCatalogItem(store,candidate,{at})||!candidate.printLayouts?.includes(input.layout))continue;
+     if(!publicCatalogItem(store,candidate,{at,express:true})||!candidate.printLayouts?.includes(input.layout))continue;
      const options=expressCatalogOptions(store,candidate,{...choice,colour:mode});
      if(options.paperStock!==standard.paperStock)continue;
      return selectedCatalogPrice(store,candidate,options.optionIds).effectiveUnitPriceMinor;

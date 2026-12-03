@@ -91,7 +91,7 @@ export function ensureExpressPreview(store,file,input,productType,at,{retry=fals
  return {key,request,queued,analysis:file.colourAnalyses?.find(row=>row.key===key)};
 }
 
-export function parseExpressPricing(value) {
+export function parseExpressPricing(value, { allowPartialPlanRates = false } = {}) {
  if(value==null)return null;
  const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
  const rates=(row,keys)=>{
@@ -103,7 +103,12 @@ export function parseExpressPricing(value) {
  if(value.plans!=null){if(!object(value.plans)||Object.keys(value.plans).some(k=>!['whiteprint','blue_ink','blue_paper'].includes(k)))fail('invalid_express_pricing');
   result.plans={};for(const [type,sizes]of Object.entries(value.plans)){
    if(!object(sizes)||Object.keys(sizes).some(k=>!EXPRESS_PLAN_SIZES.includes(k)))fail('invalid_express_pricing');
-   result.plans[type]=Object.fromEntries(Object.entries(sizes).map(([size,row])=>[size,rates(row,type==='whiteprint'?['bw','colour']:['blue'])]));
+   result.plans[type]=Object.fromEntries(Object.entries(sizes).map(([size,row])=>{
+    const keys=type==='whiteprint'?['bw','colour']:['blue'];
+    const supplied=allowPartialPlanRates&&object(row)?keys.filter(key=>Object.hasOwn(row,key)):keys;
+    if(!supplied.length)fail('invalid_express_pricing');
+    return [size,rates(row,supplied)];
+   }));
   }}
  return result;
 }

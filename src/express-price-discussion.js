@@ -27,10 +27,10 @@ export function priceDiscussionHistory(order, user) {
 export function publicPriceDiscussion(order) {
   const detail = priceDiscussion(order);
   if (!detail) return null;
-  const { status, startedAt, deadlineAt, listedPrintingMinor, product, offer, resolvedAt, choiceDeadlineAt } = detail;
+  const { status, source, startedAt, deadlineAt, listedPrintingMinor, product, offer, resolvedAt, choiceDeadlineAt } = detail;
   const reroute = order.expressOrder.reroute?.status;
   const destination = reroute === 'moved' ? 'another_shop' : reroute === 'discussion_map' ? 'map' : null;
-  return { status, startedAt, deadlineAt, listedPrintingMinor, product, offer: offer ?? null,
+  return { status, ...(source ? { source } : {}), startedAt, deadlineAt, listedPrintingMinor: source === 'ask_price' ? null : listedPrintingMinor, product, offer: offer ?? null,
     resolvedAt: resolvedAt ?? null, choiceDeadlineAt: choiceDeadlineAt ?? null, destination };
 }
 
@@ -73,7 +73,7 @@ async function postMessage(database, store, order, user, { at }, event, text) {
 }
 
 export async function startPriceDiscussion(database, store, order, user, ctx) {
-  if (priceDiscussion(order)) fail(409, 'express_price_discussion_used');
+  if (order.expressOrder?.askPrice || priceDiscussion(order)) fail(409, 'express_price_discussion_used');
   if (!isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
     || order.shopAcceptance.supplierId !== order.supplierId || order.basketId || order.groupOrder || order.cash) {
     fail(409, 'express_price_discussion_unavailable');
@@ -114,27 +114,46 @@ function perUnit(printingMinor, unitCount) {
   return Number((2n * BigInt(printingMinor) + count) / (2n * count));
 }
 
-export async function sendPriceOffer(database, store, order, user, body, ctx) {
-  assertDiscussionOpen(order, ctx.at);
+export function assertAskPriceOpen(order, at) {
+  if (!order.expressOrder?.askPrice || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
+    || priceDiscussion(order)?.status !== 'awaiting_prices') fail(409, 'express_ask_price_closed');
+  if (Date.parse(at) >= Date.parse(order.shopAcceptance.deadlineAt)) fail(409, 'shop_acceptance_expired');
+  assertExpressPriceUnpaid(order, 'express_price_payment_started');
+}
+
+export async function sendPriceOffer(database, store, order, user, body, ctx, source = 'discussion') {
+  const isAsk = source === 'ask_price';
+  if (isAsk) assertAskPriceOpen(order, ctx.at);
+  else {
+    assertDiscussionOpen(order, ctx.at);
+    if (order.expressOrder?.askPrice) fail(409, 'express_price_offer_used');
+  }
   const discussion = priceDiscussion(order);
   if (discussion.offer) fail(409, 'express_price_offer_used');
-  if (!Number.isSafeInteger(body.printingMinor) || !REASONS.has(body.reason)
+  if (!Number.isSafeInteger(body.printingMinor) || (!isAsk && !REASONS.has(body.reason))
     || (body.note !== undefined && (typeof body.note !== 'string' || [...body.note].length > 100))) fail(400, 'invalid_express_price_offer');
   if (body.printingMinor <= discussion.listedPrintingMinor) fail(400, 'express_price_must_increase');
   assertExpressPriceUnpaid(order, 'express_price_payment_started');
   const items = order.expressOrder.shopExtras?.items ?? [];
-  const oldMoney = extraPrice(order, items);
+  const oldMoney = isAsk ? null : extraPrice(order, items);
   const newMoney = extraPrice(order, items, body.printingMinor);
+  if (isAsk && order.fulfillmentMode === 'delivery' && body.printingMinor < order.expressOrder.deliveryMinimumMinor) {
+    fail(409, 'express_delivery_minimum_not_met', 'The printing price is below the delivery minimum.');
+  }
   assertPricePayable(store, order, newMoney, ctx.at);
   const note = body.note?.trim();
   const { product } = discussion;
   const side = money => ({ printingMinor: money.printingMinor,
     perUnitMinor: perUnit(money.printingMinor, product.unitCount), gridgoFeeMinor: money.grossServiceFeeMinor });
   const message = await postMessage(database, store, order, user, ctx, 'price_offer', 'The shop sent an agreed price for you to review.');
+  if (isAsk) {
+    discussion.deadlineAt = new Date(Date.parse(ctx.at) + PRICE_DISCUSSION_MS).toISOString();
+    order.shopAcceptance.status = 'discussing';
+  }
   discussion.status = 'price_sent';
   discussion.proposedBy = { userId: actorUserId(user), ...message.sender };
-  discussion.offer = { id: message.id, source: 'discussion', product, sentAt: ctx.at, reason: body.reason,
-    note: note ? maskOrderChat(note, order).text : null, oldPrice: side(oldMoney), newPrice: side(newMoney),
+  discussion.offer = { id: message.id, source, product, sentAt: ctx.at, reason: body.reason ?? null,
+    note: note ? maskOrderChat(note, order).text : null, oldPrice: isAsk ? null : side(oldMoney), newPrice: side(newMoney),
     deliveryFeeMinor: order.deliveryFeeMinor, extrasMinor: newMoney.extrasMinor, totalMinor: newMoney.totalMinor };
   recordEvent(store, order, 'offer_sent', { ...ctx, actor: user }, { title: 'The shop sent a new price',
     body: 'Open the Express chat to agree or disagree.', client: true });
@@ -150,8 +169,8 @@ export function agreeToPrice(store, order, offerId, ctx) {
   const money = extraPrice(order, order.expressOrder.shopExtras?.items ?? [], printingMinor);
   assertPricePayable(store, order, money, ctx.at);
   applyExpressPrice(store, order, money, ctx.at, { source: offer.source, offerId, product: offer.product,
-    oldPrintingMinor: offer.oldPrice.printingMinor, newPrintingMinor: printingMinor,
-    increaseMinor: printingMinor - offer.oldPrice.printingMinor });
+    oldPrintingMinor: discussion.listedPrintingMinor, newPrintingMinor: printingMinor,
+    increaseMinor: printingMinor - discussion.listedPrintingMinor });
   resolvePriceDiscussion(store, order, 'agreed', ctx);
 }
 
@@ -166,7 +185,11 @@ export function resolvePriceDiscussion(store, order, status, ctx) {
     declined: { title: 'The shop declined', body: 'Your Express request can move to another shop.', client: true },
     cancelled: { title: 'Price discussion closed', body: 'The client cancelled without paying.', shop: true },
   };
-  recordEvent(store, order, status, ctx, copy[status]);
+  if (discussion.source === 'ask_price' && !discussion.offer && status !== 'cancelled') {
+    const review = ctx.pricesInReview === true;
+    recordEvent(store, order, status, ctx, { title: review ? 'The shop’s prices are awaiting review' : 'The shop did not send a price',
+      body: 'You can choose another shop. Nothing was charged.', client: true });
+  } else recordEvent(store, order, status, ctx, copy[status]);
 }
 
 /** Publish the chosen destination after the shared reroute has committed to a shop or the map. */
