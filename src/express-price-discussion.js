@@ -4,6 +4,7 @@ import { applyExpressPrice, assertExpressPriceUnpaid, extraPrice } from './expre
 import { expressPaymentOptions, homePrinterLimitMinor, isAcceptFirst } from './express-checkout-rules.js';
 import { privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 import { chatSender } from './shop-chat.js';
+import { expressProductForOrder } from './express.js';
 import { actorUserId } from './shop-team.js';
 
 export const PRICE_DISCUSSION_MS = 5 * 60_000;
@@ -26,10 +27,10 @@ export function priceDiscussionHistory(order, user) {
 export function publicPriceDiscussion(order) {
   const detail = priceDiscussion(order);
   if (!detail) return null;
-  const { status, startedAt, deadlineAt, listedPrintingMinor, offer, resolvedAt, choiceDeadlineAt } = detail;
+  const { status, startedAt, deadlineAt, listedPrintingMinor, product, offer, resolvedAt, choiceDeadlineAt } = detail;
   const reroute = order.expressOrder.reroute?.status;
   const destination = reroute === 'moved' ? 'another_shop' : reroute === 'discussion_map' ? 'map' : null;
-  return { status, startedAt, deadlineAt, listedPrintingMinor, offer: offer ?? null,
+  return { status, startedAt, deadlineAt, listedPrintingMinor, product, offer: offer ?? null,
     resolvedAt: resolvedAt ?? null, choiceDeadlineAt: choiceDeadlineAt ?? null, destination };
 }
 
@@ -40,7 +41,7 @@ function recordEvent(store, order, status, { at, id, actor = null }, { title, bo
   appendAudit(store, { actor, action: `express.price_${status}`, entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { supplierId: order.supplierId, requestId: order.expressOrder.requestId, offerId: offer?.id ?? null,
       listedPrintingMinor: discussion.listedPrintingMinor, newPrintingMinor: offer?.newPrice.printingMinor ?? null,
-      reason: offer?.reason ?? null } }, { at, id });
+      productCode: discussion.product.code, reason: offer?.reason ?? null } }, { at, id });
   const recipients = privilegedAdminMemberships(store);
   if (client) recipients.push({ userId: order.clientId, role: 'client' });
   if (shop) {
@@ -82,7 +83,7 @@ export async function startPriceDiscussion(database, store, order, user, ctx) {
   const message = await postMessage(database, store, order, user, ctx, 'price_discussion_started', 'The shop wants to discuss the price.');
   order.expressOrder.priceDiscussion = { status: 'discussing', supplierId: order.supplierId, startedAt: ctx.at,
     deadlineAt: new Date(Date.parse(ctx.at) + PRICE_DISCUSSION_MS).toISOString(), messageId: message.id,
-    listedPrintingMinor: order.supplierSubtotalMinor };
+    listedPrintingMinor: order.supplierSubtotalMinor, product: expressProductForOrder(order) };
   order.shopAcceptance.status = 'discussing';
   recordEvent(store, order, 'discussion_started', { ...ctx, actor: user }, { title: 'The shop wants to discuss the price',
     body: 'Open the Express chat to talk about your print.', client: true });
@@ -107,9 +108,9 @@ function assertPricePayable(store, order, money, at) {
     { paymentReasons: methods.map(method => method.reason), ...(maximum == null ? {} : { maximumPayableTotalMinor: maximum }) });
 }
 
-function perPage(printingMinor, printedPages) {
-  if (!printedPages) return null;
-  const count = BigInt(printedPages);
+function perUnit(printingMinor, unitCount) {
+  if (!unitCount) return null;
+  const count = BigInt(unitCount);
   return Number((2n * BigInt(printingMinor) + count) / (2n * count));
 }
 
@@ -126,12 +127,13 @@ export async function sendPriceOffer(database, store, order, user, body, ctx) {
   const newMoney = extraPrice(order, items, body.printingMinor);
   assertPricePayable(store, order, newMoney, ctx.at);
   const note = body.note?.trim();
-  const printedPages = (order.expressOrder.printSettings || []).reduce((sum, print) => sum + (print.pages?.printed || 0) * (print.copies || 1), 0);
-  const side = money => ({ printingMinor: money.printingMinor, perPageMinor: perPage(money.printingMinor, printedPages), gridgoFeeMinor: money.grossServiceFeeMinor });
+  const { product } = discussion;
+  const side = money => ({ printingMinor: money.printingMinor,
+    perUnitMinor: perUnit(money.printingMinor, product.unitCount), gridgoFeeMinor: money.grossServiceFeeMinor });
   const message = await postMessage(database, store, order, user, ctx, 'price_offer', 'The shop sent an agreed price for you to review.');
   discussion.status = 'price_sent';
   discussion.proposedBy = { userId: actorUserId(user), ...message.sender };
-  discussion.offer = { id: message.id, source: 'discussion', sentAt: ctx.at, reason: body.reason,
+  discussion.offer = { id: message.id, source: 'discussion', product, sentAt: ctx.at, reason: body.reason,
     note: note ? maskOrderChat(note, order).text : null, oldPrice: side(oldMoney), newPrice: side(newMoney),
     deliveryFeeMinor: order.deliveryFeeMinor, extrasMinor: newMoney.extrasMinor, totalMinor: newMoney.totalMinor };
   recordEvent(store, order, 'offer_sent', { ...ctx, actor: user }, { title: 'The shop sent a new price',
@@ -147,7 +149,7 @@ export function agreeToPrice(store, order, offerId, ctx) {
   const printingMinor = offer.newPrice.printingMinor;
   const money = extraPrice(order, order.expressOrder.shopExtras?.items ?? [], printingMinor);
   assertPricePayable(store, order, money, ctx.at);
-  applyExpressPrice(store, order, money, ctx.at, { source: offer.source, offerId,
+  applyExpressPrice(store, order, money, ctx.at, { source: offer.source, offerId, product: offer.product,
     oldPrintingMinor: offer.oldPrice.printingMinor, newPrintingMinor: printingMinor,
     increaseMinor: printingMinor - offer.oldPrice.printingMinor });
   resolvePriceDiscussion(store, order, 'agreed', ctx);

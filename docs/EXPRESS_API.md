@@ -1351,8 +1351,8 @@ An unpaid, accept-first Express offer supports one discussion and one price
 card for its assigned shop. Each reroute uses a new attempt under the same
 request ID. The offer clock must still be open when the shop starts discussing.
 A discussion pauses that clock and gives both parties the same five-minute
-deadline. The server owns both clocks. Clients display timestamps from the
-response and refresh when they pass.
+deadline. The server owns both clocks. Clients display the timestamps in the
+existing Express countdown components and refresh when they pass.
 
 | Method and path | Caller | Request and result |
 |---|---|---|
@@ -1373,14 +1373,16 @@ The relevant fields are also on the normal order read:
     "startedAt": "2026-12-03T00:00:15.000Z",
     "deadlineAt": "2026-12-03T00:05:15.000Z",
     "listedPrintingMinor": 3600,
+    "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
     "offer": {
       "id": "<chat message UUID>",
       "source": "discussion",
+      "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
       "sentAt": "2026-12-03T00:01:00.000Z",
       "reason": "heavy_ink_or_photos",
       "note": "Full-page photos",
-      "oldPrice": { "printingMinor": 3600, "perPageMinor": 300, "gridgoFeeMinor": 750 },
-      "newPrice": { "printingMinor": 5001, "perPageMinor": 417, "gridgoFeeMinor": 1049 },
+      "oldPrice": { "printingMinor": 3600, "perUnitMinor": 300, "gridgoFeeMinor": 750 },
+      "newPrice": { "printingMinor": 5001, "perUnitMinor": 417, "gridgoFeeMinor": 1049 },
       "extrasMinor": 0,
       "deliveryFeeMinor": 0,
       "totalMinor": 6050
@@ -1407,9 +1409,18 @@ accept rate or missed-offer counts.
 must exceed `listedPrintingMinor`. Reasons are `heavy_ink_or_photos`,
 `special_paper`, `file_needs_fixing` and `other`. The optional note is at most
 100 characters and uses the existing chat contact masking.
-`perPageMinor` divides the printing subtotal by the printed page count across
-all copies, rounded half-up to a centavo. `gridgoFeeMinor` uses the order's
-existing fee schedule and rounding. If the shop previously entered agreed
+`expressOrder.product` is available before the discussion. The same snapshot
+appears on `priceDiscussion.product`, `offer.product`, and staff report rows.
+`type` is the request's Express product family and `code` identifies the
+display product. Current codes are `documents`, `a3`, and `plans`. If a
+document request contains any A3 pages, it uses the A3 product code. Use
+`product.unit` for the per-unit label and `product.unitCount` for the billable
+quantity across the selected files and copies. Documents and A3 use `page`,
+and Plans use `sheet`. `perUnitMinor` divides the printing subtotal by that
+quantity, rounded half-up to a centavo. The data comes from the existing
+Express print selection and pricing, with the unit and manual-selection flag
+defined in the shared Express product settings. `gridgoFeeMinor` uses the
+order's existing fee schedule and rounding. If the shop previously entered agreed
 extras, it can see them as a separate `extrasMinor` amount. The fee base
 includes them under the existing extras rule and they are held fixed during
 the discussion. Listed colour tiers, individual print line prices and
@@ -1419,7 +1430,7 @@ Agree moves directly to `awaiting_initial_payment` and opens the existing
 five-minute Pay window at `payBy`. The client still chooses a payment method
 through `/express/pay`. The order, payment allocation, invoice and shop
 payout use the agreed price. The invoice includes
-`priceAdjustment: { source, offerId, oldPrintingMinor, newPrintingMinor,
+`priceAdjustment: { source, offerId, product, oldPrintingMinor, newPrintingMinor,
 increaseMinor }` alongside the original line snapshots. Current payment
 eligibility applies both when the shop sends the card and when the client
 agrees. For example, an above-limit home-printer total is refused, and an
@@ -1446,8 +1457,9 @@ has the same value. Send either action to the existing
 - `{ "action": "find_shop" }` opens the request's map.
 - At the deadline the server attempts `same_price` automatically. It opens
   the map if a payable replacement is unavailable, the round is full, or a
-  new attempt requires approval proof. Plans and A3 go directly to the map
-  after Disagree or expiry. These decisions never charge the client.
+  new attempt requires approval proof. Products with
+  `requiresManualSelection: true`, including Plans and A3, go directly to the
+  map after Disagree or expiry. These decisions never charge the client.
 
 The map sets `reroute.status: "discussion_map"` with the existing ten-minute
 manual-pick window and the request's `excludedSupplierIds`. Get file-aware
@@ -1488,7 +1500,7 @@ invalidates. Device notification data uses the existing shared allowlist.
 Super Admin. It follows the [review-data report rules](REVIEW_DATA_API.md)
 and returns `{ priceChanges, nextOffset }`, newest result first,
 with `at`, `orderId`, `orderNumber`, `supplierId`, `shopName`, `source`,
-`listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
+`product`, `listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
 `chat: { path, messageId }`. Results are `agreed`, `disagreed` and `timed_out`.
 A discussion that times out before the shop sends a card returns null for
 the new price, reason and note. Its chat target points to the opening line.

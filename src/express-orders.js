@@ -12,7 +12,7 @@ import { assertDocumentRequest } from './document-capabilities.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
-import { listingExpress } from './express.js';
+import { expressOrderProduct, expressProductForOrder, listingExpress } from './express.js';
 import { publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { publicShopRating, shopJobsAhead } from './shop-rating.js';
@@ -150,7 +150,10 @@ export function publicExpress(order,user) {
     if(order.groupOrder)result.printSettings=result.printSettings.filter(p=>p.groupMemberId===user.id);
   }
   if(result.printSettings)result.printSettings=result.printSettings.map(print=>publicExpressPrint(print,user?.role));
-  if (e.acceptFlow === 2 && (own || staff || shop) && priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+  if (e.acceptFlow === 2 && (own || staff || shop)) {
+    result.product = expressProductForOrder(order);
+    if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+  }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
   return ['staff','manager'].includes(user?.shopRole) ? staffExpressProjection(result) : result;
 }
@@ -254,15 +257,17 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
 }
 export function createExpressSnapshot(cart,lines,at,{pickupPin=false}={}) {
  const routing=lines[0].expressPrint?.routing;
- return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
-  ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
-  ...(routing?{acceptFlow:2,routing:structuredClone(routing)}:{}),
-  // Version 2 has no counter code until the client taps "I'm on my way" (src/pickup-pin.js).
-  ...(pickupPin?{handoverVersion:PICKUP_PIN_VERSION}:{pickupCode:String(randomInt(1000000)).padStart(6,'0')}),events:[{state:'sending',at,supplierId:lines[0].supplierId}],
-  printSettings:lines.map(line=>({...((line.expressPrint.groupMemberId)?{groupMemberId:line.expressPrint.groupMemberId,groupMemberName:line.expressPrint.groupMemberName}:{}),...(line.expressPrint.printVersion===2?structuredClone(line.expressPrint):{}),fileId:line.expressPrint.outputFileId||line.artworkFileId,...(line.expressPrint.outputFileId?{sourceFileId:line.artworkFileId,outputAlreadyApplied:true,productionPrint:{layout:'actual_size_centered',orientation:'auto',colour:'as_prepared',pageRange:null}}:{}),pages:structuredClone(line.documentPages),copies:line.quantity,
+ const printSettings=lines.map(line=>({...((line.expressPrint.groupMemberId)?{groupMemberId:line.expressPrint.groupMemberId,groupMemberName:line.expressPrint.groupMemberName}:{}),...(line.expressPrint.printVersion===2?structuredClone(line.expressPrint):{}),fileId:line.expressPrint.outputFileId||line.artworkFileId,...(line.expressPrint.outputFileId?{sourceFileId:line.artworkFileId,outputAlreadyApplied:true,productionPrint:{layout:'actual_size_centered',orientation:'auto',colour:'as_prepared',pageRange:null}}:{}),pages:structuredClone(line.documentPages),copies:line.quantity,
     colour:line.expressPrint.colour,paper:line.expressPrint.paper,paperStock:line.expressPrint.paperStock,sides:line.expressPrint.sides,
     ...(line.expressPrint.productType?{productType:line.expressPrint.productType}:{}),
-    ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}))};
+    ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}));
+ return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
+  ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
+  ...(routing?{acceptFlow:2,routing:structuredClone(routing),
+    product:expressOrderProduct(routing.productType,printSettings,lines.reduce((total,line)=>total+expressLinePrice(line).billableMilliUnits/1000,0))}:{}),
+  // Version 2 has no counter code until the client taps "I'm on my way" (src/pickup-pin.js).
+  ...(pickupPin?{handoverVersion:PICKUP_PIN_VERSION}:{pickupCode:String(randomInt(1000000)).padStart(6,'0')}),events:[{state:'sending',at,supplierId:lines[0].supplierId}],
+  printSettings};
 }
 
 export function assertExpressPaymentSubmission(order,at) {

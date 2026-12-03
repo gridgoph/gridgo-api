@@ -14,7 +14,7 @@ const skip = !process.env.DATABASE_URL;
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 const offer = { printingMinor: 5001, reason: 'heavy_ink_or_photos', note: 'Full-page photos' };
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, configure } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -41,7 +41,7 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
     user: actors.client, readBody: async () => body, id, now: () => startAt });
   const draft = await call('/express/drafts', { acceptFirst: true, productType, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
-    files: [{ fileId: 'discussion_art', copies: 1, colour: 'bw', paper, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+    files: [{ fileId: 'discussion_art', copies, colour: 'bw', paper, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
   const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
   await db.transaction(() => saveStore(db, store));
   const orderId = placed.body.order.id;
@@ -71,8 +71,9 @@ test('Agree commits a single higher-price card with the listed colour and price 
   assert.deepEqual(messages.map(message => message.systemEvent), ['price_discussion_started', 'price_offer']);
   const card = messages[1].priceOffer;
   assert.equal(card.source, 'discussion');
-  assert.deepEqual(card.oldPrice, { printingMinor: 3600, perPageMinor: 300, gridgoFeeMinor: 750 });
-  assert.deepEqual(card.newPrice, { printingMinor: 5001, perPageMinor: 417, gridgoFeeMinor: 1049 });
+  assert.deepEqual(card.product, { type: 'documents', code: 'documents', unit: 'page', unitCount: 12, requiresManualSelection: false });
+  assert.deepEqual(card.oldPrice, { printingMinor: 3600, perUnitMinor: 300, gridgoFeeMinor: 750 });
+  assert.deepEqual(card.newPrice, { printingMinor: 5001, perUnitMinor: 417, gridgoFeeMinor: 1049 });
   assert.equal(card.totalMinor, 6050);
 
   const agreed = await post('client', 'price-offer/respond', { offerId: card.id, decision: 'agree' });
@@ -231,6 +232,7 @@ for (const { productType, paper } of [{ productType: 'plans', paper: 'a2' }, { p
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(result.body.expressOrder.reroute.status, 'discussion_map');
     assert.equal(result.body.expressOrder.priceDiscussion.choiceDeadlineAt, null);
+    assert.equal(result.body.expressOrder.priceDiscussion.product.code, productType === 'plans' ? 'plans' : 'a3');
     await tick(db, at(360), false);
     const store = await loadStore(db);
     assert.equal(store.orders.length, 1);
@@ -335,4 +337,21 @@ test('a server returning after both deadlines resolves the outstanding card once
   const report = await api('ops', 'GET', '/ops/express/price-changes?limit=1');
   assert.equal(report.body.priceChanges[0].newPrintingMinor, 5001);
   assert.equal(report.body.priceChanges[0].chat.messageId, offerId);
+});
+
+
+test('a Plans price card and the dashboard use the frozen sheet count and per-sheet price', { skip }, async t => {
+  const { api, post, path } = await setup(t, { productType: 'plans', paper: 'a2', basePriceMinor: 600, copies: 2 });
+  const product = { type: 'plans', code: 'plans', unit: 'sheet', unitCount: 24, requiresManualSelection: true };
+  assert.deepEqual((await api('supplier', 'GET', path)).body.order.expressOrder.product, product);
+  const offerId = await send(post, { ...offer, printingMinor: 19200 });
+  const card = (await api('client', 'GET', `${path}/client-shop-chat`)).body.messages.at(-1).priceOffer;
+  assert.deepEqual(card.product, product);
+  assert.deepEqual(card.oldPrice, { printingMinor: 14400, perUnitMinor: 600, gridgoFeeMinor: 2900 });
+  assert.deepEqual(card.newPrice, { printingMinor: 19200, perUnitMinor: 800, gridgoFeeMinor: 3850 });
+  const agreed = await post('client', 'price-offer/respond', { offerId, decision: 'agree' });
+  assert.equal(agreed.status, 200, JSON.stringify(agreed.body));
+  assert.equal(agreed.body.expressOrder.money.totalMinor, 23050);
+  const report = await api('admin', 'GET', '/ops/express/price-changes');
+  assert.deepEqual(report.body.priceChanges[0].product, product);
 });

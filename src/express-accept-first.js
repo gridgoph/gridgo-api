@@ -254,7 +254,7 @@ function endPriceDiscussion(store, order, status, ctx) {
   resolvePriceDiscussion(store, order, status, ctx);
   order.shopAcceptance.status = 'withdrawn';
   const e = order.expressOrder;
-  const manualSelection = e.routing.productType === 'plans' || e.printSettings.some(print => print.paper === 'a3');
+  const manualSelection = priceDiscussion(order).product.requiresManualSelection;
   if (manualSelection || (e.routing.roundAsked ?? 1) >= expressRoutingRules(order).shopsPerRound) return priceMap(store, order, ctx);
   const discussion = priceDiscussion(order);
   const endsAt = status === 'timed_out' ? discussion.deadlineAt : ctx.at;

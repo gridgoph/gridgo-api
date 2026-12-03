@@ -58,7 +58,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
      const { offer } = discussion;
      return [{ at: discussion.resolvedAt, orderId: order.id, orderNumber: order.orderNumber ?? order.id,
        supplierId: discussion.supplierId, shopName: shops.get(discussion.supplierId) ?? 'Print shop',
-       source: offer?.source ?? 'discussion', listedPrintingMinor: discussion.listedPrintingMinor,
+       source: offer?.source ?? 'discussion', product: discussion.product, listedPrintingMinor: discussion.listedPrintingMinor,
        newPrintingMinor: offer?.newPrice.printingMinor ?? null, reason: offer?.reason ?? null, note: offer?.note ?? null,
        result: discussion.status, chat: { path: `/orders/${encodeURIComponent(order.id)}/client-shop-chat`,
          messageId: offer?.id ?? discussion.messageId } }];
