@@ -39,7 +39,7 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
     createdAt: AT, detected: { pageCount: 12 }, artworkCheck: { status: 'passed' }, references: [] });
   configure?.(store);
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
-    user: actors.client, readBody: async () => body, id, now: () => startAt });
+    user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => startAt });
   const draft = await call('/express/drafts', { acceptFirst: true, productType, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
     files: [{ fileId: 'discussion_art', copies, colour: 'bw', paper, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
   const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
@@ -354,4 +354,19 @@ test('a Plans price card and the dashboard use the frozen sheet count and per-sh
   assert.equal(agreed.body.expressOrder.money.totalMinor, 23050);
   const report = await api('admin', 'GET', '/ops/express/price-changes');
   assert.deepEqual(report.body.priceChanges[0].product, product);
+});
+
+test('the Price changes list respects review-data reporting access', { skip }, async t => {
+  const { api, post, orderId } = await setup(t, { configure: store => {
+    for (const user of store.users) {
+      if (['client', 'supplier', 'replacement', 'ops'].includes(user.id)) user.reviewData = true;
+    }
+  } });
+  const offerId = await send(post);
+  const response = await post('client', 'price-offer/respond', { offerId, decision: 'disagree' });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const report = '/ops/express/price-changes';
+  assert.deepEqual((await api('ops', 'GET', report)).body.priceChanges.map(row => row.orderId), [orderId]);
+  assert.deepEqual((await api('admin', 'GET', report)).body.priceChanges, []);
+  assert.deepEqual((await api('admin', 'GET', report + '?includeReviewData=1')).body.priceChanges.map(row => row.orderId), [orderId]);
 });
