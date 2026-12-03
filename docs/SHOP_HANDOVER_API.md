@@ -37,7 +37,7 @@ The supplier uploads JPEG/PNG/WebP with `purpose: "finished_product_photo"` and
 attaches it using `POST /files/:fileId/attach {orderId}` while in `production`.
 Only ready files belonging to the assigned approved supplier count. Start-of-
 production photos, generic `production_photo` and payout proofs do not substitute
-for finished-product evidence. The new purpose uses the existing 200 MiB image
+for finished-product evidence. The purpose uses the 100 MB (99,000,000-byte) image
 limit and private file retention/read rules.
 
 1. Assigned approved supplier: `POST /orders/:id/production-finished {}`.

@@ -1,7 +1,7 @@
 # GRIDGO Storage API contract
 
 [Shop handover](SHOP_HANDOVER_API.md) adds `finished_product_photo` (supplier,
-JPEG/PNG/WebP, 200 MiB, production only) and permits the assigned rider to upload
+JPEG/PNG/WebP, 100 MB, production only) and permits the assigned rider to upload
 and attach `packing_photo` after a version-2 unpacked inspection. Both follow
 private production-photo retention. Legacy packing-photo permissions remain as
 below; rider packing/signature references bind to the current inspection.
@@ -17,7 +17,7 @@ GRIDGO uses the API as the **control plane** and MinIO as the **download data pl
 3. `POST /files/:fileId/attach` separately binds a ready file to a domain record. It rechecks lifecycle state, uploader, purpose, detected media type, target ownership/state, metadata integrity, and MinIO object existence and byte size.
 4. `GET /files/:fileId/download-url` authorizes the caller from current domain relationships, checks the object, and returns a short-lived presigned GET. MinIO serves the bytes.
 
-Presigned GETs avoid routing 50–200 MiB artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
+Presigned GETs avoid routing large artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
 
 The prior NestJS API's broader shape—upload, presigned URL, inspect, get, delete, and my-uploads—was evaluated. This contract adopts upload, metadata get, presigned GET, and safe delete. The opt-in client library is `GET /me/files` below; it lists only files explicitly saved by the client. Binary inspection remains deferred.
 
@@ -139,13 +139,13 @@ Validation uses the filename extension, the declared part MIME when it is specif
 
 | Purpose | Upload role | Allowed detected types | Maximum |
 |---|---|---|---|
-| `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 200 MiB (`209715200`); DOCX 16 MiB (`16777216`) |
+| `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 100 MB (`99000000` bytes), DOCX 16 MiB (`16777216` bytes) |
 | `mockup` | client | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `payment_proof` | client | JPEG, PNG, WebP | 15 MiB (`15728640`) |
-| `production_photo` | supplier | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `finished_product_photo` | supplier | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `packing_photo` | supplier or rider; flow and assignment checked on attach | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `fulfilment_proof` | supplier or rider; assignment checked on attach | JPEG, PNG, WebP, PDF | 200 MiB (`209715200`) |
+| `production_photo` | supplier | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `finished_product_photo` | supplier | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `packing_photo` | supplier or rider; flow and assignment checked on attach | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `fulfilment_proof` | supplier or rider; assignment checked on attach | JPEG, PNG, WebP, PDF | 100 MB (`99000000` bytes) |
 | `delivery_photo` | rider | JPEG, PNG, WebP | 20 MiB (`20971520`) |
 | `handoff_signature` | rider | PNG | 2 MiB (`2097152`) |
 | `service_image` | supplier | JPEG, PNG, WebP | 20 MiB (`20971520`) |
@@ -241,12 +241,13 @@ Do not manually set the request `Content-Type`; React Native supplies the multip
 Put `purpose` before `file` when the uploader controls part order. That lets the
 API enforce the purpose and DOCX limits while receiving the file. Native
 uploaders that put the file first still work. A declared multipart request over
-201 MiB gets `413 file_too_large` before the API reads its body, including when
-the request uses `Expect: 100-continue`. Once the API has the purpose and file
-headers, the declared request may be at most the file limit plus 1 MiB for
-multipart framing. The API also counts actual file bytes, including when the
-request has no declared length. Use the selected file's own size together with
-the response's `maxBytes` for a precise size message.
+100,000,000 bytes gets `413 file_too_large` before the API reads its body,
+including when the request uses `Expect: 100-continue`. The 99,000,000-byte
+file cap leaves 1,000,000 bytes for multipart framing within that request limit.
+Once the API has the purpose and file headers, a smaller file limit allows up
+to 1 MiB beyond that limit for framing. The API also counts actual file bytes,
+including when the request has no declared length. Compare against `maxBytes`
+for exact validation and display the server's “100 MB” limit for these uploads.
 If a client is already sending, the API sends the refusal and briefly discards
 incoming bytes without spooling them, so an immediate socket close does not
 hide the response.
@@ -593,7 +594,7 @@ The retired states `supplier_proof_review`, `supplier_proof_changes_requested`, 
 | 503 | `minio_unavailable` | MinIO is unreachable; run `docker compose up -d --wait` and retry. Non-file endpoints remain available. |
 | 503 | `storage_initializing` | Boot-time MinIO recovery is still running; wait briefly and retry the file action. |
 
-Upload validation runs before storage access, including during storage recovery. Dashboards should show the response `message` for `invalid_file_type`, and the `maxMiB`/`maxBytes` limit for `file_too_large`; reserve a storage-unavailable message for `503 minio_unavailable` or `storage_initializing`. Type errors formerly returned the individual reason as the top-level `error`; that detail now lives in `reason`.
+Upload validation runs before storage access, including during storage recovery. Dashboards should show the response `message` for `invalid_file_type` and `file_too_large`. Use `maxBytes` for exact size checks. Reserve a storage-unavailable message for `503 minio_unavailable` or `storage_initializing`. Type errors formerly returned the individual reason as the top-level `error`. That detail now lives in `reason`.
 
 No file route returns raw SDK exceptions, stack traces, credentials, or standalone bucket/key metadata. The one deliberate exception is the authorized presigned URL, whose signed path necessarily contains the bucket and key and must remain opaque.
 
@@ -607,7 +608,7 @@ No file route returns raw SDK exceptions, stack traces, credentials, or standalo
 | Persist signed/raw URLs as identity | Prohibited; persist only `fileId`. URLs are ephemeral response data. |
 | Rewrite host after signing | Prohibited; signer uses fixed `MINIO_PUBLIC_URL`. |
 | Trust extension or declared MIME alone | Prohibited; extension, optional specific declared MIME, and magic bytes must agree. |
-| Turn 200 MiB into multiple whole-file buffers | Multipart intake retains the parser tail and signature bytes while spooling to disk. The MinIO SDK uses bounded multipart buffers for a large transfer. |
+| Create multiple whole-file buffers for a large upload | Multipart intake retains the parser tail and signature bytes while spooling to disk. The MinIO SDK uses bounded multipart buffers for a large transfer. |
 | Assume object put + database commit are atomic | Avoided; pending record first, ready commit second, compensating delete, and boot reconciliation. |
 | Delete referenced evidence on uploader request | Only Super Admin with a reason, or a client’s own artwork after completion; open cases always block. |
 | API uses root credentials | Prohibited; Compose provisions a separate bucket-policy API user. Root credentials are init/console only. |
@@ -747,8 +748,9 @@ are not included. Poppler rasterizes only page 1 to at most 1600 pixels on the
 long edge. There is no new npm runtime dependency. Each render has a private
 temporary directory, no inherited API credentials, a 25-second wall-clock
 timeout, 20 CPU seconds, 1 GiB virtual-memory and 8 MiB per-output-file limits.
-PDF source reads are bounded at 64 MiB. One render runs across API replicas at
-a time. Temporary data is removed after success or failure.
+PDF source reads are bounded at 64 MiB. PDFs above that size can still be uploaded
+up to the artwork cap and downloaded as originals. One render runs across API
+replicas at a time. Temporary data is removed after success or failure.
 
 The existing DOCX upload/package limits and stricter preview inspection helper
 remain intact, including guards against active content disguised by extension.
