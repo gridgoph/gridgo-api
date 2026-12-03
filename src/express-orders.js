@@ -336,6 +336,13 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
  return true;
 }
 
+function expressPlanSizeMatches(label, paper) {
+ const dimensions = /^(\d+)\s*(?:["”″]|'{1,2}|in(?:ch(?:es)?)?)?\s*(?:x|×|by)\s*(\d+)\s*(?:["”″]|'{1,2}|in(?:ch(?:es)?)?)?$/.exec(label);
+ if (!dimensions) return label === paper;
+ const [, width, height] = dimensions;
+ return paper === `${width}x${height}` || paper === `${height}x${width}`;
+}
+
 /** Express offers only its standard print controls, never custom paid add-ons. */
 export function expressCatalogOptions(store,item,print,{ownPrice=false}={}) {
  assertDocumentRequest(store,item,{expressPrint:print});
@@ -355,7 +362,7 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false}={}) {
      const pattern={a4:/\ba4\b/,a3:/\ba3\b/,a2:/\ba2\b|20x30/,a1:/\ba1\b|24x36/,a0:/\ba0\b/,'30x40':/30x40/,short:/short|letter|8[.]5.*11/,long:/long|folio|legal|8[.]5.*13/}[print.paper];
      chosen=group.options.find(o=>{
        const label=normalize(o.specBinding?.value||o.label);
-       if(print.printVersion===2&&print.productType==='plans')return label.replace(/\s/g,'').replace(/[×]/g,'x').replace(/in(?:ches)?$/,'')===print.paper;
+       if(print.printVersion===2&&print.productType==='plans')return expressPlanSizeMatches(label,print.paper);
        return pattern?.test(label);
      });
      if(print.paper==='a3'&&chosen)hasA3=true;
