@@ -164,6 +164,39 @@ test('standard catalogue choices follow print settings and cannot include paid c
  assert.deepEqual(expressCatalogOptions(store,item,{colour:'bw',paper:'a4'}),{optionIds:['bw','stock','a4'],paperStock:'70gsm bond',rateMinor:300});
  assert.throws(()=>expressCatalogOptions(store,item,{colour:'bw',paper:'long'}),e=>e.code==='express_listing_configuration_required');
 });
+test('Express Plans select a required size option using its sheet dimensions', async () => {
+  const { expressCatalogOptions } = await import('../src/express-orders.js');
+  const { store } = setup();
+  const item = store.catalogItems[0];
+  item.subcategoryCode = 'blueprint_cad_plotting';
+  store.catalogOptionGroups = [{ id: 'size', catalogItemId: item.id, name: 'Size', kind: 'spec', required: true }];
+  const size = { id: 'plan_size', optionGroupId: 'size', active: true, priceModifierMinor: 0 };
+  const print = { printVersion: 2, productType: 'plans', colour: 'bw' };
+  const cases = [
+    ['20x30', '20x30'],
+    ['20x30', '20" x 30"'],
+    ['24x36', '24” X 36'],
+    ['30x40', '30 × 40″'],
+    ['20x30', "20'' by 30''"],
+    ['20x30', "30' X 20"],
+    ['20x30', '20in x 30in'],
+    ['24x36', ' 24\tinches BY  36 inch '],
+    ['30x40', '30 by 40 IN'],
+    ['a2', 'A2'],
+    ['a1', ' a1 '],
+    ['a0', 'A0'],
+  ];
+  for (const [paper, label] of cases) {
+    store.catalogOptions = [{ ...size, label }];
+    assert.deepEqual(expressCatalogOptions(store, item, { ...print, paper }).optionIds, [size.id], label);
+  }
+
+  for (const label of ['20" x 31"', '120 x 30', 'A2', '20 x 30 cm', '20x30 / A2']) {
+    store.catalogOptions = [{ ...size, label }];
+    assert.throws(() => expressCatalogOptions(store, item, { ...print, paper: '20x30' }),
+      error => error.code === 'express_listing_configuration_required', label);
+  }
+});
 test('Express status projection maps every client state without exposing credentials before ready',async()=>{
  const {expressStatus}=await import('../src/express-orders.js');
  for(const [state,expected] of [['initial_payment_review','sending'],['needs_qa','sending'],['supplier_assigned','sending'],['payment_authorized','accepted'],['production','printing'],['supplier_self_qc','printing'],['ready_for_dispatch','ready'],['out_for_delivery','ready'],['issue_window_open','delivered'],['completed','delivered'],['cancelled','cancelled']]) {

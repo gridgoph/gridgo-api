@@ -1073,6 +1073,11 @@ aliases for 20×30/24×36. Unconfigured types/sizes are unavailable rather than
 receiving an invented price. Plan prices are fixed per printed page, not the
 three document tiers. Home printers continue to offer documents only.
 
+Listing Size options match A-sizes case-insensitively. Inch dimensions can be
+written in either order with `x`, `×` or `by` between them, and with inch marks
+or `in`, `inch` or `inches` after either number. Client requests and prices
+still use the exact paper keys above.
+
 ### Bounds, fallback and production privacy
 
 Preparation accepts PDF, PNG, JPEG and WebP, up to 64 MiB and 200 PDF pages.
