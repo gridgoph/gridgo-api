@@ -15,6 +15,7 @@ export function staffExpressProjection(express) {
       'pickupPinIssued', 'pickupPinLocked', 'pickupPinRetryAfter', 'riderPin']),
     // Counter staff take the client's cash at hand-over, so they see that one
     // amount (never shop earnings) and what was recorded.
+    ...(express.fileReplacement ? { fileReplacement: workValue(express.fileReplacement) } : {}),
     ...(express.counterCollection ? { counterCollection: { amountMinor: express.counterCollection.amountMinor } } : {}),
     ...(express.handedOver ? { handedOver: { ...express.handedOver } } : {}),
     printSettings: (express.printSettings || []).map(print => ({

@@ -1,3 +1,4 @@
+import { replacementHistory, replacementSummary } from './express-replacement-policy.js';
 import { normalizeExpressPrint, ensureExpressPreview, priceExpressPages } from './express-print.js';
 import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
 import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint } from './express-shop-pricing.js';
@@ -2096,6 +2097,8 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const snapshot = clientInvoice(invoice.snapshot, { hideSupplierAmounts: Boolean(order.orderType === "express" || basketForOrder(store, orderId)
       || invoice.snapshot.basketId || invoice.snapshot.groups?.length > 1
       || invoice.snapshot.organizationDiscountRateBps > 0 || groupLevelFee(invoice.snapshot.serviceFeeSchedule)) && !privileged, exposeWorking: privileged });
+    const replacements = replacementHistory(order).filter(row => row.shopAnswer === 'accepted');
+    if (replacements.length) snapshot.expressFileReplacements = replacements.map(replacementSummary);
     // Invoices issued before the snapshot carried the split were all 75/25.
     if (snapshot.paymentPlan && snapshot.paymentPlan.downpaymentPercent == null) {
       snapshot.paymentPlan.downpaymentPercent = orderDownpaymentPercent(order);

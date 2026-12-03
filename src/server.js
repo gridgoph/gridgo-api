@@ -1,3 +1,4 @@
+import { expressReplacementDefaults, pendingReplacement, replacementLocked } from './express-replacement-policy.js';
 import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
@@ -533,6 +534,12 @@ async function broadcastPlayOptin({ app, recipientIds, actor, at }) {
   return announcement;
 }
 
+function shortExpressArtworkUrl(store, user, file) {
+  return user.role === 'supplier' && file?.purpose === 'artwork' && file.references?.some(ref => ref.type === 'order'
+    && store.orders.some(order => order.id === ref.id && order.orderType === 'express'
+      && (store.settings.expressFileReplacementEnabled === true || order.expressOrder?.fileReplacements?.length)));
+}
+
 function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
@@ -622,6 +629,11 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
     }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
+    if (pendingReplacement(order) && before.has(order.id) && (
+      before.get(order.id).state !== order.state && replacementLocked(order)
+      || before.get(order.id).supplierId !== order.supplierId)) {
+      throw Object.assign(new Error('Wait for the shop to answer the file replacement.'), { status: 409, code: 'express_file_replacement_pending' });
+    }
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
     const topUpPending = changesFor(store, order).some(row => row.status === 'pending_confirmation' && awaitedTopUp(order, row));
     if (changePaymentPending(store, order) && (!changeWindowOpen(order)
@@ -1096,7 +1108,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
-    ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, settings[key] ?? false])),
+    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
@@ -2276,7 +2288,8 @@ async function publicOrder(order, user, orderStore, unreadCounts = null, signing
   const signing = {
     findFile: (fileId) => findFile(orderStore, fileId),
     authorizeRead: (file) => authorizeFileRead(user, fileStore, file),
-    presignGet: (key) => objectStorage.presignGet(key),
+    presignGet: (key) => objectStorage.presignGet(key, { shortLived: user.role === 'supplier' && order.orderType === 'express'
+      && (orderStore.settings.expressFileReplacementEnabled === true || Boolean(order.expressOrder?.fileReplacements?.length)) }),
     concurrency: signingConcurrency,
   };
   await signProductionPhotos(record, signing);
@@ -3334,7 +3347,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -4314,7 +4327,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
-        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST',
+        const shortLived = shortExpressArtworkUrl(store, user, findFile(store, fileId));
+        const preview = await artworkPreviews.resolve(fileId, { authorize, page, shortLived, retry: req.method === 'POST',
           loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : () => loadStore(database) });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
@@ -4368,7 +4382,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
         || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'));
       if (privateFinancial) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial });
+      const shortLived = shortExpressArtworkUrl(store, user, file);
+      const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial, shortLived });
       if (['artwork', 'mockup'].includes(file.purpose)) {
         res.setHeader('Cache-Control', 'private, no-store');
         await enqueueMutation(async () => {
@@ -4919,7 +4934,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
-        ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
+        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -7422,7 +7437,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           allowed: ["qr_manual"],
         });
       }
-      if (order.state === 'supplier_assigned' && user.role === 'supplier' && order.expressOrder?.priceDiscussion
+      if (order.state === 'supplier_assigned' && user.role === 'supplier' && (order.expressOrder?.priceDiscussion || order.expressOrder?.fileReplacementResend)
           && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
@@ -7564,6 +7579,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === 'rider_assigned') requireShopDispatchHours(order, store.settings, now());
       if (order.state === "proof_approval" && next === "approved_for_matching") {
         approveSample({ store, order, user, approval: body.approval, at: now(), id, req });
+      }
+      if (pendingReplacement(order) && (expressReady || ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next))) {
+        return send(res, 409, { error: 'express_file_replacement_pending' });
       }
       if (expressReady) assertApprovalBeforeProceeding(order);
       if (PACKAGING_STATES.includes(next)) {

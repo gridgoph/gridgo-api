@@ -63,7 +63,7 @@ export function staffRouteAllowed(method, path) {
   if (['POST', 'PATCH', 'DELETE'].includes(method) && /^\/notifications\/[^/]+(?:\/read)?$/.test(path)) return true;
   if (method === 'GET' && /^\/orders\/[^/]+(?:\/express\/(?:price-discussion|ask-price))?$/.test(path)) return true;
   if (method === 'GET' && /^\/dispatch\/[^/]+\/location$/.test(path)) return true;
-  if (method === 'POST' && /^\/orders\/[^/]+\/(transition|decline|production-finished|production-progress|express\/(accept|decline|pickup|price-discussion|price-offer|ask-price(?:\/not-now)?)|files\/[^/]+\/access)$/.test(path)) return true;
+  if (method === 'POST' && /^\/orders\/[^/]+\/(transition|decline|production-finished|production-progress|express\/(accept|decline|pickup|price-discussion|price-offer|file-replacement\/respond|ask-price(?:\/not-now)?)|files\/[^/]+\/access)$/.test(path)) return true;
   if (method === 'PATCH' && /^\/orders\/[^/]+\/express\/extras$/.test(path)) return true;
   if (method === 'GET' && path === '/me/shop-chats') return true;
   if (method === 'POST' && /^\/orders\/[^/]+\/client-shop-chat\/(typing|calls)$/.test(path)) return true;

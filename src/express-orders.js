@@ -1,3 +1,5 @@
+import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, pendingReplacement, replacementCount,
+  replacementHistory, replacementLocked, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
@@ -34,7 +36,7 @@ export const EXPRESS_ACCEPT_MS = 5 * 60_000;
  * to keep this module free of an import cycle with checkout. */
 let acceptFirstRefusal = null;
 export function onAcceptFirstRefusal(handler) { acceptFirstRefusal = handler; }
-export function expressFail(status, code) { throw Object.assign(new Error(code), {status, code}); }
+export function expressFail(status, code, message = code) { throw Object.assign(new Error(message), {status, code}); }
 export function expressRates(settings) { return settings?.expressRates ?? {bwMinor:300,colourMinor:500}; }
 export function validateExpressRates(rates) {
   if (!rates || typeof rates !== 'object' || Array.isArray(rates) || Object.keys(rates).some(k=>!['bwMinor','colourMinor'].includes(k))
@@ -146,6 +148,10 @@ export function publicExpress(order,user) {
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
+  if (result.printSettings && replacementCount(order)) {
+    const withdrawn = replacementHistory(order).some(row => row.successorOrderId);
+    result.printSettings = shop && withdrawn ? [] : expressProductionPrints(order, { includePending: shop });
+  }
   if(own&&!staff&&!shop) {
     if(order.groupOrder)result.printSettings=result.printSettings.filter(p=>p.groupMemberId===user.id);
   }
@@ -156,6 +162,21 @@ export function publicExpress(order,user) {
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
   }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
+  if ((own || staff || shop) && (replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
+    const pending = pendingReplacement(order);
+    const latest = replacementHistory(order).at(-1);
+    result.fileReplacement = {
+      changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
+      ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null } : {}),
+      pending: pending ? { ...replacementSummary(pending), printSettings: publicExpressPrint(pending.print,user.role) } : null,
+      latest: latest ? replacementSummary(latest) : null,
+    };
+  }
+  if ((own || staff || shop) && result.product && replacementHistory(order).some(row => row.shopAnswer === 'accepted')) {
+    const prints = expressProductionPrints(order);
+    result.product = expressOrderProduct(e.routing?.productType, prints);
+    if (result.money) result.money.printedPages = result.product.unitCount;
+  }
   return ['staff','manager'].includes(user?.shopRole) ? staffExpressProjection(result) : result;
 }
 const REROUTE_OPTIONS = { price_check: ['accept', 'pick', 'cancel'], exhausted: ['search_away', 'keep_trying', 'pick', 'cancel'],
