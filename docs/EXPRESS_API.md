@@ -63,7 +63,8 @@ Sort is `nearest | top_rated | fewest_jobs`. Response:
 Active Verified shops and eligible Starter shops use the existing supplier
 verification gates. Open shops follow their shop calendar.
 They must have a public, approved `document_printing`, `per_page` listing with
-`express: true`, and the shop-wide `expressEnabled` must not be false.
+`express: true` and at least one supported print layout. The shop-wide
+`expressEnabled` must not be false.
 The listing switch remains its individual opt-in; staff
 visibility/approval holds still apply. Shop setup must offer the print layouts
 and option selections it accepts. Busy means at least three assigned/accepted/
@@ -752,12 +753,24 @@ The prior listing/scheduling contract remains: `supplier_catalog_items.express`
 is a boolean, default false, writable through `POST /me/catalog-items` or
 `PATCH /me/catalog-items/:id` with `expectedVersion` (or `If-Match`). Invalid
 non-booleans return `400 invalid_catalog_item`; stale versions return
-`409 catalog_item_stale`. The switch remains non-review-sensitive metadata and
-writes the existing `catalog_item.update` audit. Approved catalogue projections
-retain the current switch even while a private review-sensitive revision waits.
+`409 catalog_item_stale`. Enabling Express for a document listing or clearing
+its last layout while Express is enabled returns `400 express_requires_print_layout`
+with `field: "printLayouts"` and the `allowed` layout codes. A shop can save
+layouts and enable Express in the same request, or turn Express off and clear
+the layouts in the same request. New listings created from a document template
+start with Express off.
+
+The switch itself does not reopen review and writes the existing
+`catalog_item.update` audit. Customer availability uses the approved layouts
+while a revision waits for review. An enabled listing without an approved
+layout cannot enter Express matching. The staff listing index and review
+queue show `express: false` with
+`expressUnavailableReason: "express_requires_print_layout"`. The owner sees
+the same reason alongside the saved switch value.
 
 Custom match/cart `expressPromise` remains false. Calendar `expressAvailable`
-reports the listing switch, not whether today is reachable. Scheduling still
+reports whether the listing has Express enabled and, for documents, has a
+layout. Scheduling still
 respects production time, queue, capacity, shop/GRIDGO hours and dispatch cutoff.
 Historical `order.express` tags and stored promises keep their existing pilot
 behavior. New document Express uses **orderType**, not that retired scheduling

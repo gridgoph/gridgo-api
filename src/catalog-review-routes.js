@@ -69,7 +69,7 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
     const after = url.searchParams.get("after") || "";
     const items = (store.catalogItems || []).filter(item => !isQuoteListing(item) && (item.reviewStatus || "approved") === status && item.id > after)
       .sort((a, b) => a.id.localeCompare(b.id)).slice(0, 51);
-    return { status: 200, body: { items: items.slice(0, 50).map(item => ({ ...privateCatalogItem(store, item), reviewBlockers: listingReviewBlockers(store, item) })),
+    return { status: 200, body: { items: items.slice(0, 50).map(item => ({ ...privateCatalogItem(store, item, { staff }), reviewBlockers: listingReviewBlockers(store, item) })),
       nextCursor: items.length > 50 ? items[49].id : null } };
   }
   const match = path.match(/^\/(ops\/catalog-reviews|me\/catalog-items)\/([^/]+)\/(decision|submit)$/);
@@ -109,7 +109,7 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
       templateNotice(store, item, context, live ? "template_product_live" : "template_product_price_checked", live ? "Your product passed the price check and is live." : "Your product passed the price check. Open Products to check its availability.");
     }
     catalogReviewNotice(store, item, context, staff ? "catalog_review_decided" : "catalog_review_pending");
-    return { status: 200, body: { item: privateCatalogItem(store, item) }, mutated: true };
+    return { status: 200, body: { item: privateCatalogItem(store, item, { staff }) }, mutated: true };
   }
   if (/^\/(me|ops)\/product-type-requests(?:\/[^/]+\/decision)?$/.test(path)) {
     store.productTypeRequests ||= [];

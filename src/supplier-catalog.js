@@ -12,7 +12,7 @@ import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
 import { approvedCatalogView } from "./catalog-review-state.js";
 import { listingPrintLayouts } from "./print-layout.js";
-import { listingExpress } from "./express.js";
+import { documentExpressNeedsLayout, listingExpress } from "./express.js";
 import { coverSpineApplies } from "./hardbound-cover.js";
 import { publicShopRating } from "./shop-rating.js";
 import { resolveCategoryCode } from "./taxonomy.js";
@@ -591,7 +591,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at } = {}) {
     oneColour: item.oneColour === true,
     colourPricing: publicColourListing(item.colourPricing),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
-    // Same-day availability the shop switched on (docs/EXPRESS_API.md).
+    // Express opt-in with the approved layout requirement (docs/EXPRESS_API.md).
     express: listingExpress(item),
     // "Order a sample first" (docs/SAMPLE_FIRST_API.md).
     ...publicSampleOffer(store, item),
@@ -1309,12 +1309,13 @@ export function staffCatalogListing(store, item) {
     : null;
   return {
     shop: { supplierId: item.supplierId, shopName },
-    item: privateCatalogItem(store, item),
+    item: privateCatalogItem(store, item, { staff: true }),
   };
 }
 
-export function privateCatalogItem(store, item) {
+export function privateCatalogItem(store, item, { staff = false } = {}) {
   const groups = catalogGroupsForItem(store, item.id);
+  const expressMissingLayout = item.express === true && documentExpressNeedsLayout(item.approvedSnapshot?.item ?? item);
   return {
     id: item.id,
     ...(item.templateData ? { template: structuredClone(item.templateData) } : {}),
@@ -1344,7 +1345,8 @@ export function privateCatalogItem(store, item) {
     colourPricing: canonicalColourPricing(item.colourPricing),
     ...(item.expressPricing == null ? {} : {expressPricing:structuredClone(item.expressPricing)}),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
-    express: listingExpress(item),
+    express: item.express === true && !(staff && expressMissingLayout),
+    ...(expressMissingLayout ? { expressUnavailableReason: "express_requires_print_layout" } : {}),
     sampleAvailable: item.sampleAvailable === true,
     samplePriceMinor: item.samplePriceMinor ?? null,
     coverSpineForm: coverSpineApplies(item),

@@ -11,6 +11,7 @@ import { assertDocumentRequest } from './document-capabilities.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
+import { listingExpress } from './express.js';
 import { publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { publicShopRating, shopJobsAhead } from './shop-rating.js';
@@ -90,7 +91,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       || blockers(supplierId,profile).some(code=>!includeClosed||code!=='shop_closed') || profile.expressEnabled===false) continue;
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
-    const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && item.express===true
+    const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item)
       && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at}));
     if(!listings.length) continue;
     if(productType==='plans'&&availability?.nightWindow)continue;

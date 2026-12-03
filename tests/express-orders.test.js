@@ -131,7 +131,8 @@ test('lifecycle sweep honors five-minute boundaries and cancels on the third con
  const {addShop}=await import('./fixtures/scheduling.js');
  const {expireShopAcceptances}=await import('../src/shop-recovery.js');
  const {store,client}=setup();addShop(store,'shop_c',{express:true,lat:7.10,lng:125.61});
- const item=store.catalogItems.at(-1);item.pricingUnit='per_page';item.subcategoryCode='document_printing';store.supplierServices.at(-1).categoryCode='document_publication';
+ Object.assign(store.catalogItems.at(-1),{pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
+ store.supplierServices.at(-1).categoryCode='document_publication';
  let n=0;const id=p=>`${p}_${++n}`;
  const order={id:'timed',orderType:'express',clientId:client.id,supplierId:'shop_a',state:'supplier_assigned',fulfillmentMode:'pickup',totalMinor:330,
   timeline:[],payments:{initial:{status:'confirmed',amountMinor:330}},payoutMilestones:[],expressOrder:{version:1,location:{lat:7.064,lng:125.6085},originalSupplierId:'shop_a',declines:0,events:[]}};
