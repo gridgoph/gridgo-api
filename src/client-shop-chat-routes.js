@@ -1,3 +1,4 @@
+import { priceDiscussion } from './express-price-discussion.js';
 import { hideChatMedia } from './chat-media-privacy.js';
 import { clientShopChatPage, chatMessageLimit as limitOf } from './client-shop-chat-reads.js';
 import { actorUserId } from './shop-team.js';
@@ -20,10 +21,12 @@ export const isClientShopChatRoute = pathname => ROUTE.test(pathname);
 const invalid = error => Object.assign(new Error(error), { status: 400, code: error });
 function mapMessage(row, user, store) {
   const files = new Map((store.files || []).map(file => [file.fileId, file]));
+  const offer = row.system_event === 'price_offer' ? priceDiscussion(store.orders.find(order => order.id === row.order_id) ?? {})?.offer : null;
   return {
     id: row.id, senderLabel: row.sender_first_name && row.sender_shop ? `${row.sender_first_name} · ${row.sender_shop}` : LABELS[row.sender_role], body: row.masked_body,
     ...(row.sender_first_name ? { senderFirstName: row.sender_first_name, senderShop: row.sender_shop, senderPhotoFileId: row.sender_photo_file_id || null } : {}),
     ...(row.system_event ? { systemEvent: row.system_event } : {}),
+    ...(offer?.id === row.id ? { priceOffer: offer } : {}),
     ...(row.hidden_attachment_count ? { hiddenAttachments: Array.from({length:row.hidden_attachment_count}, () => ({ marker: 'number hidden' })) } : {}),
     mine: row.sender_worker_key ? row.sender_worker_key === chatWorkerKey(user) : row.sender_user_id === actorUserId(user), createdAt: iso(row.created_at),
     attachments: (row.attachment_file_ids || []).map(id => files.get(id)).filter(file => file?.state === 'ready' && !(file.references || []).some(ref => ref.type === 'client_shop_chat_message' && ref.id === row.id && ref.hidden)).map(file => ({

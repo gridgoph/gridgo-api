@@ -34,8 +34,10 @@ export async function syncShopChatEvents(database, store, baseline, at) {
     const ready = ['ready_for_dispatch', 'awaiting_collection'].includes(order.state) && order.state !== before.state;
     if (!accepted && !ready) continue;
     const active = currentAuditActor();
+    const proposer = accepted && order.expressOrder.priceDiscussion?.status === 'agreed'
+      ? order.expressOrder.priceDiscussion.proposedBy : null;
     const user = active || store.users.find(row => row.id === (order.shopAcceptance?.acceptedBy || order.supplierId));
-    const sender = chatSender(store, { ...user, id: order.supplierId,
+    const sender = proposer || chatSender(store, { ...user, id: order.supplierId,
       actorUserId: actorUserId(user), actorName: user?.actorName || user?.name,
       actorPinStaffId: user?.actorPinStaffId });
     await database.query(`INSERT INTO client_shop_chat_threads(order_id,created_at,updated_at,owner_worker_key,owner_first_name)
@@ -44,11 +46,12 @@ export async function syncShopChatEvents(database, store, baseline, at) {
       owner_first_name=COALESCE(client_shop_chat_threads.owner_first_name,EXCLUDED.owner_first_name)`,
     [order.id, at, accepted ? sender.workerKey : null, accepted ? sender.firstName : null]);
     const event = accepted ? 'accepted' : 'ready';
-    const text = `${sender.firstName} ${accepted ? 'accepted the order' : 'marked it ready'}`;
+    const text = proposer ? 'The client agreed to the price. The order is accepted.'
+      : `${sender.firstName} ${accepted ? 'accepted the order' : 'marked it ready'}`;
     await database.query(`INSERT INTO client_shop_chat_messages(order_id,supplier_id,sender_user_id,sender_role,original_body,masked_body,
       created_at,sender_first_name,sender_shop,sender_worker_key,sender_photo_file_id,system_event)
       VALUES($1,$2,$3,'supplier',$4,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
-    [order.id, order.supplierId, actorUserId(user) || order.supplierId, text, at, sender.firstName, sender.shop, sender.workerKey, sender.photoFileId, event]);
+    [order.id, order.supplierId, proposer?.userId || actorUserId(user) || order.supplierId, text, at, sender.firstName, sender.shop, sender.workerKey, sender.photoFileId, event]);
     queueInvalidate(store, { resource: 'chat', id: order.id });
     queueInvalidate(store, { resource: 'orders', id: order.id, userIds: [order.clientId] });
     queueInvalidate(store, { resource: 'jobs', id: order.id, userIds: [order.supplierId,

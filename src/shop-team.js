@@ -61,9 +61,9 @@ export function staffRouteAllowed(method, path) {
   if (method === 'POST' && ['/auth/logout', '/devices', '/web-push/subscribe', '/web-push/unsubscribe', '/notifications/read-all'].includes(path)) return true;
   if (['POST', 'DELETE'].includes(method) && /^\/devices(?:\/[^/]+)?$/.test(path)) return true;
   if (['POST', 'PATCH', 'DELETE'].includes(method) && /^\/notifications\/[^/]+(?:\/read)?$/.test(path)) return true;
-  if (method === 'GET' && /^\/orders\/[^/]+$/.test(path)) return true;
+  if (method === 'GET' && /^\/orders\/[^/]+(?:\/express\/price-discussion)?$/.test(path)) return true;
   if (method === 'GET' && /^\/dispatch\/[^/]+\/location$/.test(path)) return true;
-  if (method === 'POST' && /^\/orders\/[^/]+\/(transition|decline|production-finished|production-progress|express\/(accept|decline|pickup)|files\/[^/]+\/access)$/.test(path)) return true;
+  if (method === 'POST' && /^\/orders\/[^/]+\/(transition|decline|production-finished|production-progress|express\/(accept|decline|pickup|price-discussion|price-offer)|files\/[^/]+\/access)$/.test(path)) return true;
   if (method === 'PATCH' && /^\/orders\/[^/]+\/express\/extras$/.test(path)) return true;
   if (method === 'GET' && path === '/me/shop-chats') return true;
   if (method === 'POST' && /^\/orders\/[^/]+\/client-shop-chat\/(typing|calls)$/.test(path)) return true;
