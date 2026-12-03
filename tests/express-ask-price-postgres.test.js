@@ -189,6 +189,11 @@ test('Saving Plans collects only the requested rate, queues normal review and re
   const shopsIndex = '/ops/shops/map-visibility?product=plans&noPricesYet=true';
   for (const actor of ['ops','admin']) assert.deepEqual(check(await api(actor,'GET',shopsIndex),200).shops.map(row => row.supplierId), ['replacement']);
   for (const actor of ['client','supplier']) check(await api(actor,'GET',shopsIndex),403);
+  const revised = check(await api('supplier', 'PATCH', `/me/catalog-items/${updated.listings[0].id}`, {
+    expectedVersion: updated.listings[0].version, expressPricing: { plans: { whiteprint: { '20x30': { bw: 3700 } } } },
+  }), 200);
+  assert.equal(revised.item.expressPricing.plans.whiteprint['20x30'].bw, 3700);
+  assert.equal(revised.item.reviewStatus, 'pending');
 });
 
 test('A3 uses separate per-page fields and a reviewed listing publishes through the existing staff decision', { skip }, async t => {

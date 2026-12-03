@@ -1155,7 +1155,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     // Which layouts the shop prints, replaced as a set like the tiers below.
     if (writesLayouts) item.printLayouts = printLayouts;
     Object.assign(item, parseColourListing(body, item));
-    if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing);
+    if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing, { allowPartialPlanRates: Boolean(item.templateData?.expressAskPrice) });
     // Tiers are small ordered sets a shop edits as a whole -- add a break,
     // change a price, drop a speed -- so they are replaced wholesale rather
     // than through six more routes each with its own version check.
