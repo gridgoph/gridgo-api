@@ -93,7 +93,7 @@ test('home printers join nearest Express matching at night, remain documents-onl
  const {store,client,profile}=setup();
  const {expressShopList}=await import('../src/express-orders.js');
  const {caller}=await import('./fixtures/scheduling.js');
- for(const item of store.catalogItems){item.express=true;item.pricingUnit='per_page';item.subcategoryCode='document_printing';}
+ for(const item of store.catalogItems)Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
  for(const service of store.supplierServices){service.categoryCode='document_publication';service.turnaroundHours=0.1;service.standardTurnaroundHours=0.1;}
  const options={location:{lat:7.064,lng:125.6085},fulfillmentMode:'delivery'};
  // Delivery still uses the platform's rider hours; home production has no fixed shop hours.
@@ -111,7 +111,7 @@ test('home accepted give-back reoffers unchanged money and resets the replacemen
  const {store,profile}=setup();
  const {routeExpressOrders}=await import('../src/express-routes.js');
  const day='2026-11-24T01:00:00.000Z';profile.homePrinter.startedAt=day;
- for(const item of store.catalogItems){item.express=true;item.pricingUnit='per_page';item.subcategoryCode='document_printing';}
+ for(const item of store.catalogItems)Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
  for(const service of store.supplierServices)service.categoryCode='document_publication';
  const order={id:'giveback',clientId:'user_client',supplierId:'shop_a',orderType:'express',state:'payment_authorized',fulfillmentMode:'delivery',
   shopAcceptance:{status:'accepted',acceptedAt:day},pickup:profile.shop,dropoff:profile.shop,totalMinor:990,supplierSubtotalMinor:900,

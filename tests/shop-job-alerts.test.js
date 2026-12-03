@@ -63,7 +63,7 @@ test('owner resumes or stays closed until Manila midnight; unrelated money hold 
 test('demand includes closed shops day or night, limits two per Manila day, deduplicates clients and supports mute',async()=>{
  const s=setup(),p=s.supplierProfiles[0];p.isClosed=true;
  for(const service of s.supplierServices)Object.assign(service,{categoryCode:'document_publication'});
- for(const item of s.catalogItems)Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing'});
+ for(const item of s.catalogItems)Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
  const body={location:p.shop};
  for(let n=1;n<=4;n++)pingPrinterDemand(s,{...actors.client,id:`client-${n}`},body,{at:at(n),id});
  assert.equal(s.notifications.filter(n=>n.type==='printer_demand'&&n.userId==='supplier').length,2);

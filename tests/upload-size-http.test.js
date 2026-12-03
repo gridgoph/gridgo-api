@@ -3,11 +3,11 @@ import { readdir } from 'node:fs/promises';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { MAX_FILE_SIZE, MAX_MULTIPART_SIZE } from '../src/attachments.js';
 import { createDatabase } from '../src/database.js';
 import { saveParityApi, setupSaveParity } from './fixtures/save-parity.js';
 
 const MiB = 1024 * 1024;
+const largeFileCap = 99_000_000;
 const boundary = 'gridgo-upload-test';
 const uploadSpool = new URL('../.tmp/uploads/', import.meta.url);
 const chunk = Buffer.alloc(256 * 1024);
@@ -144,8 +144,11 @@ test('streamed upload limits, concurrent intake, and retries over HTTP', { skip:
   }
 
   await t.test('refuses a declared oversized HTTP envelope before asking for bytes', async () => {
-    const result = await sendUpload(api, 'supplier', { size: MAX_MULTIPART_SIZE, headerOnly: true });
-    assertTooLarge(result, MAX_FILE_SIZE, undefined);
+    const { prefix, suffix } = multipart('fulfilment_proof');
+    const size = 100_000_001 - Buffer.byteLength(prefix + suffix);
+    const result = await sendUpload(api, 'supplier', { size, headerOnly: true });
+    assertTooLarge(result, largeFileCap, undefined);
+    assert.match(result.body.message, /100 MB/);
     assert.equal(result.headers.connection, 'close');
     assert.equal(writes.size, 0);
   });
@@ -163,15 +166,16 @@ test('streamed upload limits, concurrent intake, and retries over HTTP', { skip:
     assert.equal(writes.size, 0);
   });
 
-  await t.test('accepts exactly 200 MiB and returns JSON for one byte over in a chunked upload', async () => {
+  await t.test('accepts the exact file cap and returns JSON for one byte over in a chunked upload', async () => {
     writes.clear();
-    const ready = await sendUpload(api, 'supplier', { size: MAX_FILE_SIZE });
+    const ready = await sendUpload(api, 'supplier', { size: largeFileCap });
     assertReady(ready);
-    assert.equal(ready.body.file.size, MAX_FILE_SIZE);
-    assert.deepEqual([...writes.values()], [MAX_FILE_SIZE]);
-    const oversized = await sendUpload(api, 'supplier', { size: MAX_FILE_SIZE + 1, chunked: true });
-    assertTooLarge(oversized, MAX_FILE_SIZE, 'fulfilment_proof');
-    assert.deepEqual([...writes.values()], [MAX_FILE_SIZE]);
+    assert.equal(ready.body.file.size, largeFileCap);
+    assert.deepEqual([...writes.values()], [largeFileCap]);
+    const oversized = await sendUpload(api, 'supplier', { size: largeFileCap + 1, chunked: true });
+    assertTooLarge(oversized, largeFileCap, 'fulfilment_proof');
+    assert.match(oversized.body.message, /100 MB/);
+    assert.deepEqual([...writes.values()], [largeFileCap]);
   });
 
   await t.test('accepts file-first native multipart and rejects empty and mismatched files', async () => {

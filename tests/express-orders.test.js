@@ -131,7 +131,8 @@ test('lifecycle sweep honors five-minute boundaries and cancels on the third con
  const {addShop}=await import('./fixtures/scheduling.js');
  const {expireShopAcceptances}=await import('../src/shop-recovery.js');
  const {store,client}=setup();addShop(store,'shop_c',{express:true,lat:7.10,lng:125.61});
- const item=store.catalogItems.at(-1);item.pricingUnit='per_page';item.subcategoryCode='document_printing';store.supplierServices.at(-1).categoryCode='document_publication';
+ Object.assign(store.catalogItems.at(-1),{pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
+ store.supplierServices.at(-1).categoryCode='document_publication';
  let n=0;const id=p=>`${p}_${++n}`;
  const order={id:'timed',orderType:'express',clientId:client.id,supplierId:'shop_a',state:'supplier_assigned',fulfillmentMode:'pickup',totalMinor:330,
   timeline:[],payments:{initial:{status:'confirmed',amountMinor:330}},payoutMilestones:[],expressOrder:{version:1,location:{lat:7.064,lng:125.6085},originalSupplierId:'shop_a',declines:0,events:[]}};
@@ -162,6 +163,39 @@ test('standard catalogue choices follow print settings and cannot include paid c
  store.catalogOptions=[['bw','colour','Black and white'],['colour_choice','colour','Colour'],['a4','size','A4'],['stock','paper','70gsm bond'],['binding','extra','Binding']].map(([id,optionGroupId,label])=>({id,optionGroupId,label,priceModifierMinor:200,active:true}));
  assert.deepEqual(expressCatalogOptions(store,item,{colour:'bw',paper:'a4'}),{optionIds:['bw','stock','a4'],paperStock:'70gsm bond',rateMinor:300});
  assert.throws(()=>expressCatalogOptions(store,item,{colour:'bw',paper:'long'}),e=>e.code==='express_listing_configuration_required');
+});
+test('Express Plans select a required size option using its sheet dimensions', async () => {
+  const { expressCatalogOptions } = await import('../src/express-orders.js');
+  const { store } = setup();
+  const item = store.catalogItems[0];
+  item.subcategoryCode = 'blueprint_cad_plotting';
+  store.catalogOptionGroups = [{ id: 'size', catalogItemId: item.id, name: 'Size', kind: 'spec', required: true }];
+  const size = { id: 'plan_size', optionGroupId: 'size', active: true, priceModifierMinor: 0 };
+  const print = { printVersion: 2, productType: 'plans', colour: 'bw' };
+  const cases = [
+    ['20x30', '20x30'],
+    ['20x30', '20" x 30"'],
+    ['24x36', '24” X 36'],
+    ['30x40', '30 × 40″'],
+    ['20x30', "20'' by 30''"],
+    ['20x30', "30' X 20"],
+    ['20x30', '20in x 30in'],
+    ['24x36', ' 24\tinches BY  36 inch '],
+    ['30x40', '30 by 40 IN'],
+    ['a2', 'A2'],
+    ['a1', ' a1 '],
+    ['a0', 'A0'],
+  ];
+  for (const [paper, label] of cases) {
+    store.catalogOptions = [{ ...size, label }];
+    assert.deepEqual(expressCatalogOptions(store, item, { ...print, paper }).optionIds, [size.id], label);
+  }
+
+  for (const label of ['20" x 31"', '120 x 30', 'A2', '20 x 30 cm', '20x30 / A2']) {
+    store.catalogOptions = [{ ...size, label }];
+    assert.throws(() => expressCatalogOptions(store, item, { ...print, paper: '20x30' }),
+      error => error.code === 'express_listing_configuration_required', label);
+  }
 });
 test('Express status projection maps every client state without exposing credentials before ready',async()=>{
  const {expressStatus}=await import('../src/express-orders.js');

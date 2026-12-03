@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fixture, actors, id, audit, AT } from "./fixtures/reschedule.js";
 import { defaultAcceptedFileFormats } from "../src/reference-data.js";
 import { defaultProductTemplates } from "../src/product-template-data.js";
+import { defaultTaxonomy } from "../src/taxonomy.js";
 import {
   routeProductTemplates,
   convertPriceTable,
@@ -111,6 +112,32 @@ test("first catalogue has eight groups, positive configured ranges, stock photos
   }
   assert.ok(ts.some((t) => t.options.some((o) => o.label.includes("A3"))));
 });
+
+test("a document template leaves Express off until the shop opts in with layouts", async () => {
+  const s = setup();
+  s.taxonomy = defaultTaxonomy();
+  s.supplierServices.find((service) => service.id === "service_supplier").categoryCode = "document_publication";
+  const template = s.productTemplates.find((entry) => entry.subcategoryCode === "document_printing");
+  assert.equal(template.express, true);
+  const body = {
+    ...product(s),
+    templateId: template.id,
+    prices: [{ optionKey: template.options[0].key, priceMinor: 500 }],
+  };
+  const created = await call(s, "supplier", "POST", "/me/template-products", body);
+  assert.equal(created.status, 201);
+  assert.equal(created.body.item.express, false);
+  assert.deepEqual(created.body.item.printLayouts, []);
+
+  const item = s.catalogItems.find((row) => row.id === created.body.item.id);
+  const path = `/me/template-products/${item.id}`;
+  await call(s, "supplier", "PUT", path, { ...body, expectedVersion: item.version });
+  assert.equal(item.express, false);
+  Object.assign(item, { express: true, printLayouts: ["fit_to_paper"] });
+  await call(s, "supplier", "PUT", path, { ...body, expectedVersion: item.version });
+  assert.equal(item.express, true);
+});
+
 test("template product needs price review only, goes live on approval, flags unusual prices", async () => {
   const s = setup();
   const result = await call(

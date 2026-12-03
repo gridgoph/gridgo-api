@@ -63,9 +63,15 @@ test('fresh shops without tiers use approved shop B&W/colour rates and Light def
 test('Plans use explicit shop prices for the exact type and dimensions',async()=>{
  const {store,file,call}=setup();
  for(const item of store.catalogItems)Object.assign(item,{subcategoryCode:'blueprint_cad_plotting',expressPricing:{plans:{whiteprint:{'20x30':{bw:3000,colour:6000},a2:{bw:2000,colour:4000}},blue_paper:{'20x30':{blue:3500}}}}});
+ const item = store.catalogItems.find(item => item.supplierId === 'shop_a');
+ store.catalogOptionGroups.push({ id: 'plan_sizes', catalogItemId: item.id, name: 'Size', kind: 'spec', required: true });
+ store.catalogOptions.push({ id: 'plan_20x30', optionGroupId: 'plan_sizes', label: '20" x 30"', active: true, priceModifierMinor: 0 });
  const plan={fileId:file.fileId,copies:2,paper:'20x30',planType:'whiteprint',colour:'bw',sides:'one',orientation:'auto',layout:'fit_to_paper',acceptedWarnings:[]};
  const variant=ensureExpressPreview(store,file,plan,'plans',AT);Object.assign(variant.analysis,{status:'failed',error:'colour_print_resolution_limit'});
- const draft=await call('POST','/express/drafts',{supplierId:'shop_a',location,fulfillmentMode:'pickup',productType:'plans',files:[plan]});
+ const request = { location, fulfillmentMode: 'pickup', productType: 'plans', files: [plan] };
+ const map = await call('POST', '/express/shops', request);
+ const draft = await call('POST', '/express/drafts', { ...request, supplierId: 'shop_a' });
+ assert.equal(map.body.shops.find(shop => shop.supplierId === 'shop_a')?.price?.totalMinor, draft.body.quote.totalMinor);
  const line=store.cartLines.find(l=>l.cartId===draft.body.cartId);assert.equal(line.expressPrint.rateMinor,3000);assert.equal(line.expressPrint.planType,'whiteprint');
  assert.equal(line.expressPrint.renderStatus,'fallback');assert.equal(line.expressPrint.paper,'20x30');
  for(const change of [{orientation:'portrait'},{sides:'two'},{planType:'blue_paper',colour:'colour'},{paper:'a4'}])await assert.rejects(call('POST','/express/drafts',{supplierId:'shop_a',location,fulfillmentMode:'pickup',productType:'plans',files:[{...plan,...change}]}));

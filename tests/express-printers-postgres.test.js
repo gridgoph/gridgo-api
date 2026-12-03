@@ -110,6 +110,40 @@ test('file-aware opt-in lists an approved shop that cannot print the selected pa
  assert.equal((await db.query('SELECT count(*)::int AS n FROM client_carts')).rows[0].n,0);
 });
 
+test('a legacy document listing with Express on and no layouts is unavailable until an approved layout exists', {skip}, async t => {
+ const {db,api,request}=await setup(t,'a3');
+ await db.query("UPDATE supplier_catalog_items SET print_layouts='{}' WHERE id='item_supplier'");
+
+ const preview=()=>api('client','POST','/express/shops',{...request,includeUnavailable:true});
+ const before=ok(await preview());
+ assert.deepEqual(before.shops.map(shop=>[shop.supplierId,shop.selectable]),[['replacement',true],['supplier',false]]);
+ assert.equal(before.shops[1].unavailableReason,'product_not_offered');
+ const unquoted=ok(await api('client','GET','/express/shops?lat=7.06&lng=125.6'));
+ assert.deepEqual(unquoted.shops.map(shop=>shop.supplierId),['replacement']);
+
+ const staff=ok(await api('ops','GET','/ops/catalog-items/item_supplier'));
+ assert.equal(staff.item.express,false);
+ assert.equal(staff.item.expressUnavailableReason,'express_requires_print_layout');
+ const saved=await api('supplier','PATCH','/me/catalog-items/item_supplier',{expectedVersion:staff.item.version,express:true},supplier);
+ assert.equal(saved.status,400);
+ assert.equal(saved.body.error,'express_requires_print_layout');
+ assert.equal(saved.body.field,'printLayouts');
+ assert.deepEqual(saved.body.allowed,['fit_to_paper','actual_size_centered','actual_size_original_position']);
+
+ const {item:pending}=ok(await api('supplier','PATCH','/me/catalog-items/item_supplier',{
+  expectedVersion:staff.item.version,printLayouts:['fit_to_paper'],
+ },supplier));
+ assert.equal(pending.reviewStatus,'pending');
+ assert.equal(ok(await preview()).shops.find(shop=>shop.supplierId==='supplier').selectable,false);
+ ok(await api('ops','POST','/ops/catalog-reviews/item_supplier/decision',{
+  expectedVersion:pending.version,status:'approved',photosUnbranded:true,
+ }));
+ const ready=ok(await preview()).shops.find(shop=>shop.supplierId==='supplier');
+ assert.equal(ready.selectable,true);
+ const draft=ok(await api('client','POST','/express/drafts',{...request,supplierId:'supplier'}));
+ assert.equal(ready.price.totalMinor,draft.quote.totalMinor);
+});
+
 test('Express map and Nearest use the selected product family on file-aware POST and GET', {skip}, async t => {
  const {db,api,request}=await setup(t,'a3');
  const store=await loadStore(db);

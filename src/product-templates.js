@@ -359,6 +359,7 @@ export async function routeProductTemplates(args) {
         item: privateCatalogItem(
           store,
           createProduct(store, supplierId, body, args, true, item),
+          { staff },
         ),
       },
       mutated: true,
@@ -379,7 +380,7 @@ export async function routeProductTemplates(args) {
     );
     return {
       status: 201,
-      body: { item: privateCatalogItem(store, item) },
+      body: { item: privateCatalogItem(store, item, { staff }) },
       mutated: true,
     };
   }

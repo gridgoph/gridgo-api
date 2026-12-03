@@ -1950,3 +1950,58 @@ test("Express: a new listing starts with it off unless the shop sends it", async
   } });
   assert.equal(express.body.item.express, true);
 });
+
+const requiresExpressLayout = {
+  status: 400,
+  code: "express_requires_print_layout",
+  details: { field: "printLayouts", allowed: ["fit_to_paper", "actual_size_centered", "actual_size_original_position"] },
+};
+
+test("Express: creating a document listing enabled requires a print layout", async () => {
+  const store = fixture({ subcategoryCode: "document_printing" });
+  store.supplierServices[0].categoryCode = "document_publication";
+  const create = (fields) => catalogCall(store, { method: "POST", path: "/me/catalog-items", body: {
+    supplierServiceId: "service", subcategoryCode: "document_printing", name: "Documents", pricingUnit: "per_page",
+    basePriceMinor: 500, express: true, ...fields,
+  } });
+
+  await assert.rejects(create({}), requiresExpressLayout);
+  await assert.rejects(create({ printLayouts: [] }), requiresExpressLayout);
+  assert.equal(store.catalogItems.length, 1);
+
+  const created = await create({ printLayouts: ["fit_to_paper"] });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.item.express, true);
+  assert.deepEqual(created.body.item.printLayouts, ["fit_to_paper"]);
+});
+
+test("Express: document layout edits preserve the layout requirement and approved-view boundary", async () => {
+  const store = fixture({ subcategoryCode: "document_printing" });
+  store.supplierServices[0].categoryCode = "document_publication";
+  const item = store.catalogItems[0];
+  item.pricingUnit = "per_page";
+  const patch = (body) => catalogCall(store, { method: "PATCH", path: "/me/catalog-items/item", body });
+  const staffRead = () => reviewCall(store, "/ops/catalog-items/item", {}, undefined, "GET");
+
+  await assert.rejects(patch({ expectedVersion: 3, express: true }), requiresExpressLayout);
+  const configured = await patch({ expectedVersion: 3, express: true, printLayouts: ["fit_to_paper"] });
+  assert.equal(configured.body.item.express, true);
+  assert.equal(configured.body.item.reviewStatus, "pending");
+  assert.equal(configured.body.item.expressUnavailableReason, "express_requires_print_layout");
+  assert.equal(publicCatalogItem(store, item).express, false);
+  assert.equal((await staffRead()).body.item.express, false);
+  assert.equal((await reviewCall(store, "/ops/catalog-reviews", {}, undefined, "GET")).body.items[0].express, false);
+
+  const approved = await reviewCall(store, "/ops/catalog-reviews/item/decision", {
+    expectedVersion: 4, status: "approved", photosUnbranded: true,
+  });
+  assert.equal(approved.body.item.express, true);
+  assert.equal(publicCatalogItem(store, item).express, true);
+
+  await assert.rejects(patch({ expectedVersion: 5, printLayouts: [] }), requiresExpressLayout);
+  assert.equal(item.version, 5);
+  assert.deepEqual(item.printLayouts, ["fit_to_paper"]);
+  const disabled = await patch({ expectedVersion: 5, express: false, printLayouts: [] });
+  assert.equal(disabled.body.item.express, false);
+  assert.deepEqual(disabled.body.item.printLayouts, []);
+});

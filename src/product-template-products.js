@@ -221,7 +221,10 @@ export function createProduct(
       template.subcategoryCode === "tarpaulins_outdoor_banners" ? width : null,
     minimumOrderQuantity: body.minimumOrderQuantity ?? null,
     fileFormatMode: "override",
-    express: template.express === true,
+    // A shop opts its document listing in once it configures print layouts.
+    express: template.subcategoryCode === "document_printing"
+      ? item.subcategoryCode === "document_printing" && item.express === true
+      : template.express === true,
     active: staff ? false : (item.active ?? true),
     ...productionTimeFields(
       chip.productionTime,
