@@ -2,7 +2,7 @@
 export async function up(pgm) {
   pgm.sql(`
     UPDATE platform_settings SET settings =
-      '{"expressAskPriceVisible":false,"expressAskPriceAutoLive":false}'::jsonb || settings, version=version+1
+      '{"expressAskPriceVisible":false,"expressAskPriceAutoLive":false}'::jsonb || settings
     WHERE NOT settings ?& ARRAY['expressAskPriceVisible','expressAskPriceAutoLive'];
 
     ALTER TABLE platform_settings ADD CONSTRAINT platform_settings_express_ask_price_check CHECK (
