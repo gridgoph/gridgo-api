@@ -924,6 +924,8 @@ existing colour worker. It returns `202 {files:[{fileId,analysisKey,status}]}` w
 pending; repeat the same POST to read the result without adding another job.
 A failed job may be retried with top-level `retry:true` after 30 seconds. No
 renderer runs inside the HTTP mutation transaction.
+Plans previously refused at the document raster limit are requeued on the
+next preview request after that cooldown.
 
 ```json
 {
@@ -972,8 +974,8 @@ original contains pale colours. Ready results include `pages` with original
 cart `expressPrint` additionally expose measured/applied tiers, `youSet` and counts
 without shop page prices.
 
-Document orientation is `auto | portrait | landscape`; Auto follows each source
-page independently. Layout is `fit_to_paper | actual_size_centered |
+Documents and Plans accept `orientation` of `auto | portrait | landscape`.
+Auto follows each source page independently. Layout is `fit_to_paper | actual_size_centered |
 actual_size_original_position` (Fit to page, Centred, Top-left). Measurement and
 production share the same placement calculation, including margins and clipping.
 The ready `outputFileId` is a private PDF containing exactly the selected pages
@@ -1061,7 +1063,7 @@ its released response and cannot quote a cheapest total.
 
 New Plans requests use `productType:"plans"`, `planType:"whiteprint"|"blue_ink"|
 "blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0`.
-Orientation must be Auto and sides must be One. Whiteprint accepts
+Orientation defaults to Auto, and sides must be One. Whiteprint accepts
 `colour:"bw"|"colour"`; Blue ink and Blue paper require `colour:"blue"` and convert
 all marks to blue ink. Blue paper uses a blue viewer backdrop; unmarked areas in
 the production PDF remain transparent so the printer adds no background ink.
@@ -1081,12 +1083,15 @@ still use the exact paper keys above.
 ### Bounds, fallback and production privacy
 
 Preparation accepts PDF, PNG, JPEG and WebP, up to 64 MiB and 200 PDF pages.
-PDF rasterization preserves at least 300 dpi at the final placement (rather
-than stretching a small source raster), with a 10000-pixel long-side cap and
-100 MiB decoded-page limit; oversized pages fail explicitly rather than silently
-lowering resolution. The complete private PDF is capped at 64 MiB. Jobs run in a bounded worker thread, off the HTTP event loop, with the
-existing single renderer lock, restricted subprocess environment, per-command
-25-second timeout, roughly 90-second overall budget and temporary-file cleanup.
+PDF rasterization preserves at least 300 dpi at final placement. Documents have
+a 10000-pixel long-side cap and a 100 MiB decoded-page limit. Large Plans render
+in strips of up to 48 MiB across a canvas up to A0 at 300 dpi. Their colour
+coverage is sampled from a separate 1200-pixel render. Dense whiteprint strips
+can use high-quality JPEG compression at the same resolution. The complete
+private PDF is capped at 64 MiB. Jobs run in a bounded worker thread, off the
+HTTP event loop, with the existing single renderer lock, restricted subprocess
+environment, per-command 25-second timeout, roughly 90-second overall budget
+and temporary-file cleanup.
 At most 32 immutable analysis/render variants are retained per upload.
 
 Pending preparation returns `409 express_preview_pending` from draft/map quoting;

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import * as renderer from '../src/express-print-renderer.js';
 import {expressPrintRequest} from '../src/express-print.js';
-import {previewPdf} from './helpers/preview-fixtures.mjs';
+import {planPdf,previewPdf} from './helpers/preview-fixtures.mjs';
 import {renderArtworkPreview} from '../src/artwork-preview-renderer.js';
 import {renderColourAnalysis,readPpm} from '../src/colour-renderer.js';
 import {colourSettings} from '../src/colour-pricing.js';
@@ -42,7 +42,7 @@ test('a page range becomes the exact production PDF and blue paper is single-ink
  assert.equal(typeof renderer.renderExpressPrint,'function');
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'express-plan-test-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
  const input=path.join(dir,'input.pdf');await fs.writeFile(input,previewPdf());
- const request=expressPrintRequest({}, {paper:'a2',planType:'blue_paper',colour:'blue',orientation:'auto',sides:'one',layout:'fit_to_paper',pageRange:'2'},'plans');
+ const request=expressPrintRequest({}, {paper:'a1',planType:'blue_paper',colour:'blue',orientation:'auto',sides:'one',layout:'fit_to_paper',pageRange:'2'},'plans');
  const result=await renderer.renderExpressPrint(input,{detectedContentType:'application/pdf'},request);
  assert.equal(result.pages.length,1);assert.equal(result.pages[0].page,2);assert.equal(result.pages[0].printColour,'blue');
  assert.ok(result.bytes.length<64*1024*1024);assert.ok(result.bytes.includes(Buffer.from('/SMask')),'blue ink uses a transparent mask, never an inked paper background');
@@ -65,9 +65,9 @@ test('production preparation runs in a bounded worker with the same rendering re
  assert.deepEqual(threaded.pages,direct.pages);assert.ok(Buffer.isBuffer(threaded.bytes));assert.ok(threaded.bytes.equals(direct.bytes));
 });
 
-test('a print exceeding the final-resolution bounds fails explicitly instead of stretching pixels',async t=>{
+test('an actual-size plan exceeding the A0 raster bounds fails explicitly',async t=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'express-resolution-test-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
- const input=path.join(dir,'input.pdf');await fs.writeFile(input,previewPdf());
- const request=expressPrintRequest({}, {paper:'a0',planType:'whiteprint',colour:'bw',sides:'one',layout:'fit_to_paper'},'plans');
- await assert.rejects(renderer.renderExpressPrint(input,{detectedContentType:'application/pdf'},request),{code:'colour_print_resolution_limit'});
+ const input=path.join(dir,'input.pdf');await fs.writeFile(input,planPdf(5000,5000));
+ const request=expressPrintRequest({}, {paper:'a0',planType:'whiteprint',colour:'bw',sides:'one',layout:'actual_size_centered'},'plans');
+ await assert.rejects(renderer.renderExpressPrint(input,{detectedContentType:'application/pdf'},request),{code:'colour_plan_resolution_limit'});
 });

@@ -25,13 +25,16 @@ test('orientation and layout share the placement used for colour measurement',()
  assert.ok(Math.abs(colour.measurePrintedColour(page,paper,'fit_to_paper',colour.colourSettings(), 'portrait').strongColourBps-3536)<25);
  assert.ok(colour.measurePrintedColour(page,paper,'fit_to_paper',colour.colourSettings(), 'landscape').strongColourBps>7000);
 });
-test('Plans normalize exact sizes, one side and Auto orientation, locking blue ink',()=>{
+test('Plans normalize exact sizes, one side and the same orientation choices as Documents',()=>{
  assert.equal(typeof express.normalizeExpressPrint,'function');
- for(const paper of ['20x30','24x36','30x40','a2','a1','a0']){
-  const print=express.normalizeExpressPrint({paper,planType:'blue_paper',colour:'blue',sides:'one',orientation:'auto',layout:'fit_to_paper'},'plans');
+ const input={paper:'a2',planType:'blue_paper',colour:'blue',sides:'one',layout:'fit_to_paper'};
+ for(const paper of ['20x30','24x36','30x40','a2','a1','a0'])for(const orientation of [undefined,'auto','portrait','landscape']){
+  const print=express.normalizeExpressPrint({...input,paper,orientation},'plans');
   assert.equal(print.ink,'blue');assert.equal(print.paperColour,'blue');assert.equal(print.paper,paper);
+  assert.equal(print.orientation,orientation??'auto');
  }
- for(const change of [{orientation:'portrait'},{sides:'two'},{colour:'colour'},{paper:'a4'}])assert.throws(()=>express.normalizeExpressPrint({paper:'a2',planType:'blue_paper',colour:'blue',sides:'one',layout:'fit_to_paper',...change},'plans'));
+ assert.throws(()=>express.normalizeExpressPrint({...input,orientation:'square'},'plans'),{code:'invalid_express_orientation'});
+ for(const change of [{sides:'two'},{colour:'colour'},{paper:'a4'}])assert.throws(()=>express.normalizeExpressPrint({...input,...change},'plans'));
 });
 
 test('shop tier rates are validated independently per paper and participate in listing review',async()=>{
