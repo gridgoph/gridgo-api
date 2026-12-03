@@ -50,6 +50,13 @@ The database files live only on the explicitly named volume `gridgo_postgres_dat
 
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
 
+Caddy should stream `POST /files` to `gridgo-api:8787` without request buffering.
+If Caddy applies a body limit on that route, set it above the API's 100,000,000-byte
+multipart limit so Caddy can pass through the API's structured size refusals.
+The public Cloudflare path budgets 100,000,000 bytes for the entire request body.
+The API caps artwork and eligible proofs at 99,000,000 bytes to leave room for
+multipart framing. See [File upload intake](STORAGE_API.md#post-files--streamed-upload).
+
 The API image carries Alpine `fontconfig`, `font-urw-base35` and `font-dejavu`.
 The image installs `deploy/99-gridgo-pdf-fonts.conf` so Helvetica/Arial resolve
 to Nimbus Sans, Times to Nimbus Roman, Courier to Nimbus Mono PS, Symbol to

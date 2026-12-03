@@ -31,9 +31,10 @@ import { payoutPlanFor, payoutStageFor } from "./payout-plan.js";
 import { MAX_PROOFS_PER_MILESTONE, addStageProof, distinctProofIds, stageListsProof } from "./payout-proofs.js";
 import { publicCatalogMediaFile, publicSupplierShop } from "./supplier-catalog.js";
 
-export const MAX_FILE_SIZE = 200 * 1024 * 1024;
+// Leave 1 MB for multipart framing under the public edge's 100 MB body limit.
+export const MAX_MULTIPART_SIZE = 100_000_000;
+export const MAX_FILE_SIZE = 99_000_000;
 const MAX_MULTIPART_OVERHEAD = 1024 * 1024;
-export const MAX_MULTIPART_SIZE = MAX_FILE_SIZE + MAX_MULTIPART_OVERHEAD;
 
 const KINDS = new Set([
   "artwork",
@@ -238,7 +239,8 @@ function fail(status, code, message, details) {
 
 function rejectOversizeFile(maxBytes, purpose) {
   const maxMiB = maxBytes / 1024 / 1024;
-  fail(413, "file_too_large", `This file exceeds the ${maxMiB} MiB limit. Choose a smaller file and try again.`, {
+  const label = maxBytes === MAX_FILE_SIZE ? "100 MB" : `${maxMiB} MiB`;
+  fail(413, "file_too_large", `This file exceeds the ${label} limit. Choose a smaller file and try again.`, {
     maxBytes,
     maxMiB,
     ...(purpose && { purpose }),
@@ -274,7 +276,7 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
   const boundary = multipartBoundary(contentType);
   const tempDir = options.tempDir || path.join(process.cwd(), ".tmp", "uploads");
   const maxFileSize = options.maxFileSize ?? MAX_FILE_SIZE;
-  const maxRequestSize = maxFileSize + MAX_MULTIPART_OVERHEAD;
+  const maxRequestSize = Math.min(MAX_MULTIPART_SIZE, maxFileSize + MAX_MULTIPART_OVERHEAD);
   if (options.contentLength > maxRequestSize) rejectOversizeFile(maxFileSize);
   const firstDelimiter = Buffer.from(`--${boundary}`);
   const delimiter = Buffer.from(`\r\n--${boundary}`);
@@ -644,7 +646,7 @@ export function authorizeFileUpload(user, purpose) {
  * How much of an upload to read back when looking for its measurements.
  *
  * Sixteen mebibytes from the front. A document states its page tree and its
- * page box near the beginning; the rest of the file is ink. Reading a 200 MiB
+ * page box near the beginning; the rest of the file is ink. Reading a 100 MB
  * banner in full to learn it is 3x6 feet would spend the upload's whole budget
  * on a field the client can type in four keystrokes.
  */

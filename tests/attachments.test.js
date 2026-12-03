@@ -6,7 +6,6 @@ import { Readable } from "node:stream";
 
 import {
   AttachmentError,
-  MAX_FILE_SIZE,
   attachFileReference,
   attachRiderDocument,
   authorizeFileAttach,
@@ -143,7 +142,7 @@ test("refuses an oversized multipart envelope without reading from the request",
   }());
   await expectErrorAsync(
     () => parseMultipartStream(input, "multipart/form-data; boundary=upload", {
-      contentLength: MAX_FILE_SIZE + 1024 * 1024 + 1,
+      contentLength: 100_000_001,
     }),
     413,
     "file_too_large",
@@ -195,13 +194,30 @@ test("sniffs supported signatures and tolerates only empty/generic declared MIME
   }
 });
 
-test("rejects declared type, signature mismatch, HEIC, empty, and oversize specifically", () => {
+test("rejects declared type, signature mismatch, HEIC, and empty files specifically", () => {
   expectError(() => validateUpload({ originalFilename: "x.pdf", declaredContentType: "text/plain", sniffBytes: Buffer.from("%PDF-"), size: 12 }), 415, "invalid_file_type");
   expectError(() => validateUpload({ originalFilename: "x.jpg", declaredContentType: "image/jpeg", sniffBytes: Buffer.from("%PDF-"), size: 12 }), 415, "invalid_file_type");
   const heic = Buffer.concat([Buffer.alloc(4), Buffer.from("ftypheic"), Buffer.alloc(8)]);
   expectError(() => validateUpload({ originalFilename: "x.heic", declaredContentType: "image/heic", sniffBytes: heic, size: 20 }), 415, "invalid_file_type");
   expectError(() => validateUpload({ originalFilename: "x.pdf", declaredContentType: "application/pdf", sniffBytes: Buffer.alloc(0), size: 0 }), 400, "file_empty");
-  expectError(() => validateUpload({ originalFilename: "x.pdf", declaredContentType: "application/pdf", sniffBytes: Buffer.from("%PDF-"), size: MAX_FILE_SIZE + 1 }), 413, "file_too_large");
+});
+
+test("artwork and large proof purposes accept the file cap and reject one byte over", () => {
+  const maxBytes = 99_000_000;
+  const image = {
+    originalFilename: "sample.png",
+    declaredContentType: "image/png",
+    sniffBytes: Buffer.from("89504e470d0a1a0a", "hex"),
+  };
+  for (const purpose of ["artwork", "packing_photo", "finished_product_photo", "production_photo", "fulfilment_proof"]) {
+    assert.equal(validateUpload({ ...image, size: maxBytes }, purpose), "image/png");
+    assert.throws(() => validateUpload({ ...image, size: maxBytes + 1 }, purpose), {
+      status: 413,
+      code: "file_too_large",
+      message: "This file exceeds the 100 MB limit. Choose a smaller file and try again.",
+      details: { maxBytes, maxMiB: maxBytes / (1024 * 1024), purpose },
+    });
+  }
 });
 
 test("purpose policies gate role, media family, and the 20 MiB image limit", () => {
