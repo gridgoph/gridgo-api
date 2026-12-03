@@ -1,7 +1,11 @@
 export const EXPRESS_REPLACEMENT_LIMIT = 2;
 export const EXPRESS_REPLACEMENT_WINDOW_MS = 60_000;
+export const EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS = 10;
+export const EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS = 900_000;
+export const EXPRESS_SHOP_ARTWORK_ROUTE = /^\/orders\/([^/]+)\/express\/artwork\/([^/]+)\/(download|preview)$/;
 export const expressReplacementDefaults = Object.freeze({
   expressFileReplacementEnabled: false,
+  expressFileReplacementScopedReadsEnabled: false,
   expressFileReplacementAcknowledgementRequired: false,
 });
 
@@ -14,6 +18,22 @@ const LOCKED = new Set(['production', 'supplier_self_qc', 'ready_for_dispatch', 
 
 export function replacementLocked(order) {
   return LOCKED.has(order.state) || (order.timeline || []).some(event => LOCKED.has(event.state));
+}
+
+export function expressScopedArtworkActive(settings, order) {
+  return order.orderType === 'express' && (settings.expressFileReplacementScopedReadsEnabled === true
+    || settings.expressFileReplacementEnabled === true || replacementCount(order) > 0);
+}
+
+export function expressScopedArtworkReads(order) {
+  if (!order?.expressOrder || order.groupOrder || order.basketId || order.removedAt || order.state === 'cancelled'
+    || replacementLocked(order)) return [];
+  const prints = expressProductionPrints(order, { includePending: true });
+  const fileIds = [...new Set(prints.map(print => print.fileId).filter(Boolean))];
+  return fileIds.map(fileId => {
+    const path = `/orders/${encodeURIComponent(order.id)}/express/artwork/${encodeURIComponent(fileId)}`;
+    return { fileId, downloadPath: `${path}/download`, previewPath: `${path}/preview` };
+  });
 }
 
 export const replacementError = Object.freeze({

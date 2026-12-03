@@ -1802,12 +1802,25 @@ printer-demand budget are in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API
 ## File replacement (EFF9504F)
 
 The API rollout covers unpaid re-send and paid same- or lower-cost replacements.
-Keep `expressFileReplacementEnabled` and
-`expressFileReplacementAcknowledgementRequired` off until the companion apps
-support this contract. Both booleans default to `false`. Super Admin sets them
+The Super Admin settings `expressFileReplacementEnabled`,
+`expressFileReplacementScopedReadsEnabled`, and
+`expressFileReplacementAcknowledgementRequired` default to `false`. Change them
 through the existing versioned `PATCH /settings`. Authenticated apps read them
-from `GET /settings`. Disabling rollout prevents new requests. A pending shop
-decision can still resolve and applied replacements remain effective.
+from `GET /settings`.
+
+Deploy the scoped read routes to every API replica and release the companion
+apps before enabling `expressFileReplacementScopedReadsEnabled`. This switches
+the shop order views to guarded artwork paths, caps new direct shop links for
+Express artwork at ten seconds, and sets
+`expressFileReplacementDirectUrlsDrainUntil` 15 minutes ahead. Keep
+`expressFileReplacementEnabled` off until that timestamp and until the
+previously issued long-lived links have expired. Their configured TTL was at
+most 15 minutes. Enabling replacement before scoped reads returns
+`409 express_file_replacement_scoped_reads_required`. Enabling during the
+drain returns `409 express_file_replacement_direct_urls_draining` with
+`drainUntil`. Enable acknowledgement enforcement only after the client apps
+send the new field. Disabling replacement prevents new requests. A pending
+shop decision can still resolve and applied replacements remain effective.
 
 ### Acknowledge before paying
 
@@ -1897,13 +1910,28 @@ Expiry also closes the offer automatically. Both preserve the original
 production file, shop assignment, order state and money, and record the
 decision in `fileReplacement.latest`.
 
-Once the replacement is sent, the shop can no longer request the superseded
-file or generate another signed URL for it through this order. During rollout
-new shop download and preview signatures for Express artwork last at most
-60 seconds. A URL issued earlier expires on its original deadline, and
-downloaded copies remain on the receiving device. Decline or expiry restores
-access to the original file and ends access to the proposed file. An independent
-order granting access to the same upload keeps its own access rules.
+### Shop artwork reads
+
+When scoped reads are enabled, shop order views expose
+`expressOrder.artworkReads: [{fileId,downloadPath,previewPath}]` for current
+print files. The shop app should use these paths with its Clerk session and
+selected shop context. Both are GET routes:
+
+- `/orders/:orderId/express/artwork/:fileId/download` serves the current
+  production file, including the prepared output for print version 2.
+- `/orders/:orderId/express/artwork/:fileId/preview?page=N` serves preview
+  page N, defaulting to page 1.
+
+Both respond with `307` and a private, non-cacheable redirect to MinIO.
+Each request rechecks the assigned shop's work authorization, the order's
+Printing lock, and the current file. An inactive assignment, locked order,
+or superseded file returns `403 forbidden`. The old order-scoped path stops
+working as soon as the replacement commits. A MinIO URL minted before that
+commit can still be used for the remainder of its at-most-ten-second lifetime
+once the rollout drain is complete. Copies already downloaded stay on the
+receiving device. A decline or expiry restores original-file access and
+withdraws the proposed file. Clients, Operations, Super Admin, and a shop
+with an independent order for the same file retain their respective access.
 
 Other errors include `404 express_file_replacement_disabled`,
 `404 express_file_replacement_line_not_found`,
@@ -1930,3 +1958,27 @@ successor and derive the first shop answer from that attempt. The list uses
 the standard staff review-data scope. Entries carry no file IDs or payment
 proofs. The send and each paid decision also write a durable audit entry and
 inbox notifications.
+
+
+### Rollback
+
+Turn `expressFileReplacementEnabled` and
+`expressFileReplacementAcknowledgementRequired` off before an application
+rollback. Keep the API version serving existing replacements in place while
+pending shop offers resolve. Disable scoped reads only after companion app
+compatibility has been checked. Re-enabling scoped reads starts a new legacy
+URL drain.
+
+An API version that predates the production-file overlay cannot safely serve
+orders with accepted replacements or enforce their old-file access decisions.
+Use a corrective API release that preserves those reads, or have Operations
+reconcile those orders and access before pinning an older image.
+
+Migrations `1796286000000_express_file_replacement` and
+`1796286100000_express_replacement_sweep_read` are forward-only. Application
+rollback leaves the settings constraint and the pending-offer index in place.
+If schema reversal is required, use reviewed forward corrective migrations to
+drop `platform_settings_express_file_replacement_check` and drop
+`orders_express_file_replacement_due_idx` concurrently. Preserve order history,
+file references, and audit entries. The normal upgrade path does not run the
+migrations in reverse.

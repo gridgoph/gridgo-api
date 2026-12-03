@@ -139,11 +139,11 @@ export function createObjectStorage(env = process.env, options = {}) {
     }
   }
 
-  async function presignGet(key, { privateFinancial = false, shortLived = false } = {}) {
-    const expiresInSeconds = shortLived ? Math.min(ttlSeconds, 60) : ttlSeconds;
+  async function presignGet(key, { privateFinancial = false, maxTtlSeconds = ttlSeconds } = {}) {
+    const expiresInSeconds = Math.min(ttlSeconds, maxTtlSeconds);
     try {
       // Signing must happen against the device-visible origin. Rewriting this URL later invalidates SigV4.
-      const url = privateFinancial || shortLived
+      const url = privateFinancial || expiresInSeconds < ttlSeconds
         ? await publicClient.presignedGetObject(bucket, key, expiresInSeconds, { "response-cache-control": "private, no-store, max-age=0" })
         : await publicClient.presignedGetObject(bucket, key, expiresInSeconds);
       mark("available");

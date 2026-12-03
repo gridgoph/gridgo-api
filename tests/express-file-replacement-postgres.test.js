@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDatabase } from '../src/database.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from '../src/express-accept-first.js';
+import { analysisKey } from '../src/colour-analysis.js';
+import { expressPrintRequest } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -20,7 +23,7 @@ test.after(async () => {
 });
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -48,12 +51,28 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
       fileId: name, objectKey: 'client/' + name + '.pdf', originalFilename: name + '.pdf' });
   }
   store.settings.expressFileReplacementEnabled = true;
+  store.settings.expressFileReplacementScopedReadsEnabled = true;
+  store.settings.expressFileReplacementDirectUrlsDrainUntil = at(-1);
+  store.files.push({ ...structuredClone(store.files.find(row => row.fileId === 'discussion_art')),
+    fileId: 'review_payment', purpose: 'payment_proof', objectKey: 'client/review-payment.jpg' });
   configure?.(store);
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
     user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => startAt });
-  const draft = await call('/express/drafts', { acceptFirst: true, productType, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
-    files: [{ fileId: 'discussion_art', copies, colour: 'bw', paper, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
-  const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
+  const input = { acceptFirst: true, productType, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
+    files: [initialFile ?? file('discussion_art', undefined, paper, copies)] };
+  let placed;
+  if (askPrice) placed = await call('/express/ask-price', { ...input, looksRight: true });
+  else {
+    const draft = await call('/express/drafts', input);
+    placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
+  }
+  let independentOrder;
+  if (shareFile) {
+    const draft = await call('/express/drafts', input);
+    independentOrder = (await call(`/me/carts/${draft.body.cartId}/checkout`, {
+      looksRight: true, expressConfirmation: draft.body.confirmation,
+    })).body.order.id;
+  }
   await db.transaction(() => saveStore(db, store));
   const orderId = placed.body.order.id;
   const path = `/orders/${orderId}`;
@@ -70,7 +89,7 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
     for (let probe = 0; probe < 200 && !storageReady; probe++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(storageReady, 'the fixture storage server should be ready');
   }
-  return { db, api, orderId, path, lineId, waitForStorage, post: (actor, action, body = {}) => api(actor, 'POST', `${path}/express/${action}`, body) };
+  return { db, api, orderId, path, lineId, waitForStorage, independentOrder, post: (actor, action, body = {}) => api(actor, 'POST', `${path}/express/${action}`, body) };
 }
 
 const file = (fileId, pageRange, paper = 'a4', copies = 1) =>
@@ -99,7 +118,7 @@ test('unpaid replacement re-sends to the same shop with a fresh one-minute deadl
   await waitForStorage();
   const oldUrl = await api('supplier', 'GET', '/files/discussion_art/download-url');
   assert.equal(oldUrl.status, 200, JSON.stringify(oldUrl.body));
-  assert.equal(oldUrl.body.expiresInSeconds, 60);
+  assert.equal(oldUrl.body.expiresInSeconds, 10);
   const url = '/orders/' + orderId + '/express/file-replacement';
   const body = replace(lineId, file('new_art', '1-2'));
   const key = 'unpaid-file-replacement';
@@ -234,4 +253,242 @@ test('an unpaid replacement rejected by the Plans shop opens the existing map', 
   const view = await api('client', 'GET', '/orders/' + sent.body.orderId);
   assert.equal(view.body.order.expressOrder.reroute.status, 'discussion_map');
   assert.equal((await api('client', 'GET', path + 'reroute/shops')).status, 200);
+});
+
+function rawRedirect(api, actor, path) {
+  return api(actor, 'GET', path, undefined, {
+    sendRequest: (origin, headers) => fetch(origin + path, { headers, redirect: 'manual' }),
+  });
+}
+const scopedFile = (path, fileId, action) => `${path}/express/artwork/${fileId}/${action}`;
+
+test('a cached order-scoped download and preview immediately refuse the replaced file', { skip }, async t => {
+  const { api, path, orderId, lineId, post, waitForStorage, independentOrder } = await setup(t, { shareFile: true, configure: store => {
+    store.files.find(row => row.fileId === 'discussion_art').preview = { status: 'ready', size: 100 };
+  } });
+  await waitForStorage();
+  const orderView = (await api('supplier', 'GET', path)).body.order;
+  assert.equal(orderView.productionItems[0].artworkAttachments[0].downloadUrl, undefined);
+  const views = orderView.expressOrder.artworkReads;
+  assert.deepEqual(views, [{ fileId: 'discussion_art', downloadPath: scopedFile(path, 'discussion_art', 'download'),
+    previewPath: scopedFile(path, 'discussion_art', 'preview') }]);
+  for (const path of [views[0].downloadPath, views[0].previewPath]) {
+    const before = await rawRedirect(api, 'supplier', path);
+    assert.equal(before.status, 307, await before.text());
+    assert.equal(new URL(before.headers.get('location')).searchParams.get('X-Amz-Expires'), '10');
+    assert.equal(before.headers.get('cache-control'), 'private, no-store, max-age=0');
+    assert.equal((await rawRedirect(api, 'replacement', path)).status, 403);
+  }
+  await payOrder(api, path);
+  const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-2')));
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.orderId, orderId);
+  for (const path of [views[0].downloadPath, views[0].previewPath]) assert.equal((await rawRedirect(api, 'supplier', path)).status, 403);
+  assert.equal((await rawRedirect(api, 'supplier', scopedFile(path, 'new_art', 'download'))).status, 307);
+  for (const action of ['download', 'preview']) {
+    assert.equal((await rawRedirect(api, 'supplier', scopedFile('/orders/' + independentOrder, 'discussion_art', action))).status, 307);
+  }
+  for (const actor of ['client', 'ops']) {
+    const direct = await api(actor, 'GET', '/files/discussion_art/download-url');
+    assert.equal(direct.status, 200);
+    assert.equal(direct.body.expiresInSeconds, 300);
+  }
+});
+
+async function payOrder(api, path) {
+  assert.equal((await api('supplier', 'POST', path + '/express/accept', {})).status, 200);
+  assert.equal((await api('client', 'POST', path + '/express/pay',
+    { method: 'qr_ph', proofFileId: 'review_payment', reference: 'REVIEW-REPLACEMENT' })).status, 200);
+  assert.equal((await api('ops', 'POST', path + '/payments/initial/confirm', {})).status, 200);
+}
+
+async function settingsPatch(api, patch) {
+  const settings = (await api('admin', 'GET', '/settings')).body;
+  return api('admin', 'PATCH', '/settings', { expectedVersion: settings.version, reason: 'Replacement rollout test', ...patch });
+}
+
+test('rollout requires the legacy URLs to drain and switch-off keeps an outstanding offer reviewable', { skip }, async t => {
+  const { api, path, lineId, post } = await setup(t, { configure: store => {
+    store.settings.expressFileReplacementEnabled = false;
+    store.settings.expressFileReplacementScopedReadsEnabled = false;
+    delete store.settings.expressFileReplacementDirectUrlsDrainUntil;
+  } });
+  assert.equal((await settingsPatch(api, { expressFileReplacementEnabled: true })).body.error, 'express_file_replacement_scoped_reads_required');
+  const prepared = await settingsPatch(api, { expressFileReplacementScopedReadsEnabled: true });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+  assert.equal(prepared.body.settings.expressFileReplacementDirectUrlsDrainUntil, at(900));
+  assert.equal((await settingsPatch(api, { expressFileReplacementEnabled: true })).body.error, 'express_file_replacement_direct_urls_draining');
+
+  await payOrder(api, path);
+  const later = await apiForTest(t, domainClockEnv(at(900)));
+  assert.equal((await settingsPatch(later, { expressFileReplacementEnabled: true })).status, 200);
+  const { body, status } = await post('client', 'file-replacement', replace(lineId, file('new_art', '1')));
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal((await settingsPatch(api, { expressFileReplacementEnabled: false })).status, 200);
+  const pending = body.expressOrder.fileReplacement.pending;
+  assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'accept' })).status, 200);
+  assert.equal((await post('client', 'file-replacement', replace(lineId, file('third_art', '1')))).body.error, 'express_file_replacement_disabled');
+  assert.equal((await api('supplier', 'GET', path)).body.order.expressOrder.printSettings[0].fileId, 'new_art');
+});
+
+async function overlapWrites(db, callbacks) {
+  let completed;
+  let mostWaiting = 0;
+  try {
+    await db.transaction(async () => {
+      completed = Promise.all(callbacks.map(call => call()));
+      for (let attempt = 0; attempt < 600; attempt++) {
+        const { rowCount } = await db.query(`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+          AND objid::bigint=(hashtext($1)::bigint & 4294967295)`, [DOMAIN_MUTATION_LOCK]);
+        mostWaiting = Math.max(mostWaiting, rowCount);
+        if (rowCount >= callbacks.length) return;
+        await delay(25);
+      }
+      assert.fail(`expected both API writes at the same PostgreSQL advisory lock, observed ${mostWaiting}`);
+    });
+  } catch (error) {
+    await completed?.catch(() => {});
+    throw error;
+  }
+  return completed;
+}
+
+async function checkoutFacts(db, orderId) {
+  const store = await loadStore(db);
+  const { totalMinor, payments, paymentAllocations, payoutMilestones, serviceFeeMinor, supplierSubtotalMinor } =
+    store.orders.find(row => row.id === orderId);
+  return { totalMinor, payments, paymentAllocations, payoutMilestones, serviceFeeMinor, supplierSubtotalMinor,
+    invoice: store.orderInvoices.find(row => row.orderId === orderId).snapshot };
+}
+
+test('Printing and replacement from different API processes serialize at the advisory lock', { skip }, async t => {
+  const { api, db, orderId, path, lineId, post } = await setup(t);
+  const otherApi = await apiForTest(t, domainClockEnv(AT));
+  await payOrder(api, path);
+  const before = await checkoutFacts(db, orderId);
+  const [sent, printing] = await overlapWrites(db, [
+    () => post('client', 'file-replacement', replace(lineId, file('new_art', '1'))),
+    () => otherApi('supplier', 'POST', path + '/transition', { state: 'production' }),
+  ]);
+  assert.deepEqual([sent.status, printing.status].sort(), [200, 409]);
+  const { order } = (await api('supplier', 'GET', path)).body;
+  if (sent.status === 200) {
+    assert.equal(order.state, 'payment_authorized');
+    assert.equal(order.expressOrder.fileReplacement.pending.printSettings.fileId, 'new_art');
+    assert.equal(printing.body.error, 'express_file_replacement_pending');
+  } else {
+    assert.equal(order.state, 'production');
+    assert.equal(order.expressOrder.printSettings[0].fileId, 'discussion_art');
+    assert.equal(sent.body.error, 'express_file_replacement_locked');
+    assert.equal((await rawRedirect(api, 'supplier', scopedFile(path, 'discussion_art', 'download'))).status, 403);
+  }
+  assert.deepEqual(await checkoutFacts(db, orderId), before);
+});
+
+test('two overlapping sends cannot spend the last replacement slot twice', { skip }, async t => {
+  const { api, db, orderId, path, lineId, post } = await setup(t);
+  const otherApi = await apiForTest(t, domainClockEnv(AT));
+  await payOrder(api, path);
+  const first = await post('client', 'file-replacement', replace(lineId, file('new_art', '1')));
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal((await post('supplier', 'file-replacement/respond',
+    { id: first.body.expressOrder.fileReplacement.pending.id, decision: 'accept' })).status, 200);
+  const before = await checkoutFacts(db, orderId);
+  const route = path + '/express/file-replacement';
+  const results = await overlapWrites(db, [
+    () => api('client', 'POST', route, replace(lineId, file('third_art', '1'))),
+    () => otherApi('client', 'POST', route, replace(lineId, file('fourth_art', '1'))),
+  ]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  assert.equal(results.find(result => result.status === 409).body.error, 'express_file_replacement_limit');
+  const store = await loadStore(db);
+  assert.equal(store.orders.find(row => row.id === orderId).expressOrder.fileReplacements.length, 2);
+  assert.equal(store.auditLog.filter(row => row.orderId === orderId && row.action === 'express.file_replacement_sent').length, 2);
+  assert.equal(store.notifications.filter(row => row.orderId === orderId && row.userId === 'supplier'
+    && row.type === 'express_file_replacement_sent').length, 2);
+  assert.deepEqual(await checkoutFacts(db, orderId), before);
+});
+
+test('identical concurrent idempotency keys send just one unpaid successor across processes', { skip }, async t => {
+  const { api, db, orderId, path, lineId } = await setup(t);
+  const otherApi = await apiForTest(t, domainClockEnv(AT));
+  const startingReads = await Promise.all([api('client', 'GET', path), otherApi('client', 'GET', path)]);
+  assert.ok(startingReads.every(result => result.status === 200));
+  const route = path + '/express/file-replacement';
+  const request = replace(lineId, file('new_art', '1'));
+  const options = { key: 'overlapping-unpaid-resend' };
+  const results = await overlapWrites(db, [
+    () => api('client', 'POST', route, request, options),
+    () => otherApi('client', 'POST', route, request, options),
+  ]);
+  for (const result of results) assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(results[0].body.orderId, results[1].body.orderId);
+  const store = await loadStore(db);
+  const requests = store.orders.filter(row => row.expressOrder?.requestId === orderId);
+  assert.equal(requests.length, 2);
+  assert.equal(requests.find(row => row.id === orderId).expressOrder.fileReplacements.length, 1);
+  assert.equal(store.auditLog.filter(row => row.orderId === orderId && row.action === 'express.file_replacement_sent').length, 1);
+  assert.equal(store.notifications.filter(row => row.orderId === results[0].body.orderId && row.userId === 'supplier'
+    && row.type === 'express_file_replacement_sent').length, 1);
+  assert.ok(requests.every(row => row.payments.initial.status === 'not_submitted'));
+});
+
+function prepareFixture(store, input, pages) {
+  const source = store.files.find(row => row.fileId === input.fileId);
+  const request = expressPrintRequest(store.settings, input, 'documents');
+  const key = analysisKey(request);
+  const outputFileId = input.fileId + '_prepared';
+  source.colourAnalyses = [{ request, key, status: 'ready', outputFileId, requestedAt: AT, completedAt: AT,
+    pages: pages.map((page, index) => ({ page, outputPage: index + 1, strongColourBps: 0, printColour: 'bw' })) }];
+  store.files.push({ ...structuredClone(source), fileId: outputFileId, objectKey: `private/${outputFileId}.pdf`,
+    detected: { pageCount: pages.length }, colourAnalyses: [], expressRendering: { key, sourceFileId: source.fileId, request },
+    preview: { status: 'ready', size: 100 } });
+}
+
+test('a prepared V2 A3 change replaces only the effective output and an unpaid refusal goes to the map', { skip }, async t => {
+  const preparedSettings = { printVersion: 2, orientation: 'portrait', colourMode: 'all_bw' };
+  const original = { ...file('discussion_art', '1-2', 'a3'), ...preparedSettings };
+  const candidate = { ...file('new_art', '2', 'a3'), ...preparedSettings };
+  const { api, path, post, lineId, waitForStorage } = await setup(t, { paper: 'a3', initialFile: original, configure: store => {
+    prepareFixture(store, original, [1, 2]);
+    prepareFixture(store, candidate, [2]);
+  } });
+  await waitForStorage();
+  const before = await api('supplier', 'GET', path);
+  assert.equal(before.body.order.expressOrder.printSettings[0].fileId, 'discussion_art_prepared');
+  const cached = scopedFile(path, 'discussion_art_prepared', 'preview') + '?page=1';
+  assert.equal((await rawRedirect(api, 'supplier', cached)).status, 307);
+  const sent = await post('client', 'file-replacement', replace(lineId, candidate));
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.expressOrder.product.code, 'a3');
+  assert.equal(sent.body.expressOrder.printSettings[0].fileId, 'new_art_prepared');
+  const next = '/orders/' + sent.body.orderId;
+  assert.equal((await rawRedirect(api, 'supplier', cached)).status, 403);
+  assert.equal((await rawRedirect(api, 'supplier', scopedFile(next, 'new_art', 'download'))).status, 403);
+  assert.equal((await rawRedirect(api, 'supplier', scopedFile(next, 'new_art_prepared', 'download'))).status, 307);
+  assert.equal((await api('supplier', 'POST', next + '/express/decline', { reason: 'Unavailable' })).status, 200);
+  assert.equal((await api('client', 'GET', next)).body.order.expressOrder.reroute.status, 'discussion_map');
+});
+
+test('replacing a pending Ask price file keeps the same shop and restarts pricing without a charge', { skip }, async t => {
+  const { api, path, lineId, post } = await setup(t, { askPrice: true, configure: store => {
+    store.settings.expressAskPriceVisible = true;
+    store.settings.expressAskPriceAutoLive = true;
+    for (const listing of store.catalogItems) listing.express = false;
+  } });
+  const body = replace(lineId, file('new_art', '1-2'));
+  const preview = await post('client', 'file-replacement/preview', body);
+  assert.equal(preview.body.preview.quoteStatus, 'awaiting_shop');
+  const resent = await post('client', 'file-replacement', body);
+  assert.equal(resent.status, 200, JSON.stringify(resent.body));
+  assert.equal(resent.body.expressOrder.currentSupplierId, 'supplier');
+  assert.equal(resent.body.expressOrder.acceptBy, at(60));
+  assert.equal(resent.body.expressOrder.priceDiscussion.status, 'awaiting_prices');
+  const next = '/orders/' + resent.body.orderId;
+  const old = await api('client', 'GET', path);
+  assert.equal(old.body.order.expressOrder.request.nextOrderId, resent.body.orderId);
+  const prices = await api('supplier', 'POST', next + '/express/ask-price', { pricesMinor: { documents: { bwMinor: 400, colourMinor: 700 } } });
+  assert.equal(prices.status, 200, JSON.stringify(prices.body));
+  assert.equal(prices.body.expressOrder.priceDiscussion.status, 'price_sent');
 });
