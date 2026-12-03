@@ -17,6 +17,7 @@ const location = { lat: 7.06, lng: 125.6 };
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 const document = { fileId: 'ask_art', copies: 2, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
 const plan = { ...document, printVersion: 2, paper: '20x30', colour: 'bw', planType: 'whiteprint' };
+const largerPlan = { ...plan, paper: '24x36' };
 const prices = { documents: { bwMinor: 400, colourMinor: 700 } };
 
 async function setup(t, configure) {
@@ -25,12 +26,12 @@ async function setup(t, configure) {
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
-  const request = expressPrintRequest(store.settings, plan, 'plans');
+  const planPreviews = [plan, largerPlan].map(print => expressPrintRequest(store.settings, print, 'plans'));
   for (const [ownerId, fileId] of [['client', 'ask_art'], ['other', 'review_art']]) {
     store.files.push({ fileId, ownerId, purpose: 'artwork', state: 'ready', objectKey: `${ownerId}/ask.pdf`,
       declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', originalFilename: 'ask.pdf', size: 100,
       createdAt: AT, detected: { pageCount: 3 }, artworkCheck: { status: 'passed' }, references: [],
-      colourAnalyses: [{ key: analysisKey(request), request, status: 'failed', error: 'colour_render_failed', requestedAt: AT, completedAt: AT }] });
+      colourAnalyses: planPreviews.map(request => ({ key: analysisKey(request), request, status: 'failed', error: 'colour_render_failed', requestedAt: AT, completedAt: AT })) });
   }
   for (const supplierId of ['supplier','replacement']) {
     store.deviceTokens.push({ id: `ask_device_${supplierId}`, userId: supplierId, appRole: 'supplier',
@@ -45,7 +46,7 @@ async function setup(t, configure) {
   };
   const shops = (actor = 'client', query = '') => api(actor, 'GET', `/express/shops?lat=${location.lat}&lng=${location.lng}&acceptFirst=true${query}`);
   const ask = (supplierId = 'supplier', file = document, actor = 'client', productType = 'documents', options) => api(actor, 'POST', '/express/ask-price',
-    { location, files: [file], fulfillmentMode: 'pickup', acceptFirst: true, looksRight: true, productType, supplierId }, options);
+    { location, files: Array.isArray(file) ? file : [file], fulfillmentMode: 'pickup', acceptFirst: true, looksRight: true, productType, supplierId }, options);
   return { db, api, settings, shops, ask };
 }
 
@@ -247,4 +248,67 @@ test('Not now and expiry share the no-deal choices and queue the missed-job push
   assert.equal(next.expressOrder.askPrice, true);
   const outbox = await db.query("SELECT count(*)::int AS count FROM notification_push_outbox WHERE notification_id = ANY($1::text[])", [pushes.map(row => row.id)]);
   assert.equal(outbox.rows[0].count, 2);
+});
+
+
+for (const autoLive of [true, false]) {
+  test(`Ask price publication enforces declared paper, colour and duplex capabilities (auto-live ${autoLive})`, { skip }, async t => {
+    const { api, db, ask } = await setup(t, store => {
+      store.settings.expressAskPriceVisible = true;
+      store.settings.expressAskPriceAutoLive = autoLive;
+      const service = store.supplierServices.find(row => row.supplierId === 'supplier');
+      Object.assign(service, { categoryCode: 'document_publication', documentCapabilities: { papers: ['a4'], colours: ['bw'], duplex: false } });
+      store.catalogItems.find(row => row.supplierId === 'supplier').subcategoryCode = 'document_printing';
+      if (!autoLive) store.supplierServiceFileFormats = store.supplierServiceFileFormats.filter(row => row.supplierServiceId !== service.id);
+    });
+    const asked = check(await ask(), 201).order;
+    const result = check(await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices }), 200);
+    if (!autoLive) {
+      const { id, version } = result.listings[0];
+      check(await api('ops', 'POST', `/ops/catalog-reviews/${id}/decision`, { expectedVersion: version, status: 'approved' }), 200);
+    }
+    const dbStore = await loadStore(db);
+    const savedListing = dbStore.catalogItems.find(item => item.id === result.listings[0].id);
+    const parent = dbStore.supplierServices.find(service => service.id === savedListing.supplierServiceId);
+    if (autoLive) assert.deepEqual(parent.documentCapabilities, { papers: ['a4'], colours: ['bw'], duplex: false });
+    else assert.equal(parent.expressAskPriceOnly, true);
+    const shopFor = async print => check(await api('client', 'POST', '/express/shops', { files: [print], location,
+      acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier');
+    assert.equal((await shopFor(document)).quote.printingMinor, 2400);
+    const unsupported = [{ colour: 'colour' }, { paper: 'long' }, { sides: 'two' }];
+    assert.deepEqual(await Promise.all(unsupported.map(async overrides => (await shopFor({ ...document, ...overrides }))?.selectable)),
+      [undefined, undefined, undefined]);
+    for (const overrides of unsupported) {
+      const request = { ...document, ...overrides };
+      assert.equal((await ask('supplier', request)).body.error, 'express_ask_price_unavailable');
+      check(await api('client', 'POST', '/express/drafts', { location, files: [request], supplierId: 'supplier',
+        fulfillmentMode: 'pickup', acceptFirst: true }), 409);
+    }
+  });
+}
+
+test('A mixed Plans request stays on the map and becomes a quote when separate listings cover every file', { skip }, async t => {
+  const { api, ask } = await setup(t, store => {
+    store.settings.expressAskPriceVisible = true;
+    store.settings.expressAskPriceAutoLive = true;
+  });
+  const setPlanPrice = async (order, pricesMinor) => check(await api('supplier', 'POST', `/orders/${order.id}/express/ask-price`, { pricesMinor }), 200);
+  const first = check(await ask('supplier', plan, 'client', 'plans'), 201).order;
+  const single = await setPlanPrice(first, { 'whiteprint:20x30:bw': { sheetMinor: 3500 } });
+  const shopFor = async files => check(await api('client', 'POST', '/express/shops', { files, productType: 'plans', location,
+    acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier');
+  assert.equal((await shopFor([plan])).quote.printingMinor, 21000);
+  assert.equal((await shopFor([largerPlan])).askPrice, true);
+  assert.equal((await shopFor([plan, largerPlan]))?.askPrice, true);
+  const mixed = check(await ask('supplier', [plan, largerPlan], 'client', 'plans'), 201).order;
+  const form = check(await api('supplier', 'GET', `/orders/${mixed.id}/express/ask-price`), 200);
+  assert.deepEqual(form.priceGroups.map(group => [group.key, group.valuesMinor.sheetMinor]),
+    [['whiteprint:20x30:bw', 3500], ['whiteprint:24x36:bw', null]]);
+  const saved = await setPlanPrice(mixed, { 'whiteprint:20x30:bw': { sheetMinor: 3500 }, 'whiteprint:24x36:bw': { sheetMinor: 4000 } });
+  assert.equal(saved.listings[0].id, single.listings[0].id);
+  assert.notEqual(saved.listings[0].id, saved.listings[1].id);
+  const priced = await shopFor([plan, largerPlan]);
+  assert.equal(priced?.askPrice, undefined);
+  assert.equal(priced.quote.printingMinor, 45000);
+  assert.equal((await ask('supplier', [plan, largerPlan], 'client', 'plans')).body.error, 'express_ask_price_unavailable');
 });

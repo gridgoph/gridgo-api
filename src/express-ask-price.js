@@ -1,12 +1,14 @@
 import { appendAudit } from './audit.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
-import { documentRequestSupported } from './document-capabilities.js';
+import { declaredDocumentRequestSupported } from './document-capabilities.js';
 import { expressPriceProducts, expressPriceSettings, listingExpress } from './express.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
+import { expressV2Selection, isExpressPrintV2 } from './express-shop-pricing.js';
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
 import { deliveryFeeForDistance, distanceMetersBetween, distanceZoneForDistance } from './operational-model.js';
+import { listingPrintLayouts } from './print-layout.js';
 import { isQuoteListing } from './quote-listings.js';
 import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
@@ -48,21 +50,28 @@ function configListing(config, item) {
   return !isQuoteListing(item) && item.subcategoryCode === config.subcategoryCode && config.pricingUnits.includes(item.pricingUnit);
 }
 
-function hasLivePrice(store, supplierId, config, files, at) {
-  return store.catalogItems.some(item => {
-    if (item.supplierId !== supplierId || !listingExpress(item) || !configListing(config, item)
-      || catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length) return false;
-    if (!files?.length && config.pricePath) return Object.keys(item.expressPricing?.[config.type] || {}).length > 0;
-    const prints = files?.length ? files : config.papers.map(paper => ({ paper, colour: 'bw', sides: 'one' }));
-    return prints.some(file => {
-      const fileConfig = expressPriceSettings(config.type, file.paper);
-      const print = { ...printFacts(file), productType: config.type,
-        colour: file.colour ?? (file.colourMode === 'all_bw' ? 'bw' : 'colour'), printVersion: file.planType ? 2 : file.printVersion };
-      if (fileConfig.pricePath) return positive(atPath(item.expressPricing, pricePath(fileConfig, printFacts(print))));
-      try { return positive(expressCatalogOptions(store, item, print, { ownPrice: true }).rateMinor); }
-      catch (error) { if (error.status) return false; throw error; }
-    });
-  });
+function hasLivePrice(store, supplierId, config, files, at, clientId) {
+  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
+    && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
+  if (!files?.length && config.pricePath) {
+    return listings.some(item => Object.keys(item.expressPricing?.[config.type] || {}).length > 0);
+  }
+  const priced = (item, print) => {
+    if (print.layout != null && !listingPrintLayouts(item).includes(print.layout)) return false;
+    try {
+      if (isExpressPrintV2(print)) {
+        const file = (store.files || []).find(row => row.fileId === print.fileId && row.ownerId === clientId && row.state === 'ready');
+        return Boolean(file && expressV2Selection(store, item, print, config.type, file, at));
+      }
+      return positive(expressCatalogOptions(store, item, { ...print, productType: config.type }, { ownPrice: true }).rateMinor);
+    } catch (error) {
+      if (error.status) return false;
+      throw error;
+    }
+  };
+  if (files?.length) return files.every(print => listings.some(item => priced(item, print)));
+  return config.papers.some(paper => config.priceFields.some(({ colour }) =>
+    listings.some(item => priced(item, { paper, colour, sides: 'one' }))));
 }
 
 function productListings(store, supplierId, at) {
@@ -89,12 +98,10 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;
   const availability = expressAvailability(profile, store.settings, at, mode);
   if (!availability || availability.nightWindow && !config.nightAllowed) return false;
-  if (files?.some(file => {
-    const input = { ...file, colour: file.colour ?? (file.colourMode === 'all_bw' ? 'bw' : 'colour') };
-    const services = categoryServices(store, profile.userId, config).filter(service => service.documentCapabilities && service.state === 'live');
-    return services.length && !services.some(service => documentRequestSupported(store,
-      { supplierId: profile.userId, supplierServiceId: service.id, subcategoryCode: config.subcategoryCode }, { expressPrint: input }));
-  })) return false;
+  if (config.subcategoryCode === 'document_printing' && files?.some(file =>
+    !declaredDocumentRequestSupported(store, profile.userId, {
+      expressPrint: { ...file, colour: file.colour ?? (file.colourMode === 'all_bw' ? 'bw' : 'colour') },
+    }))) return false;
   return true;
 }
 
@@ -108,7 +115,7 @@ export function askPriceShops(source, client, options, at) {
   return store.supplierProfiles.flatMap(profile => {
     const supplierId = profile.userId;
     if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers)
-      || hasLivePrice(store, supplierId, config, files, at)) return [];
+      || hasLivePrice(store, supplierId, config, files, at, client.id)) return [];
     const verified = supplierVerified(store, supplierId);
     if (verifiedOnly && !verified) return [];
     const distanceMeters = distanceMetersBetween(location, profile.shop);
@@ -217,8 +224,14 @@ function setRate(item, config, print, prices) {
 function owningService(store, supplierId, config, id, at) {
   const category = store.taxonomy.subcategories.find(row => row.code === config.subcategoryCode && row.active !== false);
   if (!category) fail(409, 'express_listing_unavailable');
-  const service = categoryServices(store, supplierId, config).find(row => row.state === 'live'
-    && !row.documentCapabilities && (store.supplierServiceFileFormats || []).some(format => format.supplierServiceId === row.id && format.formatCode === 'pdf'));
+  const services = categoryServices(store, supplierId, config);
+  const canHostListing = row => row.state === 'live' && (store.supplierServiceFileFormats || [])
+    .some(format => format.supplierServiceId === row.id && format.formatCode === 'pdf');
+  const declared = services.filter(row => row.documentCapabilities);
+  // A single declared service can own the listing directly. Separate declarations
+  // still constrain every print through the shared document capability gate.
+  const service = declared.length === 1 && canHostListing(declared[0]) ? declared[0]
+    : services.find(row => !row.documentCapabilities && canHostListing(row));
   if (service) return service;
   const created = { id: id('svc'), supplierId, categoryCode: category.categoryCode, expressAskPriceOnly: true, state: 'live',
     pricingBasis: config.pricingUnits[0], referenceRateMinor: 0, turnaroundHours: 1, turnaroundMinutes: 60,

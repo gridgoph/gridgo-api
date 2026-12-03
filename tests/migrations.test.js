@@ -1563,3 +1563,75 @@ test('sample first starts every listing without a sample and keeps a held batch 
     assert.equal((await client.query("SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='supplier_catalog_items' AND column_name LIKE 'sample%'", [schema])).rowCount, 0);
   });
 });
+
+test('Express Ask price upgrades populated settings and preserves open price cards', { skip: !DATABASE_URL }, async t => {
+  await withMigrationSchema(t, async ({ schema, client }) => {
+    await runner({ ...migrationOptions(schema, 'up', 1796278800000, client), timestamp: true });
+    const offerId = 'f42b81b6-9f89-4b80-a38f-a772b5c63016';
+    const discussion = {
+      status: 'price_sent', supplierId: 'shop', listedPrintingMinor: 1800,
+      startedAt: '2026-12-03T01:00:00Z', deadlineAt: '2026-12-03T01:05:00Z',
+      offer: { id: offerId, source: 'discussion', oldPrice: { printingMinor: 1800 },
+        newPrice: { printingMinor: 2400, gridgoFeeMinor: 500 }, totalMinor: 2900 },
+    };
+    const settings = { expressDeliveryMinimumMinor: 6200, expressCheckout: { feeMinimumMinor: 500, feeRateBps: 2000 } };
+    await client.query('INSERT INTO platform_settings (singleton, version, settings) VALUES (true, 45, $1)', [settings]);
+    await client.query(`
+      INSERT INTO users (id, clerk_user_id, email, name, role, account_type, verification_status, created_at, position)
+        VALUES ('client','clerk_client','client@test.invalid','Client','client','individual',NULL,now(),0),
+               ('shop','clerk_shop','shop@test.invalid','Shop','supplier',NULL,'approved',now(),1);
+      INSERT INTO taxonomy_categories (id, code, name, active, sort_order, position)
+        VALUES ('docs','document_publication','Documents',true,0,0);
+      INSERT INTO taxonomy_subcategories (id, code, category_code, name, active, sort_order, position)
+        VALUES ('print','document_printing','document_publication','Printing',true,0,0);
+      INSERT INTO supplier_services (id, supplier_id, category_code, state, reference_rate_minor, turnaround_hours, created_at, updated_at, position)
+        VALUES ('service','shop','document_publication','live',300,1,now(),now(),0);
+      INSERT INTO supplier_catalog_items (id, supplier_id, supplier_service_id, subcategory_code, name, base_price_minor, pricing_unit, express, sort_order, created_at, updated_at)
+        VALUES ('listing','shop','service','document_printing','Documents',300,'per_page',true,0,now(),now());
+      INSERT INTO supplier_catalog_express_prices (catalog_item_id, paper_size, tier_code, price_minor)
+        VALUES ('listing','a4','bw',300);
+    `);
+    await client.query(`
+      INSERT INTO orders (id, client_id, supplier_id, state, supplier_subtotal_minor, subtotal_minor, service_fee_minor, total_minor, created_at, updated_at, position, data)
+        VALUES ('discussion','client','shop','supplier_assigned',1800,1800,500,2300,now(),now(),0,$1)
+    `, [{
+      orderType: 'express',
+      expressOrder: { version: 1, acceptFlow: 2, originalSupplierId: 'shop', handoverVersion: 2, priceDiscussion: discussion,
+        printSettings: [{ paper: 'a4', colour: 'bw', sides: 'one', copies: 2, pages: { printed: 3 } }] },
+      shopAcceptance: { status: 'discussing' },
+    }]);
+    await client.query("INSERT INTO client_shop_chat_threads (order_id) VALUES ('discussion')");
+    await client.query(`
+      INSERT INTO client_shop_chat_messages (id, order_id, supplier_id, sender_user_id, sender_role, original_body, masked_body, system_event)
+        VALUES ($1,'discussion','shop','shop','supplier','Price sent','Price sent','price_offer')
+    `, [offerId]);
+
+    const snapshot = async () => (await client.query(`
+      SELECT to_jsonb(o) AS "order", to_jsonb(m) AS message, to_jsonb(i) AS listing, to_jsonb(p) AS price
+      FROM orders o
+      JOIN client_shop_chat_messages m ON m.order_id = o.id
+      CROSS JOIN supplier_catalog_items i
+      JOIN supplier_catalog_express_prices p ON p.catalog_item_id = i.id
+      WHERE o.id = 'discussion' AND i.id = 'listing'
+    `)).rows[0];
+    const before = await snapshot();
+    assert.ok(before);
+    await runner({ ...migrationOptions(schema, 'up', 1796282400000, client), timestamp: true });
+    assert.deepEqual((await client.query('SELECT version, settings FROM platform_settings')).rows[0], {
+      version: 45, settings: { ...settings, expressAskPriceVisible: false, expressAskPriceAutoLive: false },
+    });
+    const after = await snapshot();
+    assert.deepEqual(after, before);
+    await assert.rejects(client.query("UPDATE platform_settings SET settings = settings || '{\"expressAskPriceAutoLive\":\"false\"}'"),
+      { code: '23514', constraint: 'platform_settings_express_ask_price_check' });
+    await assert.rejects(client.query(`
+      UPDATE orders SET data = jsonb_set(data, '{expressOrder,priceDiscussion,offer,totalMinor}', '5000') WHERE id = 'discussion'
+    `), /invalid Express price discussion transition/);
+    const resolved = await client.query(`
+      UPDATE orders SET data = jsonb_set(jsonb_set(data, '{expressOrder,priceDiscussion,status}', '"disagreed"'),
+        '{shopAcceptance,status}', '"withdrawn"') WHERE id = 'discussion'
+      RETURNING data #> '{expressOrder,priceDiscussion}' AS discussion
+    `);
+    assert.deepEqual(resolved.rows[0].discussion, { ...discussion, status: 'disagreed' });
+  });
+});

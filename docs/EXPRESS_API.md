@@ -1552,9 +1552,11 @@ An Ask price pin has `askPrice: true`, `expressAvailable: false` and
 show **Ask this shop**. The pin has the public shop name, location, open state
 and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
-an Express offer. A shop with a live price uses the priced flow. Review-data
-clients and shops match only each other. The send rechecks eligibility under
-the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
+an Express offer. A shop uses the priced flow when its live listings cover
+every requested file. Different listings can cover different files. A mixed
+selection with a missing rate stays on the map as Ask price, with existing
+rates available as prefill. Review-data clients and shops match only each
+other. The send rechecks eligibility under the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
 refresh the map. The client may retry the same send with the same
 `Idempotency-Key`.
 
@@ -1591,8 +1593,10 @@ A successful save creates or updates a product listing with Express on and
 returns its `id`, `version` and `reviewStatus`. The initial send creates no
 catalogue listing. The resulting rates are for Express; existing general
 catalogue prices and colour tiers stay intact. For a shop without a matching
-service line, the saved listing has an Express-only service parent. These
-listings are editable in the shop's Catalogue.
+service line, the saved listing has an Express-only service parent.
+Document offers, quotes and checkout use the shop's declared paper, colour
+and duplex capabilities, including for listings with an Express-only
+parent. These listings are editable in the shop's Catalogue.
 
 - `listingStatus: "live"` commits the listing and the standard chat
   `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
