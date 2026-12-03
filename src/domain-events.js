@@ -731,8 +731,8 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
   for (const n of store.notifications || [])
     if (changed(oldNotifications.get(n.id), n)) {
       hint("notifications", null, [n.userId]);
-      // A Starter reminder is a follow-up even when the rider accepted the triggering job.
+      // These follow-up reminders also apply when the recipient triggered the event.
       if (!oldNotificationIds.has(n.id) && n.userId === actor && !n.type?.startsWith('group_')
-        && n.type !== 'rider_starter_documents_reminder') n.push = false;
+        && !['rider_starter_documents_reminder', 'express_ask_price_missed'].includes(n.type)) n.push = false;
     }
 }

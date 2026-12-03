@@ -362,7 +362,7 @@ export function validateSpecBinding(store, service, specBinding) {
   };
 }
 
-export function catalogItemBlockers(store, item, { publicOnly = false, at } = {}) {
+export function catalogItemBlockers(store, item, { publicOnly = false, at, express = false } = {}) {
   const blockers = [];
   const service = (store.supplierServices || []).find((candidate) => candidate.id === item?.supplierServiceId);
   if (!item || !service || service.supplierId !== item.supplierId) return ["owning_service"];
@@ -384,13 +384,14 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at } = {}
     .filter((photo) => photo.catalogItemId === item.id)
     .filter((photo) => readyFile(store, photo.fileId));
   // A quote listing is the shop's price for one client's brief; it has no sample photo.
-  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item)) blockers.push("photo");
+  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice) blockers.push("photo");
   for (const group of catalogGroupsForItem(store, item.id)) {
     if (group.options.filter((option) => option.active !== false).length === 0) {
       blockers.push(`option_group:${group.id}`);
     }
   }
   if (publicOnly) {
+    if (!express && (item.templateData?.expressAskPrice || service.expressAskPriceOnly)) blockers.push("express_only");
     if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
@@ -527,10 +528,10 @@ function clientModifierMinor(store, amount) {
   return amount < 0 ? -clientMoneyMinor(store, -amount) : clientMoneyMinor(store, amount);
 }
 
-export function publicCatalogItem(store, item, { selectedOptionIds, at } = {}) {
+export function publicCatalogItem(store, item, { selectedOptionIds, at, express = false } = {}) {
   store = approvedCatalogView(store);
   item = (store.catalogItems || []).find(row => row.id === item.id) || item;
-  if (catalogItemBlockers(store, item, { publicOnly: true, at }).length) return null;
+  if (catalogItemBlockers(store, item, { publicOnly: true, at, express }).length) return null;
   const service = store.supplierServices.find((candidate) => candidate.id === item.supplierServiceId);
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false }).map((group) => ({
     id: group.id,
@@ -885,7 +886,7 @@ export function createOrderLineSnapshot(store, selection, createId) {
     });
   }
   const item = (store.catalogItems || []).find((candidate) => candidate.id === selection.catalogItemId);
-  if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
+  if (!item || catalogItemBlockers(store, item, { publicOnly: true, express: selection.express === true }).length) {
     throw new CatalogError(409, "catalog_item_stale", "The catalog item changed or is no longer available.");
   }
   if (selection.expectedVersion !== item.version) {

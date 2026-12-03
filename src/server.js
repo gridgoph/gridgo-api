@@ -37,9 +37,10 @@ import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './sho
 import { isExpressDocumentOrder } from './express-offers.js';
 import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
-import { expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
+import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
@@ -81,7 +82,7 @@ import { feeSchedule, feeSettings, nextFeeSettings, serviceFeePreview } from './
 import { organizationFeeMoney } from './organization-money.js';
 import { riderPackingFlow, finishedProductPhotos, currentInspection, inspectedPackingPhotos, claimBlocksHandover, handoverRequirements } from './shop-handover.js';
 import { createArtworkPreviews, isPreviewDocument, logPreviewFailure } from './artwork-preview.js';
-import { appendAudit, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
+import { appendAudit, currentAuditActor, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
 import { parseGridgoApp, riderPacksMinimumBuilds, isRiderCustodyRoute, riderPacksUpdateRequired } from './app-builds.js';
 import { syncSupplierInvoiceExpectations, routeSupplierInvoices } from './supplier-invoices.js';
 import { routeSurveys } from './survey-routes.js';
@@ -615,6 +616,10 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const before = new Map((originalDomainStore(store)?.orders || []).map(order => [order.id, order]));
   if (scope) await assertStoredOrderPaymentGuards(database);
   for (const order of maintenance.orders || []) {
+    if (order.state === 'cancelled' && discussionActive(order)) {
+      resolvePriceDiscussion(store, order, 'cancelled', { at: now(), id, actor: currentAuditActor() });
+      order.shopAcceptance.status = 'withdrawn';
+    }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
@@ -1091,6 +1096,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
+    ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, settings[key] ?? false])),
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
@@ -2350,7 +2356,7 @@ function materialMatches(orderMaterial, materialCodes, taxonomy) {
 }
 
 function serviceCoversOrder(service, order, product, taxonomy) {
-  if (service.state !== "live") return { ok: false, reason: "service_not_live" };
+  if (service.state !== "live" || service.expressAskPriceOnly) return { ok: false, reason: "service_not_live" };
   const family = product?.family;
   if (family && Array.isArray(service.productFamilyIds) && service.productFamilyIds.length) {
     if (!service.productFamilyIds.includes(family)) {
@@ -3328,7 +3334,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -3914,6 +3920,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     const expressResponse=await routeExpressOrders({req,url,store,user,readBody,id,now,audit,database});
     if(expressResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
       if(expressResponse.mutated) await save(store);
       return send(res,expressResponse.status,expressResponse.body);
     }
@@ -3928,7 +3935,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     });
     if (orderMatchResponse) {
       if (orderMatchResponse.mutated) await save(store);
-      if (isArtworkCheckout(req.method, pathname) && orderMatchResponse.status < 400) {
+      if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
         const orders = result.basket
@@ -4912,6 +4919,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
+        ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -7164,7 +7172,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       const referenceCandidates = [(product?.basePriceMinor || 10000) * qty];
       for (const service of store.supplierServices || []) {
-        if (service.state !== "live" || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
+        if (service.state !== "live" || service.expressAskPriceOnly || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
         if (Array.isArray(service.productFamilyIds) && service.productFamilyIds.includes(product?.family)) {
           referenceCandidates.push(Number(service.referenceRateMinor) * qty);
         }
@@ -7414,6 +7422,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           allowed: ["qr_manual"],
         });
       }
+      if (order.state === 'supplier_assigned' && user.role === 'supplier' && order.expressOrder?.priceDiscussion
+          && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
         if (Date.parse(now()) >= Date.parse(order.shopAcceptance.deadlineAt)) {
@@ -8672,7 +8682,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
 const loggedPaths = new Set([
   '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
   '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
-  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/me/carts',
+  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/express/ask-price', '/me/carts',
 ]);
 
 function requestLogPath(pathname) {

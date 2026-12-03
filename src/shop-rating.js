@@ -74,7 +74,7 @@ export function visibleReviewComment(comment, privateLabels = []) {
 export function shopJobsAhead(store, supplierId) {
   return (store.orders || []).filter(order => order.supplierId === supplierId
     && ['supplier_assigned', 'payment_authorized', 'production', 'supplier_self_qc'].includes(order.state)
-    && !(order.state === 'supplier_assigned' && order.expressOrder?.acceptFlow === 2 && order.shopAcceptance?.status !== 'pending')).length;
+    && !(order.state === 'supplier_assigned' && order.expressOrder?.acceptFlow === 2 && !['pending', 'discussing'].includes(order.shopAcceptance?.status))).length;
 }
 
 export function reviewPrivateLabels(store, supplierId) {

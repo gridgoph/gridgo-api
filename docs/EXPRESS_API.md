@@ -1345,6 +1345,315 @@ Unanswered `price_check` and `exhausted` waits close after **10 minutes**
 Errors: `409 express_reroute_not_waiting`, `400 invalid_express_reroute`,
 `400 express_expected_total_required`, `409 express_shop_unavailable`.
 
+### Price discussion
+
+An unpaid, accept-first Express offer supports one discussion and one price
+card for its assigned shop. Each reroute uses a new attempt under the same
+request ID. The offer clock must still be open when the shop starts discussing.
+A discussion pauses that clock and gives both parties the same five-minute
+deadline. The server owns both clocks. Clients display the timestamps in the
+existing Express countdown components and refresh when they pass.
+
+| Method and path | Caller | Request and result |
+|---|---|---|
+| `POST /orders/:id/express/price-discussion` | Assigned shop | `{}`. Starts the discussion, posts the opening line in the existing Express chat and sends the client a notification. |
+| `POST /orders/:id/express/price-offer` | Assigned shop | `{ printingMinor, reason, note?, specialInstructionsRead? }`. Posts the card. Read and acknowledge existing special instructions when required. |
+| `POST /orders/:id/express/price-offer/respond` | Owning client | `{ offerId, decision: "agree" \| "disagree" }`. Agree accepts the order and opens Pay. Disagree starts the choice flow below. |
+| `GET /orders/:id/express/price-discussion` | Owning client or assigned shop | `{ orderId, state, priceDiscussion }`. Returns `null` for an attempt without a discussion. The original shop can read the result here after its work and artwork access ends. |
+
+Each successful write returns HTTP 200 with `{ orderId, state, expressOrder }`.
+The relevant fields are also on the normal order read:
+
+```json
+{
+  "acceptBy": null,
+  "payBy": null,
+  "priceDiscussion": {
+    "status": "price_sent",
+    "startedAt": "2026-12-03T00:00:15.000Z",
+    "deadlineAt": "2026-12-03T00:05:15.000Z",
+    "listedPrintingMinor": 3600,
+    "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
+    "offer": {
+      "id": "<chat message UUID>",
+      "source": "discussion",
+      "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
+      "sentAt": "2026-12-03T00:01:00.000Z",
+      "reason": "heavy_ink_or_photos",
+      "note": "Full-page photos",
+      "oldPrice": { "printingMinor": 3600, "perUnitMinor": 300, "gridgoFeeMinor": 750 },
+      "newPrice": { "printingMinor": 5001, "perUnitMinor": 417, "gridgoFeeMinor": 1049 },
+      "extrasMinor": 0,
+      "deliveryFeeMinor": 0,
+      "totalMinor": 6050
+    },
+    "resolvedAt": null,
+    "choiceDeadlineAt": null,
+    "destination": null
+  }
+}
+```
+
+Before the discussion, `acceptBy` is the shop offer deadline and
+`priceDiscussion` is omitted from the order. During the discussion,
+`shopAcceptance.status` is `discussing` and `acceptBy` is null. The discussion
+starts in `discussing` with `offer: null`, then moves to `price_sent` after the
+card is posted. Final statuses are `agreed`, `disagreed`, `timed_out`,
+`declined` and `cancelled`. Only `price_sent` before `deadlineAt` lets the
+owning client respond. The shop can still use the existing Express decline
+route during the discussion. A manual shop decline follows the existing
+decline behavior. Agree, Disagree and discussion timeout do not affect its
+accept rate or missed-offer counts.
+
+`printingMinor` is the new printing subtotal in integer PHP minor units. It
+must exceed `listedPrintingMinor`. Reasons are `heavy_ink_or_photos`,
+`special_paper`, `file_needs_fixing` and `other`. The optional note is at most
+100 characters and uses the existing chat contact masking.
+`expressOrder.product` is available before the discussion. The same snapshot
+appears on `priceDiscussion.product`, `offer.product`, and staff report rows.
+`type` is the request's Express product family and `code` identifies the
+display product. Current codes are `documents`, `a3`, and `plans`. If a
+document request contains any A3 pages, it uses the A3 product code. Use
+`product.unit` for the per-unit label and `product.unitCount` for the billable
+quantity across the selected files and copies. Documents and A3 use `page`,
+and Plans use `sheet`. `perUnitMinor` divides the printing subtotal by that
+quantity, rounded half-up to a centavo. The data comes from the existing
+Express print selection and pricing, with the unit and manual-selection flag
+defined in the shared Express product settings. `gridgoFeeMinor` uses the
+order's existing fee schedule and rounding. If the shop previously entered agreed
+extras, it can see them as a separate `extrasMinor` amount. The fee base
+includes them under the existing extras rule and they are held fixed during
+the discussion. Listed colour tiers, individual print line prices and
+fulfillment charges keep their original snapshots.
+
+Agree moves directly to `awaiting_initial_payment` and opens the existing
+five-minute Pay window at `payBy`. The client still chooses a payment method
+through `/express/pay`. The order, payment allocation, invoice and shop
+payout use the agreed price. The invoice includes
+`priceAdjustment: { source, offerId, product, oldPrintingMinor, newPrintingMinor,
+increaseMinor }` alongside the original line snapshots. Current payment
+eligibility applies both when the shop sends the card and when the client
+agrees. For example, an above-limit home-printer total is refused, and an
+above-limit delivery may lose QR availability when manual review closes.
+The API returns `409 express_price_unpayable` with a displayable `message`,
+`paymentReasons` and, for a capped home printer, `maximumPayableTotalMinor`.
+A refused send leaves the shop able to send its one card. A refused Agree
+leaves the card open for Disagree or expiry. No payment is taken by the card.
+
+#### No deal and map handoff
+
+For documents, Disagree and discussion expiry set
+`expressOrder.reroute.status: "discussion_choice"` and
+`priceDiscussion.choiceDeadlineAt`. The deadline is one minute from
+Disagree or from the discussion deadline when it expires. `reroute.expiresAt`
+has the same value. Send either action to the existing
+`POST /orders/:id/express/reroute`:
+
+- `{ "action": "same_price" }` sends the request to the nearest eligible
+  untried shop within the existing routing scope, at the original price or
+  lower. It uses one slot in the request's existing round and opens a fresh
+  shop offer window. Follow the returned `orderId` or the old attempt's
+  `request.nextOrderId`.
+- `{ "action": "find_shop" }` opens the request's map.
+- At the deadline the server attempts `same_price` automatically. It opens
+  the map if a payable replacement is unavailable, the round is full, or a
+  new attempt requires approval proof. Products with
+  `requiresManualSelection: true`, including Plans and A3, go directly to the
+  map after Disagree or expiry. These decisions never charge the client.
+
+The map sets `reroute.status: "discussion_map"` with the existing ten-minute
+manual-pick window and the request's `excludedSupplierIds`. Get file-aware
+shop cards with `GET /orders/:id/express/reroute/shops`, which returns
+`{ orderId, shops }` and excludes every shop already asked on this request.
+Post `{ action: "pick", supplierId, expectedTotalMinor, approval? }` to
+`/express/reroute` to send to an eligible map shop using the existing manual
+selection flow. The map cannot reselect an excluded shop. `/express/cancel`
+remains available before payment. The old shop can read its prior chat and
+the discussion outcome, with `priceDiscussion.destination` set to
+`another_shop` or `map` when the destination is known.
+
+#### Chat, notifications, and staff read
+
+The same [Express chat](ORDER_CLIENT_SHOP_CHAT_API.md#express-order-chat-and-shared-shop-inbox)
+carries `systemEvent: "price_discussion_started"` and `systemEvent: "price_offer"`.
+The card message adds `priceOffer` with the offer shape above. The message ID
+is the offer ID. The chat projection includes `priceDiscussion` with the
+current status and timers. The ordinary `accepted` system event records the
+client's agreement after a successful Agree.
+
+Use the existing `/notifications/stream`. The client receives
+`express_price_discussion_started` and `express_price_offer_sent` to open the
+order chat, `express_price_timed_out` on expiry, and `express_price_find_shop`
+for the map fallback. The shop receives `express_price_agreed`,
+`express_price_disagreed`, `express_price_timed_out`, and
+`express_price_rerouted` once a no-deal attempt goes to another shop. A client
+cancellation during the discussion sends `express_price_cancelled` to the
+shop. A manual shop decline during the discussion sends
+`express_price_declined` to the client. Ordinary Express accept, payment and
+reroute notifications still apply. Open or refresh the chat using the order ID
+in the notification. Parties also refetch on their existing `orders` or
+`jobs` invalidates. The Operations and Super Admin inboxes receive the
+discussion events, and both roles can refresh the staff list on `chat`
+invalidates. Device notification data uses the existing shared allowlist.
+
+`GET /ops/express/price-changes?limit=50&offset=0` is read-only for Operations and
+Super Admin. It follows the [review-data report rules](REVIEW_DATA_API.md)
+and returns `{ priceChanges, nextOffset }`, newest result first,
+with `at`, `orderId`, `orderNumber`, `supplierId`, `shopName`, `source`,
+`product`, `listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
+`chat: { path, messageId }`. Results are `agreed`, `disagreed` and `timed_out`.
+A discussion that times out before the shop sends a card returns null for
+the new price, reason and note. Its chat target points to the opening line.
+The list records terminal results even after the attempt moves. The audit log
+records the start, offer, decision and destination with the appropriate actor.
+
+#### Price discussion errors
+
+- `401 unauthorized`, `403 forbidden`, `403 supplier_not_approved`,
+  `404 order_not_found` use the normal access rules.
+- `400 invalid_request`, `400 invalid_express_price_offer`,
+  `400 express_price_must_increase`, `400 invalid_money`,
+  `400 invalid_express_price_response`, and `400 invalid_express_price_page`
+  cover request validation.
+- `409 express_price_discussion_unavailable`, `409 express_price_discussion_used`
+  and `409 shop_acceptance_expired` refuse a start outside its eligible offer.
+- `409 express_price_discussion_closed`, `409 express_price_discussion_expired`,
+  `409 express_price_discussion_active`, `409 express_price_offer_used`,
+  and `409 express_price_offer_not_current` cover conflicting actions, stale
+  cards and late requests. Use the Express routes to decline or respond.
+- `409 express_price_unpayable`, `409 express_price_payment_started`,
+  `409 express_extra_discount_requote_required`, and existing artwork,
+  instruction, shop and refund holds protect the payment boundary.
+- `409 express_price_choice_expired` means the server owns the next move.
+  Refresh the order. The existing reroute errors still apply to map picks.
+
+### Ask price (B5D1C667, EFF9504F)
+
+Ask price is an accept-first Express offer for a shop without a live rate for
+the requested product. Its prepared artwork, offer alert, chat, reroute and
+payment use the usual Express order. Read the product and its unit from
+`product` on the shop pin, order, pricing form and price card. Use the existing
+waiting countdown for `acceptBy` and chat countdown for
+`priceDiscussion.deadlineAt`. The server controls both deadlines.
+
+| Method and path | Caller | Contract |
+|---|---|---|
+| `GET /express/shops?acceptFirst=true&lat=…&lng=…` | Client | Includes Ask price pins alongside the existing pins. Pass `productType` and, for a paper-specific product, `paper`. |
+| `POST /express/shops` | Client | Send the existing file-aware map request with `acceptFirst: true` for the exact print selection. The file-aware GET has the same opt-in. |
+| `POST /express/ask-price` | Client | Send the usual Express draft fields (`supplierId`, `productType`, `files`, `location`, `fulfillmentMode`, `dropoff` when delivering, and sort/filters), plus `acceptFirst: true` and `looksRight: true`. Upload and prepare the files in the usual preview first. Include the normal optional pickup handover and required approval or consent fields. Returns HTTP 201 with `{ order }`. |
+| `GET /orders/:id/express/ask-price` | Assigned shop Owner | Returns `{ orderId, acceptBy, product, priceGroups, printSettings }` while prices are due. |
+| `POST /orders/:id/express/ask-price` | Assigned shop Owner | Saves the requested fields. Send `{ pricesMinor, specialInstructionsRead? }`. Returns `{ orderId, state, expressOrder, listingStatus, listings }`. |
+| `POST /orders/:id/express/ask-price/not-now` | Assigned shop Owner | Send `{}`. Returns `{ orderId, state, expressOrder }` and immediately resolves the attempt. |
+| `GET /me/express-settings` | Shop Owner | `askPrice.noPricesYet` controls the Documents banner. `askPrice.products` exposes billing units and live-price flags for each product. |
+| `GET /ops/shops/map-visibility` | Operations or Super Admin | Each shop has `noPricesYet` and `expressPricing: [{ product, noPricesYet }]`. Query `product=<product.code>` to choose the product for the row flag, and `noPricesYet=true` or `false` to filter on it. The default flag is Documents. The existing Test Operations scope applies. |
+
+An Ask price pin has `askPrice: true`, `expressAvailable: false` and
+`selectable: false` for the ordinary instant-price action. Use `askPrice` to
+show **Ask this shop**. The pin has the public shop name, location, open state
+and distance, with no `quote` or catalogue item IDs. A shop must be approved,
+visible to Clients, open for the selected fulfillment mode, and eligible for
+an Express offer. A shop uses the priced flow when its live listings cover
+every requested file. Different listings can cover different files. A mixed
+selection with a missing rate stays on the map as Ask price, with existing
+rates available as prefill. Review-data clients and shops match only each
+other. The send rechecks eligibility under the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
+refresh the map. The client may retry the same send with the same
+`Idempotency-Key`.
+
+An Ask price order has `expressOrder.askPrice: true`, `acceptBy` exactly one
+minute from send, and `priceDiscussion.status: "awaiting_prices"`.
+The usual new Express job notice carries the countdown and unit. The shop
+uses the price form instead of ordinary Accept. The order is unpaid and its
+client total is null before Agree. The delivery fare can be shown separately.
+The invoice opens after Agree. The initial send requires the same owning-file
+readiness, artwork and approval checks as Express checkout. Pay, vouchers
+and shop extras have no entry point on the unpriced send.
+
+Render each `priceGroups` entry with its `key`, `product`, optional
+`paper`, `planType` and `ink`, and `fields: [{ key, label, unit }]`.
+`valuesMinor` contains matching recorded catalogue and onboarding prices,
+or null for an empty input. Conflicting recorded prices leave the field
+empty. `unitCounts` counts the selected units including copies for each
+field. Sum each field’s units times the entered unit rate for the shop’s
+live job earnings preview. The server calculates the committed subtotal
+from the immutable print settings and ignores client totals.
+
+For example, a Documents form submits
+`{ "pricesMinor": { "documents": { "bwMinor": 400, "colourMinor": 700 } } }`.
+The two rates apply to A4, Short and Long. A3 has its own two per-page rates.
+For a black-and-white whiteprint in 20×30, Plans submits
+`{ "pricesMinor": { "whiteprint:20x30:bw": { "sheetMinor": 3500 } } }`.
+Plans only asks for the chosen type, size and ink, and multiple selections
+have separate groups. Render the returned keys and units so the screen also
+supports additional product definitions. The write accepts exactly the
+returned fields and positive safe-integer minor amounts in whole pesos,
+consistent with Express catalogue rates.
+
+A successful save creates or updates a product listing with Express on and
+returns its `id`, `version` and `reviewStatus`. The initial send creates no
+catalogue listing. The resulting rates are for Express; existing general
+catalogue prices and colour tiers stay intact. For a shop without a matching
+service line, the saved listing has an Express-only service parent.
+Document offers, quotes and checkout use the shop's declared paper, colour
+and duplex capabilities, including for listings with an Express-only
+parent. These listings are editable in the shop's Catalogue.
+
+- `listingStatus: "live"` commits the listing and the standard chat
+  `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
+  `offer.oldPrice` and `offer.reason` are null. The shop clock ends and the
+  five-minute price-card clock starts at save. The client uses the unchanged
+  Agree/Disagree endpoint. Agree commits the price and opens the five-minute
+  Pay window. The invoice records the new principal as an Ask price
+  adjustment to the unpriced line snapshots.
+- `listingStatus: "pending_review"` submits the listing to the normal
+  Operations/Super Admin catalogue queue and releases the client immediately
+  into the no-deal flow. Later approval publishes the listing for new
+  requests. It does not reopen a past request. The shop receives a review
+  notification.
+- `Not now` and time elapsing before save use the same no-deal flow. The
+  shop Owner receives `express_ask_price_missed` with the message “You missed
+  a job. Set your prices so students can order from you.” A late save returns
+  `409 shop_acceptance_expired` or `409 express_ask_price_closed` after the
+  timeout commits.
+- Products requiring manual selection, such as Plans and A3, open the map
+  immediately. Other products enter `discussion_choice` with
+  `samePriceAvailable: false`. An Ask price request has no agreed ceiling,
+  so choosing `same_price` or reaching the choice deadline opens the map.
+  `find_shop` and `cancel` continue to work. In the map, use the normal priced
+  pick payload for a quoted shop or
+  `{ "action": "pick", "supplierId": "…", "askPrice": true }` for another
+  Ask price pin. The existing tried-shop exclusion and request ID apply.
+  Ordinary price-discussion clients can add `acceptFirst=true` to the
+  reroute-map GET to receive Ask price pins.
+
+All expected validation errors retain the standard `{ error }` response.
+`invalid_express_ask_price` and `invalid_express_ask_prices` cover invalid
+initial or pricing requests. The usual artwork, instruction, refund, shop
+setting and payment-availability checks still apply. An ineligible price,
+including one below the locked delivery minimum, leaves the live-mode
+offer open for correction within the original minute. Staff price-change
+rows label these attempts `source: "ask_price"` and show the product and
+unit. An attempt before a card has no new price or card message ID.
+
+#### Ask price rollout controls
+
+`GET /settings` returns `expressAskPriceVisible` and
+`expressAskPriceAutoLive`. A Super Admin can patch them with
+`expectedVersion` and a reason. Both default to false.
+
+- With `expressAskPriceVisible: false`, real clients cannot see or send
+  Ask price to real shops. Review-data clients can still ask review-data
+  shops.
+- With `expressAskPriceAutoLive: false`, all saves use catalogue review.
+  With it on, review-data saves can publish immediately. Real saves can
+  publish immediately only while real-client visibility is also on. The
+  server reads both switches again at save, so an in-flight request can
+  finish gracefully through review after rollout is disabled.
+
+Keep both switches off on release. An isolated production acceptance run
+can use review-data accounts with real-client visibility off and
+temporarily enable automatic publication to prove the price-card path.
+
 ### Paying after acceptance (5 minutes)
 
 On acceptance the order moves to `awaiting_initial_payment` with

@@ -1,5 +1,6 @@
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
+import { expressAskPriceDefaults } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
@@ -291,6 +292,7 @@ export function defaultOperationalSettings() {
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
+    ...expressAskPriceDefaults,
     paymentGatewayDisplayName: paymentGatewayDisplayName(),
     expressLightColourMaxBps: 2500,
     orderChatCloseAfterPickupHours: 24,
@@ -364,6 +366,9 @@ export function defaultOperationalSettings() {
 
 export function validateOperationalSettings(settings) {
   validateExpressDisplaySettings(settings, fail);
+  for (const key of Object.keys(expressAskPriceDefaults)) {
+    if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_ask_price_settings');
+  }
   validateSupplierOnboardingSettings(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
@@ -1917,6 +1922,13 @@ export function publicOrderFor(order, user, store = null) {
   if (ops || assignedSupplier) publicRecord.actions = (store?.orderActions || []).filter(row => row.orderId === order.id)
     .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
     .map(row => ({ id: row.id, at: row.at, action: row.action, actor: { userId: row.actorUserId, name: row.actorName, role: row.actorRole, ...(row.actorPinStaffId ? {pinStaffId:row.actorPinStaffId} : {}) } }));
+  if (order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed'
+    && ['client', 'supplier'].includes(user?.role)) {
+    for (const field of ['totalMinor', 'clientItemSubtotalMinor', 'subtotalMinor', 'supplierSubtotalMinor', 'serviceFeeMinor', 'onlineDueMinor']) {
+      if (Object.hasOwn(publicRecord, field)) publicRecord[field] = null;
+    }
+    if (publicRecord.payments?.initial) publicRecord.payments.initial.amountMinor = null;
+  }
   if (['staff','manager'].includes(user?.shopRole)) return staffOrderProjection(publicRecord);
   const projected = homePrinterResponse(store, owningClient && order.orderType === "express" ? expressClientProjection(publicRecord) : publicRecord, user);
   if (rider && !relatedRider && !shopVisibleTo(store?.supplierProfiles?.find(row => row.userId === order.supplierId), user)) {
