@@ -1,3 +1,4 @@
+import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { publicExpressPrint } from './express-shop-pricing.js';
@@ -149,10 +150,12 @@ export function publicExpress(order,user) {
     if(order.groupOrder)result.printSettings=result.printSettings.filter(p=>p.groupMemberId===user.id);
   }
   if(result.printSettings)result.printSettings=result.printSettings.map(print=>publicExpressPrint(print,user?.role));
+  if (e.acceptFlow === 2 && (own || staff || shop) && priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
   return ['staff','manager'].includes(user?.shopRole) ? staffExpressProjection(result) : result;
 }
-const HELD_REROUTE=['price_check','exhausted','retrying'];
+const REROUTE_OPTIONS = { price_check: ['accept', 'pick', 'cancel'], exhausted: ['search_away', 'keep_trying', 'pick', 'cancel'],
+  retrying: ['pick', 'cancel'], discussion_choice: ['same_price', 'find_shop', 'cancel'], discussion_map: ['pick', 'cancel'] };
 /** Accept-first facts. The client sees its own price breakdown (shop price, GRIDGO
  * fee, delivery, discounts) but never payout stages; shops see only their offer. */
 function acceptFirstProjection(order,{own,staff,shop}) {
@@ -166,7 +169,8 @@ function acceptFirstProjection(order,{own,staff,shop}) {
   const r=e.reroute;
   out.reroute=r?{status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
     candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
-    options:HELD_REROUTE.includes(r.status)&&order.state==='supplier_assigned'?({price_check:['accept','pick','cancel'],exhausted:['search_away','keep_trying','pick','cancel'],retrying:['pick','cancel']})[r.status]:[]}:null;
+    options:order.state==='supplier_assigned' ? REROUTE_OPTIONS[r.status] ?? [] : [],
+    ...(['discussion_choice', 'discussion_map'].includes(r.status) ? { excludedSupplierIds: [...(e.routing.triedSupplierIds || [order.supplierId])] } : {})}:null;
   out.shopExtras=publicShopExtras(order);
   const schedule=order.serviceFeeSchedule;
   out.money={printingMinor:order.expressOrder?.shopExtras?.printingMinor??order.supplierSubtotalMinor,extrasMinor:order.expressOrder?.shopExtras?.appliedAt?order.expressOrder.shopExtras.price.extrasMinor:0,gridgoFeeMinor:order.grossServiceFeeMinor??order.serviceFeeMinor,
@@ -194,10 +198,10 @@ export function startExpressAcceptance(order,at,settings) {
   order.shopAcceptance={supplierId:order.supplierId,assignedAt:at,deadlineAt:new Date(Date.parse(order.groupOrder?.shopDecision?.status==='pending'?order.groupOrder.shopDecision.deadlineAt:at)+EXPRESS_ACCEPT_MS).toISOString(),workingMinutes:5,status:'pending'};
   order.expressOrder.events.push({state:'sending',supplierId:order.supplierId,at});
 }
-export function expressEvent(store,order,state,{at,id,actorId=null,reason=null}) {
+export function expressEvent(store,order,state,{at,id,actorId=null,actorRole=actorId?'supplier':'system',reason=null}) {
   order.updatedAt=at;
   (order.expressOrder.events||=[]).push({state,at,supplierId:order.supplierId});
-  (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole:actorId?'supplier':'system',action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
+  (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole,action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
   for(const recipient of [{userId:order.clientId,role:'client'},{userId:order.supplierId,role:'supplier'},...privilegedAdminMemberships(store)].filter(r=>!order.groupOrder||r.userId!==order.clientId)) {
     (store.notifications||=[]).push({id:id('ntf'),at,userId:recipient.userId,appRole:recipient.role,type:'express_order',orderId:order.id,title:'Express order update',body:`Your Express order is ${state.replaceAll('_',' ')}.`,read:false});
   }

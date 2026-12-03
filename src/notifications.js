@@ -412,6 +412,8 @@ export function canAccessOrder(store, userId, order, {role, location = false, of
     return r === 'rider' && (order.riderId === userId || (!location && offer && sameReviewData(order, store.users?.find(u => u.id === userId)) && availableDispatch(order, store) && riderOfferVisible(order, userId) && riderCanReceiveOrder(store, userId, order)));
   });
 }
+const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_disagreed', 'express_price_timed_out', 'express_price_cancelled', 'express_price_rerouted']);
+
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;
   if (['shop_job_assigned','shop_express_offer'].includes(notification.type)) {
@@ -447,7 +449,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   // in notices for another shop the same person happens to own.
   const staffContext = (store.shopMemberships || []).find(m => m.userId === userId && m.shopId === (shopId || notification.shopId || userId) && m.role === 'staff');
   if (staffContext && (!requiredRole || requiredRole === 'supplier') && (!role || role === 'supplier')) {
-    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'client_shop_chat_message'].includes(notification.type))
+    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))
       || (notification.shopId || orderFromNotification(store, notification)?.supplierId) !== staffContext.shopId) return false;
   }
 
@@ -475,6 +477,13 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   if (notification.type === 'dispatch_available' && (!availableDispatch(orderFromNotification(store, notification), store)
     || !riderOfferVisible(orderFromNotification(store, notification), userId)
     || notification.offerId && notification.offerId !== orderFromNotification(store, notification)?.dispatchOffer?.id)) return false;
+  // A price outcome belongs to the shop that discussed it, even when the work moves.
+  if (requiredRole === 'supplier' && expressPriceShopNotices.has(notification.type)) {
+    const order = orderFromNotification(store, notification);
+    return Boolean(order?.expressOrder?.priceDiscussion?.supplierId === notification.shopId
+      && (!shopId || notification.shopId === shopId)
+      && (store.shopMemberships || []).some(member => member.shopId === notification.shopId && member.userId === userId && member.status === 'active'));
+  }
   // Persisted recipient-scoped group notices grant no general order or file access.
   if(notification.groupId&&notification.type?.startsWith('group_')&&requiredRole==='client')return true;
   if (notification.orderId) return canAccessOrder(store,userId,orderFromNotification(store,notification),{role:role || (legacySuperSeesOps ? 'super_admin' : requiredRole),offer:notification.type === 'dispatch_available'});

@@ -40,6 +40,7 @@ import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmissi
 import { expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
+import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
@@ -81,7 +82,7 @@ import { feeSchedule, feeSettings, nextFeeSettings, serviceFeePreview } from './
 import { organizationFeeMoney } from './organization-money.js';
 import { riderPackingFlow, finishedProductPhotos, currentInspection, inspectedPackingPhotos, claimBlocksHandover, handoverRequirements } from './shop-handover.js';
 import { createArtworkPreviews, isPreviewDocument, logPreviewFailure } from './artwork-preview.js';
-import { appendAudit, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
+import { appendAudit, currentAuditActor, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
 import { parseGridgoApp, riderPacksMinimumBuilds, isRiderCustodyRoute, riderPacksUpdateRequired } from './app-builds.js';
 import { syncSupplierInvoiceExpectations, routeSupplierInvoices } from './supplier-invoices.js';
 import { routeSurveys } from './survey-routes.js';
@@ -615,6 +616,10 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const before = new Map((originalDomainStore(store)?.orders || []).map(order => [order.id, order]));
   if (scope) await assertStoredOrderPaymentGuards(database);
   for (const order of maintenance.orders || []) {
+    if (order.state === 'cancelled' && discussionActive(order)) {
+      resolvePriceDiscussion(store, order, 'cancelled', { at: now(), id, actor: currentAuditActor() });
+      order.shopAcceptance.status = 'withdrawn';
+    }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
@@ -3328,7 +3333,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -3914,6 +3919,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     const expressResponse=await routeExpressOrders({req,url,store,user,readBody,id,now,audit,database});
     if(expressResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
       if(expressResponse.mutated) await save(store);
       return send(res,expressResponse.status,expressResponse.body);
     }
@@ -7414,6 +7420,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           allowed: ["qr_manual"],
         });
       }
+      if (order.state === 'supplier_assigned' && user.role === 'supplier' && order.expressOrder?.priceDiscussion
+          && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
         if (Date.parse(now()) >= Date.parse(order.shopAcceptance.deadlineAt)) {

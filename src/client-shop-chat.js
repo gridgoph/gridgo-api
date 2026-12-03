@@ -1,5 +1,6 @@
 import { approvedRole, canAccessOrder } from './notifications.js';
 import { quickMessages } from './quick-messages.js';
+import { discussionActive, priceDiscussion, priceDiscussionHistory, publicPriceDiscussion } from './express-price-discussion.js';
 import { supplierCanWork } from './supplier-verification.js';
 
 const ACCEPTED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'picked_up',
@@ -14,7 +15,9 @@ export function clientShopChatWindow(order, at = new Date().toISOString(), setti
   if (order?.orderType === 'express') {
     const pickedUpAt = order.expressOrder?.pickedUpAt || order.pickedUpAt || order.timeline?.find(event => event.state === 'picked_up')?.at;
     const closesAt = pickedUpAt ? new Date(Date.parse(pickedUpAt) + (settings.orderChatCloseAfterPickupHours ?? 24) * 3600000).toISOString() : null;
-    if (order.state === 'cancelled' || (closesAt && Date.parse(at) >= Date.parse(closesAt))
+    const discussion = priceDiscussion(order);
+    if (order.state === 'cancelled' || (discussion && (order.shopAcceptance?.status === 'withdrawn'
+      || (discussionActive(order) && Date.parse(at) >= Date.parse(discussion.deadlineAt)))) || (closesAt && Date.parse(at) >= Date.parse(closesAt))
       || (order.shopRecovery && order.shopRecovery.status !== 'accepted')) return { status: 'read_only', closesAt };
     const sent = order.expressOrder?.events?.some(event => ['sending', 'sent'].includes(event.state));
     return { status: order.supplierId && sent ? 'open' : 'unavailable', closesAt };
@@ -37,13 +40,14 @@ export function clientShopChatParty(user, order, store) {
   if (!eligible) return null;
   if (isChatStaff(user)) return 'gridgo';
   if (user.role === 'client' && order.clientId === user.id) return 'client';
-  if (user.role === 'supplier' && order.supplierId === user.id && canAccessOrder(store, user.id, order, { role: 'supplier' })) return 'supplier';
+  if (user.role === 'supplier' && order.supplierId === user.id && (canAccessOrder(store, user.id, order, { role: 'supplier' }) || priceDiscussionHistory(order, user))) return 'supplier';
   return null;
 }
 
 export function clientShopChatProjection(order, user, store, at) {
   if (!clientShopChatParty(user, order, store)) return null;
   return { ...clientShopChatWindow(order, at, store.settings), participants: ['Client', 'Print shop', 'GRIDGO'], reminder: CHAT_REMINDER,
+    ...(priceDiscussion(order) ? { priceDiscussion: publicPriceDiscussion(order) } : {}),
     ...(order.orderType === 'express' ? { note: 'Keep the chat about the job. Call the shop with the call button.',
       quickReplies: quickMessages(order, user.role), calling: { available: false, reason: 'calling_service_not_configured' } } : {}) };
 }

@@ -113,6 +113,7 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
   for (const order of store.orders || []) {
     const offer = order.shopAcceptance;
     if (!isAcceptFirst(order) || order.reviewData === true || order.removedAt || offer?.supplierId !== supplierId) continue;
+    if (order.expressOrder.priceDiscussion?.status === 'agreed') continue;
     const assigned = Date.parse(offer.assignedAt);
     if (!(assigned >= since && assigned < until && assigned <= cutoff)) continue;
     let status = offer.status;

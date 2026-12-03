@@ -71,6 +71,7 @@ export const TEST_OPERATIONS_ROUTES = [
   // Operations queues, already filtered to the review view.
   route('GET', '/ops/riders/locations'),
   route('GET', '/ops/rider-payouts'),
+  route('GET', '/ops/express/price-changes'),
   route('POST', `/ops/rider-payouts/(?:run|${ID}/(?:mark-paid|mark-failed))`),
   route('GET', `/ops/orders/${ID}/location-diagnostics`),
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),

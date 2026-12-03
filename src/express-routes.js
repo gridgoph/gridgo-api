@@ -14,10 +14,12 @@ import { completeHandover } from './hub-handover.js';
 import { claimBlocksHandover } from './shop-handover.js';
 import { acknowledgeInstructions } from './special-instructions.js';
 import { isReviewData } from './review-data.js';
-import { routeAcceptFirst, acceptFirstAccepted, acceptFirstPickupPayment } from './express-accept-first.js';
+import { routeAcceptFirst, commitExpressAcceptance, acceptFirstPickupPayment } from './express-accept-first.js';
 import { recordCounterCash } from './shop-money.js';
 import { confirmVoucher } from './vouchers.js';
 import {supplierMatchBlockersFor} from './supplier-eligibility.js';
+import { assertDiscussionOpen, discussionActive, priceDiscussion, publicPriceDiscussion, resolvePriceDiscussion,
+  sendPriceOffer, startPriceDiscussion } from './express-price-discussion.js';
 
 export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit,database}) {
  if(url.pathname==='/me/express-settings' && ['GET','PATCH'].includes(req.method)) {
@@ -43,6 +45,53 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    const invitation=publicTesterInvites(store,user.id);
    const successful=(store.testerInvites||[]).filter(i=>i.inviterId===user.id&&(store.voucherCampaigns||[]).some(c=>c.id===`express_friend_${i.id}`)).length;
    return {status:200,body:{friendPass:{link:invitation.link,signups:invitation.joined,successful}},mutated:req.method==='POST'};
+ }
+ if(url.pathname==='/ops/express/price-changes' && req.method==='GET') {
+   if(!['ops_admin','super_admin'].includes(user?.role)||!store.userRoleMemberships.some(m=>m.userId===user.id&&m.role===user.role))fail(403,'forbidden');
+   const limit = Number(url.searchParams.get('limit') ?? '50'), offset = Number(url.searchParams.get('offset') ?? '0');
+   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) fail(400, 'invalid_express_price_page');
+   const shops = new Map(store.supplierProfiles.map(profile => [profile.userId, profile.shopName]));
+   const changes = store.orders.flatMap(order => {
+     const discussion = priceDiscussion(order);
+     if (!discussion || order.removedAt
+       || !['agreed', 'disagreed', 'timed_out'].includes(discussion.status)) return [];
+     const { offer } = discussion;
+     return [{ at: discussion.resolvedAt, orderId: order.id, orderNumber: order.orderNumber ?? order.id,
+       supplierId: discussion.supplierId, shopName: shops.get(discussion.supplierId) ?? 'Print shop',
+       source: offer?.source ?? 'discussion', listedPrintingMinor: discussion.listedPrintingMinor,
+       newPrintingMinor: offer?.newPrice.printingMinor ?? null, reason: offer?.reason ?? null, note: offer?.note ?? null,
+       result: discussion.status, chat: { path: `/orders/${encodeURIComponent(order.id)}/client-shop-chat`,
+         messageId: offer?.id ?? discussion.messageId } }];
+   }).sort((a,b) => b.at.localeCompare(a.at) || b.orderId.localeCompare(a.orderId));
+   return { status: 200, body: { priceChanges: changes.slice(offset, offset + limit),
+     nextOffset: changes.length > offset + limit ? offset + limit : null } };
+ }
+ const priceAction = /^\/orders\/([^/]+)\/express\/(price-discussion|price-offer)$/.exec(url.pathname);
+ if (priceAction && (req.method === 'POST' || (req.method === 'GET' && priceAction[2] === 'price-discussion'))) {
+   const order = store.orders.find(row => row.id === decodeURIComponent(priceAction[1]) && row.orderType === 'express');
+   if (!order) fail(404, 'order_not_found');
+   const shop = user?.role === 'supplier' && order.supplierId === user.id;
+   const client = user?.role === 'client' && order.clientId === user.id;
+   if (!shop && !(req.method === 'GET' && client)) fail(403, 'forbidden');
+   if (shop && !supplierCanWork(store, user.id)) fail(403, 'supplier_not_approved');
+   const response = mutated => ({ status: 200, body: { orderId: order.id, state: order.state,
+     ...(mutated ? { expressOrder: publicExpress(order, user) } : { priceDiscussion: publicPriceDiscussion(order) }) }, mutated });
+   if (req.method === 'GET') return response(false);
+   const body = await readBody(req);
+   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
+   assertRefundWorkAllowed(store, order);
+   const ctx = { at: now(), id };
+   if (priceAction[2] === 'price-discussion') {
+     if (Object.keys(body).length) fail(400, 'invalid_request');
+     await startPriceDiscussion(database, store, order, user, ctx);
+   } else {
+     if (Object.keys(body).some(key => !['printingMinor', 'reason', 'note', 'specialInstructionsRead'].includes(key))) fail(400, 'invalid_express_price_offer');
+     if (order.fileCheck?.status !== 'passed') fail(409, 'artwork_file_check_required');
+     assertDiscussionOpen(order, ctx.at);
+     acknowledgeInstructions(store, order, user, body, ctx.at, audit);
+     await sendPriceOffer(database, store, order, user, body, ctx);
+   }
+   return response(true);
  }
  if(url.pathname==='/ops/express/daily' && req.method==='GET') {
    if(!['ops_admin','super_admin'].includes(user?.role)||!store.userRoleMemberships.some(m=>m.userId===user.id&&m.role===user.role))fail(403,'forbidden');
@@ -162,6 +211,16 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    .some(code=>['shop_payment_overdue','shop_missed_jobs'].includes(code)))fail(409,'shop_new_jobs_paused');
  if(order.state!=='supplier_assigned')fail(409,'express_acceptance_not_pending');
  if(!order.shopAcceptance)startExpressAcceptance(order,at,store.settings);
+ if (discussionActive(order)) {
+   assertDiscussionOpen(order, at);
+   if (action === 'accept') fail(409, 'express_price_discussion_active');
+   if (typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 2000) fail(400, 'shop_cancel_reason_required');
+   resolvePriceDiscussion(store, order, 'declined', { at, id, actor: user });
+   order.shopAcceptance.status = 'pending';
+   declineExpress(store, order, { at, id, kind: 'declined', actorId: actorUserId(user), reason: body.reason.trim() });
+   return response();
+ }
+ if (order.shopAcceptance.status !== 'pending') fail(409, 'express_acceptance_not_pending');
  if(Date.parse(at)>=Date.parse(order.shopAcceptance.deadlineAt)) {
    declineExpress(store,order,{at,id,kind:'timed_out',actorId:actorUserId(user)});
    return {status:409,body:{error:'shop_acceptance_expired'},mutated:true};
@@ -177,9 +236,6 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
  const home=homeProfile(store,user.id);
  if(home) {const status=homePrinterStatus(store,home,at);if(status.reason)fail(409,status.reason);recordHomeOffer(store,user.id,'accepted',at);}
  applyShopExtras(store,order,at);
- order.shopAcceptance.status='accepted';order.shopAcceptance.acceptedAt=at;order.shopAcceptance.acceptedBy=actorUserId(user);
- if(payAfterAcceptance&&!paymentSettled(order.payments?.initial))order.expressOrder.payBy=new Date(Date.parse(at)+5*60000).toISOString();
- order.state=payAfterAcceptance&&!paymentSettled(order.payments?.initial)?'awaiting_initial_payment':'payment_authorized';order.timeline.push({at,state:order.state,by:actorUserId(user),note:'Shop accepted Express order.'});
- acceptFirstAccepted(store,order,at);
- expressEvent(store,order,'accepted',{at,id,actorId:actorUserId(user)});return response();
+ commitExpressAcceptance(store, order, { at, id, actorId: actorUserId(user) });
+ return response();
 }
