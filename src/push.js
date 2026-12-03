@@ -528,6 +528,9 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
       category: "gridgo_express_offer", expiresAt: notification.expressOffer.acceptBy,
     };
   }
+  if (notification.type === 'express_ask_price_missed' && notification.appRole === 'supplier') return {
+    title: `${reviewPrefix}You missed a job`, body: 'Set your prices so students can order from you.', data, ...presentation,
+  };
   if (notification.type === 'printer_demand') return {
     title: reviewPrefix + notification.title, body: notification.body, data, ...presentation,
     ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),

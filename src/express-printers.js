@@ -2,6 +2,7 @@ import { nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { homeDistance } from './home-printers.js';
 import { expressFail, expressShopList } from './express-orders.js';
 import { expressFilterData } from './express-shop-facts.js';
+import { expressPriceSettings } from './express.js';
 import { expressDeliveryMinimumMinor } from './express-display-settings.js';
 
 export const EXPRESS_PRINTER_SORTS=['nearby','nearest','all_davao','fastest','ready_soonest','top_rated','lowest_price','cheapest','fewest_jobs'];
@@ -28,7 +29,7 @@ export function expressPrinterChoices(store,user,options,at,quotedRows=null) {
  const {location,fulfillmentMode='pickup',sort='nearest',shopsOnly=false,verifiedOnly=false}=options;
  if(!EXPRESS_PRINTER_SORTS.includes(sort))expressFail(400,'invalid_express_sort');
  for(const value of [shopsOnly,verifiedOnly])if(typeof value!=='boolean')expressFail(400,'invalid_express_filter');
- if(!['documents','plans'].includes(options.productType||'documents'))expressFail(400,'invalid_express_product_type');
+ if(!expressPriceSettings(options.productType||undefined))expressFail(400,'invalid_express_product_type');
  if(sort==='cheapest'&&!quotedRows)expressFail(400,'express_shop_pricing_required');
  const all=quotedRows||expressShopList(store,user,{location,fulfillmentMode,includeClosed:true,productType:options.productType,forMap:true},at);
  let rows=all.filter(row=>(!shopsOnly||row.printerType==='shop')&&(!verifiedOnly||row.verified));

@@ -412,7 +412,7 @@ export function canAccessOrder(store, userId, order, {role, location = false, of
     return r === 'rider' && (order.riderId === userId || (!location && offer && sameReviewData(order, store.users?.find(u => u.id === userId)) && availableDispatch(order, store) && riderOfferVisible(order, userId) && riderCanReceiveOrder(store, userId, order)));
   });
 }
-const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_disagreed', 'express_price_timed_out', 'express_price_cancelled', 'express_price_rerouted']);
+const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_disagreed', 'express_price_timed_out', 'express_price_cancelled', 'express_price_rerouted', 'express_ask_price_missed']);
 
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;

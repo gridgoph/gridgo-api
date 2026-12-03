@@ -90,7 +90,9 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
         if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");
         complete(store, item);
         if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
-        if (!(item.templateData?.managed && item.templateData?.priceOnly && !(store.catalogItemPhotos || []).some(p => p.catalogItemId === item.id)) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
+        const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);
+        const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id);
+        if ((!priceOnly || hasPhotos) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
         if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: now() };
         item.approvedSnapshot = null;
         retainApprovedPhotos(store, item);

@@ -1527,6 +1527,129 @@ records the start, offer, decision and destination with the appropriate actor.
 - `409 express_price_choice_expired` means the server owns the next move.
   Refresh the order. The existing reroute errors still apply to map picks.
 
+### Ask price (B5D1C667, EFF9504F)
+
+Ask price is an accept-first Express offer for a shop without a live rate for
+the requested product. Its prepared artwork, offer alert, chat, reroute and
+payment use the usual Express order. Read the product and its unit from
+`product` on the shop pin, order, pricing form and price card. Use the existing
+waiting countdown for `acceptBy` and chat countdown for
+`priceDiscussion.deadlineAt`. The server controls both deadlines.
+
+| Method and path | Caller | Contract |
+|---|---|---|
+| `GET /express/shops?acceptFirst=true&lat=…&lng=…` | Client | Includes Ask price pins alongside the existing pins. Pass `productType` and, for a paper-specific product, `paper`. |
+| `POST /express/shops` | Client | Send the existing file-aware map request with `acceptFirst: true` for the exact print selection. The file-aware GET has the same opt-in. |
+| `POST /express/ask-price` | Client | Send the usual Express draft fields (`supplierId`, `productType`, `files`, `location`, `fulfillmentMode`, `dropoff` when delivering, and sort/filters), plus `acceptFirst: true` and `looksRight: true`. Upload and prepare the files in the usual preview first. Include the normal optional pickup handover and required approval or consent fields. Returns HTTP 201 with `{ order }`. |
+| `GET /orders/:id/express/ask-price` | Assigned shop Owner | Returns `{ orderId, acceptBy, product, priceGroups, printSettings }` while prices are due. |
+| `POST /orders/:id/express/ask-price` | Assigned shop Owner | Saves the requested fields. Send `{ pricesMinor, specialInstructionsRead? }`. Returns `{ orderId, state, expressOrder, listingStatus, listings }`. |
+| `POST /orders/:id/express/ask-price/not-now` | Assigned shop Owner | Send `{}`. Returns `{ orderId, state, expressOrder }` and immediately resolves the attempt. |
+| `GET /me/express-settings` | Shop Owner | `askPrice.noPricesYet` controls the Documents banner. `askPrice.products` exposes billing units and live-price flags for each product. |
+| `GET /ops/shops/map-visibility` | Operations or Super Admin | Each shop has `noPricesYet` and `expressPricing: [{ product, noPricesYet }]`. Query `product=<product.code>` to choose the product for the row flag, and `noPricesYet=true` or `false` to filter on it. The default flag is Documents. The existing Test Operations scope applies. |
+
+An Ask price pin has `askPrice: true`, `expressAvailable: false` and
+`selectable: false` for the ordinary instant-price action. Use `askPrice` to
+show **Ask this shop**. The pin has the public shop name, location, open state
+and distance, with no `quote` or catalogue item IDs. A shop must be approved,
+visible to Clients, open for the selected fulfillment mode, and eligible for
+an Express offer. A shop with a live price uses the priced flow. Review-data
+clients and shops match only each other. The send rechecks eligibility under
+the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
+refresh the map. The client may retry the same send with the same
+`Idempotency-Key`.
+
+An Ask price order has `expressOrder.askPrice: true`, `acceptBy` exactly one
+minute from send, and `priceDiscussion.status: "awaiting_prices"`.
+The usual new Express job notice carries the countdown and unit. The shop
+uses the price form instead of ordinary Accept. The order is unpaid and its
+client total is null before Agree. The delivery fare can be shown separately.
+The invoice opens after Agree. The initial send requires the same owning-file
+readiness, artwork and approval checks as Express checkout. Pay, vouchers
+and shop extras have no entry point on the unpriced send.
+
+Render each `priceGroups` entry with its `key`, `product`, optional
+`paper`, `planType` and `ink`, and `fields: [{ key, label, unit }]`.
+`valuesMinor` contains matching recorded catalogue and onboarding prices,
+or null for an empty input. Conflicting recorded prices leave the field
+empty. `unitCounts` counts the selected units including copies for each
+field. Sum each field’s units times the entered unit rate for the shop’s
+live job earnings preview. The server calculates the committed subtotal
+from the immutable print settings and ignores client totals.
+
+For example, a Documents form submits
+`{ "pricesMinor": { "documents": { "bwMinor": 400, "colourMinor": 700 } } }`.
+The two rates apply to A4, Short and Long. A3 has its own two per-page rates.
+For a black-and-white whiteprint in 20×30, Plans submits
+`{ "pricesMinor": { "whiteprint:20x30:bw": { "sheetMinor": 3500 } } }`.
+Plans only asks for the chosen type, size and ink, and multiple selections
+have separate groups. Render the returned keys and units so the screen also
+supports additional product definitions. The write accepts exactly the
+returned fields and positive safe-integer minor amounts in whole pesos,
+consistent with Express catalogue rates.
+
+A successful save creates or updates a product listing with Express on and
+returns its `id`, `version` and `reviewStatus`. The initial send creates no
+catalogue listing. The resulting rates are for Express; existing general
+catalogue prices and colour tiers stay intact. For a shop without a matching
+service line, the saved listing has an Express-only service parent. These
+listings are editable in the shop's Catalogue.
+
+- `listingStatus: "live"` commits the listing and the standard chat
+  `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
+  `offer.oldPrice` and `offer.reason` are null. The shop clock ends and the
+  five-minute price-card clock starts at save. The client uses the unchanged
+  Agree/Disagree endpoint. Agree commits the price and opens the five-minute
+  Pay window. The invoice records the new principal as an Ask price
+  adjustment to the unpriced line snapshots.
+- `listingStatus: "pending_review"` submits the listing to the normal
+  Operations/Super Admin catalogue queue and releases the client immediately
+  into the no-deal flow. Later approval publishes the listing for new
+  requests. It does not reopen a past request. The shop receives a review
+  notification.
+- `Not now` and time elapsing before save use the same no-deal flow. The
+  shop Owner receives `express_ask_price_missed` with the message “You missed
+  a job. Set your prices so students can order from you.” A late save returns
+  `409 shop_acceptance_expired` or `409 express_ask_price_closed` after the
+  timeout commits.
+- Products requiring manual selection, such as Plans and A3, open the map
+  immediately. Other products enter `discussion_choice` with
+  `samePriceAvailable: false`. An Ask price request has no agreed ceiling,
+  so choosing `same_price` or reaching the choice deadline opens the map.
+  `find_shop` and `cancel` continue to work. In the map, use the normal priced
+  pick payload for a quoted shop or
+  `{ "action": "pick", "supplierId": "…", "askPrice": true }` for another
+  Ask price pin. The existing tried-shop exclusion and request ID apply.
+  Ordinary price-discussion clients can add `acceptFirst=true` to the
+  reroute-map GET to receive Ask price pins.
+
+All expected validation errors retain the standard `{ error }` response.
+`invalid_express_ask_price` and `invalid_express_ask_prices` cover invalid
+initial or pricing requests. The usual artwork, instruction, refund, shop
+setting and payment-availability checks still apply. An ineligible price,
+including one below the locked delivery minimum, leaves the live-mode
+offer open for correction within the original minute. Staff price-change
+rows label these attempts `source: "ask_price"` and show the product and
+unit. An attempt before a card has no new price or card message ID.
+
+#### Ask price rollout controls
+
+`GET /settings` returns `expressAskPriceVisible` and
+`expressAskPriceAutoLive`. A Super Admin can patch them with
+`expectedVersion` and a reason. Both default to false.
+
+- With `expressAskPriceVisible: false`, real clients cannot see or send
+  Ask price to real shops. Review-data clients can still ask review-data
+  shops.
+- With `expressAskPriceAutoLive: false`, all saves use catalogue review.
+  With it on, review-data saves can publish immediately. Real saves can
+  publish immediately only while real-client visibility is also on. The
+  server reads both switches again at save, so an in-flight request can
+  finish gracefully through review after rollout is disabled.
+
+Keep both switches off on release. An isolated production acceptance run
+can use review-data accounts with real-client visibility off and
+temporarily enable automatic publication to prove the price-card path.
+
 ### Paying after acceptance (5 minutes)
 
 On acceptance the order moves to `awaiting_initial_payment` with

@@ -49,7 +49,7 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
     if ((options.shopsOnly && home) || (options.verifiedOnly && !verified)) continue;
     const listings = (store.catalogItems || []).filter(item => item.supplierId === supplierId
       && expressProductListing(item, options.productType) && !isQuoteListing(item)
-      && !catalogItemBlockers(store, item, { publicOnly: true, at }).length);
+      && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
     if (!listings.length) continue;
 
     const reason = unavailableReason(store, profile, listings, options, at, candidateById.get(supplierId), blockers);

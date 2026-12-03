@@ -10,16 +10,39 @@ export function listingExpress(item) {
   return item?.express === true && !documentExpressNeedsLayout(item);
 }
 
+const documentPriceFields = [
+  { key: 'bwMinor', label: 'B&W', colour: 'bw', tiers: ['bw'] },
+  { key: 'colourMinor', label: 'Colour', colour: 'colour', tiers: ['light', 'full'] },
+];
 const EXPRESS_PRODUCTS = {
-  documents: { unit: 'page', paperVariants: { a3: { requiresManualSelection: true } } },
-  plans: { unit: 'sheet', requiresManualSelection: true },
+  documents: {
+    name: 'Documents', unit: 'page', subcategoryCode: 'document_printing', pricingUnits: ['per_page'],
+    priceFields: documentPriceFields, nightAllowed: true, papers: ['a4', 'short', 'long'],
+    paperVariants: { a3: { name: 'A3', papers: ['a3'], requiresManualSelection: true } },
+  },
+  plans: {
+    name: 'Plans', unit: 'sheet', subcategoryCode: 'blueprint_cad_plotting', pricingUnits: ['per_unit', 'per_page'],
+    requiresManualSelection: true, pricePath: ['planType', 'paper', 'ink'], priceFields: [{ key: 'sheetMinor', label: 'Price' }],
+  },
 };
+
+export function expressPriceSettings(type = 'documents', paper) {
+  if (typeof type !== 'string' || !Object.hasOwn(EXPRESS_PRODUCTS, type)) return null;
+  const settings = EXPRESS_PRODUCTS[type];
+  const variant = typeof paper === 'string' && settings.paperVariants && Object.hasOwn(settings.paperVariants, paper) ? settings.paperVariants[paper] : null;
+  return { ...settings, ...variant, ...expressProductSettings(type, paper) };
+}
+
+export function expressPriceProducts() {
+  return Object.entries(EXPRESS_PRODUCTS).flatMap(([type, settings]) =>
+    [expressPriceSettings(type), ...Object.keys(settings.paperVariants || {}).map(paper => expressPriceSettings(type, paper))]);
+}
 
 /** Product IDs and billing units shared by checkout, routing and price cards. */
 export function expressProductSettings(type = 'documents', paper) {
   const settings = Object.hasOwn(EXPRESS_PRODUCTS, type) ? EXPRESS_PRODUCTS[type] : null;
   const variants = settings?.paperVariants;
-  const variant = variants && Object.hasOwn(variants, paper) ? variants[paper] : null;
+  const variant = typeof paper === 'string' && variants && Object.hasOwn(variants, paper) ? variants[paper] : null;
   return { type, code: variant ? paper : type, unit: variant?.unit ?? settings?.unit ?? 'unit',
     requiresManualSelection: variant?.requiresManualSelection ?? settings?.requiresManualSelection ?? false };
 }

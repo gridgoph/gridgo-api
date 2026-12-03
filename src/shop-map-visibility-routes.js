@@ -1,3 +1,5 @@
+import { askPriceStatus } from './express-ask-price.js';
+import { expressPriceProducts } from './express.js';
 import { appendAudit } from './audit.js';
 import { identityHasMembership } from './authorization-context.js';
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
@@ -28,9 +30,20 @@ export async function routeShopMapVisibility({req, url, store, user, readBody, n
   if (!['GET', 'PATCH'].includes(req.method) || (!match[1] && req.method !== 'GET')) fail(405, 'method_not_allowed');
 
   const profiles = store.supplierProfiles || [];
-  if (!match[1]) return {status: 200, body: {shops: profiles.map(profile => ({
-    supplierId: profile.userId, shopName: profile.shopName, mapVisibility: shopMapVisibility(profile),
-  }))}};
+  if (!match[1]) {
+    const product = url.searchParams.get('product');
+    const noPricesYet = url.searchParams.get('noPricesYet');
+    if ((product != null && !expressPriceProducts().some(config => config.code === product))
+      || (noPricesYet != null && !['true', 'false'].includes(noPricesYet))) fail(400, 'invalid_express_price_filter');
+    const at = now();
+    const shops = profiles.map(profile => {
+      const askPrice = askPriceStatus(store, profile.userId, at);
+      const flag = product == null ? askPrice.noPricesYet : askPrice.products.find(row => row.product.code === product).noPricesYet;
+      return { supplierId: profile.userId, shopName: profile.shopName, mapVisibility: shopMapVisibility(profile),
+        noPricesYet: flag, expressPricing: askPrice.products };
+    }).filter(shop => noPricesYet == null || shop.noPricesYet === (noPricesYet === 'true'));
+    return { status: 200, body: { shops } };
+  }
   let supplierId;
   try { supplierId = decodeURIComponent(match[1]); }
   catch { fail(400, 'invalid_supplier_id'); }

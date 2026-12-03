@@ -249,7 +249,7 @@ function categoryMismatch(store, subcategoryCode, details) {
  * (catalog item subcategory must match the owning service category).
  */
 function resolveService(store, supplierId, subcategoryCode, requested, details = {}) {
-  const live = (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live');
+  const live = (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live' && !row.expressAskPriceOnly);
   const categoryCode = canonicalCategory(store, (store.taxonomy?.subcategories || []).find(row => row.code === subcategoryCode)?.categoryCode);
   const fits = row => categoryCode != null && canonicalCategory(store, row.categoryCode) === categoryCode;
   if (requested != null) {
