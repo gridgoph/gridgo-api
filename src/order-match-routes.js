@@ -3072,17 +3072,22 @@ function pendingPreviewOffer(store,user,body,at,pendingPreviews,shopRows) {
    return null;
   }
  };
- // Colour for every such file: one quote settles most shops.
+ // Colour for every such file, then black and white for every one: one or two
+ // quotes settle most shops.
  const whole=quote(original);
  const flexible=(body.productType||'documents')!=='documents'?[]:[...original.keys()].filter(index=>pending.has(index)&&(original[index].colourMode??'auto')!=='all_bw');
  if(whole||!flexible.length)return whole;
- // Otherwise each file alone takes the cheaper colour this shop prints it in,
- // and the whole order is quoted once more for its order-wide checks (night
+ const bw=input=>({...input,colourMode:'all_bw',colourPages:null});
+ const wholeBw=quote(original.map((input,index)=>flexible.includes(index)?bw(input):input));
+ if(wholeBw)return wholeBw;
+ // A shop that prints some files only in colour and others only in black and
+ // white: each file alone takes the cheaper colour the shop prints it in, then
+ // the whole order is quoted once more for its order-wide checks (night
  // window, home-printer limit, readiness). Two quotes per file, never 2^n.
  const files=[...original];
  for(const index of flexible) {
   const input=original[index];
-  const priced=[input,{...input,colourMode:'all_bw',colourPages:null}].map(choice=>({choice,result:quote([choice])})).filter(row=>row.result);
+  const priced=[input,bw(input)].map(choice=>({choice,result:quote([choice])})).filter(row=>row.result);
   if(!priced.length)return null;
   priced.sort((a,b)=>a.result.quote.clientItemSubtotalMinor-b.result.quote.clientItemSubtotalMinor);
   files[index]=priced[0].choice;
