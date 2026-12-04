@@ -301,8 +301,9 @@ Shops that offer the print come first, as cards with `pricePending: true`:
   plan size, plan type, layout, sides, file format, opening hours, night
   capacity, home-printer limits and delivery reach. The prepared pages are
   replaced by the original file.
-- A document whose colour is decided by its pages (`colourMode: "auto"`) is
-  offered by a shop that prints it in either black and white or colour.
+- A document whose colour depends on its pages (`colourMode` `auto` or
+  `choose`) is offered by a shop that prints it in either black and white or
+  colour.
 - `quote` and `price` are `null`.
 - `readyAt` is the shop's earliest finish; the priced read gives the job's.
 - `paymentMethods` is the shop's list before the order amount is known.

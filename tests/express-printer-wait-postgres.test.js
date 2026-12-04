@@ -182,6 +182,60 @@ function seedShops(store) {
   }
 }
 
+const COMMON = { copies: 1, printVersion: 2, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+const KINDS = {
+  documents: { productType: 'documents', file: { ...COMMON, fileId: 'doc', paper: 'a4', colourMode: 'auto', orientation: 'auto' } },
+  a3: { productType: 'documents', file: { ...COMMON, fileId: 'a3', paper: 'a3', colourMode: 'auto', orientation: 'auto' } },
+  plans: { productType: 'plans', file: { ...COMMON, fileId: 'plan', paper: '24x36', planType: 'whiteprint', colour: 'bw', orientation: 'auto' } },
+};
+// The shops that print each type, and those greyed in its product family.
+const EXPECTED = {
+  documents: SHOPS.filter(shop => shop.express),
+  a3: SHOPS.filter(shop => shop.express && shop.a3),
+  plans: SHOPS.filter(shop => shop.express && shop.plans),
+};
+const printerRead = (kind, file, extra = {}) => ({ location, fulfillmentMode: 'pickup', productType: KINDS[kind].productType,
+  files: [file], sort: 'nearest', shopsOnly: false, verifiedOnly: false, acceptFirst: true, includeUnavailable: true, ...extra });
+const serverTiming = response => Object.fromEntries(String(response.headers.get('server-timing')).split(',')
+  .map(part => /^\s*(\w+);dur=([\d.]+)/.exec(part)).filter(Boolean).map(([, name, value]) => [name, Number(value)]));
+const ids = shops => shops.map(shop => shop.supplierId).sort();
+// A read that waits for the domain lock fails here instead of hanging the test.
+const unlocked = (request, label) => Promise.race([request, delay(5 * PRINTER_LIST_BUDGET_MS)
+  .then(() => { throw new Error(`${label} waited for the domain lock`); })]);
+async function holdLock(t, name) {
+  const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await holder.connect();
+  t.after(() => holder.end());
+  await holder.query('BEGIN');
+  await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [name]);
+  return holder;
+}
+const availableCards = response => response.body.shops.filter(shop => shop.expressAvailable !== false);
+function assertPrinterSets(response, kind) {
+  assert.deepEqual(ids(availableCards(response)), EXPECTED[kind].map(shop => shop.id));
+  // Every other approved shop of the product family is still on the map, greyed after the printers.
+  const greyed = response.body.shops.filter(shop => shop.expressAvailable === false);
+  assert.deepEqual(ids(greyed), SHOPS.filter(shop => (kind !== 'plans' || shop.plans) && !EXPECTED[kind].includes(shop)).map(shop => shop.id));
+}
+/** MinIO stand-in: the worker reads the uploads and writes prepared PDFs. */
+function memoryStorage(objects) {
+  return async (req, res) => {
+    const [, bucket, ...parts] = new URL(req.url, 'http://storage').pathname.split('/');
+    const key = parts.join('/');
+    if (!key && bucket) { res.writeHead(200).end(); return; }
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      objects.set(key, Buffer.concat(chunks));
+      res.writeHead(200, { ETag: '"fixture"' }).end();
+      return;
+    }
+    const bytes = objects.get(key);
+    if (!bytes) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'Content-Length': bytes.length, ETag: '"fixture"' }).end(req.method === 'HEAD' ? undefined : bytes);
+  };
+}
+
 test('Express previews queued behind upload analyses are ready in seconds, and the printer list stays complete and fast while the domain lock is held', { skip }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
@@ -202,28 +256,8 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     queueColourRequest(file, sourceColourRequest(store.settings), AT);
   }
   await db.transaction(() => saveStore(db, store));
-  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: async (req, res) => {
-    const [, bucket, ...parts] = new URL(req.url, 'http://storage').pathname.split('/');
-    const key = parts.join('/');
-    if (!key && bucket) { res.writeHead(200).end(); return; }
-    if (req.method === 'PUT') {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      objects.set(key, Buffer.concat(chunks));
-      res.writeHead(200, { ETag: '"fixture"' }).end();
-      return;
-    }
-    const bytes = objects.get(key);
-    if (!bytes) { res.writeHead(404).end(); return; }
-    res.writeHead(200, { 'Content-Length': bytes.length, ETag: '"fixture"' }).end(req.method === 'HEAD' ? undefined : bytes);
-  } });
-
-  const common = { copies: 1, printVersion: 2, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
-  const kinds = {
-    documents: { productType: 'documents', file: { ...common, fileId: 'doc', paper: 'a4', colourMode: 'auto', orientation: 'auto' } },
-    a3: { productType: 'documents', file: { ...common, fileId: 'a3', paper: 'a3', colourMode: 'auto', orientation: 'auto' } },
-    plans: { productType: 'plans', file: { ...common, fileId: 'plan', paper: '24x36', planType: 'whiteprint', colour: 'bw', orientation: 'auto' } },
-  };
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorage(objects) });
+  const kinds = KINDS;
   // The client's Preview step: every print type asks at once and polls until ready.
   const started = performance.now();
   const prepared = Object.fromEntries(await Promise.all(Object.entries(kinds).map(async ([kind, { productType, file }]) => {
@@ -240,16 +274,7 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     return [kind, { ...file, previewKey: result.body.files[0].analysisKey }];
   })));
 
-  const expected = {
-    documents: SHOPS.filter(shop => shop.express),
-    a3: SHOPS.filter(shop => shop.express && shop.a3),
-    plans: SHOPS.filter(shop => shop.express && shop.plans),
-  };
-  const printers = kind => api('client', 'POST', '/express/shops', { location, fulfillmentMode: 'pickup',
-    productType: kinds[kind].productType, files: [prepared[kind]], sort: 'nearest', shopsOnly: false, verifiedOnly: false,
-    acceptFirst: true, includeUnavailable: true });
-  const serverTiming = response => Object.fromEntries(String(response.headers.get('server-timing')).split(',')
-    .map(part => /^\s*(\w+);dur=([\d.]+)/.exec(part)).filter(Boolean).map(([, name, value]) => [name, Number(value)]));
+  const printers = kind => api('client', 'POST', '/express/shops', printerRead(kind, prepared[kind]));
 
   // An unrelated order's issue window has elapsed: request-time upkeep takes
   // the domain lock to complete it, which a lock-free read must not wait for.
@@ -260,9 +285,6 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     await saveStore(db, current);
   });
   const orderState = async () => (await db.query("SELECT state FROM orders WHERE id = 'order'")).rows[0].state;
-  // A read that waits for the lock fails here instead of hanging the test.
-  const unlocked = (request, label) => Promise.race([request, delay(5 * PRINTER_LIST_BUDGET_MS)
-    .then(() => { throw new Error(`${label} waited for the domain lock`); })]);
 
   // A long mutation (a whole-store save, a sweep) holds the domain lock.
   const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
@@ -281,13 +303,8 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
       assert.ok(elapsed < PRINTER_LIST_BUDGET_MS, `${kind} printer list took ${Math.round(elapsed)} ms`);
       assert.equal(timing.lock, 0);
       assert.equal(timing.save, 0);
-      const ids = shops => shops.map(shop => shop.supplierId).sort();
-      const available = response.body.shops.filter(shop => shop.expressAvailable !== false);
-      assert.deepEqual(ids(available), expected[kind].map(shop => shop.id));
-      assert.ok(available.every(shop => shop.selectable && Number.isSafeInteger(shop.quote?.totalMinor)));
-      // Every other approved shop of the product family is still on the map, greyed after the printers.
-      const greyed = response.body.shops.filter(shop => shop.expressAvailable === false);
-      assert.deepEqual(ids(greyed), SHOPS.filter(shop => (kind !== 'plans' || shop.plans) && !expected[kind].includes(shop)).map(shop => shop.id));
+      assertPrinterSets(response, kind);
+      assert.ok(availableCards(response).every(shop => shop.selectable && Number.isSafeInteger(shop.quote?.totalMinor)));
     }
     // A poll whose preparation is already queued or done writes nothing and answers.
     const poll = await unlocked(api('client', 'POST', '/express/preview', { productType: 'documents', files: [kinds.documents.file] }), 'preview poll');
@@ -310,5 +327,103 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     assert.equal(await orderState(), 'completed');
   } finally {
     await holder.query('ROLLBACK').catch(() => {});
+  }
+});
+
+test('an opted-in printer read lists the shops offering each print while its preview is pending; released clients and settled reads are unchanged', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  store.taxonomy = defaultTaxonomy();
+  for (const item of store.catalogItems) item.active = false;
+  seedShops(store);
+  const objects = new Map();
+  for (const [fileId, bytes, pageCount] of [['doc', previewPdf(), 2], ['a3', planPdf(842, 1191), 1], ['plan', planPdf(1728, 2592), 1], ['unprepared', previewPdf(), 2]]) {
+    const file = artwork(fileId, bytes, pageCount);
+    objects.set(file.objectKey, bytes);
+    store.files.push(file);
+  }
+  await db.transaction(() => saveStore(db, store));
+  // Another replica is converting: every preparation stays pending until it ends.
+  const renderer = await holdLock(t, 'gridgo-colour-renderer');
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorage(objects) });
+  const keys = {};
+  for (const [kind, { productType, file }] of Object.entries(KINDS)) {
+    const queued = await api('client', 'POST', '/express/preview', { productType, files: [file] });
+    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    keys[kind] = queued.body.files[0].analysisKey;
+  }
+  // Released clients (1.0.763 and older) never send the flag and keep the refusal.
+  for (const extra of [{}, { allowPendingPreviews: false }]) {
+    const refused = await api('client', 'POST', '/express/shops', printerRead('documents', KINDS.documents.file, extra));
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'express_preview_pending');
+  }
+  const malformed = await api('client', 'POST', '/express/shops', printerRead('documents', KINDS.documents.file, { allowPendingPreviews: 'yes' }));
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error, 'invalid_express_filter');
+
+  // The pending read answers at once, even while a long mutation holds the domain lock.
+  const pendingShops = {};
+  const domain = await holdLock(t, DOMAIN_MUTATION_LOCK);
+  try {
+    for (const kind of Object.keys(KINDS)) {
+      const before = performance.now();
+      const response = await unlocked(api('client', 'POST', '/express/shops', printerRead(kind, KINDS[kind].file, { allowPendingPreviews: true })), `${kind} pending read`);
+      const elapsed = performance.now() - before;
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      const timing = serverTiming(response);
+      t.diagnostic(`${kind} pending read: ${Math.round(elapsed)} ms, ${availableCards(response).length} offering, ${JSON.stringify(timing)}`);
+      assert.ok(elapsed < PRINTER_LIST_BUDGET_MS, `${kind} pending read took ${Math.round(elapsed)} ms`);
+      assert.equal(timing.lock, 0);
+      assert.equal(timing.save, 0);
+      assert.equal(response.body.pricesPending, true);
+      assert.deepEqual(response.body.pendingPreviews, [{ fileId: KINDS[kind].file.fileId, analysisKey: keys[kind], status: 'pending' }]);
+      assertPrinterSets(response, kind);
+      for (const shop of availableCards(response)) {
+        assert.equal(shop.pricePending, true);
+        assert.equal(shop.quote, null);
+        assert.equal(shop.price, null);
+        assert.equal(shop.selectable, true);
+        assert.equal(shop.deliveryMinimumMet, true);
+        assert.ok(shop.name && Number.isFinite(shop.location?.lat) && Number.isFinite(shop.location?.lng) && shop.readyAt, JSON.stringify(shop));
+      }
+      pendingShops[kind] = ids(availableCards(response));
+    }
+    // A file whose preparation was never asked for is named, so the client can queue it.
+    const unprepared = await unlocked(api('client', 'POST', '/express/shops',
+      printerRead('documents', { ...KINDS.documents.file, fileId: 'unprepared' }, { allowPendingPreviews: true })), 'unprepared read');
+    assert.equal(unprepared.status, 200, JSON.stringify(unprepared.body));
+    assert.deepEqual(unprepared.body.pendingPreviews.map(row => [row.fileId, row.status]), [['unprepared', 'not_requested']]);
+    assertPrinterSets(unprepared, 'documents');
+  } finally {
+    await domain.query('ROLLBACK');
+  }
+
+  // The conversion ends; the next preparation wakes the worker, which drains every pending job.
+  await renderer.query('COMMIT');
+  assert.equal((await api('client', 'POST', '/express/preview', { productType: 'documents',
+    files: [{ ...KINDS.documents.file, fileId: 'unprepared' }] })).status, 202);
+  const started = performance.now();
+  for (const [kind, { productType, file }] of Object.entries(KINDS)) {
+    let result;
+    do {
+      result = await api('client', 'POST', '/express/preview', { productType, files: [file] });
+      if (result.status !== 202) break;
+      await delay(250);
+    } while (performance.now() - started < PREVIEW_BUDGET_MS);
+    assert.equal(result.status, 200, `${kind} still preparing: ${JSON.stringify(result.body)}`);
+    const prepared = { ...file, previewKey: result.body.files[0].analysisKey };
+    const settled = await api('client', 'POST', '/express/shops', printerRead(kind, prepared, { allowPendingPreviews: true }));
+    const released = await api('client', 'POST', '/express/shops', printerRead(kind, prepared));
+    assert.equal(settled.status, 200, JSON.stringify(settled.body));
+    // Settled, the flag changes nothing: exactly the response released clients get.
+    assert.deepEqual(settled.body, released.body);
+    assert.equal(Object.hasOwn(settled.body, 'pricesPending'), false);
+    // The shops offered while pending are the shops priced once settled.
+    assert.deepEqual(ids(availableCards(settled)), pendingShops[kind]);
+    assertPrinterSets(settled, kind);
+    assert.ok(availableCards(settled).every(shop => !Object.hasOwn(shop, 'pricePending') && Number.isSafeInteger(shop.quote?.totalMinor)));
   }
 });

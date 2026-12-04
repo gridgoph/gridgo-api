@@ -131,7 +131,8 @@ export function askPriceShops(source, client, options, at) {
 }
 
 export function addAskPriceShops(read, askShops) {
-  const quoted = new Set(read.shops.filter(shop => shop.quote?.status === 'priced').map(shop => shop.supplierId));
+  // A shop whose price waits for a pending preview is already on the map.
+  const quoted = new Set(read.shops.filter(shop => shop.quote?.status === 'priced' || shop.pricePending === true).map(shop => shop.supplierId));
   const pins = askShops.filter(shop => !quoted.has(shop.supplierId));
   const excluded = new Set(pins.map(shop => shop.supplierId));
   return { ...read, shops: [...read.shops.filter(shop => !excluded.has(shop.supplierId)), ...pins] };
