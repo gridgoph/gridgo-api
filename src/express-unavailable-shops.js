@@ -11,6 +11,15 @@ import { catalogItemBlockers } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 
+/** The pre-upload directory may also pass through the shared home redactor,
+ * which adds presentation fields for full shop cards. Keep this wire allowlist. */
+export function publicExpressLocation(shop) {
+  const home = shop.printerType === 'home';
+  return { supplierId: shop.supplierId, name: home ? shop.barangay : shop.name, printerType: shop.printerType,
+    barangay: shop.barangay ?? null, location: home ? null : shop.location,
+    availability: shop.unavailableReason ?? shop.availability ?? 'open' };
+}
+
 export function outsideNearbyDelivery(options, shop) {
   return options.sort === 'nearby' && options.fulfillmentMode === 'delivery' && shop.zone?.code === null;
 }

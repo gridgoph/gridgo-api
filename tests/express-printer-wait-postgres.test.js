@@ -8,6 +8,7 @@ import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from
 import { createColourWorker, COLOUR_EXPRESS_STREAK } from '../src/colour-worker.js';
 import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { ensureExpressPreview } from '../src/express-print.js';
+import { parityApiForTest } from './fixtures/read-parity.js';
 import { quotedExpressPrinters } from '../src/order-match-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -427,6 +428,75 @@ test('an opted-in printer read lists the shops offering each print while its pre
     assertPrinterSets(settled, kind);
     assert.ok(availableCards(settled).every(shop => !Object.hasOwn(shop, 'pricePending') && Number.isSafeInteger(shop.quote?.totalMinor)));
   }
+});
+
+test('file-free map pins and preview queueing work while whole-store loading is disabled', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  store.taxonomy = defaultTaxonomy();
+  for (const item of store.catalogItems) item.active = false;
+  seedShops(store);
+  const profile = id => store.supplierProfiles.find(shop => shop.userId === id);
+  profile('shop_01').mapVisibility = { clients: false, shops: true, riders: true, version: 1 };
+  profile('shop_02').isClosed = true;
+  Object.assign(profile('shop_05'), { shopName: 'Private family name', homePrinter: {
+    barangay: 'Sample barangay', street: 'Private street', startedAt: AT, starterApprovedAt: AT,
+    online: true, location: { ...profile('shop_05').shop, at: AT }, pinConsent: { accepted: true },
+    privacyAgreement: { accepted: true },
+  } });
+  store.users.find(user => user.id === 'shop_03').reviewData = true;
+  const bytes = previewPdf();
+  store.files.push(artwork('doc', bytes, 2));
+  await db.transaction(() => saveStore(db, store));
+  const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true,
+    storageHandler: memoryStorage(new Map([['private/doc.pdf', bytes]])) });
+  const full = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
+  const legacy = printerRead('documents', { fileId: 'doc', copies: 2, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] });
+  const pending = printerRead('documents', KINDS.documents.file, { allowPendingPreviews: true });
+  for (const [client, options] of [['client', legacy], ['client', pending], ['other', pending]]) {
+    const baseline = await full(client, 'POST', '/express/shops', options);
+    const candidate = await api(client, 'POST', '/express/shops', options);
+    assert.equal(candidate.status, baseline.status);
+    assert.deepEqual(candidate.body, baseline.body);
+    if (options === legacy) {
+      assert.equal(candidate.status, 200, JSON.stringify(candidate.body));
+      assert.ok(candidate.body.shops.some(shop => Number.isSafeInteger(shop.quote?.totalMinor)));
+    }
+  }
+  const directory = '/express/shops/locations?productType=documents&paper=a4';
+  const holder = await holdLock(t, DOMAIN_MUTATION_LOCK);
+  try {
+    const response = await unlocked(api('client', 'GET', directory), 'file-free directory');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.match(response.headers.get('cache-control'), /private/);
+    const byId = new Map(response.body.shops.map(shop => [shop.supplierId, shop]));
+    assert.equal(byId.has('shop_01'), false);
+    assert.equal(byId.has('shop_03'), false);
+    assert.equal(byId.get('shop_02')?.availability, 'closed_now');
+    assert.equal(byId.get('shop_04')?.availability, 'open');
+    assert.equal(byId.get('shop_40')?.availability, 'express_off');
+    assert.equal(byId.get('shop_05')?.location, null);
+    assert.equal(byId.get('shop_05')?.name, 'Sample barangay');
+    const a3 = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a3');
+    assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_32')?.availability, 'product_not_offered');
+    for (const pin of byId.values()) assert.deepEqual(Object.keys(pin).sort(),
+      ['availability', 'barangay', 'location', 'name', 'printerType', 'supplierId']);
+    assert.equal((await api(null, 'GET', directory)).status, 401);
+  } finally { await holder.query('ROLLBACK'); }
+
+  const prep = { productType: 'documents', files: [KINDS.documents.file] };
+  assert.equal((await api('other', 'POST', '/express/preview', prep)).status, 409);
+  const invalid = await api('client', 'POST', '/express/preview',
+    { ...prep, files: [...prep.files, { ...KINDS.documents.file, fileId: 'missing' }] });
+  assert.equal(invalid.status, 409);
+  assert.equal((await db.query("SELECT data ? 'colourAnalyses' AS queued FROM files WHERE file_id='doc'")).rows[0].queued, false);
+  const requests = await Promise.all([1, 2].map(() => api('client', 'POST', '/express/preview', prep)));
+  assert.ok(requests.every(res => [200, 202].includes(res.status)), JSON.stringify(requests.map(res => res.body)));
+  const saved = (await db.query("SELECT data FROM files WHERE file_id='doc'")).rows[0].data;
+  assert.equal(saved.colourAnalyses.length, 1);
+  assert.equal(saved.colourAnalyses[0].key, requests[0].body.files[0].analysisKey);
 });
 
 test('a pending two-file order offers a shop that prints one file only in black and white and the other only in colour', async () => {

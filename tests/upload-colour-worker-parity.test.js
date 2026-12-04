@@ -61,6 +61,8 @@ test(
       const results = [];
       for (const scoped of [false, true]) {
         const { bytes } = await fixture(db, missing);
+        await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)
+          VALUES('supplier','client','staff','active',$1,$1)`, [at]);
         let sequence = 0;
         const { db: traced, queries } = instrument(db);
         const worker = createColourWorker({
@@ -224,7 +226,8 @@ test(
       "UPDATE files SET position=position+100 WHERE file_id='art_a_active'"
     );
     const { db: traced, queries } = instrument(db);
-    await loadColourSourceStore(traced, 'art_a_active');
-    assert.ok(queries.some((query) => /FROM audit_log\b/.test(query.sql)));
+    const source = await loadColourSourceStore(traced, 'art_a_active');
+    assert.deepEqual(source.files.map(file => file.fileId), ['art_a_active']);
+    assert.ok(!queries.some((query) => /FROM audit_log\b/.test(query.sql)));
   }
 );

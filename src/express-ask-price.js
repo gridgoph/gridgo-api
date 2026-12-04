@@ -50,7 +50,7 @@ function configListing(config, item) {
   return !isQuoteListing(item) && item.subcategoryCode === config.subcategoryCode && config.pricingUnits.includes(item.pricingUnit);
 }
 
-function hasLivePrice(store, supplierId, config, files, at, clientId) {
+export function hasLivePrice(store, supplierId, config, files, at, clientId) {
   const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
   if (!files?.length && config.pricePath) {
