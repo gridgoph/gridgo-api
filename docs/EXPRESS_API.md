@@ -263,6 +263,68 @@ printer pin and name privacy applies. Existing Express choices carry
 `expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
 prompt for Deliver where applicable.
 
+### Shops while the preview is preparing
+
+The priced read waits for every file's print preparation. To show the shops
+that offer the chosen print at once, send `allowPendingPreviews: true` to the
+file-aware `POST /express/shops`. The flag must be a boolean
+(`400 invalid_express_filter`); only the POST takes it.
+
+- **No flag, or `false`.** The read is unchanged: `409 express_preview_pending`
+  while any file is pending. Released clients, 1.0.763 included, keep this.
+- **Flag sent, nothing pending.** The response is exactly the unflagged
+  response, with full quotes and none of the fields below.
+- **Flag sent, a file pending.** `200` with the usual response plus:
+
+```json
+{
+  "pricesPending": true,
+  "pendingPreviews": [
+    { "fileId": "file_document", "analysisKey": "3f2c…", "status": "pending" }
+  ],
+  "shops": [
+    { "supplierId": "user_shop", "name": "Shop", "location": { "lat": 7.07, "lng": 125.61, "label": "Pickup" },
+      "expressAvailable": true, "selectable": true, "isOpenNow": true, "openStatus": "open",
+      "pricePending": true, "quote": null, "price": null, "deliveryMinimumMet": true,
+      "readyAt": "2026-12-04T03:00:00.000Z", "deliveryFareMinor": 4900 }
+  ]
+}
+```
+
+`pendingPreviews` lists each pending file with its `analysisKey`. `status` is
+`pending` (queued or converting) or `not_requested` (no preparation exists yet;
+call `POST /express/preview` to queue it).
+
+Shops that offer the print come first, as cards with `pricePending: true`:
+
+- Each shop is checked like a priced card: product family and listing, paper or
+  plan size, plan type, layout, sides, file format, opening hours, night
+  capacity, home-printer limits and delivery reach. The prepared pages are
+  replaced by the original file.
+- A document whose colour depends on its pages (`colourMode` `auto` or
+  `choose`) counts as offered if the shop prints it in black and white or in
+  colour. Each file is checked on its own, so one shop can take an A4 file in
+  black and white and an A3 file in colour through different listings. The
+  whole order is then checked once, for the night window, the home-printer
+  limit and other order-wide rules.
+- `quote` and `price` are `null`.
+- `readyAt` is the shop's earliest finish; the priced read gives the job's.
+- `paymentMethods` is the shop's list before the order amount is known.
+- `deliveryFareMinor` is the distance fare.
+- `deliveryMinimumMet` is `true` for pickup and `null` for delivery until
+  prices settle; `selectable` follows opening hours only.
+
+Greyed `includeUnavailable` cards and Ask price pins are built as in the priced
+read. Price sorts (`cheapest`, `lowest_price`) order pending cards by distance.
+
+A pending card cannot be drafted: `POST /express/drafts` still answers
+`409 express_preview_pending`. Keep polling `POST /express/preview`, and repeat
+this read when every file is `ready` or `failed`. The settled read then returns
+the same offering shops with their quotes. The one exception is a shop whose
+listing lacks the colour or tier price the prepared pages turn out to need: it
+leaves the priced list, or moves to Ask price. Like the priced read, this read
+does not wait for the domain lock.
+
 ## Files, Preview and Pay
 
 Upload through the existing Files API or reuse an owned ready artwork file.
@@ -924,6 +986,15 @@ existing colour worker. It returns `202 {files:[{fileId,analysisKey,status}]}` w
 pending; repeat the same POST to read the result without adding another job.
 A failed job may be retried with top-level `retry:true` after 30 seconds. No
 renderer runs inside the HTTP mutation transaction.
+A wake-up runs pending jobs back to back, up to 50; a wake-up that arrives while
+it runs continues the same drain, so a preparation queued while another file
+converts runs next. Jobs left past the 50th wait for the next lifecycle tick
+(every 30 seconds by default). Preparations run before upload-time source
+analyses, at most three in a row: then the oldest waiting source analysis runs,
+so a stream of previews cannot starve uploads. A poll that queues nothing, and
+the file-aware printer read `POST /express/shops`, read one database snapshot
+without waiting for the domain lock or running request-time upkeep; a poll that
+must queue runs again as a mutation.
 Plans previously refused at the document raster limit are requeued on the
 next preview request after that cooldown.
 

@@ -2903,7 +2903,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // legacy graph (including checkout) retains its established boundary.
     const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead) await expireElapsedIssueWindows();
+    // Lock-free Express reads never wait for this upkeep's domain lock; the
+    // lifecycle sweep and the next locked request expire elapsed windows.
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
@@ -3986,6 +3988,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       now,
     });
     if (orderMatchResponse) {
+      // A lock-free preview poll that queued a preparation commits it as a mutation.
+      if (orderMatchResponse.mutated && req.gridgoLockFreeRead) throw new RetryUnderDomainLock();
       if (orderMatchResponse.mutated) await save(store);
       if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
@@ -8747,6 +8751,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
 
     return send(res, 404, { error: "not_found", path: pathname });
   } catch (err) {
+    if (err instanceof RetryUnderDomainLock) throw err;
     if (res.gridgoTransitionRefusal && Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 && err.code) {
       return sendDomainError(res, err);
     }
@@ -8803,6 +8808,10 @@ function logHttpRequest(req, res, pathname) {
   res.once('close', () => { if (!res.writableFinished) log(true); });
 }
 
+/** Thrown by a lock-free read that found work to commit; nothing was sent. */
+class RetryUnderDomainLock extends Error {}
+const LOCK_FREE_EXPRESS_READS = new Set(["/express/shops", "/express/preview"]);
+
 const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
   traceRequest(req, res, () => dispatchRequest(req, res));
 });
@@ -8833,6 +8842,19 @@ function dispatchRequest(req, res, expectContinue = false) {
   // Read-only despite POST: never hold the domain lock during outbound checks.
   if (req.method === "POST" && pathname === "/artwork/link-check") {
     void handleRequest(req, res);
+    return;
+  }
+  // The file-aware printer list persists nothing, and an Express preview poll
+  // writes only when it queues a preparation: both read one snapshot instead
+  // of waiting behind the domain lock (each poll held it for a whole-store
+  // load). A read that must write after all runs again, whole, as a mutation.
+  if (req.method === "POST" && LOCK_FREE_EXPRESS_READS.has(pathname)) {
+    req.gridgoLockFreeRead = true;
+    void handleRequest(req, res).catch((error) => {
+      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+      req.gridgoLockFreeRead = false;
+      dispatchDomainMutation(req, res, pathname);
+    });
     return;
   }
   if (isSelfQueuedFileMutation) {
@@ -8922,62 +8944,67 @@ function dispatchRequest(req, res, expectContinue = false) {
     return;
   }
   if (mutatesStore) {
-    // Only a mutation bearing a verified Clerk subject enters the global
-    // domain transaction. Without one, no store-mutating route is reachable:
-    // anonymous or garbage-token requests end at 401/404, and the two
-    // documented anonymous device routes commit through their own targeted
-    // device-token transaction inside handleRequest.
-    void readBody(req)
-      .then(() => verifyClerkBeforeMutation(req, pathname))
-      .then(async (verified) => {
-        if (!verified?.claims?.sub) return handleRequest(req, res);
-        const appUpdate = await custodyAppUpdateRequired(req, pathname);
-        if (appUpdate) {
-          // Refuse before opening the domain mutation transaction. The handler
-          // still applies its normal CORS policy, using this request's verdict.
-          req.gridgoAppUpdateRequired = appUpdate;
-          return handleRequest(req, res);
-        }
-        if (isCartArtworkWrite(req.method, pathname)) {
-          const body = await readBody(req);
-          if (hasShortArtworkLinks(body?.artworkAttachments ?? body?.artworkLinks)) {
-            const store = await loadClientSavePreflightStore(database, verified.claims.sub, pathname, body) || await load();
-            const auth = await authenticateRequest(req, store);
-            if (auth.user && !accountHoldDenial(auth.user)) {
-              const role = req.headers["x-gridgo-role"];
-              const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
-              await prepareCartArtworkLinks({ req, pathname, store, user, body });
-            }
-          }
-        }
-        if (isArtworkCheckout(req.method, pathname)) {
-          const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
+    dispatchDomainMutation(req, res, pathname);
+    return;
+  }
+  void handleRequest(req, res);
+}
+
+/** A mutation (or a lock-free read that must write after all) in the domain transaction. */
+function dispatchDomainMutation(req, res, pathname) {
+  // Only a mutation bearing a verified Clerk subject enters the global
+  // domain transaction. Without one, no store-mutating route is reachable:
+  // anonymous or garbage-token requests end at 401/404, and the two
+  // documented anonymous device routes commit through their own targeted
+  // device-token transaction inside handleRequest.
+  void readBody(req)
+    .then(() => verifyClerkBeforeMutation(req, pathname))
+    .then(async (verified) => {
+      if (!verified?.claims?.sub) return handleRequest(req, res);
+      const appUpdate = await custodyAppUpdateRequired(req, pathname);
+      if (appUpdate) {
+        // Refuse before opening the domain mutation transaction. The handler
+        // still applies its normal CORS policy, using this request's verdict.
+        req.gridgoAppUpdateRequired = appUpdate;
+        return handleRequest(req, res);
+      }
+      if (isCartArtworkWrite(req.method, pathname)) {
+        const body = await readBody(req);
+        if (hasShortArtworkLinks(body?.artworkAttachments ?? body?.artworkLinks)) {
+          const store = await loadClientSavePreflightStore(database, verified.claims.sub, pathname, body) || await load();
           const auth = await authenticateRequest(req, store);
           if (auth.user && !accountHoldDenial(auth.user)) {
             const role = req.headers["x-gridgo-role"];
             const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
-            await prepareArtworkCheckout({ req, pathname, store, user });
+            await prepareCartArtworkLinks({ req, pathname, store, user, body });
           }
         }
-        return enqueueMutation(() => handleRequest(req, res));
-      })
-      .catch((error) => {
-        if (res.headersSent) {
-          res.destroy(error);
-          return;
+      }
+      if (isArtworkCheckout(req.method, pathname)) {
+        const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
+        const auth = await authenticateRequest(req, store);
+        if (auth.user && !accountHoldDenial(auth.user)) {
+          const role = req.headers["x-gridgo-role"];
+          const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
+          await prepareArtworkCheckout({ req, pathname, store, user });
         }
-        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
-          sendDomainError(res, error);
-          return;
-        }
-        send(res, 500, {
-          error: "server_error",
-          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
-        });
+      }
+      return enqueueMutation(() => handleRequest(req, res));
+    })
+    .catch((error) => {
+      if (res.headersSent) {
+        res.destroy(error);
+        return;
+      }
+      if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+        sendDomainError(res, error);
+        return;
+      }
+      send(res, 500, {
+        error: "server_error",
+        message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
       });
-    return;
-  }
-  void handleRequest(req, res);
+    });
 }
 
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
@@ -9204,7 +9231,8 @@ async function runLifecycleWork() {
           if (remindFoundingTesters(store, { id, at: now() })) await save(store);
         });
       },
-      drainColourAnalyses,
+      // A drain now runs its queue back to back; the tick only wakes it.
+      () => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); },
       () => { void drainArtworkPreviews(); },
       async () => {
         // Term end, unanswered requests and unclaimed list contacts.
