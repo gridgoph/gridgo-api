@@ -693,7 +693,9 @@ export function publicSupplierShops(store, { categoryCode, cursor, includeBoards
     .sort((left, right) => left.userId.localeCompare(right.userId));
   const shops = [];
   for (const profile of profiles) {
-    const shop = homePrinterResponse(store, publicSupplierShopInternal(store, profile.userId, !includeBoards), null);
+    // Only the existence of the next visible shop is needed for the cursor.
+    const summaryOnly = !includeBoards || shops.length === limit;
+    const shop = homePrinterResponse(store, publicSupplierShopInternal(store, profile.userId, summaryOnly), null);
     if (!shop) continue;
     if (resolved && !shop.categories.includes(resolved)) continue;
     shops.push({

@@ -2152,7 +2152,7 @@ export async function loadUploadIntakeStore(database, clerkSubject, context) {
 const uploadApprovalColumns = TABLES.find(table => table.name === 'approval_cases').columns;
 const uploadApprovalSelect = uploadApprovalColumns.map(name => `a.${name} AS approval_${name}`).join(', ');
 
-export async function loadUploadMetadataStore(database, clerkSubject, context) {
+export async function loadUploadMetadataStore(database, clerkSubject, context = {}) {
   if (context.shopId || context.hasWorkerToken || (context.role && context.role !== 'client')) {
     return loadUploadIntakeStore(database, clerkSubject, context);
   }
