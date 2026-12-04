@@ -35,6 +35,12 @@ export function deviceAcceptsNotification(store, device, notification, at) {
       || order.shopAcceptance.deadlineAt !== notification.expressOffer?.acceptBy
       || Date.parse(order.shopAcceptance.deadlineAt) <= Date.parse(at || new Date().toISOString())) return false;
   }
+  if (notification.type === 'express_file_replacement_sent' && notification.appRole === 'supplier') {
+    const order = store.orders?.find(order => order.id === notification.orderId);
+    const deadline = order?.expressOrder?.fileReplacementAnswerBy
+      ?? (order?.shopAcceptance?.status === 'pending' ? order.shopAcceptance.deadlineAt : null);
+    if (!deadline || deadline !== notification.expiresAt || Date.parse(deadline) <= Date.parse(at || new Date().toISOString())) return false;
+  }
   if (notification.type === 'play_optin'  && (device.platform !== 'android'
     || device.appRole !== notification.appRole || installChannelOf(device) === 'play')) return false;
   if (notification.type === "order_call_incoming" &&

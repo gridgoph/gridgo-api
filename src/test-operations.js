@@ -72,6 +72,7 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', '/ops/riders/locations'),
   route('GET', '/ops/rider-payouts'),
   route('GET', '/ops/express/price-changes'),
+  route('GET', '/ops/express/file-replacements'),
   route('POST', `/ops/rider-payouts/(?:run|${ID}/(?:mark-paid|mark-failed))`),
   route('GET', `/ops/orders/${ID}/location-diagnostics`),
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),

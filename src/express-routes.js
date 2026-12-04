@@ -1,3 +1,5 @@
+import { routeExpressFileReplacement } from './express-file-replacement.js';
+import { pendingReplacement } from './express-replacement-policy.js';
 import { askPriceFields, askPriceStatus, saveAskPrices } from './express-ask-price.js';
 import { setShopExtras, applyShopExtras } from './express-chat-extras.js';
 import { homeProfile, homePrinterStatus, recordHomeOffer, recordHomeGiveBack } from './home-printers.js';
@@ -23,6 +25,8 @@ import { assertAskPriceOpen, assertDiscussionOpen, discussionActive, priceDiscus
   sendPriceOffer, startPriceDiscussion } from './express-price-discussion.js';
 
 export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit,database}) {
+ const replacement = await routeExpressFileReplacement({req,url,store,user,readBody,id,now});
+ if (replacement) return replacement;
  if(url.pathname==='/me/express-settings' && ['GET','PATCH'].includes(req.method)) {
    if(user?.role!=='supplier' || isShopStaff(user))fail(403,'shop_owner_required');
    const profile=store.supplierProfiles.find(profile=>profile.userId===user.id);
@@ -177,6 +181,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
  if(!body||typeof body!=='object'||Array.isArray(body))fail(400,'invalid_request');
  assertRefundWorkAllowed(store,order);
  const response=()=>({status:200,body:{orderId:order.id,state:order.state,expressOrder:publicExpress(order,user)},mutated:true});
+ if (pendingReplacement(order)) fail(409, 'express_file_replacement_pending');
  if(action==='give-back') {
    const profile=homeProfile(store,user.id);if(!profile)fail(409,'home_printer_required');
    if(claimBlocksHandover(store,order))fail(409,'payout_held');
