@@ -1,4 +1,4 @@
-import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, replacementHistory } from './express-replacement-policy.js';
+import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { expressAskPriceDefaults } from './express-checkout-rules.js';
@@ -961,6 +961,7 @@ export function collectedDeliveryForOrder(order) {
 export function moneyReportingForOrder(order, store = null) {
   const settlement = refundSettlementFor(store, order);
   const deductionsMinor = orderPenaltyMinor(order);
+  const replacement = paidReplacementTotals(order);
   // A substitute shop is paid on its own price; GRIDGO's cover comes out of its service fee.
   const shopMove = shopMoveTotals(order);
   const entitlementMinor = settlement?.shopEntitlementMinor ?? Math.max(0, (order.supplierSubtotalMinor || 0) + supplementTotals(store, order).principalMinor - deductionsMinor + shopMove.priceAdjustmentMinor);
@@ -1024,8 +1025,8 @@ export function moneyReportingForOrder(order, store = null) {
       ...(order.coversOrderTotal ? { supplierMinor: order.voucherSupplierMinor, gridgoSupplierTopupMinor: order.gridgoSupplierTopupMinor, gridgoRiderTopupMinor: order.gridgoRiderTopupMinor } : {}) } } : {}),
     platformRevenue: {
       ...(order.voucher ? { voucherDiscountMinor: order.voucherDiscountMinor } : {}),
-      grossServiceFeeMinor: order.grossServiceFeeMinor ?? order.serviceFeeMinor ?? 0,
-      organizationDiscountMinor: order.organizationDiscountMinor ?? 0,
+      grossServiceFeeMinor: (order.grossServiceFeeMinor ?? order.serviceFeeMinor ?? 0) + replacement.grossFeeMinor,
+      organizationDiscountMinor: (order.organizationDiscountMinor ?? 0) + replacement.grossFeeMinor - replacement.feeMinor,
       ...(order.memberPerkMinor ? { memberPerkMinor: order.memberPerkMinor } : {}),
       netServiceFeeMinor: (order.serviceFeeMinor ?? 0) - (order.voucherServiceFeeMinor || 0) + supplementTotals(store, order).feeMinor - shopMove.gridgoCoverMinor,
       ...(order.shopMoves?.length ? { shopMoveCoverMinor: shopMove.gridgoCoverMinor, shopMoveClientRefundMinor: shopMove.clientRefundMinor, shopMoveClientTopUpMinor: shopMove.clientTopUpMinor } : {}),
@@ -1361,7 +1362,8 @@ export function publicOrderFor(order, user, store = null) {
   }
   delete publicRecord.changeRequests;
   if (['client','supplier','ops_admin','super_admin'].includes(user?.role)) {
-    publicRecord.changeRequests = changesFor(store, order).map(row => publicChange(store, row, user.role));
+    publicRecord.changeRequests = changesFor(store, order).filter(row => user.role !== 'supplier'
+      || !row.data.expressReplacement || row.status === 'applied').map(row => publicChange(store, row, user.role));
     publicRecord.specialInstructionLines = instructionLines(store, order, user);
   } else { delete publicRecord.specialInstructions; delete publicRecord.specialInstructionsAcknowledgement; }
   if (user?.role === 'client' && publicRecord.specialInstructionsAcknowledgement) delete publicRecord.specialInstructionsAcknowledgement.supplierId;

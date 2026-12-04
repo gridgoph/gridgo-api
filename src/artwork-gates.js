@@ -2,7 +2,7 @@ import { reviewTiming } from './operating-hours.js';
 // Checkout and supplier visibility share this gate. File bytes stay in MinIO;
 // only the upload's structural verdict and the Operations decision are stored.
 export function supplierArtworkReleased(order) {
-  if (!order) return false;
+  if (!order || order.expressOrder?.fileReplacementRefund) return false;
   // An accept-first offer the shop refused, or that was withdrawn, leaves its
   // queue and files; the request continues on another attempt.
   if (order.expressOrder?.acceptFlow === 2 && !['pending', 'discussing', 'accepted'].includes(order.shopAcceptance?.status)) return false;

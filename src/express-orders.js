@@ -1,5 +1,5 @@
-import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, pendingReplacement, replacementCount,
-  replacementHistory, replacementLocked, replacementSummary } from './express-replacement-policy.js';
+import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementCount,
+  replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
@@ -149,7 +149,7 @@ export function publicExpress(order,user) {
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
   if (result.printSettings && replacementCount(order)) {
-    const withdrawn = replacementHistory(order).some(row => row.successorOrderId);
+    const withdrawn = e.fileReplacementRefund || replacementHistory(order).some(row => row.successorOrderId);
     result.printSettings = shop && withdrawn ? [] : expressProductionPrints(order, { includePending: shop });
   }
   if(own&&!staff&&!shop) {
@@ -162,13 +162,23 @@ export function publicExpress(order,user) {
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
   }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
-  if ((own || staff || shop) && (replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
+  else if ((own || staff) && e.fileReplacementRefund) {
+    result.reroute = rerouteProjection(order);
+    result.request = { requestId: e.requestId || order.id, attempt: e.attempt || 1,
+      previousOrderId: e.previousOrderId || null, nextOrderId: e.reroute?.nextOrderId || null };
+  }
+  const visibleHistory = replacementHistory(order).filter(row => !shop || !['awaiting_payment', 'payment_cancelled', 'payment_expired'].includes(row.shopAnswer));
+  if ((own || staff || shop) && (visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
     const pending = pendingReplacement(order);
-    const latest = replacementHistory(order).at(-1);
+    const latest = visibleHistory.at(-1);
+    const earnings = pending && replacementPaidBasis(order).principalMinor;
     result.fileReplacement = {
       changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
-      ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null } : {}),
-      pending: pending ? { ...replacementSummary(pending), printSettings: publicExpressPrint(pending.print,user.role) } : null,
+      ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null, payment: replacementPaymentView(latest),
+        ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId, status: e.fileReplacementRefund.status,
+          amountMinor: e.fileReplacementRefund.amountMinor } } : {}) } : {}),
+      pending: pending ? { ...replacementSummary(pending), printSettings: publicExpressPrint(pending.print,user.role),
+        ...(shop || staff ? { shopEarningsMinor: earnings, previousShopEarningsMinor: earnings - (pending.payment?.principalMinor || 0) } : {}) } : null,
       latest: latest ? replacementSummary(latest) : null,
     };
   }
@@ -181,6 +191,15 @@ export function publicExpress(order,user) {
 }
 const REROUTE_OPTIONS = { price_check: ['accept', 'pick', 'cancel'], exhausted: ['search_away', 'keep_trying', 'pick', 'cancel'],
   retrying: ['pick', 'cancel'], discussion_choice: ['same_price', 'find_shop', 'cancel'], discussion_map: ['pick', 'cancel'] };
+function rerouteProjection(order) {
+  const e = order.expressOrder, r = e.reroute;
+  return r ? { status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
+    candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
+    ...(e.askPrice && r.status === 'discussion_choice' ? { samePriceAvailable: false } : {}),
+    options:order.state==='supplier_assigned' || (order.state==='cancelled' && e.fileReplacementRefund?.status==='paid')
+      ? REROUTE_OPTIONS[r.status] ?? [] : [],
+    ...(['discussion_choice', 'discussion_map'].includes(r.status) ? { excludedSupplierIds: [...(e.routing.triedSupplierIds || [order.supplierId])] } : {})} : null;
+}
 /** Accept-first facts. The client sees its own price breakdown (shop price, GRIDGO
  * fee, delivery, discounts) but never payout stages; shops see only their offer. */
 function acceptFirstProjection(order,{own,staff,shop}) {
@@ -191,18 +210,20 @@ function acceptFirstProjection(order,{own,staff,shop}) {
     ...(e.shopExtras?{shopExtras:publicShopExtras(order)}:{})}:out;
   Object.assign(out, e.answerTime || {averageAnswerSeconds:null,answerTimeSampleCount:0,answerTimeWindowDays:30});
   if(own&&homePrinterNameVisible(order,{id:order.clientId,role:'client'}))out.homePrinterFirstName=order.homePrinter.firstName||null;
-  const r=e.reroute;
-  out.reroute=r?{status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
-    candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
-    ...(e.askPrice && r.status === 'discussion_choice' ? { samePriceAvailable: false } : {}),
-    options:order.state==='supplier_assigned' ? REROUTE_OPTIONS[r.status] ?? [] : [],
-    ...(['discussion_choice', 'discussion_map'].includes(r.status) ? { excludedSupplierIds: [...(e.routing.triedSupplierIds || [order.supplierId])] } : {})}:null;
+  out.reroute=rerouteProjection(order);
   out.shopExtras=publicShopExtras(order);
   const schedule=order.serviceFeeSchedule;
   out.money={printingMinor:order.expressOrder?.shopExtras?.printingMinor??order.supplierSubtotalMinor,extrasMinor:order.expressOrder?.shopExtras?.appliedAt?order.expressOrder.shopExtras.price.extrasMinor:0,gridgoFeeMinor:order.grossServiceFeeMinor??order.serviceFeeMinor,
     feeRule:schedule?.version===3?{minimumMinor:schedule.minimumMinor,rateBasisPoints:schedule.rateBps,applied:order.serviceFeeWorking?.[0]?.applied??null,roundTotalUpToMinor:schedule.roundTotalUpToMinor}:null,
     deliveryFeeMinor:order.deliveryFeeMinor,discountMinor:(order.organizationDiscountMinor||0)+(order.voucherDiscountMinor||0)+(order.memberPerkMinor||0),totalMinor:order.totalMinor,
     printedPages:(e.printSettings||[]).reduce((sum,p)=>sum+(p.pages?.printed||0)*(p.copies||1),0)};
+  const replacement = paidReplacementTotals(order);
+  if (replacement.totalMinor) {
+    out.money.printingMinor += replacement.principalMinor;
+    out.money.gridgoFeeMinor += replacement.grossFeeMinor;
+    out.money.discountMinor += replacement.grossFeeMinor - replacement.feeMinor;
+    out.money.totalMinor += replacement.totalMinor;
+  }
   if (e.askPrice && e.priceDiscussion?.status !== 'agreed') {
     Object.assign(out.money, { printingMinor: null, gridgoFeeMinor: null, discountMinor: null, totalMinor: null });
   }

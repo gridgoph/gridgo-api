@@ -19,7 +19,7 @@ import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { homeProfile, homePrinterStatus } from './home-printers.js';
 import { activeOrderSql } from './order-removal.js';
-import { EXPRESS_REPLACEMENT_WINDOW_MS, pendingReplacement, replacementCount } from './express-replacement-policy.js';
+import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
   expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
@@ -77,7 +77,8 @@ const clientOf = (store, order) => {
   return user ? { ...user, role: 'client' } : null;
 };
 const agreed = order => ({
-  printingFeeMinor: order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor),
+  printingFeeMinor: order.expressOrder.fileReplacementRefund?.printingFeeMinor
+    ?? order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor),
   deliveryFeeMinor: order.deliveryFeeMinor || 0,
 });
 function notifyClient(store, order, type, title, body, { at, id }) {
@@ -98,7 +99,7 @@ export function draftBody(order) {
     [EXPRESS_DELIVERY_MINIMUM]: e.deliveryMinimumMinor ?? 0,
     ...(order.fulfillmentMode === 'delivery' ? { dropoff: { lat: order.dropoff.lat, lng: order.dropoff.lng, label: order.dropoff.label } } : {}),
     productType: r.productType ?? e.product?.type ?? e.printSettings[0]?.productType, sort: r.sort, shopsOnly: r.shopsOnly === true, verifiedOnly: r.verifiedOnly === true,
-    files: e.printSettings.map(print => ({ fileId: print.sourceFileId || print.fileId, copies: print.copies, colour: print.colour, paper: print.paper, sides: print.sides,
+    files: expressProductionPrints(order).map(print => ({ fileId: print.sourceFileId || print.fileId, copies: print.copies, colour: print.colour, paper: print.paper, sides: print.sides,
       // The shop receives a prepared PDF; re-price from its private original so
       // selected pages and layout are applied exactly once at every attempt.
       ...(print.printVersion === 2 ? { printVersion:2, previewKey:print.analysisKey, [EXPRESS_ACCEPTED_ORIGINAL]:print.renderStatus==='fallback', colourMode:print.colourMode, colourPages:print.colourPages,
@@ -117,10 +118,21 @@ const SORT_BY = { fastest: 'readyAt', ready_soonest: 'readyAt', top_rated: 'rati
 const clientTotal = row => row.quote.printingMinor + row.quote.gridgoFeeMinor + (row.quote.deliveryFeeMinor || 0);
 
 /** Printers able to take this exact request now, in the client's own list order. */
+function rerouteDraft(order) {
+  const draft = draftBody(order);
+  const e = order.expressOrder;
+  const refused = e.fileReplacementRefund?.replacementId ?? e.fileReplacementChoiceId;
+  const row = e.fileReplacements?.find(row => row.id === refused);
+  if (row?.requestFile) draft.files[row.index] = row.requestFile;
+  return draft;
+}
+const replacementRefundPaid = order => order.expressOrder.fileReplacementRefund?.status === 'paid';
+const waitingForReroute = order => order.state === 'supplier_assigned' || (order.state === 'cancelled' && replacementRefundPaid(order));
+
 function quotedCandidates(store, order, at, { forMap = false } = {}) {
   const client = clientOf(store, order);
   if (!client) return [];
-  const draft = draftBody(order);
+  const draft = rerouteDraft(order);
   const rows = withClientCatalog(store, client, () => quotedExpressPrinters(store, client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
   const { sort, nearestByDistance } = order.expressOrder.routing;
@@ -165,7 +177,7 @@ function closeAttempt(store, order, { at, id }, { reason, by = null, reroute }) 
   releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
   order.state = 'cancelled'; order.cancelledAt = at; order.cancelledBy = by; order.cancellationReason = reason;
   if (reroute) e.reroute = reroute;
-  e.refundRequired = Object.values(order.payments || {}).some(p => p.status === 'confirmed');
+  e.refundRequired = !replacementRefundPaid(order) && Object.values(order.payments || {}).some(p => p.status === 'confirmed');
   for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
   order.timeline.push({ at, state: 'cancelled', by: by || 'system', note: reason });
   order.updatedAt = at;
@@ -186,7 +198,7 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   const oldCart = (store.carts || []).find(cart => cart.checkedOutOrderId === order.id);
   releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
-  const input = draftBody(order);
+  const input = rerouteDraft(order);
   if (replacement) input.files[replacement.index] = replacement.file;
   const next = withClientCatalog(store, client, () => {
     if (askPrice) {
@@ -203,14 +215,16 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at, { method: 'POST', headers: {} });
     return store.orders.find(row => row.id === result.order.id);
   });
-  const afterDiscussion = ['disagreed', 'timed_out'].includes(priceDiscussion(order)?.status) || e.askPrice || e.fileReplacementResend;
+  const paidReplacement = replacementRefundPaid(order);
+  const afterDiscussion = ['disagreed', 'timed_out'].includes(priceDiscussion(order)?.status) || e.askPrice || e.fileReplacementResend
+    || paidReplacement || e.fileReplacementChoiceId;
   if (afterDiscussion && next.payments.initial.status !== 'not_submitted') fail(409, 'express_payment_not_due');
   if ((expectedTotalMinor != null && next.totalMinor !== expectedTotalMinor)
     || (maximumTotalMinor != null && next.totalMinor > maximumTotalMinor)) {
     fail(409, 'express_price_changed');
   }
   const n = next.expressOrder;
-  n.requestId = e.requestId; n.attempt = (e.attempt || 1) + 1; n.previousOrderId = order.id;
+  n.requestId = e.requestId || order.id; n.attempt = (e.attempt || 1) + 1; n.previousOrderId = order.id;
   n.routing = { ...structuredClone(e.routing), triedSupplierIds: [...new Set([...(e.routing.triedSupplierIds || []), supplierId])],
     roundAsked: newRound ? 1 : (e.routing.roundAsked ?? 1) + 1, round: (e.routing.round || 1) + (newRound ? 1 : 0),
     ...(deliveryAllowanceMinor != null ? { deliveryAllowanceMinor } : {}) };
@@ -231,12 +245,13 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     return next;
   }
   if (replacementCount(order)) n.previousReplacementCount = replacementCount(order);
-  closeAttempt(store, order, ctx, { reason: 'Sent to another printer. Nothing was charged.',
+  if (paidReplacement && e.fileReplacementAcknowledgedAt) n.fileReplacementAcknowledgedAt = e.fileReplacementAcknowledgedAt;
+  closeAttempt(store, order, ctx, { reason: paidReplacement ? 'Sent the replacement file to another printer after refund.' : 'Sent to another printer. Nothing was charged.',
     reroute: { status: 'moved', at, nextOrderId: next.id, consent } });
   audit(store, order, 'rerouted', { ...ctx, detail: { from: order.supplierId, to: supplierId, nextOrderId: next.id, consent } });
   notifyClient(store, next, 'express_rerouted', 'Asking another shop',
     `Shop ${n.routing.roundAsked} of ${expressRoutingRules(next).shopsPerRound} is checking your print.`, ctx);
-  if (afterDiscussion && priceDiscussion(order)) recordPriceDestination(store, order, ctx, 'another_shop');
+  if (afterDiscussion && !paidReplacement && priceDiscussion(order)) recordPriceDestination(store, order, ctx, 'another_shop');
   return next;
 }
 
@@ -283,8 +298,9 @@ function advance(store, order, ctx) {
 
 function priceMap(store, order, ctx) {
   hold(store, order, 'discussion_map', ctx);
-  if (priceDiscussion(order)) recordPriceDestination(store, order, ctx, 'map');
-  else notifyClient(store, order, 'express_price_find_shop', 'Choose another printer', 'Open the Express map. Nothing was charged.', ctx);
+  if (!replacementRefundPaid(order) && priceDiscussion(order)) recordPriceDestination(store, order, ctx, 'map');
+  else notifyClient(store, order, 'express_price_find_shop', 'Choose another printer',
+    replacementRefundPaid(order) ? 'The refund is recorded. Open the Express map to choose another printer.' : 'Open the Express map. Nothing was charged.', ctx);
   return order;
 }
 
@@ -303,8 +319,25 @@ function openDisagreeChoices(store, order, ctx, manualSelection, endsAt, discuss
   if (discussion) discussion.choiceDeadlineAt = expiresAt;
   e.reroute = { status: 'discussion_choice', at: ctx.at, expiresAt };
   if (!discussion) notifyClient(store, order, 'express_reroute_price_check', 'The shop could not take the new file',
-    'Choose whether to try another printer at the same price. Nothing was charged.', ctx);
+    replacementRefundPaid(order) ? 'The refund is recorded. Choose whether to try another printer at the same price.'
+      : 'Choose whether to try another printer at the same price. Nothing was charged.', ctx);
   return order;
+}
+
+export function openRefundedReplacementChoices(store, order, ctx) {
+  const refund = order.expressOrder.fileReplacementRefund;
+  const row = order.expressOrder.fileReplacements.find(row => row.id === refund.replacementId);
+  refund.status = 'paid';
+  refund.paidAt = ctx.at;
+  order.expressOrder.refundRequired = false;
+  return openDisagreeChoices(store, order, ctx, row.product.requiresManualSelection || order.expressOrder.product?.requiresManualSelection, ctx.at);
+}
+
+export function openUnpricedReplacementChoices(store, order, row, ctx) {
+  if (discussionActive(order)) resolvePriceDiscussion(store, order, 'cancelled', ctx);
+  order.shopAcceptance.status = 'withdrawn';
+  order.expressOrder.fileReplacementChoiceId = row.id;
+  return openDisagreeChoices(store, order, ctx, row.product.requiresManualSelection || order.expressOrder.product?.requiresManualSelection, ctx.at);
 }
 
 export function refuseAskPrice(store, order, status, ctx) {
@@ -329,7 +362,7 @@ function advancePriceDiscussion(store, order, ctx, consent) {
     .sort((a, b) => distances.get(a.supplierId) - distances.get(b.supplierId) || a.supplierId.localeCompare(b.supplierId));
   for (const row of rows) {
     try {
-      return moveTo(store, order, row.supplierId, ctx, { consent, maximumTotalMinor: order.totalMinor });
+      return moveTo(store, order, row.supplierId, ctx, { consent, maximumTotalMinor: order.expressOrder.fileReplacementRefund?.comparisonTotalMinor ?? order.totalMinor });
     } catch (error) {
       if (!error.status) throw error;
     }
@@ -351,9 +384,10 @@ function refusal(store, order, { at, id, kind, actorId }) {
 }
 onAcceptFirstRefusal(refusal);
 
-const heldOrder = (store, user, orderId) => {
+const heldOrder = (store, user, orderId, action) => {
   const order = (store.orders || []).find(row => row.id === orderId);
-  if (!order || !isAcceptFirst(order)) fail(404, 'order_not_found');
+  if (!order || !(isAcceptFirst(order) || (order.expressOrder?.fileReplacementRefund
+    && ['reroute', 'reroute/shops', 'cancel'].includes(action)))) fail(404, 'order_not_found');
   if (user?.role !== 'client' || order.clientId !== user.id) fail(403, 'forbidden');
   return order;
 };
@@ -361,7 +395,8 @@ const heldOrder = (store, user, orderId) => {
 /** Client answers: accept a pricier shop, pick one, widen, keep trying or cancel. */
 function rerouteAction(store, user, order, body, ctx) {
   const e = order.expressOrder, r = e.routing, status = e.reroute?.status;
-  if (order.state !== 'supplier_assigned' || !HELD.includes(status)) fail(409, 'express_reroute_not_waiting');
+  if (e.fileReplacementRefund?.status === 'owed') fail(409, 'express_file_replacement_refund_pending');
+  if (!waitingForReroute(order) || !HELD.includes(status)) fail(409, 'express_reroute_not_waiting');
   const action = body.action;
   if (status === 'discussion_choice') {
     if (Date.parse(ctx.at) >= Date.parse(e.reroute.expiresAt)) fail(409, 'express_price_choice_expired');
@@ -410,6 +445,13 @@ function rerouteAction(store, user, order, body, ctx) {
 }
 
 function cancelRequest(store, user, order, ctx) {
+  if (order.expressOrder.fileReplacementRefund?.status === 'owed') fail(409, 'express_file_replacement_refund_pending');
+  if (order.state === 'cancelled' && replacementRefundPaid(order) && HELD.includes(order.expressOrder.reroute?.status)) {
+    order.expressOrder.reroute.status = 'cancelled';
+    order.updatedAt = ctx.at;
+    queueOrderInvalidate(store, order, ['orders']);
+    return order;
+  }
   const unpaid = order.state === 'supplier_assigned'
     || (order.state === 'awaiting_initial_payment' && order.payments?.initial?.status === 'not_submitted');
   if (!unpaid || Object.values(order.payments || {}).some(p => p.status === 'confirmed')) fail(409, 'express_cancel_unavailable');
@@ -431,12 +473,7 @@ function pay(store, user, order, body, ctx) {
   const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'rejected';
   if (!resubmit && (order.state !== 'awaiting_initial_payment' || order.shopAcceptance?.status !== 'accepted' || installment?.status !== 'not_submitted')) fail(409, 'express_payment_not_due');
   if (!resubmit && e.payBy && Date.parse(at) >= Date.parse(e.payBy)) fail(409, 'express_payment_expired');
-  if (body.fileReplacementAcknowledged !== undefined && typeof body.fileReplacementAcknowledged !== 'boolean') {
-    fail(400, 'invalid_express_file_replacement_acknowledgement');
-  }
-  if (body.fileReplacementAcknowledged === true) e.fileReplacementAcknowledgedAt ||= at;
-  if (store.settings.expressFileReplacementEnabled === true && store.settings.expressFileReplacementAcknowledgementRequired === true
-    && !e.fileReplacementAcknowledgedAt) fail(409, 'express_file_replacement_acknowledgement_required');
+  acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
     if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
@@ -527,16 +564,17 @@ export function acceptFirstPickupPayment(order, body) {
 export async function routeAcceptFirst({ req, url, store, user, readBody, id, now }) {
   const match = /^\/orders\/([^/]+)\/express\/(reroute|cancel|pay|price-offer\/respond|reroute\/shops)$/.exec(url.pathname);
   if (!match || req.method !== (match[2] === 'reroute/shops' ? 'GET' : 'POST')) return null;
-  const order = heldOrder(store, user, decodeURIComponent(match[1]));
+  const order = heldOrder(store, user, decodeURIComponent(match[1]), match[2]);
   if (match[2] === 'reroute/shops') {
     const reroute = order.expressOrder.reroute;
     const at = now();
-    if (order.state !== 'supplier_assigned' || reroute?.status !== 'discussion_map' || Date.parse(at) >= Date.parse(reroute.expiresAt)) {
+    if (order.expressOrder.fileReplacementRefund?.status === 'owed') fail(409, 'express_file_replacement_refund_pending');
+    if (!waitingForReroute(order) || reroute?.status !== 'discussion_map' || Date.parse(at) >= Date.parse(reroute.expiresAt)) {
       fail(409, 'express_reroute_not_waiting');
     }
     const excluded = new Set(order.expressOrder.routing.triedSupplierIds || [order.supplierId]);
     const priced = quotedCandidates(store, order, at, { forMap: true });
-    const draft = draftBody(order);
+    const draft = rerouteDraft(order);
     const client = clientOf(store, order);
     const ask = client && (order.expressOrder.askPrice || url.searchParams.get('acceptFirst') === 'true')
       ? askPriceShops(store, client, { ...draft, location: draft.dropoff ?? draft.location }, at) : [];
@@ -580,10 +618,13 @@ export async function acceptFirstWorkDue(database, at) {
   const due = await database.query(`SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
       AND data#>>'{expressOrder,fileReplacementAnswerBy}' <= $2
       UNION ALL
-    SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')} AND data#>>'{expressOrder,acceptFlow}'='2' AND (
+    SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')} AND (
+      data#>>'{expressOrder,acceptFlow}'='2' OR data#>>'{expressOrder,fileReplacementRefund,status}'='paid'
+    ) AND (
       (state='supplier_assigned' AND data#>>'{shopAcceptance,status}'='pending' AND (data#>>'{shopAcceptance,deadlineAt}')::timestamptz <= $1)
       OR (state='supplier_assigned' AND data#>>'{shopAcceptance,status}'='discussing' AND (data#>>'{expressOrder,priceDiscussion,deadlineAt}')::timestamptz <= $1)
-      OR (state='supplier_assigned' AND data#>>'{expressOrder,reroute,status}' IN ('price_check','exhausted','discussion_choice','discussion_map') AND (data#>>'{expressOrder,reroute,expiresAt}')::timestamptz <= $1)
+      OR ((state='supplier_assigned' OR (state='cancelled' AND data#>>'{expressOrder,fileReplacementRefund,status}'='paid'))
+        AND data#>>'{expressOrder,reroute,status}' IN ('price_check','exhausted','discussion_choice','discussion_map') AND (data#>>'{expressOrder,reroute,expiresAt}')::timestamptz <= $1)
       OR (state='supplier_assigned' AND data#>>'{expressOrder,reroute,status}'='retrying' AND (data#>>'{expressOrder,reroute,nextTryAt}')::timestamptz <= $1)
       OR (state='initial_payment_review' AND data#>'{expressOrder,paymentReview,overdueAt}' IS NULL AND (data#>>'{expressOrder,paymentReview,dueAt}')::timestamptz <= $1)
     ) LIMIT 1`, [at, new Date(at).toISOString()]);
@@ -595,21 +636,22 @@ export function sweepAcceptFirst(store, { at, id }) {
   let changed = false;
   for (const order of [...(store.orders || [])]) {
     if (order.removedAt) continue;
-    if (pendingReplacement(order)) changed = sweepExpressReplacement(store, order, { at, id }) || changed;
-    if (!isAcceptFirst(order)) continue;
+    if (replacementWorkHold(order)) changed = sweepExpressReplacement(store, order, { at, id }) || changed;
+    if (!isAcceptFirst(order) && !order.expressOrder?.fileReplacementRefund) continue;
     const e = order.expressOrder, ctx = { at, id };
     if (order.state === 'supplier_assigned' && order.shopAcceptance?.status === 'discussing'
       && discussionActive(order) && Date.parse(at) >= Date.parse(priceDiscussion(order).deadlineAt)) {
       endPriceDiscussion(store, order, 'timed_out', ctx);
       changed = true;
     }
-    if (order.state === 'supplier_assigned' && e.reroute?.status === 'discussion_choice' && Date.parse(at) >= Date.parse(e.reroute.expiresAt)) {
+    if (waitingForReroute(order) && e.reroute?.status === 'discussion_choice' && Date.parse(at) >= Date.parse(e.reroute.expiresAt)) {
       advancePriceDiscussion(store, order, ctx, 'automatic'); changed = true;
     } else if (order.state === 'supplier_assigned' && order.shopAcceptance?.status === 'pending' && Date.parse(at) >= Date.parse(order.shopAcceptance.deadlineAt)) {
       declineExpress(store, order, { at, id, kind: 'timed_out' }); changed = true;
-    } else if (order.state === 'supplier_assigned' && ['price_check', 'exhausted', 'discussion_map'].includes(e.reroute?.status) && Date.parse(at) >= Date.parse(e.reroute.expiresAt)) {
-      closeAttempt(store, order, ctx, { reason: 'No printer was chosen in time. Nothing was charged.', reroute: { ...e.reroute, status: 'expired' } });
-      notifyClient(store, order, 'express_request_closed', 'Express request closed', 'No printer was chosen in time. Nothing was charged.', ctx);
+    } else if (waitingForReroute(order) && ['price_check', 'exhausted', 'discussion_map'].includes(e.reroute?.status) && Date.parse(at) >= Date.parse(e.reroute.expiresAt)) {
+      const message = replacementRefundPaid(order) ? 'No printer was chosen before the map closed.' : 'No printer was chosen in time. Nothing was charged.';
+      closeAttempt(store, order, ctx, { reason: message, reroute: { ...e.reroute, status: 'expired' } });
+      notifyClient(store, order, 'express_request_closed', 'Express request closed', message, ctx);
       changed = true;
     } else if (order.state === 'supplier_assigned' && e.reroute?.status === 'retrying' && Date.parse(at) >= Date.parse(e.reroute.nextTryAt)) {
       const moved = advance(store, order, ctx);

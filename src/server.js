@@ -1,5 +1,5 @@
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
-  expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, pendingReplacement, replacementLocked } from './express-replacement-policy.js';
+  expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
 import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
@@ -658,10 +658,10 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
     }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
-    if (pendingReplacement(order) && before.has(order.id) && (
-      before.get(order.id).state !== order.state && replacementLocked(order)
-      || before.get(order.id).supplierId !== order.supplierId)) {
-      throw Object.assign(new Error('Wait for the shop to answer the file replacement.'), { status: 409, code: 'express_file_replacement_pending' });
+    const previous = before.get(order.id);
+    if (replacementWorkHold(order) && previous && (previous.state !== order.state
+        || previous.supplierId !== order.supplierId || previous.shopRecovery?.status !== order.shopRecovery?.status)) {
+      throw Object.assign(new Error('Resolve the pending file replacement before changing the order.'), { status: 409, code: 'express_file_replacement_pending' });
     }
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
     const topUpPending = changesFor(store, order).some(row => row.status === 'pending_confirmation' && awaitedTopUp(order, row));
@@ -3892,7 +3892,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
           && guardedOrder && isOps(user) && deliveryPinPaymentPending(guardedOrder);
         const reconcileSupplier=req.method==='POST'&&isOps(user)
           && /^(payout-reservations\/(reconcile|cancel)|milestones\/[^/]+\/cancel-reservation)$/.test(refundGuard[2]);
-        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier) assertRefundWorkAllowed(store, guardedOrder);
+        const replacementRoute = guardedOrder?.expressOrder?.fileReplacementRefund
+          && /^express\/(reroute|cancel|file-replacement(?:\/respond)?)$/.test(refundGuard[2]);
+        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) assertRefundWorkAllowed(store, guardedOrder);
       }
     }
 
@@ -7514,7 +7516,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           allowed: ["qr_manual"],
         });
       }
-      if (order.state === 'supplier_assigned' && user.role === 'supplier' && (order.expressOrder?.priceDiscussion || order.expressOrder?.fileReplacementResend)
+      if (order.state === 'supplier_assigned' && user.role === 'supplier'
+          && (order.expressOrder?.priceDiscussion || order.expressOrder?.fileReplacementResend || order.expressOrder?.fileReplacementChoiceId)
           && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
@@ -7657,7 +7660,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (order.state === "proof_approval" && next === "approved_for_matching") {
         approveSample({ store, order, user, approval: body.approval, at: now(), id, req });
       }
-      if (pendingReplacement(order) && (expressReady || ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next))) {
+      if (replacementWorkHold(order) && (expressReady || ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next))) {
         return send(res, 409, { error: 'express_file_replacement_pending' });
       }
       if (expressReady) assertApprovalBeforeProceeding(order);

@@ -1801,7 +1801,8 @@ printer-demand budget are in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API
 
 ## File replacement (EFF9504F)
 
-The API rollout covers unpaid re-send and paid same- or lower-cost replacements.
+The API supports unpaid re-send, paid replacements that keep the original
+charge, and verified QR top-ups for higher totals.
 The Super Admin settings `expressFileReplacementEnabled`,
 `expressFileReplacementScopedReadsEnabled`, and
 `expressFileReplacementAcknowledgementRequired` default to `false`. Change them
@@ -1819,15 +1820,16 @@ most 15 minutes. Enabling replacement before scoped reads returns
 `409 express_file_replacement_scoped_reads_required`. Enabling during the
 drain returns `409 express_file_replacement_direct_urls_draining` with
 `drainUntil`. Enable acknowledgement enforcement only after the client apps
-send the new field. Disabling replacement prevents new requests. A pending
-shop decision can still resolve and applied replacements remain effective.
+send the new field. Disabling replacement prevents new requests. Open payment
+windows, shop decisions, and refunds can still resolve. Applied replacements
+remain effective.
 
 ### Acknowledge before paying
 
 The owning client may include `"fileReplacementAcknowledged": true` in
 `POST /orders/:id/express/pay`, alongside the existing payment fields. A
-successful pay records the server timestamp once. Acknowledgement is required on
-this payment route only when both rollout settings are true. In that case,
+successful pay or top-up opening records the server timestamp once.
+Acknowledgement is required before paying when both rollout settings are true. In that case,
 omission without a recorded acknowledgement returns
 `409 express_file_replacement_acknowledgement_required`. Released clients can
 continue to omit the field with the default settings.
@@ -1836,7 +1838,7 @@ continue to omit the field with the default settings.
 
 Use the normal Express artwork upload and Prepare preview. On a single-client,
 single-shop Express order, choose a line ID from `order.productionItems`.
-Both owning-client routes take the same JSON:
+Both owning-client routes take the line and file:
 
 ```json
 {
@@ -1861,8 +1863,11 @@ change the product code and its manual selection policy.
 - `POST /orders/:id/express/file-replacement/preview` returns
   `{preview: {orderId,lineItemId,mode,quoteStatus,product,oldUnitCount,newUnitCount,canSend}}`.
   Mode is `resend` or `paid_reaccept`. For `paid_reaccept`, it also returns
-  `paidTotalMinor`, `quotedTotalMinor`, `differenceMinor` and, if blocked,
-  `error`. An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
+  `paidTotalMinor`, `quotedTotalMinor`, `differenceMinor` and
+  `requiresPayment: true` for a positive difference. Payment unavailable
+  returns `canSend: false` and `error`. If the shop has no price, the quote
+  instead has `quoteStatus: "no_shop_price"`, both counts, and `canSend: false`.
+  An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
   with the order, line and original count. The shop prices it in the existing
   Ask price flow. Preview writes no order state and reserves no price. Send
   validates and prices again.
@@ -1871,10 +1876,16 @@ change the product code and its manual selection policy.
   result for that request. A different request under the same key returns
   `409 idempotency_key_conflict`. Success is
   `200 {orderId,state,expressOrder,previousOrderId?}`.
-- **Before first acceptance and payment.** Follow the returned new `orderId`.
+  When shown a higher total send `expectedTotalMinor` equal to
+  `preview.quotedTotalMinor`. Send `confirmNoShopPrice: true` when the client
+  chooses to continue to Disagree after an unpriced quote. The send reprices
+  under the order lock. A mismatched expected amount or a newly priced
+  `confirmNoShopPrice` request returns `409 express_file_replacement_quote_changed`.
+- **Before the first payment is submitted.** Follow the returned new `orderId`.
   The superseded order points to the successor in `expressOrder.request.nextOrderId`.
   The same shop receives a fresh one-minute offer and uses the existing accept
-  or price discussion routes. If it declines or times out, the unpaid request
+  or price discussion routes. This also applies during the original open Pay
+  window after the shop accepts. If it declines or times out, the unpaid request
   uses the price discussion's Disagree choices. Products with
   `requiresManualSelection: true` go directly to the map.
 - **After payment, before Printing.** For a same or lower quote, the order
@@ -1882,11 +1893,11 @@ change the product code and its manual selection policy.
   a one-minute replacement offer with no additional payment. Original invoice
   totals and billed lines stay intact. The owning client and authorized staff
   see accepted production amendments in `invoice.expressFileReplacements`,
-  including old and new counts and the product unit.
-- Each sent offer uses one of two slots for the request, including a paid offer
-  that the shop declines or times out on. An increase or missing-price refusal
-  before send uses no slot. Printing, including a prior transition to Printing,
-  permanently locks replacement.
+  including old and new counts and the product unit. A higher quote opens the
+  payment window below and sends the offer on verified payment.
+- Each sent offer or confirmed no-price decision uses one of two slots for
+  the request. Previewing, cancelling an unsubmitted top-up, or letting it
+  expire uses no slot. Printing permanently locks replacement.
 
 When there is an acknowledgement or replacement history, client and shop order
 reads expose `expressOrder.fileReplacement` with `changesLeft`, `locked`,
@@ -1895,7 +1906,71 @@ reads expose `expressOrder.fileReplacement` with `changesLeft`, `locked`,
 counts and `printSettings`. The shop's existing print and artwork projections
 show the pending replacement during the review window. The client sees the
 current production file in regular order fields and the proposed file under
-`pending`.
+`pending`. Shop owners and Operations also see `shopEarningsMinor` and
+`previousShopEarningsMinor` on the pending offer. Shop staff keep their
+work-only view.
+
+### Pay the difference
+
+An eligible higher quote opens the existing five-minute QR payment window
+using the platform QR from `GET /settings`. Use
+`expressOrder.fileReplacement.payment` on the opening response or order
+read. It contains `id` (replacement), `changeId`, `status`, `amountMinor`,
+`payBy`, `version`, `confirmedAt`, and `paymentOptions`. The options use the
+same QR policy and shape as initial Express payment. Shop release always
+requires verification. The cash option is omitted. The home printer cap
+still applies to the resulting full order total.
+
+1. Upload a new `payment_proof` and use the regular supplement route
+   `POST /orders/:id/change-requests/:changeId/payment` with
+   `{expectedVersion, reference, proofFileId}`. Send before `payBy`. The
+   response contains `changeRequest`; its version advances. Use
+   `GET /orders/:id/change-requests/:changeId` to refresh. Both this write
+   and the staff writes take the usual supplement `Idempotency-Key`.
+2. Operations verifies the incoming transfer and calls the same endpoint
+   with `/confirm` appended and `{expectedVersion, amountMinor, reason}`.
+   `amountMinor` must equal the difference exactly. The transfer reference
+   and proof must be unique across collections. `/reject` takes
+   `{expectedVersion, reason}` and returns to the same window while time
+   remains. An already submitted receipt can be verified after `payBy`.
+3. Confirmation writes the supplement and starts the one-minute shop
+   clock in the same transaction. The shop sees the original file until
+   then. Work waits while the payment window or shop review is open.
+
+The client can close an unsubmitted window with
+`POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.
+Expiry at `payBy` closes an unsubmitted window automatically. Both leave
+the original paid order and artwork available to the shop. A submitted
+proof must receive an Operations decision before the window can close.
+
+The original invoice and payment allocation remain the records of the
+initial collection. `invoice.expressReplacementPayments` lists verified
+top-ups and `invoice.totalIncludingSupplementsMinor` includes them.
+Operations also sees the supplier-principal and signed fee adjustments per
+top-up. The principal difference pays at the existing final supplier payout
+stage. The platform ledger collects the signed fee difference. Delivery and
+existing voucher funding stay fixed. A lower or equal quote after a
+top-up keeps the entire amount already collected.
+
+For pickup examples below the frozen rule is the higher of ₱5 or 20%,
+rounded with the printing subtotal up to the next ₱0.50. These examples
+have no discounts or delivery charge.
+
+| Product and quote | Printing | Fee | Total | Additional payment | Shop earnings after acceptance |
+|---|---:|---:|---:|---:|---:|
+| Documents, 12 pages at ₱3 paid | ₱36.00 | ₱7.50 | ₱43.50 | — | ₱36.00 |
+| Documents, quote for 2 pages | ₱6.00 | ₱5.00 | ₱11.00 | ₱0 | ₱36.00 |
+| Documents, quote for 12 pages | ₱36.00 | ₱7.50 | ₱43.50 | ₱0 | ₱36.00 |
+| Plans, 12 sheets at ₱3 paid | ₱36.00 | ₱7.50 | ₱43.50 | — | ₱36.00 |
+| Plans, quote for 2 sheets | ₱6.00 | ₱5.00 | ₱11.00 | ₱0 | ₱36.00 |
+| Plans, quote for 12 sheets | ₱36.00 | ₱7.50 | ₱43.50 | ₱0 | ₱36.00 |
+| Plans, quote for 24 sheets | ₱72.00 | ₱14.50 | ₱86.50 | ₱43.00 | ₱72.00 |
+| Documents, 11 pages at ₱0.55 paid | ₱6.05 | ₱5.45 | ₱11.50 | — | ₱6.05 |
+| Documents, quote for 12 pages at ₱0.55 | ₱6.60 | ₱5.40 | ₱12.00 | ₱0.50 | ₱6.60 |
+
+The last row books **+₱0.55** supplier principal and **−₱0.05** fee.
+A refusal after the Plans top-up owes ₱86.50. An unpriced Plans replacement
+with only the original collection owes ₱43.50.
 
 ### Shop response and refusal
 
@@ -1904,11 +1979,29 @@ Assigned shop accounts with work access use
 `{"id":"exreplace_…","decision":"accept"}` or `"decision":"decline"`.
 The production transitions return `409 express_file_replacement_pending`
 during the response window. Accept binds the new production file on the same
-order. Decline returns `409 express_file_replacement_declined_keep_original`;
-answering after expiry returns `409 express_file_replacement_expired_keep_original`.
-Expiry also closes the offer automatically. Both preserve the original
-production file, shop assignment, order state and money, and record the
-decision in `fileReplacement.latest`.
+order. The server records Decline or expiry in `fileReplacement.latest`.
+An unpaid refusal or confirmed missing price opens the existing Disagree
+choices. A paid refusal or confirmed missing price withdraws the shop
+assignment for work, revokes its artwork access, and creates a full
+pre-production cancellation refund request. The client and Operations see
+`fileReplacement.refund: {id, status, amountMinor}` with status `owed`.
+Reroute and shop-map routes return
+`409 express_file_replacement_refund_pending` until settlement and transfer
+evidence are recorded.
+
+Use the existing refund workflow for the request ID. The client supplies a
+receiving QR. Operations reviews collection, verifies the destination,
+approves the exact amount, reserves the transfer, and records evidence of
+payment. Without a verified destination or a confirmed transfer, the amount
+stays owed and visible to Operations. The full refund returns unused delivery
+and every verified cash component, including earlier replacement top-ups,
+with zero shop or rider obligation. The original checkout stays available as
+history and any promotion remedy follows the existing refund rules.
+
+Once reconciled, use the Disagree actions on the same request. The proposed
+file and any earlier accepted replacements follow into the new unpaid order.
+Products marked `requiresManualSelection` go straight to the map. The new
+order has its own price and payment window.
 
 ### Shop artwork reads
 
@@ -1931,8 +2024,8 @@ stops working as soon as the replacement commits. A MinIO URL minted before
 that commit can still be used for the remainder of its at-most-ten-second
 lifetime once the rollout drain is complete. The legacy shop preview resolver
 and manual preview retry use that same signature limit. Copies already downloaded stay on the
-receiving device. A decline or expiry restores original-file access and
-withdraws the proposed file. Clients, Operations, Super Admin, and a shop
+receiving device. Refusal after a new paid offer withdraws both files from
+that shop. Clients, Operations, Super Admin, and a shop
 with an independent order for the same file retain their respective access.
 
 Other errors include `404 express_file_replacement_disabled`,
@@ -1941,13 +2034,10 @@ Other errors include `404 express_file_replacement_disabled`,
 `409 express_file_replacement_new_file_required`,
 `409 express_file_replacement_no_shop_price`,
 `409 express_file_replacement_not_available`, and
-`409 express_file_replacement_not_pending`. A higher paid quote returns
-`409 express_file_replacement_payment_unavailable` on send, before any
-file or payment change. Show “Can't replace this file yet. Keep the original
-file.” for an unsupported paid replacement. Cash due, unconfirmed online
-payments, group orders, and basket orders do not enter the paid flow. Paying
-the difference and using Disagree to move a paid order require a policy for
-verified supplemental collection and disposition of collected money.
+`409 express_file_replacement_not_pending`. If QR cannot be offered, the
+send returns `409 express_file_replacement_payment_unavailable` and the
+original order continues. Cash due, unconfirmed initial payments, group
+orders, and basket orders do not enter the paid flow.
 
 ### Dashboard
 
@@ -1956,7 +2046,11 @@ requires Operations or Super Admin. It returns
 `{fileReplacements:[{id,orderId,orderNumber,lineItemId,at,product,oldUnitCount,
 newUnitCount,differencePaidMinor,shopAnswer,answeredAt,answerBy}],nextOffset}`.
 Rows are newest first and `limit` is 1–100. Unpaid re-sends link to the
-successor and derive the first shop answer from that attempt. The list uses
+successor and derive the first shop answer from that attempt. `at` is the
+send time (confirmation time for a top-up) or the confirmed no-price decision
+time. `differencePaidMinor` records the verified top-up even after a refund.
+Unsubmitted and cancelled payment attempts are absent from the shop log.
+The list uses
 the standard staff review-data scope. Entries carry no file IDs or payment
 proofs. The send and each paid decision also write a durable audit entry and
 inbox notifications.
@@ -1967,7 +2061,7 @@ inbox notifications.
 Turn `expressFileReplacementEnabled` and
 `expressFileReplacementAcknowledgementRequired` off before an application
 rollback. Keep the API version serving existing replacements in place while
-pending shop offers resolve. Disable scoped reads only after companion app
+open top-up windows, shop offers, and refunds resolve. Disable scoped reads only after companion app
 compatibility has been checked. Re-enabling scoped reads starts a new legacy
 URL drain.
 
@@ -1976,11 +2070,10 @@ orders with accepted replacements or enforce their old-file access decisions.
 Use a corrective API release that preserves those reads, or have Operations
 reconcile those orders and access before pinning an older image.
 
-Migrations `1796286000000_express_file_replacement` and
-`1796286100000_express_replacement_sweep_read` are forward-only. Application
-rollback leaves the settings constraint and the pending-offer index in place.
-If schema reversal is required, use reviewed forward corrective migrations to
-drop `platform_settings_express_file_replacement_check` and drop
-`orders_express_file_replacement_due_idx` concurrently. Preserve order history,
-file references, and audit entries. The normal upgrade path does not run the
-migrations in reverse.
+Migrations `1796286000000_express_file_replacement`,
+`1796286100000_express_replacement_sweep_read`,
+`1796286200000_express_replacement_topups`, and
+`1796286300000_express_replacement_refund_events` are forward-only.
+An application rollback leaves them applied. Any corrective migration must
+preserve signed collections, system-opened refund records, file references,
+and audit history.
