@@ -64,7 +64,7 @@ test('Express preview page paths, scoped order shop identity, and private signed
  assert.equal(list.body.orders[0].shopName,detail.body.order.shopName);
  assert.match(list.body.orders[0].logo.downloadUrl,/X-Amz-Signature=/);
  for(const actor of ['client','supplier','ops','admin']) {
-  const result=await api(actor,'GET','/files/prepared/preview-url?page=2');
+  const result=await api(actor,'GET','/files/prepared/preview-url?page=2',undefined,{waitForStorage:true});
   assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(result.body.page,2);
   assert.match(result.body.url,/preview-v1.page-2.png/);
   assert.match(result.headers.get('cache-control'),/private, no-store/);

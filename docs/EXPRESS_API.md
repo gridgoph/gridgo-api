@@ -237,6 +237,18 @@ The Clients switch filters map responses from `GET /express/shops` and
 ordering eligibility. See
 [Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
 
+### Printer locations before upload
+
+An authenticated client can prefetch `GET /express/shops/locations?productType=documents&paper=a4&fulfillmentMode=pickup` when entering Express. The file-free directory accepts `productType` (default `documents`), optional `paper` and `fulfillmentMode` (`pickup` by default or `delivery`). It requires neither a device location nor an upload.
+
+```json
+{"shops":[{"supplierId":"shop_example","name":"Example Print Shop","printerType":"shop","barangay":null,"location":{"lat":7.07,"lng":125.61,"label":"Shop counter"},"availability":"closed_now"}]}
+```
+
+Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now`, `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+
+Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
+
 ### Unavailable shops on the Express map
 
 Send `includeUnavailable: true` to the file-aware POST or

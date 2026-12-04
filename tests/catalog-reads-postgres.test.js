@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadHotReadStore, loadStore, listOwnCatalogItems, saveStore, isHotReadPath } from '../src/postgres-store.js';
 import { instrument } from './fixtures/order-reads.js';
+import { publicSupplierShops } from '../src/supplier-catalog.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
 import { AT } from './fixtures/reschedule.js';
 
@@ -167,4 +168,38 @@ test('pending colour revision projects legacy approved JSONB sizes and tiers can
   }
   assert.deepEqual((await loadStore(database)).catalogItems.find(row => row.id === item.id).approvedSnapshot, snapshot,
     'projection must not rewrite historical snapshots');
+});
+
+test('category Browse returns the same priced boards, signed photos and approved revisions in one read', { skip }, async t => {
+  const db = createDatabase(process.env); t.after(() => db.close());
+  await setup(db);
+  // A personal client may also work at a shop. The index and board must use
+  // the same personal visibility and pricing without loading the entire store.
+  await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)
+    VALUES('supplier','client','staff','active',$1,$1)`, [AT]);
+  const api = await parityApiForTest(t, false, Date.now() + 120000, { stableFixture: true, rejectFullLoad: true });
+  const base = '/catalog/shops?categoryCode=marketing_collateral';
+  const summaries = await api('client','GET',base);
+  const included = await api('client','GET',base + '&includeBoards=true');
+  assert.equal(included.status, 200);
+  assert.ok(included.body.shops.length);
+  assert.deepEqual(included.body.shops.map(({ services, ...summary }) => summary), summaries.body.shops);
+  for (const shop of included.body.shops) {
+    const board = await api('client','GET','/catalog/shops/' + shop.supplierId);
+    assert.deepEqual(shop.services, board.body.shop.services);
+    const items = shop.services.flatMap(service => service.items);
+    assert.equal(items.length, shop.itemCount);
+    assert.ok(items.every(item => item.photos.some(photo => photo.downloadUrl)));
+    assert.ok(items.every(item => item.basePriceMinor !== 99999));
+  }
+  const store = await loadStore(db);
+  const firstPage = publicSupplierShops(store, { includeBoards: true, limit: 1 });
+  assert.equal(firstPage.shops.length, 1);
+  assert.equal(firstPage.nextCursor, firstPage.shops[0].supplierId);
+  const nextPage = publicSupplierShops(store, { includeBoards: true, limit: 1, cursor: firstPage.nextCursor });
+  assert.ok(nextPage.shops[0].supplierId > firstPage.nextCursor);
+  assert.ok(nextPage.shops[0].services[0].items.length);
+  const filtered = await loadHotReadStore(db, 'clerk_client', '/catalog/shops', { searchParams: new URLSearchParams({ categoryCode: 'unknown' }) });
+  assert.equal(filtered.catalogItems.length, 0);
+  assert.ok(filtered.supplierProfiles.length, 'privacy and standing facts survive listing filtering');
 });

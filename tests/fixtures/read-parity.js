@@ -72,7 +72,9 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
         const source = String(result.source).replace(/export function isHotReadPath\\(pathname\\) \\{[^}]+\\}/,
           'export function isHotReadPath() { return false; }')
           .replace(/export function isFilePreviewReadPath\\(method, pathname\\) \\{[^}]+\\}/,
-            'export function isFilePreviewReadPath() { return false; }');
+            'export function isFilePreviewReadPath() { return false; }')
+          .replace('export async function loadExpressReadStore(database, clerkSubject, pathname, fileInputs, context) {',
+            'export async function loadExpressReadStore(database, clerkSubject, pathname, fileInputs, context) { return database.snapshot(() => loadStore(database));');
         if (source === String(result.source)) throw new Error('Full-store baseline was not installed');
         return { ...result, source };
       }` : ''}
