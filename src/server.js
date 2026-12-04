@@ -761,7 +761,7 @@ async function legalResponse(req, res, url, user = null) {
   if (result.csv != null) {
     res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="legal-acceptances.csv"',
-      'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset',
+      'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset, Date',
       ...(result.nextOffset != null ? {'X-Next-Offset':String(result.nextOffset)} : {}) });
     res.end(result.csv);
   } else send(res,result.status,result.body);
@@ -2593,7 +2593,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id",
-        "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset" + (res.requestTrace.upload ? ", Retry-After" : ""),
+        "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset, Date" + (res.requestTrace.upload ? ", Retry-After" : ""),
         "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
         Vary: "Origin",
@@ -6692,7 +6692,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (result.csv != null) {
         res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="gridgo-audit.csv"', 'X-Content-Type-Options': 'nosniff',
-          'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
+          'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset, Date', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
         return res.end(result.csv);
       }
       return send(res, result.status, result.body);

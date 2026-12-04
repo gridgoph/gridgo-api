@@ -16,7 +16,12 @@ test('HTTP requests correlate response and log timings without logging input', {
   }, { headers: { 'X-Request-Id': requestId, Origin: origin } });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('X-Request-Id'), requestId);
-  assert.match(response.headers.get('Access-Control-Expose-Headers'), /Server-Timing/i);
+  const exposedHeaders = response.headers.get('Access-Control-Expose-Headers')
+    .split(',').map(header => header.trim().toLowerCase());
+  for (const header of ['x-request-id', 'server-timing', 'x-next-offset', 'date']) {
+    assert.ok(exposedHeaders.includes(header), `Expected CORS to expose ${header}`);
+  }
+  assert.ok(Number.isFinite(Date.parse(response.headers.get('Date'))));
   const timing = response.headers.get('Server-Timing');
   for (const phase of ['auth', 'pool', 'lock', 'load', 'work', 'save', 'commit']) {
     assert.match(timing, new RegExp(`(?:^|, )${phase};dur=\\d+\\.\\d+`));
