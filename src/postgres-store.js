@@ -2223,13 +2223,23 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
   }
   // Queue calendars consult current work and all its job assignments. An old
   // job left in production on a terminal parent cannot reserve capacity.
-  const finished = ['picked_up','out_for_delivery','delivered','issue_window_open','completed','cancelled','payout_released'];
   const ratingOrderIds = loaded.orders.map(row => row.id);
-  await read('orders', `WHERE state <> ALL($2::text[]) AND (supplier_id=ANY($1::text[])
-    OR id IN (SELECT order_id FROM order_jobs WHERE supplier_id=ANY($1::text[])))`, [suppliers, finished]);
+  // Correlate the job lookup to one active parent. An uncorrelated supplier
+  // subquery builds a hash containing every historical job at that supplier.
+  await read('orders', `WHERE state NOT IN ('picked_up','out_for_delivery','delivered','issue_window_open','completed','cancelled','payout_released')
+    AND (supplier_id=ANY($1::text[]) OR (SELECT true FROM order_jobs j
+      WHERE j.order_id=orders.id AND j.supplier_id=ANY($1::text[]) LIMIT 1))`, [suppliers]);
   const active = loaded.orders.map(row => row.id);
-  await read('order_jobs', 'WHERE order_id=ANY($1::text[]) AND supplier_id=ANY($2::text[])', [active, suppliers]);
-  await read('order_line_items', 'WHERE order_id=ANY($1::text[])', [active]);
+  // Each parent already passed the removal policy in this snapshot. Probe its
+  // indexed children directly; even a cancelled assignment on a current parent
+  // is needed to avoid counting a legacy parent twice in the queue.
+  for (const name of ['order_jobs', 'order_line_items']) {
+    const jobs = name === 'order_jobs';
+    const { columns } = TABLES.find(table => table.name === name);
+    loaded[name] = (await database.query(`SELECT child.* FROM unnest($1::text[]) active(id)
+      CROSS JOIN LATERAL (SELECT ${columns.join(', ')} FROM ${name} WHERE order_id=active.id
+        ${jobs ? 'AND supplier_id=ANY($2::text[])' : ''} OFFSET 0) child`, jobs ? [active, suppliers] : [active])).rows;
+  }
   // Acceptances can belong to a shop the order has since left. Read just the
   // seven-day facts used by homePrinterStatus, including completed parents.
   const fromWeek = new Date(Date.parse(at) - 7 * 86400000).toISOString();

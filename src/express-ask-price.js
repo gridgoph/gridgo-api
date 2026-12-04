@@ -3,6 +3,7 @@ import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { declaredDocumentRequestSupported } from './document-capabilities.js';
 import { expressPriceProducts, expressPriceSettings, listingExpress } from './express.js';
+import { EXPRESS_PLAN_SIZES } from './express-print.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
 import { expressV2Selection, isExpressPrintV2 } from './express-shop-pricing.js';
@@ -77,27 +78,28 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
 export function directoryOffersPaper(store, supplierId, config, paper, at) {
-  if (!paper) return hasLivePrice(store, supplierId, config, null, at);
+  const supported = config.type === 'plans' ? EXPRESS_PLAN_SIZES : [...config.papers, ...Object.keys(config.paperVariants || {})];
+  const sizes = paper ? supported.filter(size => size === paper) : supported;
   const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
-  return listings.some(item => {
+  return listings.some(item => sizes.some(size => {
     const choices = config.type === 'plans'
       ? Object.entries(item.expressPricing?.plans || {}).flatMap(([planType, rates]) =>
-        Object.entries(rates[paper] || {}).filter(([, rate]) => positive(rate)).map(([colour]) => ({ planType, colour })))
+        Object.entries(rates[size] || {}).filter(([, rate]) => positive(rate)).map(([colour]) => ({ planType, colour })))
       : [{ colour: 'bw' }, { colour: 'colour' }];
     return choices.some(choice => {
       try {
-        const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper };
+        const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper: size };
         const options = expressCatalogOptions(store, item, print, { ownPrice: true, unpriced: config.type === 'plans' });
         if (config.type === 'plans') return true;
-        const tiers = item.expressPricing?.[paper];
+        const tiers = item.expressPricing?.[size];
         return positive(tiers ? tiers[choice.colour === 'bw' ? 'bw' : 'full'] : options.rateMinor);
       } catch (error) {
         if (error.status) return false;
         throw error;
       }
     });
-  });
+  }));
 }
 
 function productListings(store, supplierId, at) {

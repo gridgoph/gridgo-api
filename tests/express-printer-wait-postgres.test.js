@@ -440,6 +440,10 @@ test('file-free pins and unchanged polls avoid whole-store loads; changed prepar
   store.taxonomy = defaultTaxonomy();
   for (const item of store.catalogItems) item.active = false;
   seedShops(store);
+  store.settings.expressAskPriceVisible = true;
+  const a3Only = store.catalogItems.find(item => item.id === 'item_shop_09_documents');
+  delete a3Only.expressPricing.a4;
+  store.catalogOptions = store.catalogOptions.filter(option => option.id !== 'size_item_shop_09_documents_A4');
   const profile = id => store.supplierProfiles.find(shop => shop.userId === id);
   profile('shop_01').mapVisibility = { clients: false, shops: true, riders: true, version: 1 };
   profile('shop_02').isClosed = true;
@@ -483,6 +487,10 @@ test('file-free pins and unchanged polls avoid whole-store loads; changed prepar
     assert.equal(byId.get('shop_05')?.name, 'Sample barangay');
     const a3 = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a3');
     assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_32')?.availability, 'product_not_offered');
+    const allDocuments = await api('client', 'GET', '/express/shops/locations?productType=documents');
+    assert.equal(allDocuments.body.shops.find(shop => shop.supplierId === 'shop_09')?.availability, 'open');
+    assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_09')?.availability, 'open');
+    assert.equal(byId.get('shop_09')?.availability, 'product_not_offered');
     for (const [paper, expected] of [['24x36', 'open'], ['a2', 'product_not_offered']]) {
       const plans = await api('client', 'GET', '/express/shops/locations?productType=plans&paper=' + paper);
       assert.equal(plans.status, 200);
@@ -562,13 +570,40 @@ test('directory and recent offer reads exclude unrelated completed orders and pa
     const pins = await loadExpressReadStore(traced, 'clerk_client', '/express/shops/locations', [], { productType: 'documents', at: AT });
     assert.ok(!queries.some(q => /FROM (order_payments|payout_milestones|refund_supplier_payouts|order_change_payouts)\b/i.test(q.sql)));
     assert.ok(!pins.orders.some(o => o.id === 'z_history' || o.id.startsWith('archived_')));
-    return queries.reduce((count, q) => count + q.rows, 0);
+    const workload = queries.find(q => /FROM orders WHERE .*state (?:<> ALL|NOT IN)/s.test(q.sql) && q.sql.includes('FROM order_jobs'));
+    assert.ok(workload, 'captured the actual active-parent query');
+    const assignments = queries.find(q => /FROM order_jobs WHERE/.test(q.sql) && !q.sql.includes('FROM orders WHERE'));
+    const lineItems = queries.find(q => /FROM order_line_items WHERE/.test(q.sql));
+    const scans = { orders: 0, order_jobs: 0, order_line_items: 0 };
+    for (const query of [workload, assignments, lineItems]) {
+      const { rows } = await db.query('EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) ' + query.sql, query.values);
+      const visit = node => {
+        if (Object.hasOwn(scans, node['Relation Name'])) scans[node['Relation Name']] += node['Actual Loops'] *
+          (node['Actual Rows'] + (node['Rows Removed by Filter'] || 0) + (node['Rows Removed by Index Recheck'] || 0));
+        for (const child of node.Plans || []) visit(child);
+      };
+      visit(rows[0]['QUERY PLAN'][0].Plan);
+    }
+    assert.ok(scans.order_jobs > 0 && scans.orders > 0 && scans.order_line_items > 0);
+    assert.ok(pins.orderJobs.some(job => job.id === 'job_cancelled_job'), 'keep cancelled assignments on active parents for queue de-duplication');
+    return { rows: queries.reduce((n, q) => n + q.rows, 0), scans };
   };
   const before = await directory();
   const historical = store.orders.find(order => order.id === 'z_history');
-  for (let i = 0; i < 50; i++) store.orders.push({ ...structuredClone(historical), id: `archived_${i}` });
+  const job = store.orderJobs.find(row => row.orderId === historical.id);
+  const line = store.orderLineItems.find(row => row.orderId === historical.id);
+  for (let i = 0; i < 500; i++) {
+    const orderId = `archived_${i}`;
+    store.orders.push({ ...structuredClone(historical), id: orderId });
+    store.orderJobs.push({ ...structuredClone(job), id: `job_${orderId}`, orderId, state: 'cancelled' });
+    store.orderLineItems.push({ ...structuredClone(line), id: `line_${orderId}`, jobId: `job_${orderId}`, orderId });
+  }
   await db.transaction(() => saveStore(db, store));
-  assert.equal(await directory(), before);
+  await db.query('ANALYZE orders, order_jobs, order_line_items');
+  const after = await directory();
+  assert.equal(after.rows, before.rows);
+  t.diagnostic(`rows inspected before/after 500 cancelled jobs: ${JSON.stringify(before.scans)} / ${JSON.stringify(after.scans)}`);
+  for (const [name, count] of Object.entries(after.scans)) assert.ok(count <= Math.max(before.scans[name], 50), name + JSON.stringify({ before, after }));
   const priced = await loadExpressReadStore(db, 'clerk_client', '/express/shops', [], { at: AT });
   assert.ok(priced.orders.some(o => o.id === 'z_history'), 'a rated order remains an input to the priced card');
   assert.ok(!priced.orders.some(o => o.id.startsWith('archived_')));

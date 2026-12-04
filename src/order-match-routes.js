@@ -2167,7 +2167,9 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const approved = approvedCatalogView(store);
     const open = candidates.filter(shop => shop.selectable && directoryOffersPaper(approved, shop.supplierId, config, paper, at));
     const directory = appendUnavailableExpressShops(store, user, options, at, { shops: open }, candidates, open);
-    const shops = addAskPriceShops(directory, askPriceShops(store, user, options, at)).shops.map(shop => {
+    const listed = new Set(directory.shops.map(shop => shop.supplierId));
+    const inquiries = askPriceShops(store, user, options, at).filter(shop => !listed.has(shop.supplierId));
+    const shops = addAskPriceShops(directory, inquiries).shops.map(shop => {
       const barangay = store.directoryPrivateLocations?.get(shop.supplierId);
       return publicExpressLocation(barangay ? { ...shop, printerType: 'home', barangay } : shop);
     }).sort((a, b) => a.supplierId.localeCompare(b.supplierId));
