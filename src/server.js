@@ -390,7 +390,7 @@ import {
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
   loadStore,
-  loadUploadIntakeStore,
+  loadUploadIntakeStore, loadUploadMetadataStore,
   readFileRecord,
   saveArtworkPreviewPage,
   readUploadReplay,
@@ -4280,7 +4280,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const { fileId, objectKey, createdAt, detectedContentType } = pending;
         const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
         const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
-          const latestStore = await loadUploadIntakeStore(database, clerkSubject, clientContext);
+          const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);
         }));
@@ -4328,6 +4328,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           await timeRequestPhase('store', () => objectStorage.putObject({
             key: objectKey,
             body: fs.createReadStream(file.tempPath),
+            sha256: file.sha256,
             contentType: detectedContentType,
             size: file.size,
             privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),

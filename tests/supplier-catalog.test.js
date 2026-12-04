@@ -19,7 +19,7 @@ import {
   listingStartersFor,
   privateCatalogItem,
   publicCatalogItem,
-  publicSupplierShop,
+  publicSupplierShop, publicSupplierShops,
   selectedCatalogPrice,
 } from "../src/supplier-catalog.js";
 import { matchShop, MATCH_FACTORS } from "../src/order-match.js";
@@ -2004,4 +2004,14 @@ test("Express: document layout edits preserve the layout requirement and approve
   const disabled = await patch({ expectedVersion: 5, express: false, printLayouts: [] });
   assert.equal(disabled.body.item.express, false);
   assert.deepEqual(disabled.body.item.printLayouts, []);
+});
+
+test('summary-only Browse counts complete listings without projecting per-item ratings', () => {
+  const store = fixture();
+  let ratingReads = 0;
+  Object.defineProperty(store, 'shopReviews', { get() { ratingReads++; return []; } });
+  assert.equal(publicSupplierShops(store).shops[0].itemCount, 1);
+  assert.equal(ratingReads, 0);
+  assert.ok(publicSupplierShops(store, { includeBoards: true }).shops[0].services[0].items.length);
+  assert.ok(ratingReads > 0);
 });

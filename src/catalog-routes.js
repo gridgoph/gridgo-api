@@ -734,6 +734,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     const rawCategory = url.searchParams.has("categoryCode") ? String(url.searchParams.get("categoryCode") || "").trim() : null;
     const result = publicSupplierShops(store, {
       categoryCode: rawCategory || undefined,
+      includeBoards: url.searchParams.get("includeBoards") === "true",
       cursor: parseCursor(url.searchParams.get("cursor")),
     });
     return {

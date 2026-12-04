@@ -1417,7 +1417,10 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  * Approved snapshots can retain photos and a service absent from the draft.
  * Keep JS visibility/cursor policy authoritative, including review-only shops.
  */
-async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false } = {}) {
+async function readCatalogueGraph(graph, actorIds, {
+  supplierIds = null, listingSupplierIds = supplierIds, itemIds = null, fileId = null, subcategoryCode = null,
+  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false,
+} = {}) {
   const { loaded, read } = graph;
   if (fileId) {
     await read('supplier_catalog_item_photos', 'WHERE file_id = $1', [fileId]);
@@ -1433,7 +1436,7 @@ async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds
       AND supplier_id IN (SELECT item.supplier_id FROM supplier_catalog_items item WHERE item.id = ANY($1::text[])
         AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id = item.supplier_id
           AND approval.kind = 'supplier' AND approval.status = 'approved')))` : ''}`, [itemIds]);
-  else if (supplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
+  else if (listingSupplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [listingSupplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
     ...loaded.supplier_shop_media.map(row => row.supplier_id)])];
@@ -1469,7 +1472,7 @@ async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds
   await read('platform_settings', 'WHERE singleton');
 }
 
-async function readCatalogueRoute(graph, ids, pathname) {
+async function readCatalogueRoute(database, graph, ids, pathname, searchParams) {
   if (pathname === '/accepted-file-formats') {
     await graph.read('accepted_file_formats', '');
     return graph.finish();
@@ -1479,6 +1482,22 @@ async function readCatalogueRoute(graph, ids, pathname) {
   let id = null;
   try { id = parts[3] ? decodeURIComponent(parts[3]) : null; } catch { return graph.finish(); }
   if (id?.includes('\0')) return graph.finish();
+  const category = pathname === '/catalog/shops' && searchParams.get('categoryCode')?.trim();
+  if (category && !category.includes('\0')) {
+    // Keep every shop's identity and home-privacy facts. Only hydrate listing
+    // children for shops that could appear in this category, including aliases.
+    // The public projection still enforces active taxonomy and review policy.
+    const { rows } = await database.query(`WITH requested(code) AS (
+      SELECT $1::text UNION SELECT category_code FROM taxonomy_category_aliases WHERE code=$1
+    ), matching AS (
+      SELECT DISTINCT supplier_id FROM supplier_services WHERE state='live' AND category_code IN (
+        SELECT code FROM requested UNION SELECT a.code FROM taxonomy_category_aliases a JOIN requested r ON r.code=a.category_code)
+    ) SELECT owners.supplier_id, m.supplier_id IS NOT NULL AS candidate
+      FROM (SELECT DISTINCT supplier_id FROM supplier_catalog_items) owners LEFT JOIN matching m USING(supplier_id)`, [category]);
+    await readCatalogueGraph(graph, ids, { supplierIds: rows.map(row => row.supplier_id),
+      listingSupplierIds: rows.filter(row => row.candidate).map(row => row.supplier_id) });
+    return graph.finish();
+  }
   await readCatalogueGraph(graph, ids, {
     supplierIds: pathname === '/me/catalog-preview' ? ids : parts[2] === 'shops' && id ? [id] : null,
     itemIds: parts[2] === 'items' ? [id] : null,
@@ -2124,6 +2143,36 @@ export async function loadUploadIntakeStore(database, clerkSubject, context) {
   return database.snapshot(async () => {
     const graph = readGraph(database);
     await readUploadIdentity(graph, clerkSubject, context);
+    return graph.finish();
+  });
+}
+
+// Project native pg fields separately so timestamp, bigint and null decoding
+// stays identical to the normal identity graph on each locked recheck.
+const uploadApprovalColumns = TABLES.find(table => table.name === 'approval_cases').columns;
+const uploadApprovalSelect = uploadApprovalColumns.map(name => `a.${name} AS approval_${name}`).join(', ');
+
+export async function loadUploadMetadataStore(database, clerkSubject, context) {
+  if (context.shopId || context.hasWorkerToken || (context.role && context.role !== 'client')) {
+    return loadUploadIntakeStore(database, clerkSubject, context);
+  }
+  return database.snapshot(async () => {
+    const { rows } = await database.query(`SELECT u.*, m.created_at AS membership_at, m.created_by AS membership_by,
+      s.version AS settings_version, s.settings, ${uploadApprovalSelect}
+      FROM users u JOIN user_role_memberships m ON m.user_id=u.id AND m.role='client'
+      CROSS JOIN platform_settings s LEFT JOIN approval_cases a ON a.user_id=u.id
+      WHERE u.clerk_user_id=$1 AND u.role='client' AND s.singleton
+      AND NOT EXISTS (SELECT 1 FROM user_role_memberships x WHERE x.user_id=u.id AND x.role<>'client')
+      AND NOT EXISTS (SELECT 1 FROM shop_worker_sessions w WHERE w.user_id=u.id AND w.expires_at IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM approval_cases c WHERE c.user_id=u.id AND c.kind='supplier' AND c.status='pending')`, [clerkSubject]);
+    if (!rows.length) return loadUploadIntakeStore(database, clerkSubject, context);
+    const graph = readGraph(database);
+    const user = rows[0];
+    graph.loaded.users = [user];
+    graph.loaded.user_role_memberships = [{ user_id: user.id, role: 'client', created_at: user.membership_at, created_by: user.membership_by }];
+    graph.loaded.platform_settings = [{ version: user.settings_version, settings: user.settings }];
+    graph.loaded.approval_cases = rows.filter(row => row.approval_id).map(row =>
+      Object.fromEntries(uploadApprovalColumns.map(name => [name, row[`approval_${name}`]])));
     return graph.finish();
   });
 }
@@ -2890,7 +2939,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (FILE_READ.test(pathname)) return readFileGraph(graph, ids, pathname);
     if (MATCH_READ_PATHS.has(pathname)) return readMatchGraph(graph, ids, pathname, searchParams);
     if (isCartReadPath(pathname)) return readCartGraph(graph, ids, pathname);
-    if (isCatalogReadPath(pathname)) return readCatalogueRoute(graph, ids, pathname);
+    if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
     if (QUOTE_READ.test(pathname)) return readQuoteGraph(graph, ids, pathname, status);
     if (pathname === '/dispatch/offers' || pathname === '/orders' || pathname === '/jobs' || ORDER_DETAIL_READ.test(pathname)) {
       return readOrderGraph(database, graph, pathname, { role, includeReviewData, searchParams });

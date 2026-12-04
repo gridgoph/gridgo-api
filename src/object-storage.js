@@ -86,10 +86,26 @@ export function createObjectStorage(env = process.env, options = {}) {
     }
   }
 
-  async function putObject({ key, body, contentType, size, privateFinancial = false }) {
+  async function putObject({ key, body, contentType, size, sha256, privateFinancial = false }) {
     try {
-      const result = await internalClient.putObject(bucket, key, body, size, { "Content-Type": contentType,
-        ...(privateFinancial ? { "Cache-Control": "private, no-store, max-age=0" } : {}) });
+      const headers = { "Content-Type": contentType, ...(privateFinancial ? { "Cache-Control": "private, no-store, max-age=0" } : {}) };
+      // The SDK buffers and rehashes a whole single-part stream before PUT.
+      // Intake already hashes the validated spool, including sanitized images.
+      if (size >= 1024 * 1024 && size <= 64 * 1024 * 1024 && /^[a-f0-9]{64}$/.test(sha256) && body?.pipe) {
+        try {
+          const url = await internalClient.presignedPutObject(bucket, key, 300);
+          const response = await fetch(url, { method: "PUT", body, duplex: "half", redirect: "error", headers: {
+            ...headers, "Content-Length": String(size), "x-amz-checksum-sha256": Buffer.from(sha256, "hex").toString("base64"),
+          } });
+          await response.body?.cancel();
+          if (!response.ok) throw new StorageUnavailableError();
+          mark("available");
+          return { key, etag: response.headers.get("etag")?.replace(/^"|"$/g, "") || null };
+        } finally {
+          body.destroy();
+        }
+      }
+      const result = await internalClient.putObject(bucket, key, body, size, headers);
       mark("available");
       return { key, etag: result?.etag || result?.ETag || null };
     } catch {

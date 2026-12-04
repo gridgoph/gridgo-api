@@ -1,4 +1,8 @@
 import test from "node:test";
+import http from "node:http";
+import { once } from "node:events";
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import assert from "node:assert/strict";
 
 import {
@@ -130,4 +134,37 @@ test("refund bytes and signed downloads forbid private financial caching", async
   await storage.presignGet('refund/plate', { privateFinancial: true });
   assert.equal(calls[0][4]['Cache-Control'], 'private, no-store, max-age=0');
   assert.equal(calls[1][3]['response-cache-control'], 'private, no-store, max-age=0');
+});
+
+test("a large checked upload reaches storage before spool EOF, with the original checksum and private headers", async t => {
+  const bytes = Buffer.alloc(1024 * 1024, 23);
+  const checksum = createHash("sha256").update(bytes).digest();
+  let firstChunk, received, headers;
+  const started = new Promise(resolve => { firstChunk = resolve; });
+  const server = http.createServer(async (request, response) => {
+    headers = request.headers;
+    const chunks = [];
+    for await (const chunk of request) { chunks.push(chunk); firstChunk(); }
+    received = Buffer.concat(chunks);
+    response.writeHead(headers["x-amz-checksum-sha256"] === checksum.toString("base64") ? 200 : 400, { etag: '"stored"' }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const storage = createObjectStorage({ ...env, MINIO_ENDPOINT: `http://127.0.0.1:${server.address().port}` });
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("storage never received the first chunk")), 5000); });
+  t.after(() => clearTimeout(timer));
+  const input = Readable.from((async function* () {
+    yield bytes.subarray(0, 65536);
+    await Promise.race([started, timeout]);
+    yield bytes.subarray(65536);
+  })());
+  const options = { key: "private/test.pdf", contentType: "application/pdf", size: bytes.length, privateFinancial: true };
+  assert.deepEqual(await storage.putObject({ ...options, body: input, sha256: checksum.toString("hex") }), { key: options.key, etag: "stored" });
+  assert.equal(headers["cache-control"], "private, no-store, max-age=0");
+  assert.equal(headers["content-length"], String(bytes.length));
+  assert.equal(headers["content-type"], options.contentType);
+  assert.deepEqual(received, bytes);
+  await assert.rejects(storage.putObject({ ...options, body: Readable.from(bytes), sha256: "0".repeat(64) }), StorageUnavailableError);
 });
