@@ -263,6 +263,64 @@ printer pin and name privacy applies. Existing Express choices carry
 `expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
 prompt for Deliver where applicable.
 
+### Shops while the preview is preparing
+
+The priced read waits for every file's print preparation. To show the shops
+that offer the chosen print at once, send `allowPendingPreviews: true` to the
+file-aware `POST /express/shops`. The flag must be a boolean
+(`400 invalid_express_filter`); only the POST takes it.
+
+- **No flag, or `false`.** The read is unchanged: `409 express_preview_pending`
+  while any file is pending. Released clients, 1.0.763 included, keep this.
+- **Flag sent, nothing pending.** The response is exactly the unflagged
+  response, with full quotes and none of the fields below.
+- **Flag sent, a file pending.** `200` with the usual response plus:
+
+```json
+{
+  "pricesPending": true,
+  "pendingPreviews": [
+    { "fileId": "file_document", "analysisKey": "3f2c…", "status": "pending" }
+  ],
+  "shops": [
+    { "supplierId": "user_shop", "name": "Shop", "location": { "lat": 7.07, "lng": 125.61, "label": "Pickup" },
+      "expressAvailable": true, "selectable": true, "isOpenNow": true, "openStatus": "open",
+      "pricePending": true, "quote": null, "price": null, "deliveryMinimumMet": true,
+      "readyAt": "2026-12-04T03:00:00.000Z", "deliveryFareMinor": 4900 }
+  ]
+}
+```
+
+`pendingPreviews` lists each pending file with its `analysisKey`. `status` is
+`pending` (queued or converting) or `not_requested` (no preparation exists yet;
+call `POST /express/preview` to queue it).
+
+Shops that offer the print come first, as cards with `pricePending: true`:
+
+- Each shop is checked like a priced card: product family and listing, paper or
+  plan size, plan type, layout, sides, file format, opening hours, night
+  capacity, home-printer limits and delivery reach. The prepared pages are
+  replaced by the original file.
+- A document whose colour is decided by its pages (`colourMode: "auto"`) is
+  offered by a shop that prints it in either black and white or colour.
+- `quote` and `price` are `null`.
+- `readyAt` is the shop's earliest finish; the priced read gives the job's.
+- `paymentMethods` is the shop's list before the order amount is known.
+- `deliveryFareMinor` is the distance fare.
+- `deliveryMinimumMet` is `true` for pickup and `null` for delivery until
+  prices settle; `selectable` follows opening hours only.
+
+Greyed `includeUnavailable` cards and Ask price pins are built as in the priced
+read. Price sorts (`cheapest`, `lowest_price`) order pending cards by distance.
+
+A pending card cannot be drafted: `POST /express/drafts` still answers
+`409 express_preview_pending`. Keep polling `POST /express/preview`, and repeat
+this read when every file is `ready` or `failed`. The settled read then returns
+the same offering shops with their quotes. The one exception is a shop whose
+listing lacks the colour or tier price the prepared pages turn out to need: it
+leaves the priced list, or moves to Ask price. Like the priced read, this read
+does not wait for the domain lock.
+
 ## Files, Preview and Pay
 
 Upload through the existing Files API or reuse an owned ready artwork file.
