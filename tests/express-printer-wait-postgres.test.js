@@ -4,10 +4,12 @@ import { Readable } from 'node:stream';
 import pg from 'pg';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
-import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from '../src/postgres-store.js';
+import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore, loadExpressReadStore } from '../src/postgres-store.js';
 import { createColourWorker, COLOUR_EXPRESS_STREAK } from '../src/colour-worker.js';
 import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { ensureExpressPreview } from '../src/express-print.js';
+import { setupOrders, instrument } from './fixtures/order-reads.js';
+import { setupSaveParity } from './fixtures/save-parity.js';
 import { parityApiForTest } from './fixtures/read-parity.js';
 import { quotedExpressPrinters } from '../src/order-match-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
@@ -430,7 +432,7 @@ test('an opted-in printer read lists the shops offering each print while its pre
   }
 });
 
-test('file-free map pins and preview queueing work while whole-store loading is disabled', { skip }, async t => {
+test('file-free pins and unchanged polls avoid whole-store loads; changed preparations commit once', { skip }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await reset(db);
@@ -481,6 +483,11 @@ test('file-free map pins and preview queueing work while whole-store loading is 
     assert.equal(byId.get('shop_05')?.name, 'Sample barangay');
     const a3 = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a3');
     assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_32')?.availability, 'product_not_offered');
+    for (const [paper, expected] of [['24x36', 'open'], ['a2', 'product_not_offered']]) {
+      const plans = await api('client', 'GET', '/express/shops/locations?productType=plans&paper=' + paper);
+      assert.equal(plans.status, 200);
+      assert.equal(plans.body.shops.find(shop => shop.supplierId === 'shop_04')?.availability, expected, paper);
+    }
     for (const pin of byId.values()) assert.deepEqual(Object.keys(pin).sort(),
       ['availability', 'barangay', 'location', 'name', 'printerType', 'supplierId']);
     assert.equal((await api(null, 'GET', directory)).status, 401);
@@ -492,11 +499,85 @@ test('file-free map pins and preview queueing work while whole-store loading is 
     { ...prep, files: [...prep.files, { ...KINDS.documents.file, fileId: 'missing' }] });
   assert.equal(invalid.status, 409);
   assert.equal((await db.query("SELECT data ? 'colourAnalyses' AS queued FROM files WHERE file_id='doc'")).rows[0].queued, false);
-  const requests = await Promise.all([1, 2].map(() => api('client', 'POST', '/express/preview', prep)));
+  const writer = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, storageHandler: memoryStorage(new Map([['private/doc.pdf', bytes]])) });
+  const requests = await Promise.all([1, 2].map(() => writer('client', 'POST', '/express/preview', prep)));
+  assert.ok([200, 202].includes((await api('client', 'POST', '/express/preview', prep)).status));
   assert.ok(requests.every(res => [200, 202].includes(res.status)), JSON.stringify(requests.map(res => res.body)));
   const saved = (await db.query("SELECT data FROM files WHERE file_id='doc'")).rows[0].data;
   assert.equal(saved.colourAnalyses.length, 1);
   assert.equal(saved.colourAnalyses[0].key, requests[0].body.files[0].analysisKey);
+});
+
+test('a new preparation commits due survey, voucher, member perk and verification work', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  const store = await loadStore(db);
+  const at = new Date(Math.max(Date.now(), Date.parse(store.surveyLaunchedAt))).toISOString();
+  const later = new Date(Date.parse(at) + 86400000).toISOString();
+  Object.assign(store.orders.find(o => o.id === 'a_active'), { state: 'completed', issueWindowOpenedAt: at });
+  store.files.push(artwork('doc', previewPdf(), 2));
+  store.voucherCampaigns.push({ id: 'queue_campaign', name: 'Credit', code: 'QUEUE', purpose: 'manual', mode: 'assigned',
+    status: 'active', valueMinor: 500, totalLimit: 100, perAccountLimit: 1, validityDays: 30, createdAt: at, updatedAt: at });
+  store.vouchers.push({ id: 'queue_v', campaignId: 'queue_campaign', clientId: 'client', status: 'available', valueMinor: 500,
+    issuedAt: at, expiresAt: later, emailAllowed: false, data: {} });
+  store.voucherReservations.push({ id: 'queue_r', voucherId: 'queue_v', clientId: 'client', cartId: 'save_cart', status: 'reserved',
+    expiresAt: later, createdAt: at, data: { orderIds: ['z_history'] } });
+  store.supplierVerificationLedger.push({ id: 'queue_hold', supplierId: 'supplier', orderId: 'a_active', payoutKey: 'queue_stage',
+    kind: 'held', amountMinor: 100, at, actorId: null, data: { reason: 'verification_open_jobs' } });
+  await db.transaction(async () => {
+    await saveStore(db, store);
+    await db.query(`INSERT INTO organization_partners(user_id,label,status,partner_since,created_at,updated_at)
+      VALUES('other','Partner','active',$1::timestamptz::date,$1,$1)`, [at]);
+    await db.query(`INSERT INTO member_perk_settings(id,organization_user_id,enabled,amount_minor,max_orders_per_term,ends_at,budget_cap_minor,updated_at)
+      VALUES('other','other',true,100,1,$1,100,$2)`, [later, at]);
+    await db.query(`INSERT INTO organization_memberships(id,organization_user_id,client_id,status,source,term,term_ends_at,member_since,requested_at,created_at,updated_at)
+      VALUES('queue_member','other','client','active','link','term',$1,$2::timestamptz::date,$2,$2,$2)`, [later, at]);
+    await db.query(`INSERT INTO member_perk_uses(id,membership_id,organization_user_id,client_id,term,amount_minor,status,created_at,data)
+      VALUES('queue_use','queue_member','other','client','term',100,'reserved',$1,'{"orderIds":["a_active"]}')`, [at]);
+  });
+  const api = await parityApiForTest(t, false, Date.parse(at), { stableFixture: true });
+  await holdLock(t, 'gridgo-colour-renderer');
+  const surveyCount = async () => (await db.query("SELECT 1 FROM order_surveys WHERE order_id='a_active'")).rowCount;
+  assert.equal(await surveyCount(), 0);
+  const response = await api('client', 'POST', '/express/preview', { productType: 'documents', files: [KINDS.documents.file] });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  assert.equal(await surveyCount(), 1);
+  const after = await loadStore(db);
+  assert.equal(after.voucherReservations.find(row => row.id === 'queue_r').status, 'released');
+  assert.equal(after.memberPerkUses.find(row => row.id === 'queue_use').status, 'confirmed');
+  assert.deepEqual(after.supplierVerificationLedger.filter(row => row.payoutKey === 'queue_stage').map(row => row.kind), ['held', 'available']);
+});
+
+test('directory and recent offer reads exclude unrelated completed orders and payout history', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  const store = await setupOrders(db);
+  store.taxonomy.subcategories.push({ id: 'doc_family', code: 'document_printing', categoryCode: 'marketing_collateral',
+    name: 'Documents', active: true, sortOrder: 8 });
+  store.catalogItems.find(item => item.id === 'item_supplier').subcategoryCode = 'document_printing';
+  await db.transaction(() => saveStore(db, store));
+  const directory = async () => {
+    const { db: traced, queries } = instrument(db);
+    const pins = await loadExpressReadStore(traced, 'clerk_client', '/express/shops/locations', [], { productType: 'documents', at: AT });
+    assert.ok(!queries.some(q => /FROM (order_payments|payout_milestones|refund_supplier_payouts|order_change_payouts)\b/i.test(q.sql)));
+    assert.ok(!pins.orders.some(o => o.id === 'z_history' || o.id.startsWith('archived_')));
+    return queries.reduce((count, q) => count + q.rows, 0);
+  };
+  const before = await directory();
+  const historical = store.orders.find(order => order.id === 'z_history');
+  for (let i = 0; i < 50; i++) store.orders.push({ ...structuredClone(historical), id: `archived_${i}` });
+  await db.transaction(() => saveStore(db, store));
+  assert.equal(await directory(), before);
+  const priced = await loadExpressReadStore(db, 'clerk_client', '/express/shops', [], { at: AT });
+  assert.ok(priced.orders.some(o => o.id === 'z_history'), 'a rated order remains an input to the priced card');
+  assert.ok(!priced.orders.some(o => o.id.startsWith('archived_')));
+  const publicPin = store.supplierProfiles.find(profile => profile.userId === 'supplier').shop;
+  await db.query(`UPDATE orders SET data=jsonb_set(data,'{homePrinterHistory}',$1::jsonb)
+    WHERE id='archived_1'`, [JSON.stringify([{ supplierId: 'former_home', barangay: 'Old barangay', pin: publicPin }])]);
+  const pins = await loadExpressReadStore(db, 'clerk_client', '/express/shops/locations', [], { productType: 'documents', at: AT });
+  assert.ok(pins.directoryPrivateLocations.has('supplier'), 'a current public pin at a historic home location must be masked');
+  assert.ok(!pins.orders.some(o => o.id === 'archived_1'));
 });
 
 test('a pending two-file order offers a shop that prints one file only in black and white and the other only in colour', async () => {

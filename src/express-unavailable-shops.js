@@ -17,7 +17,7 @@ export function publicExpressLocation(shop) {
   const home = shop.printerType === 'home';
   return { supplierId: shop.supplierId, name: home ? shop.barangay : shop.name, printerType: shop.printerType,
     barangay: shop.barangay ?? null, location: home ? null : shop.location,
-    availability: shop.unavailableReason ?? shop.availability ?? 'open' };
+    availability: shop.unavailableReason ?? shop.availability ?? (shop.askPrice ? 'product_not_offered' : 'open') };
 }
 
 export function outsideNearbyDelivery(options, shop) {

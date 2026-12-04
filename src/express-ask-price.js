@@ -50,7 +50,7 @@ function configListing(config, item) {
   return !isQuoteListing(item) && item.subcategoryCode === config.subcategoryCode && config.pricingUnits.includes(item.pricingUnit);
 }
 
-export function hasLivePrice(store, supplierId, config, files, at, clientId) {
+function hasLivePrice(store, supplierId, config, files, at, clientId) {
   const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
   if (!files?.length && config.pricePath) {
@@ -72,6 +72,32 @@ export function hasLivePrice(store, supplierId, config, files, at, clientId) {
   if (files?.length) return files.every(print => listings.some(item => priced(item, print)));
   return config.papers.some(paper => config.priceFields.some(({ colour }) =>
     listings.some(item => priced(item, { paper, colour, sides: 'one' }))));
+}
+
+// The directory has no artwork. Check the shop's public options and prices
+// for the selected paper without manufacturing a file or a preparation.
+export function directoryOffersPaper(store, supplierId, config, paper, at) {
+  if (!paper) return hasLivePrice(store, supplierId, config, null, at);
+  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
+    && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
+  return listings.some(item => {
+    const choices = config.type === 'plans'
+      ? Object.entries(item.expressPricing?.plans || {}).flatMap(([planType, rates]) =>
+        Object.entries(rates[paper] || {}).filter(([, rate]) => positive(rate)).map(([colour]) => ({ planType, colour })))
+      : [{ colour: 'bw' }, { colour: 'colour' }];
+    return choices.some(choice => {
+      try {
+        const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper };
+        const options = expressCatalogOptions(store, item, print, { ownPrice: true, unpriced: config.type === 'plans' });
+        if (config.type === 'plans') return true;
+        const tiers = item.expressPricing?.[paper];
+        return positive(tiers ? tiers[choice.colour === 'bw' ? 'bw' : 'full'] : options.rateMinor);
+      } catch (error) {
+        if (error.status) return false;
+        throw error;
+      }
+    });
+  });
 }
 
 function productListings(store, supplierId, at) {

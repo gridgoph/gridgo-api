@@ -11,7 +11,7 @@ import { pingPrinterDemand } from './printer-demand.js';
 import { isDeepStrictEqual } from 'node:util';
 import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
-import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, hasLivePrice } from './express-ask-price.js';
+import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, directoryOffersPaper } from './express-ask-price.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
 import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
@@ -2131,12 +2131,12 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   if(pathname==='/express/preview'&&req.method==='POST') {
     const body=record(await readBody(req));
     if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
-    const queuedFileIds = [];
+    let mutated = false;
     const files=body.files.map(input=>{
       record(input,'file');
       const file=fileFor(store,user,input.fileId,'artwork','fileId');
       const result=ensureExpressPreview(store,file,input,body.productType||'documents',now(),{retry:body.retry===true});
-      if (result.queued) queuedFileIds.push(file.fileId);
+      mutated ||= result.queued;
       const analysis=result.analysis||{status:'failed',error:'colour_analysis_limit'};
       const pageMix=analysis?.status==='ready'&&result.request.express.productType==='documents'
         ?priceExpressPages(analysis.pages,{...result.request.express,copies:1},{bw:0,light:0,full:0},result.request.express.lightMaxBps):null;
@@ -2147,7 +2147,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
         ...(analysis?.status==='ready'?{outputFileId:analysis.outputFileId,pages,...(pageMix?{counts:pageMix.counts}:{}),print:result.request.express}:{}),
         ...(analysis?.status==='failed'?{fallback:{originalFile:true,reason:analysis.error||'colour_analysis_limit',message:'Print preparation failed. Review original whole-file pricing before sending.'}}:{})};
     });
-    return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated:queuedFileIds.length > 0,queuedFileIds};
+    return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};
   }
   if (pathname === '/express/ask-price' && req.method === 'POST') {
     return createAskPriceOrder(store, user, record(await readBody(req)), id, now(), req);
@@ -2164,10 +2164,13 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const options = { productType, paper, fulfillmentMode, acceptFirst: true, sort: 'nearest', location: gridgoOfficePoint() };
     const at = now();
     const candidates = expressShopList(store, user, { ...options, includeClosed: true, forMap: true }, at);
-    const open = candidates.filter(shop => shop.selectable && (!config.requiresManualSelection
-      || hasLivePrice(store, shop.supplierId, config, null, at, user.id)));
+    const approved = approvedCatalogView(store);
+    const open = candidates.filter(shop => shop.selectable && directoryOffersPaper(approved, shop.supplierId, config, paper, at));
     const directory = appendUnavailableExpressShops(store, user, options, at, { shops: open }, candidates, open);
-    const shops = addAskPriceShops(directory, askPriceShops(store, user, options, at)).shops.map(publicExpressLocation).sort((a, b) => a.supplierId.localeCompare(b.supplierId));
+    const shops = addAskPriceShops(directory, askPriceShops(store, user, options, at)).shops.map(shop => {
+      const barangay = store.directoryPrivateLocations?.get(shop.supplierId);
+      return publicExpressLocation(barangay ? { ...shop, printerType: 'home', barangay } : shop);
+    }).sort((a, b) => a.supplierId.localeCompare(b.supplierId));
     return { status: 200, body: { shops }, mutated: false };
   }
   if (pathname === '/express/shops' && req.method === 'POST') {

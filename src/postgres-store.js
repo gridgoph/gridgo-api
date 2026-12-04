@@ -1071,12 +1071,13 @@ function readGraph(database) {
   return Object.assign(graph, { loaded, read, finish });
 }
 
-async function readIdentity(graph, userIds) {
+async function readIdentity(graph, userIds, { recoveryOnly = false } = {}) {
   await graph.read('users', 'WHERE id = ANY($1::text[])', [userIds]);
   await graph.read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [userIds]);
   await graph.read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
   const pendingSuppliers=graph.loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending').map(row=>row.user_id);
-  if(pendingSuppliers.length)await graph.read('supplier_verification_ledger', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
+  if (pendingSuppliers.length) await graph.read('supplier_verification_ledger',
+    `WHERE supplier_id = ANY($1::text[]) ${recoveryOnly ? "AND kind IN ('recovery_due','recovered')" : ''}`, [pendingSuppliers]);
 }
 
 async function readRiderStarterContext(database, graph, riderIds, { orderHistory = true } = {}) {
@@ -1416,7 +1417,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  * Approved snapshots can retain photos and a service absent from the draft.
  * Keep JS visibility/cursor policy authoritative, including review-only shops.
  */
-async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false, pendingDocumentItems = false } = {}) {
+async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds = null, fileId = null, subcategoryCode = null, ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false } = {}) {
   const { loaded, read } = graph;
   if (fileId) {
     await read('supplier_catalog_item_photos', 'WHERE file_id = $1', [fileId]);
@@ -1457,7 +1458,7 @@ async function readCatalogueGraph(graph, actorIds, { supplierIds = null, itemIds
     // Ratings exclude marked orders even if the supplier itself is unmarked.
     await read('orders', 'WHERE id = ANY($1::text[])', [loaded.shop_reviews.map(row => row.order_id)]);
   }
-  await readIdentity(graph, [...new Set([...owners, ...loaded.shop_reviews.map(row => row.client_id)])]);
+  await readIdentity(graph, [...new Set([...owners, ...loaded.shop_reviews.map(row => row.client_id)])], { recoveryOnly });
   const pendingSuppliers=loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending'&&suppliers.includes(row.user_id)).map(row=>row.user_id);
   if(pendingSuppliers.length)await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
   await read('files', 'WHERE file_id = ANY($1::text[])', [[...photos, ...loaded.supplier_catalog_item_photos.map(row => row.file_id),
@@ -2195,10 +2196,21 @@ export async function appendUploadAudit(database, store, previousFile) {
 /** Printer quotes reuse checkout's policy on the current catalogue and shop
  * workload. Only the file-aware read needs the client's discount/voucher facts.
  * Neither the directory nor a poll needs the platform audit/inbox histories. */
-async function readPrinterMarket(database, graph, actorIds, priced) {
+async function readPrinterMarket(database, graph, actorIds, priced, { productType, at = new Date().toISOString() } = {}) {
   const { loaded, read } = graph;
-  const suppliers = (await database.query('SELECT user_id FROM supplier_profiles')).rows.map(row => row.user_id);
-  await readCatalogueGraph(graph, actorIds, { supplierIds: suppliers });
+  // Ask-price can show approved physical shops without a priced listing. All
+  // other directory candidates must at least publish in this product family.
+  const suppliers = (priced ? await database.query('SELECT user_id FROM supplier_profiles') :
+    await database.query(`SELECT p.user_id FROM supplier_profiles p JOIN users u ON u.id=p.user_id
+      WHERE p.visible_to_clients AND u.review_data=$1 AND (
+        ($2 AND p.home_printer IS NULL AND EXISTS (SELECT 1 FROM approval_cases a
+          WHERE a.user_id=p.user_id AND a.kind='supplier' AND a.status='approved'))
+        OR EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=p.user_id
+          AND (i.subcategory_code=$3 OR i.approved_snapshot #>> '{item,subcategoryCode}'=$3)))`,
+    [loaded.users[0].review_data, loaded.users[0].review_data || loaded.platform_settings[0]?.settings?.expressAskPriceVisible === true,
+      productType === 'plans' ? 'blueprint_cad_plotting' : 'document_printing'])).rows.map(row => row.user_id);
+  if (!priced && !suppliers.length) return new Map();
+  await readCatalogueGraph(graph, actorIds, { supplierIds: suppliers, ratings: priced, recoveryOnly: true });
   const homes = loaded.supplier_profiles.filter(row => row.home_printer).map(row => row.user_id);
   if (homes.length) {
     // An approved home may still be a Starter. Eligibility depends on its ready
@@ -2209,22 +2221,60 @@ async function readPrinterMarket(database, graph, actorIds, priced) {
     await read('files', "WHERE file_id=ANY($1::text[]) OR (owner_id=ANY($2::text[]) AND purpose='verification_document' AND state='ready')", [media, homes]);
     await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
   }
-  // Orders also carry previous assignments and historical home pins. Keep the
-  // active-domain order facts for redaction, capacity and the 30-day answer metric.
-  await readShopWork(graph, suppliers);
-  await read('orders', `WHERE id=ANY($1::text[]) OR client_id=ANY($2::text[])
-    OR data ?| ARRAY['homePrinter','homePrinterHistory','expressOrder']`,
-  [loaded.orders.map(row => row.id), actorIds]);
-  await read('order_payments', 'WHERE order_id=ANY($1::text[])', [loaded.orders.map(row => row.id)]);
-  await read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]);
+  // Queue calendars consult current work and all its job assignments. An old
+  // job left in production on a terminal parent cannot reserve capacity.
+  const finished = ['picked_up','out_for_delivery','delivered','issue_window_open','completed','cancelled','payout_released'];
+  const ratingOrderIds = loaded.orders.map(row => row.id);
+  await read('orders', `WHERE state <> ALL($2::text[]) AND (supplier_id=ANY($1::text[])
+    OR id IN (SELECT order_id FROM order_jobs WHERE supplier_id=ANY($1::text[])))`, [suppliers, finished]);
+  const active = loaded.orders.map(row => row.id);
+  await read('order_jobs', 'WHERE order_id=ANY($1::text[]) AND supplier_id=ANY($2::text[])', [active, suppliers]);
+  await read('order_line_items', 'WHERE order_id=ANY($1::text[])', [active]);
+  // Acceptances can belong to a shop the order has since left. Read just the
+  // seven-day facts used by homePrinterStatus, including completed parents.
+  const fromWeek = new Date(Date.parse(at) - 7 * 86400000).toISOString();
+  const homeEvents = homes.length ? (await database.query(`SELECT o.id FROM orders o
+    WHERE o.data #> '{expressOrder,events}' @> ANY($1::jsonb[]) AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(o.data #> '{expressOrder,events}') e
+      WHERE e->>'state'='accepted' AND e->>'supplierId'=ANY($2::text[])
+        AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $3 AND $4)`,
+  [homes.map(supplierId => JSON.stringify([{ state:'accepted', supplierId }])), homes, fromWeek, at])).rows.map(row => row.id) : [];
+  const orderIds = [...active, ...homeEvents, ...ratingOrderIds];
+  if (priced) {
+    const fromMonth = new Date(Date.parse(at) - 30 * 86400000).toISOString();
+    // Preserve home redaction and the client's actual cash hold. Only offers
+    // assigned in the measurement window contribute to the answer-time card.
+    await read('orders', `WHERE id=ANY($1::text[]) OR data ?| ARRAY['homePrinter','homePrinterHistory']
+      OR supplier_id=ANY($2::text[]) OR (client_id=ANY($3::text[]) AND data#>>'{cashProgress,noShowApprovedAt}' IS NOT NULL)
+      OR (data#>>'{shopAcceptance,supplierId}'=ANY($4::text[]) AND CASE
+        WHEN pg_input_is_valid(data#>>'{shopAcceptance,assignedAt}','timestamptz')
+        THEN (data#>>'{shopAcceptance,assignedAt}')::timestamptz END BETWEEN $5 AND $6)`,
+    [orderIds, homes, actorIds, suppliers, fromMonth, at]);
+  } else if (homeEvents.length) await read('orders', 'WHERE id=ANY($1::text[])', [orderIds]);
   await read('supplier_signups', 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
-  await read('shop_leaderboard_months', '');
-  await read('payout_milestones', 'WHERE order_id=ANY($1::text[])', [loaded.orders.map(row => row.id)]);
-  for (const name of ['refund_supplier_payouts', 'order_change_payouts', 'supplier_verification_ledger']) {
-    await read(name, 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
+  // A published catalogue revision can create a view without the profile's
+  // precomputed deadline map. Keep the unresolved requests for that path.
+  await read('shop_money_events', `WHERE supplier_id=ANY($1::text[]) AND kind='pay_request'
+    AND NOT EXISTS (SELECT 1 FROM shop_money_events c WHERE c.supplier_id=shop_money_events.supplier_id
+      AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=shop_money_events.id)`, [suppliers]);
+  if (!priced) {
+    // An unrelated public shop may reuse a former home's exact pickup pin.
+    // Each candidate probes the private snapshot/pickup indexes. Historical
+    // orders never enter the JS graph, even for a formerly residential shop.
+    const { rows } = await database.query(`SELECT p.user_id,COALESCE(p.home_printer->>'barangay','Barangay unavailable') AS barangay
+      FROM supplier_profiles p WHERE p.user_id=ANY($1::text[]) AND (
+        p.home_printer IS NOT NULL OR EXISTS (SELECT 1 FROM supplier_profiles h
+          WHERE h.home_printer IS NOT NULL AND h.shop_lat=p.shop_lat AND h.shop_lng=p.shop_lng)
+        OR EXISTS (SELECT 1 FROM orders o WHERE o.data ?| ARRAY['homePrinter','homePrinterHistory']
+          AND (COALESCE(o.data->'homePrinterHistory','[]'::jsonb) || COALESCE(o.data->'homePrinter','[]'::jsonb))
+              @> ANY(ARRAY[jsonb_build_array(jsonb_build_object('supplierId',p.user_id)),
+                 jsonb_build_array(jsonb_build_object('pin',jsonb_build_object('lat',p.shop_lat,'lng',p.shop_lng)))]))
+        OR EXISTS (SELECT 1 FROM orders o JOIN supplier_profiles h ON h.user_id=o.supplier_id
+          WHERE h.home_printer IS NOT NULL AND o.pickup_lat=p.shop_lat AND o.pickup_lng=p.shop_lng))`, [suppliers]);
+    return new Map(rows.map(row => [row.user_id, row.barangay]));
   }
-  await read('shop_money_events', "WHERE supplier_id=ANY($1::text[]) AND kind IN ('pay_request','pay_confirmed','pay_offset')", [suppliers]);
-  if (!priced) return;
+  await read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]);
+  await read('shop_leaderboard_months', '');
   await read('organization_accounts', 'WHERE user_id=ANY($1::text[])', [actorIds]);
   await read('vouchers', 'WHERE client_id=ANY($1::text[])', [actorIds]);
   const vouchers = loaded.vouchers.map(row => row.id);
@@ -2248,8 +2298,12 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
           || loaded.users[0].role !== 'client' || (context?.role && context.role !== 'client')
         || loaded.shop_worker_sessions.some(row => row.expires_at) || context?.shopId || context?.hasWorkerToken) return loadStore(database);
     if (pathname !== '/express/preview') {
-      await readPrinterMarket(database, graph, actorIds, priced);
-      if (!priced) return graph.finish();
+      const privateLocations = await readPrinterMarket(database, graph, actorIds, priced, context);
+      if (!priced) {
+        const store = graph.finish();
+        store.directoryPrivateLocations = privateLocations;
+        return store;
+      }
     }
     const ids = Array.isArray(fileInputs) && fileInputs.length <= 20 ? fileInputs
       .map(input => input?.fileId).filter(id => typeof id === 'string' && sqlReadText(id)) : [];
@@ -2259,19 +2313,6 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
     await read('files', 'WHERE file_id=ANY($1::text[])', [[...media, ...ids, ...outputs]]);
     return graph.finish();
   });
-}
-
-/** Rechecked under the domain lock. Preview queueing changes only these
- * metadata arrays. Multiple files commit together and leave all other JSON intact. */
-export async function saveExpressPreviewQueue(database, store, fileIds) {
-  if (!database.inWriteTransaction()) throw new Error('Express preparation requires a domain transaction');
-  for (const fileId of new Set(fileIds)) {
-    const file = store.files.find(row => row.fileId === fileId);
-    const result = await database.query(`UPDATE files SET data=jsonb_set(data,'{colourAnalyses}',$4::jsonb)
-      WHERE file_id=$1 AND owner_id=$2 AND object_key=$3 AND state='ready'`,
-    [fileId, file.ownerId, file.objectKey, JSON.stringify(file.colourAnalyses)]);
-    if (!result.rowCount) throw new Error('Express source changed inside its queue transaction');
-  }
 }
 
 /** The renderer needs only its selected original's immutable source facts. */

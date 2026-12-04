@@ -385,7 +385,7 @@ import {
   loadDeliveryStore,
   loadPushDeliveryStore,
   isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  loadHotReadStore, loadExpressReadStore, saveExpressPreviewQueue,
+  loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -2935,8 +2935,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
     };
     const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
-    const expressPreview = req.method === 'POST' && pathname === '/express/preview';
-    const expressRead = printerDirectory || expressPreview || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
+    const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
     let expressFiles;
     if (expressRead && (await verifiedClerkClaimsFor(req))?.claims?.sub) {
       if (req.method === 'POST') {
@@ -2954,7 +2953,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || req.headers['x-gridgo-role'], replay: pathname === '/notifications/stream',
         lastEventId: pathname === '/notifications/stream' ? String(req.headers['last-event-id'] || '').trim() || null : null,
       })
-      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, clientContext)
+      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
@@ -4013,12 +4012,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (orderMatchResponse) {
       // A lock-free preview poll that queued a preparation commits it as a mutation.
       if (orderMatchResponse.mutated && req.gridgoLockFreeRead) throw new RetryUnderDomainLock();
-      if (orderMatchResponse.mutated) {
-        if (expressPreview && !originalDomainStore(store)) {
-          await timeRequestPhase('save', () => saveExpressPreviewQueue(database, store, orderMatchResponse.queuedFileIds));
-          database.afterCommit(() => { void drainColourAnalyses().catch(() => console.warn('colour worker failed')); });
-        } else await save(store);
-      }
+      // The bounded poll proves whether a preparation changes. A real enqueue
+      // reloads and saves the complete graph under the lock: surveys, vouchers,
+      // member perks, verification holds and notifications commit with the job.
+      if (orderMatchResponse.mutated) await save(store);
       if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
