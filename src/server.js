@@ -1,3 +1,5 @@
+import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
+  expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, pendingReplacement, replacementLocked } from './express-replacement-policy.js';
 import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
@@ -60,7 +62,7 @@ import { matchTesterInvites, reconcileTesterInvite, publicTesterInvites } from '
 import { testerBudget } from './tester-rewards.js';
 import { testerProgress, publicFoundingTester, reconcileFoundingTester, recordTesterCartStep, remindFoundingTesters } from './founding-testers.js';
 import { isReviewData, sameReviewData, setReviewData, reviewReportView, includeReviewData, enforceReviewData, labelReviewNotifications, assertReviewMoneyAllowed, markReviewPayment } from './review-data.js';
-import { orderFileReadStore } from './order-file-access.js';
+import { canReadOrderArtwork, orderFileReadStore } from './order-file-access.js';
 import { mapConcurrent } from './concurrent-map.js';
 import { syncSupplierPerformance, routeSupplierPerformance } from './supplier-performance.js';
 import { gatherIssueEvidence, problemPhotos, publicIssue } from './issue-evidence.js';
@@ -533,6 +535,40 @@ async function broadcastPlayOptin({ app, recipientIds, actor, at }) {
   return announcement;
 }
 
+function shortExpressArtworkUrl(store, user, file) {
+  return user.role === 'supplier' && file?.purpose === 'artwork' && file.references?.some(ref => ref.type === 'order'
+    && store.orders.some(order => order.id === ref.id && expressScopedArtworkActive(store.settings, order)));
+}
+
+function scopedShopArtwork(store, user, orderId, fileId) {
+  const order = store.orders.find(order => order.id === orderId);
+  const file = findFile(store, fileId);
+  if (user?.role !== 'supplier' || order?.supplierId !== user.id || !supplierCanWork(store, user.id)
+    || !expressScopedArtworkReads(order).some(read => read.fileId === fileId)
+    || !canReadOrderArtwork(user, store, order, fileId, 'artwork', file)) {
+    throw new AttachmentError(403, 'forbidden', 'This artwork is unavailable on this Express order.');
+  }
+  authorizeFileRead(user, store, file);
+  if (file.state !== 'ready' || file.purpose !== 'artwork' || !file.objectKey || file.deleteRequestedAt || file.deletedAt) {
+    throw new AttachmentError(409, 'artwork_not_ready', 'This artwork is no longer ready to download.');
+  }
+  return { order, file };
+}
+
+async function recordArtworkDownloadAuthorization(req, store, user, file, orderIds) {
+  for (const orderId of orderIds) {
+    const order = store.orders.find(order => order.id === orderId);
+    if (order && fileAccessJobs(store, user, order, file).length) {
+      recordShopFileAccess(store, user, order, file, { action: 'download_authorized',
+        deviceId: req.headers['x-gridgo-device-id'] || 'unspecified', at: now() });
+    }
+  }
+  audit(store, { actor: user, action: 'artwork.download_authorized', entityType: 'file', entityId: file.fileId,
+    orderId: orderIds.length === 1 ? orderIds[0] : null,
+    detail: { purpose: file.purpose }, before: null, after: { authorized: true } });
+  await save(store);
+}
+
 function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
@@ -622,6 +658,11 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
     }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
+    if (pendingReplacement(order) && before.has(order.id) && (
+      before.get(order.id).state !== order.state && replacementLocked(order)
+      || before.get(order.id).supplierId !== order.supplierId)) {
+      throw Object.assign(new Error('Wait for the shop to answer the file replacement.'), { status: 409, code: 'express_file_replacement_pending' });
+    }
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
     const topUpPending = changesFor(store, order).some(row => row.status === 'pending_confirmation' && awaitedTopUp(order, row));
     if (changePaymentPending(store, order) && (!changeWindowOpen(order)
@@ -1096,7 +1137,8 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
-    ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, settings[key] ?? false])),
+    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
+    expressFileReplacementDirectUrlsDrainUntil: settings.expressFileReplacementDirectUrlsDrainUntil ?? null,
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
@@ -2281,7 +2323,15 @@ async function publicOrder(order, user, orderStore, unreadCounts = null, signing
   };
   await signProductionPhotos(record, signing);
   await signProductionPhotos(record, signing, "packingProgress");
-  await signArtworkAttachments(record, signing);
+  const scoped = user.role === 'supplier' && record.expressOrder && expressScopedArtworkActive(orderStore.settings, order);
+  if (scoped) record.expressOrder.artworkReads = expressScopedArtworkReads(order)
+    .filter(read => canReadOrderArtwork(user, fileStore, order, read.fileId, 'artwork'));
+  if (!record.expressOrder?.artworkReads?.length) {
+    await signArtworkAttachments(record, { ...signing, presignGet: (key, file) => {
+      const short = scoped || shortExpressArtworkUrl(fileStore, user, file);
+      return objectStorage.presignGet(key, short ? { maxTtlSeconds: EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, privateFinancial: true } : {});
+    } });
+  }
   if (record.logo) await decorateCatalogPhotoUrls(orderStore, {order:record});
   return record;
 }
@@ -3334,7 +3384,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -4290,6 +4340,40 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
     }
 
+    const scopedExpressArtwork = req.method === 'GET' && EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
+    if (scopedExpressArtwork) {
+      const [, orderId, fileId, action] = scopedExpressArtwork;
+      const { file } = scopedShopArtwork(store, user, orderId, fileId);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
+      const maxTtlSeconds = EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS;
+      const reload = hotRead
+        ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname)
+        : () => loadStore(database);
+      const authorize = async current => {
+        const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
+        return { ...scopedShopArtwork(current, actor, orderId, fileId), actor };
+      };
+      let signed;
+      if (action === 'preview') {
+        const selected = url.searchParams.get('page');
+        const page = selected === null ? 1 : /^[1-9]\d{0,2}$/.test(selected) ? Number(selected) : NaN;
+        signed = await artworkPreviews.resolve(fileId, { authorize, loadRead: reload, page, maxTtlSeconds });
+      } else {
+        const stat = await objectStorage.statObject(file.objectKey);
+        if (stat.size !== file.size) throw new AttachmentError(409, 'storage_object_mismatch', 'The stored object size does not match its file record.');
+        await enqueueMutation(async () => {
+          const latest = await load();
+          const allowed = await authorize(latest);
+          await recordArtworkDownloadAuthorization(req, latest, allowed.actor, allowed.file, [orderId]);
+        });
+        signed = await objectStorage.presignGet(file.objectKey, { maxTtlSeconds, privateFinancial: true });
+      }
+      await authorize(await reload());
+      res.setHeader('Location', signed.url);
+      return send(res, 307, {});
+    }
+
     if ((req.method === 'GET' && /^\/files\/[^/]+\/preview-url$/.test(pathname))
         || (req.method === 'POST' && /^\/files\/[^/]+\/(preview|preview-failure)$/.test(pathname))) {
       const fileId = pathname.split('/')[2];
@@ -4314,7 +4398,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
-        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST',
+        const maxTtlSeconds = shortExpressArtworkUrl(store, user, findFile(store, fileId)) ? EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS : undefined;
+        const preview = await artworkPreviews.resolve(fileId, { authorize, page, maxTtlSeconds, retry: req.method === 'POST',
           loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : () => loadStore(database) });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
@@ -4368,7 +4453,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
         || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'));
       if (privateFinancial) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial });
+      const short = shortExpressArtworkUrl(store, user, file);
+      const signed = await objectStorage.presignGet(file.objectKey, short
+        ? { privateFinancial: true, maxTtlSeconds: EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS } : { privateFinancial });
       if (['artwork', 'mockup'].includes(file.purpose)) {
         res.setHeader('Cache-Control', 'private, no-store');
         await enqueueMutation(async () => {
@@ -4377,16 +4464,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           const latestFile = findFile(latest, file.fileId);
           authorizeFileRead(latestUser, latest, latestFile);
           const orderIds = [...new Set((latestFile.references || []).filter(ref => ref.type === 'order').map(ref => ref.id))];
-          for (const orderId of orderIds) {
-            const order = latest.orders.find(order => order.id === orderId);
-            if (order && fileAccessJobs(latest,latestUser,order,latestFile).length) {
-              recordShopFileAccess(latest,latestUser,order,latestFile,{action:'download_authorized',deviceId:req.headers['x-gridgo-device-id'] || 'unspecified',at:now()});
-            }
-          }
-          audit(latest, { actor: latestUser, action: 'artwork.download_authorized', entityType: 'file', entityId: file.fileId,
-            orderId: orderIds.length === 1 ? orderIds[0] : null,
-            detail: { purpose: file.purpose }, before: null, after: { authorized: true } });
-          await save(latest);
+          await recordArtworkDownloadAuthorization(req, latest, latestUser, latestFile, orderIds);
         });
       }
       return send(res, 200, { fileId: file.fileId, ...signed });
@@ -4919,7 +4997,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
-        ...Object.fromEntries(Object.keys(expressAskPriceDefaults).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
+        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -4995,6 +5073,20 @@ async function handleAuditedRequest(req, res, expectContinue) {
           }) : artworkGuidanceSettings(store.settings),
       };
       validateOperationalSettings(next);
+      const scopedReads = next.expressFileReplacementScopedReadsEnabled === true;
+      if (scopedReads) {
+        next.expressFileReplacementDirectUrlsDrainUntil = store.settings.expressFileReplacementScopedReadsEnabled === true
+          && store.settings.expressFileReplacementDirectUrlsDrainUntil
+          || new Date(Date.parse(now()) + EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS).toISOString();
+      } else delete next.expressFileReplacementDirectUrlsDrainUntil;
+      if (next.expressFileReplacementEnabled === true) {
+        if (!scopedReads) return send(res, 409, { error: 'express_file_replacement_scoped_reads_required' });
+        const drainUntil = Date.parse(next.expressFileReplacementDirectUrlsDrainUntil);
+        if (!Number.isFinite(drainUntil) || Date.parse(now()) < drainUntil) {
+          return send(res, 409, { error: 'express_file_replacement_direct_urls_draining',
+            drainUntil: next.expressFileReplacementDirectUrlsDrainUntil });
+        }
+      }
       assertVerificationPolicyChange(store,next);
       next.deliveryFeeBands = next.deliveryFeeBands.map((band) => ({
         zone: band.zone,
@@ -7422,7 +7514,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           allowed: ["qr_manual"],
         });
       }
-      if (order.state === 'supplier_assigned' && user.role === 'supplier' && order.expressOrder?.priceDiscussion
+      if (order.state === 'supplier_assigned' && user.role === 'supplier' && (order.expressOrder?.priceDiscussion || order.expressOrder?.fileReplacementResend)
           && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
@@ -7564,6 +7656,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === 'rider_assigned') requireShopDispatchHours(order, store.settings, now());
       if (order.state === "proof_approval" && next === "approved_for_matching") {
         approveSample({ store, order, user, approval: body.approval, at: now(), id, req });
+      }
+      if (pendingReplacement(order) && (expressReady || ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next))) {
+        return send(res, 409, { error: 'express_file_replacement_pending' });
       }
       if (expressReady) assertApprovalBeforeProceeding(order);
       if (PACKAGING_STATES.includes(next)) {

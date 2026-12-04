@@ -105,7 +105,7 @@ export function createArtworkPreviews({
     return { file: latest, error: failure };
   }
 
-  async function resolve(fileId, { authorize, sourcePath, retry = false, page = 1, loadRead, warm = false } = {}) {
+  async function resolve(fileId, { authorize, sourcePath, retry = false, page = 1, loadRead, warm = false, maxTtlSeconds } = {}) {
     const result = await database.transaction(async () => {
       let file;
       if (loadRead) {
@@ -139,7 +139,7 @@ export function createArtworkPreviews({
       try {
         const stat = await storage.statObject(key);
         if (stat.size !== (image ? file.size : pageState(file, page).size)) throw previewError('preview_object_mismatch', 409);
-        const signed = await storage.presignGet(key, { privateFinancial: true });
+        const signed = await storage.presignGet(key, { privateFinancial: true, ...(maxTtlSeconds ? { maxTtlSeconds } : {}) });
         return { value: { fileId, contentType: image ? file.detectedContentType : 'image/png', page, ...signed } };
       } catch (error) {
         return { error };

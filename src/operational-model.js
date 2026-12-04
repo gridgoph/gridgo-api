@@ -1,3 +1,4 @@
+import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { expressAskPriceDefaults } from './express-checkout-rules.js';
@@ -117,7 +118,8 @@ export function checklistDigest(orderId, checks, counts) {
 export function pickupCountItemsFor(store, order) {
   const lines = (store?.orderLineItems || []).filter((line) => line.orderId === order.id)
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)));
-  const items = lines.length ? lines.map((line) => {
+  const effective = expressProductionLines(order, lines);
+  const items = effective.length ? effective.map((line) => {
     const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
     const expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
       && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
@@ -293,6 +295,7 @@ export function defaultOperationalSettings() {
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
     ...expressAskPriceDefaults,
+    ...expressReplacementDefaults,
     paymentGatewayDisplayName: paymentGatewayDisplayName(),
     expressLightColourMaxBps: 2500,
     orderChatCloseAfterPickupHours: 24,
@@ -368,6 +371,9 @@ export function validateOperationalSettings(settings) {
   validateExpressDisplaySettings(settings, fail);
   for (const key of Object.keys(expressAskPriceDefaults)) {
     if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_ask_price_settings');
+  }
+  for (const key of Object.keys(expressReplacementDefaults)) {
+    if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_file_replacement_settings');
   }
   validateSupplierOnboardingSettings(settings);
   validateShopMoneySettings(settings);
@@ -1221,8 +1227,9 @@ function productionItemsFor(store, order, user) {
     (user?.role === "supplier" && job.supplierId === user.id)
     || (user?.role === "rider" && job.riderId === user.id)
   )).map((job) => job.id));
-  return (store?.orderLineItems || [])
-    .filter((line) => line.orderId === order.id && (allLines || jobIds.has(line.jobId))
+  const items = (store?.orderLineItems || []).filter(line => line.orderId === order.id);
+  return expressProductionLines(order, items, { includePending: user?.role === 'supplier' })
+    .filter((line) => (allLines || jobIds.has(line.jobId))
       && (!order.groupOrder||user?.role!=='client'||line.expressPrint?.groupMemberId===user.id))
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)))
     .map((line) => {
@@ -1268,7 +1275,7 @@ function productionItemsFor(store, order, user) {
           effectiveUnitPriceMinor: line.effectiveUnitPriceMinor ?? null,
           lineSubtotalMinor: line.lineSubtotalMinor ?? null,
         } : {}),
-        options: (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
+        options: line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
           .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
           .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot })),
         artworkFileId: line.artworkFileId || null, mockupFileId: line.mockupFileId || null,
@@ -1433,6 +1440,12 @@ export function publicOrderFor(order, user, store = null) {
     const unchanged = publicRecord.artworkFileIds.length === artworkIds.length;
     publicRecord.artworkName = (store?.files || []).find((file) => file.fileId === lastId)?.originalFilename
       || (lastId && unchanged ? publicRecord.artworkName : null) || null;
+  }
+  if (replacementHistory(order).some(row => row.print)) {
+    const prints = expressProductionPrints(order, { includePending: user?.role === 'supplier' });
+    const fileIds = [...new Set(prints.map(print => print.fileId))].filter(fileId => canReadOrderArtwork(user, store, order, fileId, 'artwork'));
+    publicRecord.artworkFileIds = fileIds;
+    publicRecord.artworkName = (store?.files || []).find(file => file.fileId === fileIds.at(-1))?.originalFilename ?? null;
   }
   publicRecord.artworkPreviews = (publicRecord.artworkFileIds || [])
     .map(fileId => (store?.files || []).find(file => file.fileId === fileId))

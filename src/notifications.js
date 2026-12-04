@@ -447,6 +447,11 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   // A former Owner keeps the business user ID; role demotion must also hide
   // their historical money notifications. Selected Staff context never mixes
   // in notices for another shop the same person happens to own.
+  if (requiredRole === 'supplier' && (!role || role === 'supplier') && notification.type?.startsWith('express_file_replacement_')) {
+    const order = orderFromNotification(store, notification);
+    return Boolean(order?.supplierId === notification.shopId && (!shopId || shopId === notification.shopId)
+      && (store.shopMemberships || []).some(member => member.shopId === notification.shopId && member.userId === userId && member.status === 'active'));
+  }
   const staffContext = (store.shopMemberships || []).find(m => m.userId === userId && m.shopId === (shopId || notification.shopId || userId) && m.role === 'staff');
   if (staffContext && (!requiredRole || requiredRole === 'supplier') && (!role || role === 'supplier')) {
     if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))

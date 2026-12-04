@@ -1,3 +1,4 @@
+import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
@@ -1609,6 +1610,10 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   }
   const ratingOrders = loaded.orders.map(row => row.id);
   await read('orders', 'WHERE id = ANY($1::text[])', [[...referenceIds, ...ratingOrders, ...references.map(row => row.data?.orderId).filter(Boolean)]]);
+  const artworkResolver = pathname.endsWith('/download-url')
+    || isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
+  if (artworkResolver && files.some(file => file.purpose === 'artwork')
+    && loaded.orders.some(order => order.data?.orderType === 'express')) await read('platform_settings', 'WHERE singleton');
   const orderIds = loaded.orders.map(row => row.id);
   for (const name of ['order_jobs', 'order_line_items', 'delivery_reminders']) await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
   await read('refund_requests', 'WHERE id = ANY($1::text[])', [referenceIds]);
@@ -1651,7 +1656,7 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
+export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2712,6 +2717,8 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (pathname === '/me/files') return readSavedFilesGraph(database, graph, ids, searchParams);
     if (isOwnCatalogReadPath(pathname)) return readOwnCatalogueRoute(database, graph, ids, pathname, searchParams, role);
+    const scopedArtwork = EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
+    if (scopedArtwork) return readFileGraph(graph, ids, `/files/${scopedArtwork[2]}/download-url`);
     if (FILE_READ.test(pathname)) return readFileGraph(graph, ids, pathname);
     if (MATCH_READ_PATHS.has(pathname)) return readMatchGraph(graph, ids, pathname, searchParams);
     if (isCartReadPath(pathname)) return readCartGraph(graph, ids, pathname);

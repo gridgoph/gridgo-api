@@ -1798,3 +1798,189 @@ Home printers use the same five-review threshold and summary without addresses.
 The additive owner Money/Jobs contract, production release controls, immutable
 scheduled-payout boundary, receipt confirmation, missed-offer pause and daily
 printer-demand budget are in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md).
+
+## File replacement (EFF9504F)
+
+The API rollout covers unpaid re-send and paid same- or lower-cost replacements.
+The Super Admin settings `expressFileReplacementEnabled`,
+`expressFileReplacementScopedReadsEnabled`, and
+`expressFileReplacementAcknowledgementRequired` default to `false`. Change them
+through the existing versioned `PATCH /settings`. Authenticated apps read them
+from `GET /settings`.
+
+Deploy the scoped read routes to every API replica and release the companion
+apps before enabling `expressFileReplacementScopedReadsEnabled`. This switches
+the shop order views to guarded artwork paths, caps new direct shop links for
+Express artwork at ten seconds, and sets
+`expressFileReplacementDirectUrlsDrainUntil` 15 minutes ahead. Keep
+`expressFileReplacementEnabled` off until that timestamp and until the
+previously issued long-lived links have expired. Their configured TTL was at
+most 15 minutes. Enabling replacement before scoped reads returns
+`409 express_file_replacement_scoped_reads_required`. Enabling during the
+drain returns `409 express_file_replacement_direct_urls_draining` with
+`drainUntil`. Enable acknowledgement enforcement only after the client apps
+send the new field. Disabling replacement prevents new requests. A pending
+shop decision can still resolve and applied replacements remain effective.
+
+### Acknowledge before paying
+
+The owning client may include `"fileReplacementAcknowledged": true` in
+`POST /orders/:id/express/pay`, alongside the existing payment fields. A
+successful pay records the server timestamp once. Acknowledgement is required on
+this payment route only when both rollout settings are true. In that case,
+omission without a recorded acknowledgement returns
+`409 express_file_replacement_acknowledgement_required`. Released clients can
+continue to omit the field with the default settings.
+
+### Preview and send
+
+Use the normal Express artwork upload and Prepare preview. On a single-client,
+single-shop Express order, choose a line ID from `order.productionItems`.
+Both owning-client routes take the same JSON:
+
+```json
+{
+  "lineItemId": "line_…",
+  "file": {
+    "fileId": "file_…", "copies": 1, "colour": "bw", "paper": "a4",
+    "sides": "one", "layout": "fit_to_paper", "acceptedWarnings": [],
+    "pageRange": "1-2"
+  }
+}
+```
+
+`file` uses the same fields as one file in `POST /express/drafts`, including
+the prepared result fields when using print version 2. The replacement must
+use a different, ready, client-owned upload that passes the artwork checks.
+Product family, assigned shop, fulfillment and existing print notes come from
+the order. An unpaid re-send may include the standard checkout `approval`
+object when required by the platform approval policy. Preview and send use the current price for the new size/type at
+that shop in the product's billing unit. A new size within the family may
+change the product code and its manual selection policy.
+
+- `POST /orders/:id/express/file-replacement/preview` returns
+  `{preview: {orderId,lineItemId,mode,quoteStatus,product,oldUnitCount,newUnitCount,canSend}}`.
+  Mode is `resend` or `paid_reaccept`. For `paid_reaccept`, it also returns
+  `paidTotalMinor`, `quotedTotalMinor`, `differenceMinor` and, if blocked,
+  `error`. An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
+  with the order, line and original count. The shop prices it in the existing
+  Ask price flow. Preview writes no order state and reserves no price. Send
+  validates and prices again.
+- `POST /orders/:id/express/file-replacement` requires an `Idempotency-Key`
+  (at most 200 characters). Exact retries of a recorded send return the current
+  result for that request. A different request under the same key returns
+  `409 idempotency_key_conflict`. Success is
+  `200 {orderId,state,expressOrder,previousOrderId?}`.
+- **Before first acceptance and payment.** Follow the returned new `orderId`.
+  The superseded order points to the successor in `expressOrder.request.nextOrderId`.
+  The same shop receives a fresh one-minute offer and uses the existing accept
+  or price discussion routes. If it declines or times out, the unpaid request
+  uses the price discussion's Disagree choices. Products with
+  `requiresManualSelection: true` go directly to the map.
+- **After payment, before Printing.** For a same or lower quote, the order
+  retains its paid total, fee, allocations, and shop earnings. The shop receives
+  a one-minute replacement offer with no additional payment. Original invoice
+  totals and billed lines stay intact. The owning client and authorized staff
+  see accepted production amendments in `invoice.expressFileReplacements`,
+  including old and new counts and the product unit.
+- Each sent offer uses one of two slots for the request, including a paid offer
+  that the shop declines or times out on. An increase or missing-price refusal
+  before send uses no slot. Printing, including a prior transition to Printing,
+  permanently locks replacement.
+
+When there is an acknowledgement or replacement history, client and shop order
+reads expose `expressOrder.fileReplacement` with `changesLeft`, `locked`,
+`pending` and `latest`. The owner and staff also get `acknowledgedAt`.
+`pending` includes `id`, `lineItemId`, `answerBy`, `product`, both unit
+counts and `printSettings`. The shop's existing print and artwork projections
+show the pending replacement during the review window. The client sees the
+current production file in regular order fields and the proposed file under
+`pending`.
+
+### Shop response and refusal
+
+Assigned shop accounts with work access use
+`POST /orders/:id/express/file-replacement/respond` with
+`{"id":"exreplace_…","decision":"accept"}` or `"decision":"decline"`.
+The production transitions return `409 express_file_replacement_pending`
+during the response window. Accept binds the new production file on the same
+order. Decline returns `409 express_file_replacement_declined_keep_original`;
+answering after expiry returns `409 express_file_replacement_expired_keep_original`.
+Expiry also closes the offer automatically. Both preserve the original
+production file, shop assignment, order state and money, and record the
+decision in `fileReplacement.latest`.
+
+### Shop artwork reads
+
+When scoped reads are enabled, shop order views expose
+`expressOrder.artworkReads: [{fileId,downloadPath,previewPath}]` for current
+print files. The shop app should use these paths with its Clerk session and
+selected shop context. Both are GET routes:
+
+- `/orders/:orderId/express/artwork/:fileId/download` serves the current
+  production file, including the prepared output for print version 2.
+- `/orders/:orderId/express/artwork/:fileId/preview?page=N` serves preview
+  page N, defaulting to page 1.
+
+Both respond with `307` and a private, non-cacheable redirect to MinIO.
+Each request rechecks the assigned shop's work authorization and the current
+file. An inactive assignment or superseded file returns `403 forbidden`.
+Printing locks file replacement. The assigned shop can still use the same
+paths for its current file during production. The old order-scoped path
+stops working as soon as the replacement commits. A MinIO URL minted before
+that commit can still be used for the remainder of its at-most-ten-second
+lifetime once the rollout drain is complete. The legacy shop preview resolver
+and manual preview retry use that same signature limit. Copies already downloaded stay on the
+receiving device. A decline or expiry restores original-file access and
+withdraws the proposed file. Clients, Operations, Super Admin, and a shop
+with an independent order for the same file retain their respective access.
+
+Other errors include `404 express_file_replacement_disabled`,
+`404 express_file_replacement_line_not_found`,
+`409 express_file_replacement_limit`, `409 express_file_replacement_locked`,
+`409 express_file_replacement_new_file_required`,
+`409 express_file_replacement_no_shop_price`,
+`409 express_file_replacement_not_available`, and
+`409 express_file_replacement_not_pending`. A higher paid quote returns
+`409 express_file_replacement_payment_unavailable` on send, before any
+file or payment change. Show “Can't replace this file yet. Keep the original
+file.” for an unsupported paid replacement. Cash due, unconfirmed online
+payments, group orders, and basket orders do not enter the paid flow. Paying
+the difference and using Disagree to move a paid order require a policy for
+verified supplemental collection and disposition of collected money.
+
+### Dashboard
+
+`GET /ops/express/file-replacements?limit=50&offset=0` is read-only and
+requires Operations or Super Admin. It returns
+`{fileReplacements:[{id,orderId,orderNumber,lineItemId,at,product,oldUnitCount,
+newUnitCount,differencePaidMinor,shopAnswer,answeredAt,answerBy}],nextOffset}`.
+Rows are newest first and `limit` is 1–100. Unpaid re-sends link to the
+successor and derive the first shop answer from that attempt. The list uses
+the standard staff review-data scope. Entries carry no file IDs or payment
+proofs. The send and each paid decision also write a durable audit entry and
+inbox notifications.
+
+
+### Rollback
+
+Turn `expressFileReplacementEnabled` and
+`expressFileReplacementAcknowledgementRequired` off before an application
+rollback. Keep the API version serving existing replacements in place while
+pending shop offers resolve. Disable scoped reads only after companion app
+compatibility has been checked. Re-enabling scoped reads starts a new legacy
+URL drain.
+
+An API version that predates the production-file overlay cannot safely serve
+orders with accepted replacements or enforce their old-file access decisions.
+Use a corrective API release that preserves those reads, or have Operations
+reconcile those orders and access before pinning an older image.
+
+Migrations `1796286000000_express_file_replacement` and
+`1796286100000_express_replacement_sweep_read` are forward-only. Application
+rollback leaves the settings constraint and the pending-offer index in place.
+If schema reversal is required, use reviewed forward corrective migrations to
+drop `platform_settings_express_file_replacement_check` and drop
+`orders_express_file_replacement_due_idx` concurrently. Preserve order history,
+file references, and audit entries. The normal upgrade path does not run the
+migrations in reverse.
