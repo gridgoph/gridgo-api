@@ -19,6 +19,9 @@ import { deliverySplit, collectedDeliveryForOrder } from './operational-model.js
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { resolvePayoutReceipt, bindPayoutReceipt, paymentReferenceValue } from './payout-receipt.js';
 import { opsPayoutAccountProjection } from './payout-account.js';
+import { appendAudit } from './audit.js';
+import { openRefundedReplacementChoices } from './express-accept-first.js';
+import { replacementWorkHold } from './express-replacement-policy.js';
 
 const privileged = (user) => ['ops_admin', 'super_admin'].includes(user?.role);
 const activeAttempt = (store, request) => (store.refundAttempts || []).find((row) => row.requestId === request.id && row.status !== 'failed');
@@ -122,6 +125,25 @@ function earlierAmounts(store, order) {
   const rows = (store.refundSettlements || []).filter((row) => row.orderId === order.id);
   return Object.fromEntries(['principalMinor', 'feeMinor', 'deliveryMinor'].map((field) => [field, sumMinor(rows.map((row) => row[field]))]));
 }
+
+export function requestExpressReplacementRefund(store, order, refund, ctx) {
+  const { at, id, actor } = ctx;
+  const reason = 'The assigned shop could not take the replacement file. Return the verified collection before asking another shop.';
+  const request = { id: id('refund'), orderId: order.id, clientId: order.clientId, policyVersion: 'available_funds_v1',
+    status: 'requested', version: 1, kind: 'cancellation', reason, beforeProduction: true, late: false,
+    filingDeadlineAt: null, orderStateAtFiling: order.state, evidenceFileIds: [], destination: null, createdAt: at, updatedAt: at };
+  const amounts = calculateRefundSettlement(order, { store, beforeProduction: true, shopEntitlementMinor: 0,
+    riderEntitlementMinor: 0, earlier: earlierAmounts(store, order) });
+  Object.assign(refund, { requestId: request.id, amountMinor: amounts.totalMinor });
+  store.refundRequests.push(request);
+  store.refundEvents.push({ id: id('revent'), requestId: request.id, requestVersion: 1, actorId: actor?.id ?? null,
+    kind: 'requested', reason, createdAt: at, data: { replacementId: refund.replacementId, amountMinor: amounts.totalMinor } });
+  appendAudit(store, { actor, action: 'refund.requested', entityType: 'refund_request', entityId: request.id, orderId: order.id,
+    reason, detail: { replacementId: refund.replacementId, amountMinor: amounts.totalMinor } }, ctx);
+  notify(store, request, order, 'requested', id, at);
+}
+
+const isExpressReplacementRefund = (order, request) => Boolean(request && order.expressOrder?.fileReplacementRefund?.requestId === request.id);
 function lateFiling(store, order, at) {
   if (!handoverCompleted(order)) return false;
   return (['completed', 'payout_released'].includes(order.state) && !refundSettlementFor(store, order))
@@ -158,6 +180,10 @@ function settlementCalculation(store, order, request, body) {
   }
   const maximum = calculateRefundSettlement(order, { ...input, store });
   const amounts = calculateRefundSettlement(order, { ...input, store, principalMinor: body.principalMinor });
+  if (isExpressReplacementRefund(order, request) && (body.shopEntitlementMinor !== 0 || body.riderEntitlementMinor !== 0
+      || amounts.totalMinor !== order.expressOrder.fileReplacementRefund.amountMinor)) {
+    fail(409, 'express_file_replacement_full_refund_required', 'Return the whole verified collection before rerouting.');
+  }
   if (prohibitedRefund && (body.shopEntitlementMinor !== 0 || body.riderEntitlementMinor !== 0
       || amounts.totalMinor !== sumMinor(Object.values(amounts.collected)))) {
     fail(409, 'prohibited_item_full_refund_required', 'Refund every verified collected component before production.');
@@ -239,6 +265,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
   let eventReason = action === 'destination' ? 'Client replaced receiving QR.' : text(body.reason, 'reason');
   let eventData = {};
   if (action === 'request') {
+    if (replacementWorkHold(order)) fail(409, 'express_file_replacement_pending', 'Resolve the Express replacement before opening another refund.');
     const prohibited = body.reasonCode === 'prohibited_item' || prohibitedItemHold(order);
     if (prohibited) {
       assertProhibitedItemIntake(order, user);
@@ -364,8 +391,10 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
       restoreVoucherForRefund(store, order, { id, at, actorId: user.id, clientCaused: body.clientCaused, reason: eventReason });
       restoreMemberPerkForRefund(store, order, { id, at, actorId: user.id, clientCaused: body.clientCaused, reason: eventReason });
       if (order.shopRecovery?.refundRequestId === request.id) order.shopRecovery.status = 'refunded';
+      if (isExpressReplacementRefund(order, request)) openRefundedReplacementChoices(store, order, { at, id, actor: user });
     }
   } else if (action === 'reject' || action === 'withdraw') {
+    if (isExpressReplacementRefund(order, request)) fail(409, 'express_file_replacement_full_refund_required', 'The refused replacement must be reconciled before rerouting.');
     if (action === 'reject' && request.late && user.role !== 'super_admin') fail(403, 'refund_super_admin_required', 'Super Admin must decide a late case.');
     if (settlementFor(store, request) || !['requested', 'reviewed'].includes(request.status)) fail(409, 'refund_state_conflict', 'A settled refund cannot be withdrawn or rejected. Reconcile its payment.');
     if (action === 'withdraw' && (user.role !== 'client' || user.id !== request.clientId)) fail(403, 'forbidden', 'Only the owning client may withdraw.');
@@ -449,6 +478,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
     if (returnedPlatform) order.revenueAdjustments.push({ id: id('rev'), kind: 'refund', amountMinor: -returnedPlatform,
       reason: `Client refund ${request.id}`, createdBy: user.id, createdAt: at });
     if (order.shopRecovery?.refundRequestId === request.id) order.shopRecovery.status = 'refunded';
+    if (isExpressReplacementRefund(order, request)) openRefundedReplacementChoices(store, order, { at, id, actor: user });
     eventKind = 'paid'; eventData = { paymentId: payment.id, receiptFileId: receipt.fileId };
   }
   if (action !== 'request') request.version += 1;

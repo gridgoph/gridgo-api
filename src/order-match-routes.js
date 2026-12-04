@@ -1,4 +1,5 @@
-import { replacementHistory, replacementSummary } from './express-replacement-policy.js';
+import { paidReplacementTotals, replacementHistory, replacementSummary } from './express-replacement-policy.js';
+import { supplementTotals } from './order-change-policy.js';
 import { normalizeExpressPrint, ensureExpressPreview, priceExpressPages } from './express-print.js';
 import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
 import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint } from './express-shop-pricing.js';
@@ -2099,6 +2100,14 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       || invoice.snapshot.organizationDiscountRateBps > 0 || groupLevelFee(invoice.snapshot.serviceFeeSchedule)) && !privileged, exposeWorking: privileged });
     const replacements = replacementHistory(order).filter(row => row.shopAnswer === 'accepted');
     if (replacements.length) snapshot.expressFileReplacements = replacements.map(replacementSummary);
+    const topUps = paidReplacementTotals(order);
+    if (topUps.totalMinor) {
+      snapshot.totalIncludingSupplementsMinor = snapshot.totalMinor + supplementTotals(store, order).totalMinor;
+      snapshot.expressReplacementPayments = replacementHistory(order).filter(row => row.payment?.confirmedAt).map(row => ({
+        replacementId: row.id, amountMinor: row.payment.amountMinor, confirmedAt: row.payment.confirmedAt,
+        ...(privileged ? { principalMinor: row.payment.principalMinor, feeAdjustmentMinor: row.payment.feeMinor } : {}),
+      }));
+    }
     // Invoices issued before the snapshot carried the split were all 75/25.
     if (snapshot.paymentPlan && snapshot.paymentPlan.downpaymentPercent == null) {
       snapshot.paymentPlan.downpaymentPercent = orderDownpaymentPercent(order);
@@ -2960,7 +2969,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
 }
 const ROUTING_SORTS=['nearest','nearby','all_davao','fastest','top_rated','lowest_price','fewest_jobs','cheapest','ready_soonest'];
 /** The client's list order and filters, kept so a refused request moves the same way. */
-function expressRouting(body,productType) {
+export function expressRouting(body,productType) {
  const sort=body.sort??'nearest';
  if(!ROUTING_SORTS.includes(sort))fail(400,'invalid_express_sort');
  for(const key of ['shopsOnly','verifiedOnly'])if(body[key]!=null&&typeof body[key]!=='boolean')fail(400,'invalid_express_filter');

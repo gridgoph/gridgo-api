@@ -10,6 +10,8 @@ import { assertRefundWorkAllowed, refundHold, refundSettlementFor } from './refu
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { awaitedTopUp } from './shop-move-pricing.js';
 import { startShopAcceptance, notifyRecovery } from './shop-recovery.js';
+import { sweepExpressReplacement, updateReplacementPayment } from './express-file-replacement.js';
+import { replacementWorkHold } from './express-replacement-policy.js';
 const staff = user => ['ops_admin', 'super_admin'].includes(user?.role);
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 function text(value, max) {
@@ -28,7 +30,8 @@ function available(store, order, row = null) {
 function event(store, order, row, kind, user, at, id, audit, reason) {
   audit(store, { actor: user, action: `order.change_${kind}`, entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { changeId: row.id, version: row.version, status: row.status, terms: publicChange(store, row, 'ops_admin') }, reason });
-  const recipients = [{ userId: order.clientId, role: 'client' }, { userId: row.supplierId, role: 'supplier' }, ...privilegedAdminMemberships(store)];
+  const recipients = [{ userId: order.clientId, role: 'client' },
+    ...(!row.data.expressReplacement ? [{ userId: row.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
   for (const { userId, role } of recipients) store.notifications.push({ id: id('ntf'), userId, appRole: role, orderId: order.id,
     type: `order_change_${row.status === 'applied' ? 'applied' : kind}`, title: 'Order change request',
     body: 'An order change request was updated. Open the order to review its terms and status.', read: false, at });
@@ -85,7 +88,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
   const supplier = user.role === 'supplier' && user.id === order.supplierId && supplierCanWork(store, user.id);
   const client = user.role === 'client' && user.id === order.clientId;
   if (!staff(user) && !supplier && !client) fail(403, 'forbidden');
-  const rows = changesFor(store, order);
+  const rows = changesFor(store, order).filter(row => !supplier || !row.data.expressReplacement || row.status === 'applied');
   const row = match[2] ? rows.find(r => r.id === match[2]) : null;
   const action = match[3] || (match[2] ? null : 'create');
   if (match[2] && !row) fail(404, 'change_request_not_found');
@@ -107,6 +110,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
   if (action !== 'payment/reject' && !(action === 'answer' && body.answer === 'decline')) available(store, order, row);
   let request = row, kind;
   if (action === 'create') {
+    if (replacementWorkHold(order)) fail(409, 'express_file_replacement_pending');
     if (rows.some(r => ['pending', 'pending_payment', 'pending_confirmation'].includes(r.status))) fail(409, 'change_request_already_open');
     if (rows.length >= 50) fail(409, 'change_request_limit');
     if (!order.commercialCommittedAt) fail(409, 'change_request_requires_committed_order');
@@ -144,6 +148,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
     if (row.supplierId !== order.supplierId && action !== 'payment/reject') fail(409, 'change_request_supplier_changed');
     // The client already consented to a top-up; declining it is the recovery's full-refund choice.
     if (action === 'answer' && row.data.shopMoveTopUp) fail(409, 'shop_move_top_up_use_recovery');
+    if (action === 'answer' && row.data.expressReplacement) fail(409, 'express_file_replacement_use_payment_window');
     if (action === 'answer') {
       if (!(row.status === 'pending' || (row.status === 'pending_payment' && body.answer === 'decline')) || !['accept', 'decline'].includes(body.answer)) fail(409, 'change_request_not_pending');
       row.data.answeredAt = at; row.data.answeredBy = user.id;
@@ -152,6 +157,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
       else { apply(store, order, row, at, id); kind = 'applied'; }
     } else if (action === 'payment') {
       if (row.status !== 'pending_payment') fail(409, 'change_payment_unavailable');
+      if (row.data.expressReplacement && Date.parse(at) >= Date.parse(row.data.expressReplacement.payBy)) fail(409, 'express_payment_expired');
       const file = store.files.find(f => f.fileId === body.proofFileId && f.ownerId === user.id && f.purpose === 'payment_proof'
         && f.state === 'ready' && f.objectKey && !f.deleteRequestedAt && !f.deletedAt && !f.references?.length);
       if (!file) fail(400, 'payment_proof_invalid');
@@ -177,6 +183,10 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
       }
     }
     row.version += 1;
+    if (row.data.expressReplacement) {
+      updateReplacementPayment(store, order, row, { at, id, actor: user });
+      if (action === 'payment/reject') sweepExpressReplacement(store, order, { at, id, actor: user });
+    }
   }
   order.updatedAt = at;
   event(store, order, request, kind, user, at, id, audit, body.reason);

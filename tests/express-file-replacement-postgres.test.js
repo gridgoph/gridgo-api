@@ -139,7 +139,7 @@ test('unpaid replacement re-sends to the same shop with a fresh one-minute deadl
 });
 
 for (const productType of ['documents', 'plans']) {
-  test(productType + ' keeps paid checkout and payout and refuses increases and printing races', { skip }, async t => {
+  test(productType + ' keeps paid checkout and payout for lower and equal quotes', { skip }, async t => {
     const { db, api, post, lineId, path, orderId } = await setup(t, { productType, paper: productType === 'plans' ? 'a1' : 'a4',
       configure: store => {
         store.settings.expressFileReplacementAcknowledgementRequired = true;
@@ -164,10 +164,10 @@ for (const productType of ['documents', 'plans']) {
     const higherFile = replace(lineId, file('new_art', '1-12', paper, 2));
     const higherPreview = await post('client', 'file-replacement/preview', higherFile);
     assert.equal(higherPreview.status, 200, JSON.stringify(higherPreview.body));
-    assert.equal(higherPreview.body.preview.canSend, false);
+    assert.equal(higherPreview.body.preview.canSend, true);
     assert.ok(higherPreview.body.preview.differenceMinor > 0);
     const higher = await post('client', 'file-replacement', higherFile);
-    assert.equal(higher.body.error, 'express_file_replacement_payment_unavailable');
+    assert.equal(higher.body.error, 'express_file_replacement_quote_changed');
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
     const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-2', paper)));
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
@@ -192,7 +192,10 @@ for (const productType of ['documents', 'plans']) {
     for (const key of ['totalMinor', 'serviceFeeMinor', 'supplierSubtotalMinor', 'payments', 'payoutMilestones']) {
       assert.deepEqual(after[key], original[key]);
     }
-    const second = await post('client', 'file-replacement', replace(lineId, file('third_art', '1-2', paper)));
+    const equalQuote = replace(lineId, file('third_art', '1-12', paper));
+    const { preview } = (await post('client', 'file-replacement/preview', equalQuote)).body;
+    assert.deepEqual([preview.quotedTotalMinor, preview.paidTotalMinor, preview.differenceMinor], [4350, 4350, 0]);
+    const second = await post('client', 'file-replacement', equalQuote);
     assert.equal(second.status, 200, JSON.stringify(second.body));
     assert.equal((await post('supplier', 'file-replacement/respond', { id: second.body.expressOrder.fileReplacement.pending.id, decision: 'accept' })).status, 200);
     assert.equal((await post('client', 'file-replacement', replace(lineId, file('fourth_art', '1', paper)))).body.error,
@@ -211,25 +214,13 @@ for (const productType of ['documents', 'plans']) {
   });
 }
 
-test('paid replacement timeout ends the offer and restores original access without changing payment', { skip }, async t => {
-  const { db, api, post, lineId, orderId } = await setup(t);
-  assert.equal((await post('supplier', 'accept')).status, 200);
-  await db.transaction(async () => {
-    const store = await loadStore(db);
-    const order = store.orders.find(row => row.id === orderId);
-    Object.assign(order.payments.initial, { status: 'confirmed', confirmedAt: AT, confirmedBy: 'ops' });
-    order.state = 'payment_authorized';
-    await saveStore(db, store);
-  });
+test('paid replacement timeout revokes artwork and opens a refund for the original QR collection', { skip }, async t => {
+  const { db, api, post, lineId, orderId, path } = await setup(t);
+  await payOrder(api, path);
   const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-2')));
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   const pending = sent.body.expressOrder.fileReplacement.pending;
-  const declined = await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'decline' });
-  assert.equal(declined.body.error, 'express_file_replacement_declined_keep_original');
-  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 200);
-  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
-  const next = await post('client', 'file-replacement', replace(lineId, file('third_art', '1-2')));
-  assert.equal(next.status, 200, JSON.stringify(next.body));
+  assert.equal(pending.answerBy, at(60));
   assert.equal(await acceptFirstWorkDue(db, at(60)), true);
   await db.transaction(async () => {
     const store = await loadStore(db);
@@ -237,10 +228,12 @@ test('paid replacement timeout ends the offer and restores original access witho
     await saveStore(db, store);
   });
   const order = (await api('client', 'GET', '/orders/' + orderId)).body.order;
-  assert.equal(order.expressOrder.fileReplacement.latest.error, 'express_file_replacement_expired_keep_original');
+  assert.equal(order.expressOrder.fileReplacement.latest.shopAnswer, 'timed_out');
+  assert.equal(order.expressOrder.fileReplacement.refund.amountMinor, 4350);
+  assert.equal(order.expressOrder.reroute.status, 'replacement_refund_pending');
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
   assert.equal(order.expressOrder.printSettings[0].fileId, 'discussion_art');
-  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 200);
-  assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 403);
 });
 
 test('an unpaid replacement rejected by the Plans shop opens the existing map', { skip }, async t => {
@@ -253,6 +246,30 @@ test('an unpaid replacement rejected by the Plans shop opens the existing map', 
   const view = await api('client', 'GET', '/orders/' + sent.body.orderId);
   assert.equal(view.body.order.expressOrder.reroute.status, 'discussion_map');
   assert.equal((await api('client', 'GET', path + 'reroute/shops')).status, 200);
+});
+
+test('confirming an unpriced unpaid replacement opens the map without creating a refund', { skip }, async t => {
+  const { post, api, lineId, path } = await setup(t, { productType: 'plans', paper: 'a1' });
+  const input = replace(lineId, file('new_art', '1-2', 'a0'));
+  const preview = await post('client', 'file-replacement/preview', input);
+  assert.equal(preview.body.preview.quoteStatus, 'no_shop_price');
+  const confirmed = await post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.equal(confirmed.body.expressOrder.reroute.status, 'discussion_map');
+  assert.equal((await api('ops', 'GET', path + '/refund-requests')).body.refunds.length, 0);
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+});
+
+test('an accepted Express request can be replaced before the original QR payment is submitted', { skip }, async t => {
+  const { post, api, lineId, path } = await setup(t);
+  assert.equal((await post('supplier', 'accept')).body.state, 'awaiting_initial_payment');
+  const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-2')));
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.state, 'supplier_assigned');
+  assert.equal(sent.body.expressOrder.acceptBy, at(60));
+  assert.equal(sent.body.expressOrder.payment.status, 'not_submitted');
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+  assert.equal((await api('ops', 'GET', path + '/refund-requests')).body.refunds.length, 0);
 });
 
 function rawRedirect(api, actor, path) {
@@ -335,6 +352,222 @@ async function payOrder(api, path) {
     { method: 'qr_ph', proofFileId: 'review_payment', reference: 'REVIEW-REPLACEMENT' })).status, 200);
   assert.equal((await api('ops', 'POST', path + '/payments/initial/confirm', {})).status, 200);
 }
+
+for (const example of [
+  { productType: 'documents', paper: 'a4', unit: 'page', rate: 55, oldRange: '1-11', copies: 1,
+    oldTotal: 1150, newTotal: 1200, principal: 55, fee: -5 },
+  { productType: 'plans', paper: 'a1', unit: 'sheet', rate: 300, oldRange: '1-12', copies: 2,
+    oldTotal: 4350, newTotal: 8650, principal: 3600, fee: 700 },
+]) {
+  test(example.productType + ' verifies the exact QR difference before revealing the new file', { skip }, async t => {
+    const { api, path, lineId, orderId, db, post } = await setup(t, {
+      productType: example.productType, paper: example.paper, basePriceMinor: example.rate,
+      initialFile: file('discussion_art', example.oldRange, example.paper),
+      configure: store => {
+        const proof = store.files.find(row => row.fileId === 'review_payment');
+        store.files.push({ ...structuredClone(proof), fileId: 'topup_payment', objectKey: 'client/topup.jpg' });
+        store.files.push({ ...structuredClone(proof), fileId: 'shop_transfer_receipt', ownerId: 'ops',
+          purpose: 'payout_receipt', objectKey: 'ops/shop-transfer.jpg' });
+      },
+    });
+    await payOrder(api, path);
+    const lower = await post('client', 'file-replacement', replace(lineId, file('third_art', '1-2', example.paper)));
+    assert.equal(lower.status, 200, JSON.stringify(lower.body));
+    const lowerOffer = lower.body.expressOrder.fileReplacement.pending;
+    assert.equal(lowerOffer.differencePaidMinor, 0);
+    assert.equal((await post('supplier', 'file-replacement/respond', { id: lowerOffer.id, decision: 'accept' })).status, 200);
+    const input = replace(lineId, file('new_art', '1-12', example.paper, example.copies));
+    const difference = example.newTotal - example.oldTotal;
+    const { preview } = (await post('client', 'file-replacement/preview', input)).body;
+    assert.equal(preview.product.unit, example.unit);
+    assert.equal(preview.paidTotalMinor, example.oldTotal);
+    assert.equal(preview.quotedTotalMinor, example.newTotal);
+    assert.equal(preview.differenceMinor, difference);
+    assert.equal(preview.canSend, true);
+    assert.equal((await settingsPatch(api, { expressFileReplacementAcknowledgementRequired: true })).status, 200);
+    assert.equal((await post('client', 'file-replacement', { ...input, expectedTotalMinor: example.newTotal })).body.error,
+      'express_file_replacement_acknowledgement_required');
+    const opening = await post('client', 'file-replacement', {
+      ...input, expectedTotalMinor: example.newTotal, fileReplacementAcknowledged: true,
+    });
+    assert.equal(opening.status, 200, JSON.stringify(opening.body));
+    const payment = opening.body.expressOrder.fileReplacement.payment;
+    assert.equal(opening.body.expressOrder.fileReplacement.acknowledgedAt, AT);
+    assert.equal(payment.payBy, at(300));
+    assert.equal(payment.amountMinor, difference);
+    const payPath = path + '/change-requests/' + payment.changeId + '/payment';
+    assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+    assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 200);
+    assert.equal((await api('supplier', 'POST', path + '/transition', { state: 'production' })).body.error,
+      'express_file_replacement_pending');
+    const submitted = await api('client', 'POST', payPath, {
+      expectedVersion: payment.version, reference: 'REPLACEMENT-DIFFERENCE', proofFileId: 'topup_payment',
+    });
+    assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+    const confirmation = { expectedVersion: submitted.body.changeRequest.version, amountMinor: difference, reason: 'Verified settled QR transfer' };
+    assert.equal((await api('ops', 'POST', payPath + '/confirm', { ...confirmation, amountMinor: difference + 1 })).body.error,
+      'change_payment_mismatch');
+    const verified = await api('ops', 'POST', payPath + '/confirm', confirmation);
+    assert.equal(verified.status, 200, JSON.stringify(verified.body));
+    const { pending } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+    assert.equal(pending.answerBy, at(60));
+    assert.equal(pending.differencePaidMinor, difference);
+    assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 403);
+    assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 200);
+    assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'accept' })).status, 200);
+    const store = await loadStore(db);
+    const collection = store.orderChangePayments.find(row => row.orderId === orderId);
+    assert.deepEqual([collection.principalMinor, collection.feeMinor, collection.amountMinor], [example.principal, example.fee, difference]);
+    const { invoice } = (await api('client', 'GET', path + '/invoice')).body;
+    assert.equal(invoice.totalMinor, example.oldTotal);
+    assert.equal(invoice.totalIncludingSupplementsMinor, example.newTotal);
+    assert.equal(invoice.expressFileReplacements[1].differencePaidMinor, difference);
+    const expectedPayout = example.productType === 'plans' ? 7200 : 660;
+    const expectedFee = example.newTotal - expectedPayout;
+    const { order: staffOrder } = (await api('ops', 'GET', path)).body;
+    assert.equal(staffOrder.supplierSettlement.totalSupplierEarningsMinor, expectedPayout);
+    assert.equal(staffOrder.platformRevenue.netServiceFeeMinor, expectedFee);
+    const ready = await api('supplier', 'POST', path + '/transition', { state: 'ready_for_dispatch' });
+    assert.equal(ready.status, 200, JSON.stringify(ready.body));
+    const { order: clientOrder } = (await api('client', 'GET', path)).body;
+    assert.equal(clientOrder.supplierEarningsMinor, undefined);
+    const handed = await post('supplier', 'pickup', { code: clientOrder.expressOrder.pickupCode });
+    assert.equal(handed.status, 200, JSON.stringify(handed.body));
+    const released = await api('ops', 'POST', path + '/milestones/delivered/release', {
+      amountMinor: expectedPayout, reference: 'REPLACEMENT-SHOP-PAYOUT', receiptFileId: 'shop_transfer_receipt',
+    });
+    assert.equal(released.status, 200, JSON.stringify(released.body));
+    const paid = await loadStore(db);
+    assert.equal(paid.orders.find(row => row.id === orderId).payoutMilestones[0].amountMinor
+      + paid.orderChangePayouts.find(row => row.orderId === orderId).amountMinor, expectedPayout);
+  });
+}
+
+test('a refused paid Plans replacement refunds both collections before opening the shop map', { skip }, async t => {
+  const { api, path, lineId, post } = await setup(t, {
+    productType: 'plans', paper: 'a1',
+    configure: store => {
+      const template = store.files.find(row => row.fileId === 'review_payment');
+      for (const [fileId, ownerId, purpose] of [
+        ['topup_payment', 'client', 'payment_proof'], ['client_refund_qr', 'client', 'refund_qr'],
+        ['replacement_refund_receipt', 'ops', 'refund_receipt'],
+      ]) store.files.push({ ...structuredClone(template), fileId, ownerId, purpose, objectKey: `files/${fileId}.jpg` });
+    },
+  });
+  await payOrder(api, path);
+  const start = await post('client', 'file-replacement', {
+    ...replace(lineId, file('new_art', '1-12', 'a1', 2)), expectedTotalMinor: 8650,
+  });
+  assert.equal(start.status, 200, JSON.stringify(start.body));
+  const payment = start.body.expressOrder.fileReplacement.payment;
+  const payPath = path + '/change-requests/' + payment.changeId + '/payment';
+  const submitted = await api('client', 'POST', payPath, {
+    expectedVersion: payment.version, reference: 'PLANS-DIFFERENCE', proofFileId: 'topup_payment',
+  });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  const verified = await api('ops', 'POST', payPath + '/confirm', {
+    expectedVersion: submitted.body.changeRequest.version, amountMinor: 4300, reason: 'Verified settled QR transfer',
+  });
+  assert.equal(verified.status, 200, JSON.stringify(verified.body));
+  const { pending } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+  const declined = await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'decline' });
+  assert.equal(declined.status, 200, JSON.stringify(declined.body));
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  assert.equal((await post('client', 'reroute', { action: 'find_shop' })).body.error, 'express_file_replacement_refund_pending');
+  const requests = await api('ops', 'GET', path + '/refund-requests');
+  const [request] = requests.body.refunds;
+  assert.equal(request.status, 'requested');
+  const refundPath = '/refund-requests/' + request.id;
+  const destination = await api('client', 'PATCH', refundPath + '/destination', {
+    expectedVersion: request.version, qrFileId: 'client_refund_qr', provider: 'other', accountName: 'Test client', ownershipConfirmed: true,
+  });
+  assert.equal(destination.status, 200, JSON.stringify(destination.body));
+  const reviewed = await api('ops', 'POST', refundPath + '/review', {
+    expectedVersion: destination.body.refund.version, destinationVerified: true, substantiated: true, reason: 'Checked destination ownership',
+  });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body));
+  const terms = { expectedVersion: reviewed.body.refund.version, totalMinor: 8650, shopEntitlementMinor: 0, riderEntitlementMinor: 0,
+    workStopped: true, shopAgreement: 'No work performed', deliveryEvidence: 'Pickup order', reason: 'Shop refused the replacement file' };
+  const settled = await api('ops', 'POST', refundPath + '/settle', terms);
+  assert.equal(settled.status, 200, JSON.stringify(settled.body));
+  assert.equal(settled.body.refund.settlement.principalMinor, 7200);
+  assert.equal(settled.body.refund.settlement.feeMinor, 1450);
+  assert.equal((await api('client', 'GET', path + '/express/reroute/shops')).body.error, 'express_file_replacement_refund_pending');
+  const reserved = await api('ops', 'POST', refundPath + '/payment-attempts', {
+    expectedVersion: settled.body.refund.version, destinationRevision: settled.body.refund.destination.revision,
+    destinationVerified: true, provider: 'other', sourceWallet: 'ops-test', reason: 'Paying verified refund',
+  });
+  assert.equal(reserved.status, 200, JSON.stringify(reserved.body));
+  const refunded = await api('ops', 'POST', refundPath + '/payments', {
+    expectedVersion: reserved.body.refund.version, amountMinor: 8650, attemptId: reserved.body.refund.attempt.id,
+    receiptFileId: 'replacement_refund_receipt', reference: 'PLANS-RETURN', paidAt: AT, reason: 'Transfer recorded',
+  });
+  assert.equal(refunded.status, 200, JSON.stringify(refunded.body));
+  const { expressOrder } = (await api('client', 'GET', path)).body.order;
+  assert.equal(expressOrder.reroute.status, 'discussion_map');
+  const map = await api('client', 'GET', path + '/express/reroute/shops');
+  assert.equal(map.status, 200, JSON.stringify(map.body));
+  const candidate = map.body.shops.find(row => row.supplierId === 'replacement');
+  assert.equal(candidate.quote.totalMinor, 8650);
+  const moved = await post('client', 'reroute', { action: 'pick', supplierId: candidate.supplierId, expectedTotalMinor: 8650 });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(moved.body.expressOrder.money.printedPages, 24);
+  assert.equal(moved.body.expressOrder.payment.status, 'not_submitted');
+});
+
+test('an unpriced Plans replacement records exactly the verified original payment as owed', { skip }, async t => {
+  const { api, path, lineId, post } = await setup(t, { productType: 'plans', paper: 'a1' });
+  await payOrder(api, path);
+  const input = replace(lineId, file('new_art', '1-3', 'a0'));
+  const preview = await post('client', 'file-replacement/preview', input);
+  assert.equal(preview.status, 200, JSON.stringify(preview.body));
+  assert.equal(preview.body.preview.quoteStatus, 'no_shop_price');
+  assert.equal(preview.body.preview.newUnitCount, 3);
+  assert.equal((await api('ops', 'GET', path + '/refund-requests')).body.refunds.length, 0);
+  const sent = await post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.expressOrder.fileReplacement.latest.shopAnswer, 'no_shop_price');
+  assert.equal(sent.body.expressOrder.fileReplacement.refund.amountMinor, 4350);
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+});
+
+test('an unsubmitted QR top-up can be cancelled or expires at five minutes without sending artwork', { skip }, async t => {
+  const { api, db, path, lineId, post, orderId } = await setup(t);
+  await payOrder(api, path);
+  const input = { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 };
+  const first = await post('client', 'file-replacement', input);
+  assert.equal((await post('supplier', 'file-replacement/respond', {
+    id: first.body.expressOrder.fileReplacement.payment.id, decision: 'decline',
+  })).body.error, 'express_file_replacement_not_pending');
+  const cancelled = await post('client', 'file-replacement/cancel-payment', { id: first.body.expressOrder.fileReplacement.payment.id });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.expressOrder.fileReplacement.changesLeft, 2);
+  assert.equal(cancelled.body.expressOrder.fileReplacement.latest.shopAnswer, 'payment_cancelled');
+  const opened = await post('client', 'file-replacement', input);
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const payPath = path + '/change-requests/' + opened.body.expressOrder.fileReplacement.payment.changeId + '/payment';
+  const expiredApi = await apiForTest(t, domainClockEnv(at(300)));
+  const lateSubmission = await expiredApi('client', 'POST', payPath, {
+    expectedVersion: 1, reference: 'LATE-TOPUP', proofFileId: 'review_payment',
+  });
+  assert.equal(lateSubmission.status, 409);
+  assert.ok(['express_payment_expired', 'change_payment_unavailable'].includes(lateSubmission.body.error));
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    if (sweepAcceptFirst(store, { at: at(300), id })) await saveStore(db, store);
+  });
+  const { order } = (await api('client', 'GET', path)).body;
+  assert.equal(order.expressOrder.fileReplacement.latest.shopAnswer, 'payment_expired');
+  assert.equal(order.expressOrder.fileReplacement.changesLeft, 2);
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 200);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  const store = await loadStore(db);
+  assert.equal(store.orderChangePayments.filter(row => row.orderId === orderId).length, 0);
+  assert.equal(store.refundRequests.length, 0);
+});
 
 async function settingsPatch(api, patch) {
   const settings = (await api('admin', 'GET', '/settings')).body;
