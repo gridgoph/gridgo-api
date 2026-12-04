@@ -95,8 +95,9 @@ export function createColourWorker({database,load,loadSource,loadForSave,save,st
     },{lockKey:'gridgo-colour-drain'});
     return done;
   }
-  return function drain() {
-    if (running) { wake = true; return Promise.resolve(); }
+  // tests/fixtures/save-parity.js switches the worker off at this declaration.
+  return async function drain() {
+    if (running) { wake = true; return; }
     running = (async () => {
       try {
         let jobs = 0;
