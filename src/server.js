@@ -2909,20 +2909,21 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // Lock-free Express reads never wait for this upkeep's domain lock; the
     // lifecycle sweep and the next locked request expire elapsed windows.
     if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
-    let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
+    const inboxRead = req.method === 'GET' && pathname === '/notifications';
+    let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
     const personalRead = hotRead && isPersonalClientReadPath(pathname);
-    const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
+    const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
         WHERE u.clerk_user_id=$1 AND s.session_hash=$2 AND s.expires_at IS NOT NULL LIMIT 1`,
         [notificationClaims.claims.sub,notificationClaims.claims.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : '']);
-      if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
+      if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; streamRead = false; }
     }
     const clientContext = {
       role: req.headers['x-gridgo-role'], shopId: req.headers['x-gridgo-shop-id'],
@@ -2948,10 +2949,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     let store = await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
-      : notificationRead
-      ? await (pathname === '/notifications' ? loadInboxStore : loadNotificationStore)(database, notificationClaims?.claims?.sub || null, {
-        limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || req.headers['x-gridgo-role'], replay: pathname === '/notifications/stream',
-        lastEventId: pathname === '/notifications/stream' ? String(req.headers['last-event-id'] || '').trim() || null : null,
+      : inboxRead ? await loadInboxStore(database, notificationClaims?.claims?.sub || null, {
+        limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || clientContext.role,
+        inboxContext: { ...clientContext, sessionHash: hotReadOptions.sessionHash },
+      })
+      : streamRead ? await loadNotificationStore(database, notificationClaims?.claims?.sub || null, {
+        replay: true, lastEventId: String(req.headers['last-event-id'] || '').trim() || null,
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
@@ -2962,7 +2965,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
