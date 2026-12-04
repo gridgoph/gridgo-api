@@ -5,7 +5,7 @@ import pg from 'pg';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from '../src/postgres-store.js';
-import { createColourWorker } from '../src/colour-worker.js';
+import { createColourWorker, COLOUR_EXPRESS_STREAK } from '../src/colour-worker.js';
 import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { ensureExpressPreview } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
@@ -106,6 +106,33 @@ test('a wake-up during a running colour drain is kept, Express preparations go f
   await worker({ maxJobs: 1 })();
   const pending = (await loadStore(db)).files.flatMap(file => (file.colourAnalyses || []).filter(job => job.status === 'pending'));
   assert.equal(pending.length, 1);
+});
+
+test('Express priority is bounded: a stream of preparations cannot starve an upload analysis', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  store.orders = []; store.orderJobs = []; store.orderLineItems = []; store.orderLineItemOptions = []; store.orderInvoices = [];
+  const bytes = previewPdf();
+  const upload = artwork('other_upload', bytes, 2, 'other'), client = artwork('client_upload', bytes, 2);
+  store.files.push(upload, client);
+  queueColourRequest(upload, sourceColourRequest(store.settings), AT);
+  // Five distinct preparations of one file, all queued after that upload.
+  for (const [paper, orientation] of [['a4', 'auto'], ['a4', 'portrait'], ['a4', 'landscape'], ['short', 'auto'], ['long', 'auto']]) {
+    assert.equal(ensureExpressPreview(store, client, { fileId: client.fileId, copies: 1, printVersion: 2, paper, colourMode: 'auto',
+      orientation, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }, 'documents', AT).queued, true);
+  }
+  await db.transaction(() => saveStore(db, store));
+  const order = [];
+  const pages = [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }];
+  await createColourWorker({ database: db, load: () => loadStore(db), loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file), save: value => saveStore(db, value), id, now: () => AT,
+    storage: { statObject: async () => ({ size: bytes.length }), getObject: async () => Readable.from(bytes), putObject: async () => {} },
+    render: async (_input, file) => { order.push(`${file.fileId}:source`); return pages; },
+    renderExpress: async (_input, file) => { order.push(`${file.fileId}:express`); return { bytes: Buffer.from('%PDF-prepared'), pages }; } })();
+  assert.deepEqual(order, [...Array(COLOUR_EXPRESS_STREAK).fill('client_upload:express'), 'other_upload:source',
+    ...Array(5 - COLOUR_EXPRESS_STREAK).fill('client_upload:express')]);
 });
 
 // About forty Davao shops: production's whole shop table on 2 December 2026

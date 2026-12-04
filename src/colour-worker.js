@@ -14,6 +14,8 @@ import { privilegedAdminMemberships, queueInvalidate } from './notifications.js'
 
 /** Jobs one drain call may run back to back; the lifecycle tick resumes the rest. */
 export const COLOUR_DRAIN_MAX_JOBS = 50;
+/** Express preparations run in a row before the oldest pending job of any kind. */
+export const COLOUR_EXPRESS_STREAK = 3;
 
 // One bounded job at a time across replicas; renderer lock is independent of
 // the domain lock, so uploads, orders and payments proceed during conversion.
@@ -21,23 +23,26 @@ export const COLOUR_DRAIN_MAX_JOBS = 50;
 // while it runs is kept, never dropped: a client's Express preparation queued
 // during another file's conversion is the next job, not the next lifecycle
 // tick's. Interactive Express preparations run before upload-time source
-// analyses. Pending records survive crashes and are picked up at startup/tick.
+// analyses, at most COLOUR_EXPRESS_STREAK in a row, so a stream of previews
+// cannot starve them. Pending records survive crashes and are picked up at
+// startup/tick.
 export function createColourWorker({database,load,loadSource,loadForSave,save,storage,render=renderColourAnalysis,renderExpress=renderExpressPrintInWorker,now=()=>new Date().toISOString(),id=()=>crypto.randomUUID(),maxJobs=COLOUR_DRAIN_MAX_JOBS}) {
-  let running = null, wake = false;
+  let running = null, wake = false, expressStreak = 0;
   /** Runs the next pending job; true when one ran, even if a changed file discarded its result. */
   async function drainOne() {
     let done = false;
+    const expressFirst = expressStreak < COLOUR_EXPRESS_STREAK;
     await database.transaction(async () => {
       if (!(await database.query("SELECT pg_try_advisory_xact_lock(hashtext('gridgo-colour-renderer')) AS locked")).rows[0].locked) return;
       const candidate = await database.query(`SELECT file_id FROM files
         WHERE state = 'ready' AND COALESCE(data->>'deleteRequestedAt', '') = ''
           AND data @? '$.colourAnalyses[*] ? (@.status == "pending")'
-        ORDER BY (data @? '$.colourAnalyses[*] ? (@.status == "pending" && exists(@.request.express))') DESC, position LIMIT 1`);
+        ORDER BY ${expressFirst ? `(data @? '$.colourAnalyses[*] ? (@.status == "pending" && exists(@.request.express))') DESC, ` : ''}position LIMIT 1`);
       if (!candidate.rowCount) return;
       const fileId = candidate.rows[0].file_id;
       const store = await (loadSource ? loadSource(fileId) : load());
       const file = store.files.find(file => file.fileId === fileId && file.state === 'ready' && !file.deleteRequestedAt && file.colourAnalyses?.some(job => job.status === 'pending'));
-      const job = file?.colourAnalyses.find(job => job.status === 'pending' && job.request?.express)
+      const job = (expressFirst ? file?.colourAnalyses.find(job => job.status === 'pending' && job.request?.express) : null)
         ?? file?.colourAnalyses.find(job => job.status === 'pending');
       if (!job) return;
       const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(),'gridgo-colour-source-'));
@@ -55,6 +60,7 @@ export function createColourWorker({database,load,loadSource,loadForSave,save,st
       } catch (error) {errorCode = /^colour_[a-z_]+$/.test(error.code || '') ? error.code : 'colour_detection_failed';}
       finally {await fs.promises.rm(directory,{recursive:true,force:true});}
       done = true;
+      expressStreak = job.request.express ? expressStreak + 1 : 0;
       await database.query('SELECT pg_advisory_xact_lock(hashtext($1))',[DOMAIN_MUTATION_LOCK]);
       const latest = await (loadForSave ? loadForSave(file) : load());
       const current = latest.files.find(row => row.fileId === file.fileId && row.state === 'ready' && !row.deleteRequestedAt && row.objectKey === file.objectKey);
