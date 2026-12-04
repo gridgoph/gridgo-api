@@ -2897,7 +2897,7 @@ export function expressConfirmation(cart,lines) {
    (_key,value)=>value && !Array.isArray(value) && typeof value==='object'
      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value)).digest('hex');
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null}={}) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null}={}) {
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
@@ -2919,7 +2919,8 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
   const choice=fastestPermittedPrinter(quotedExpressPrinters(store,user,{...body,sort:'all_davao'},at),body.fareLimit);
   return createExpressDraft(store,user,{...body,selection:undefined,supplierId:choice.supplierId},id,at,{mode:'just_print_it',fareLimit:body.fareLimit});
  }
- const shop=askPriceShop ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType},at).find(s=>s.supplierId===body.supplierId);
+ // A printer-list read passes this same list, built once for all its cards.
+ const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType},at)).find(s=>s.supplierId===body.supplierId);
  if(!shop)fail(409,'express_shop_unavailable','Choose an open Express shop.');
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
@@ -2987,6 +2988,9 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
  const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType,forMap},at);
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
+ // Each card is the draft builder's quote. Its shop lookup is the same list
+ // for every card, so it is built once here, not once per card (quadratic).
+ let draftShops=null;
  for(const shop of rows) {
   if(includeUnavailable && outsideNearbyDelivery(body,shop))continue;
   // Legacy reads keep their closed cards. Opted-in reads append them after the quotes.
@@ -2996,7 +3000,9 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
   }
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
-   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true}).body;
+   draftShops??=expressShopList(preview,user,{location:body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):expressPoint(body.location),
+    fulfillmentMode:body.fulfillmentMode,productType:body.productType||'documents'},at);
+   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true,shopRows:draftShops.filter(row=>row.supplierId===shop.supplierId).map(row=>({...row}))}).body;
    if(result.quote.status!=='priced')continue;
    const privatePoint=store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop;
    // The card total is this checkout quote, never a sum of display prices.

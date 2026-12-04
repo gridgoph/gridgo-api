@@ -1,0 +1,266 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import pg from 'pg';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
+import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from '../src/postgres-store.js';
+import { createColourWorker } from '../src/colour-worker.js';
+import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
+import { ensureExpressPreview } from '../src/express-print.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { fixture, id, AT } from './fixtures/reschedule.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { previewPdf, planPdf } from './helpers/preview-fixtures.mjs';
+
+// Express printer list wait (the client's printer step cannot ask for printers
+// until every file is prepared). Production on 4 December 2026: a preview
+// requested right after an upload took 37-332 s, an idle one 6 s, because the
+// colour worker ran one job per wake-up, dropped wake-ups while busy and left
+// the rest to the 30 s lifecycle tick. The test server's tick is one hour, so a
+// stranded job fails these budgets instead of passing late.
+const skip = !process.env.DATABASE_URL;
+const PREVIEW_BUDGET_MS = 20_000; // three real renders plus five source analyses, measured ~3 s locally
+const PRINTER_LIST_BUDGET_MS = 1_000; // the brief's server budget for a typical printer read
+const location = { lat: 7.06, lng: 125.6 };
+const reset = db => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+
+function artwork(fileId, bytes, pageCount, ownerId = 'client') {
+  return { fileId, ownerId, purpose: 'artwork', state: 'ready', objectKey: `private/${fileId}.pdf`,
+    declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', originalFilename: `${fileId}.pdf`,
+    size: bytes.length, detected: { pageCount }, artworkCheck: { status: 'passed' }, createdAt: AT, references: [] };
+}
+
+test('a wake-up during a running colour drain is kept, Express preparations go first, and a drain is bounded', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  store.orders = []; store.orderJobs = []; store.orderLineItems = []; store.orderLineItemOptions = []; store.orderInvoices = [];
+  const bytes = previewPdf();
+  // An older upload by someone else, then the client's fresh upload: both queue
+  // their upload-time source analysis, exactly as POST /files does.
+  const older = artwork('older_upload', bytes, 2, 'other'), fresh = artwork('fresh_upload', bytes, 2);
+  for (const file of [older, fresh]) { store.files.push(file); queueColourRequest(file, sourceColourRequest(store.settings), AT); }
+  await db.transaction(() => saveStore(db, store));
+
+  const order = [];
+  let releaseFirst, firstStarted;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const started = new Promise(resolve => { firstStarted = resolve; });
+  const stubs = {
+    storage: { statObject: async () => ({ size: bytes.length }), getObject: async () => Readable.from(bytes), putObject: async () => {} },
+    render: async (_input, file) => {
+      order.push(`${file.fileId}:source`);
+      if (order.length === 1) { firstStarted(); await gate; }
+      return [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }];
+    },
+    renderExpress: async (_input, file) => {
+      order.push(`${file.fileId}:express`);
+      return { bytes: Buffer.from('%PDF-prepared'), pages: [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }] };
+    },
+  };
+  const worker = (options = {}) => createColourWorker({ database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId), loadForSave: file => loadColourSaveStore(db, file),
+    save: value => saveStore(db, value), id, now: () => AT, ...stubs, ...options });
+
+  const drain = worker();
+  const running = drain();
+  await started;
+  // The client reaches Preview while the worker converts the older upload.
+  const input = { fileId: 'fresh_upload', copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto',
+    sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  let key;
+  await db.transaction(async () => {
+    const current = await loadStore(db);
+    const file = current.files.find(row => row.fileId === 'fresh_upload');
+    const result = ensureExpressPreview(current, file, input, 'documents', AT);
+    assert.equal(result.queued, true);
+    key = result.key;
+    await saveStore(db, current);
+  });
+  const queuedAt = performance.now();
+  // The save's post-commit wake-up arrives while the drain is busy.
+  await drain();
+  releaseFirst();
+  await running;
+  const waited = performance.now() - queuedAt;
+  const after = await loadStore(db);
+  const prepared = after.files.find(row => row.fileId === 'fresh_upload').colourAnalyses.find(row => row.key === key);
+  assert.equal(prepared.status, 'ready', 'the preparation queued during a busy drain waited for the next tick');
+  assert.ok(waited < 2_000, `prepared ${Math.round(waited)} ms after it was queued`);
+  // The interactive preparation ran before the fresh file's own source analysis.
+  assert.deepEqual(order, ['older_upload:source', 'fresh_upload:express', 'fresh_upload:source']);
+  assert.ok(after.files.every(file => !file.colourAnalyses?.some(job => job.status === 'pending')));
+
+  // One drain call is bounded; the lifecycle tick resumes the rest.
+  await db.transaction(async () => {
+    const current = await loadStore(db);
+    for (const fileId of ['older_upload', 'fresh_upload']) {
+      const file = current.files.find(row => row.fileId === fileId);
+      assert.equal(ensureExpressPreview(current, file, { ...input, fileId, orientation: 'landscape' }, 'documents', AT).queued, true);
+    }
+    await saveStore(db, current);
+  });
+  await worker({ maxJobs: 1 })();
+  const pending = (await loadStore(db)).files.flatMap(file => (file.colourAnalyses || []).filter(job => job.status === 'pending'));
+  assert.equal(pending.length, 1);
+});
+
+// About forty Davao shops: production's whole shop table on 2 December 2026
+// was thirty rows, a handful with Express.
+const SHOPS = Array.from({ length: 40 }, (_, index) => {
+  const n = String(index + 1).padStart(2, '0');
+  return { id: `shop_${n}`, index, a3: index < 30, plans: index < 12 || index >= 38, express: index < 36 };
+});
+
+function seedShops(store) {
+  const template = store.supplierProfiles.find(row => row.userId === 'supplier');
+  for (const shop of SHOPS) {
+    const lat = location.lat + (shop.index % 8) * 0.001, lng = location.lng + Math.floor(shop.index / 8) * 0.001;
+    store.users.push({ id: shop.id, role: 'supplier', email: `${shop.id}@example.invalid`, name: `Shop ${shop.id}`,
+      clerkUserId: `clerk_${shop.id}`, createdAt: AT, verificationStatus: 'approved' });
+    store.userRoleMemberships.push({ userId: shop.id, role: 'supplier', createdAt: AT });
+    store.approvalCases.push({ id: `case_${shop.id}`, userId: shop.id, kind: 'supplier', status: 'approved', version: 1,
+      applicationRevision: 1, submittedAt: AT, decidedAt: AT, createdAt: AT, updatedAt: AT });
+    store.supplierProfiles.push({ ...structuredClone(template), userId: shop.id, shopName: `Shop ${shop.id}`, shop: { lat, lng, label: 'Pickup' } });
+    const lines = [['documents', 'document_publication', 'document_printing', 'per_page', {
+      a4: { bw: 200, light: 400, full: 600 }, ...(shop.a3 ? { a3: { bw: 500, light: 800, full: 1200 } } : {}) },
+    shop.a3 ? ['A4', 'A3'] : ['A4']]];
+    if (shop.plans) lines.push(['plans', 'specialized_prototyping', 'blueprint_cad_plotting', 'per_unit',
+      { plans: { whiteprint: { '24x36': { bw: 9000, colour: 15000 } } } }, ['24x36']]);
+    for (const [kind, categoryCode, subcategoryCode, pricingUnit, expressPricing, sizes] of lines) {
+      const serviceId = `service_${shop.id}_${kind}`, itemId = `item_${shop.id}_${kind}`, photoId = `photo_${shop.id}_${kind}`;
+      store.supplierServices.push({ id: serviceId, supplierId: shop.id, categoryCode, state: 'live', referenceRateMinor: 1000,
+        pricingBasis: 'per_unit', standardTurnaroundHours: 1, turnaroundHours: 1, version: 1, createdAt: AT, updatedAt: AT });
+      store.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: 'pdf' });
+      store.files.push({ fileId: photoId, ownerId: shop.id, purpose: 'catalog_item_photo', state: 'ready', objectKey: `private/${photoId}`,
+        originalFilename: 'photo.png', declaredContentType: 'image/png', detectedContentType: 'image/png', size: 100, createdAt: AT });
+      store.catalogItemPhotos.push({ catalogItemId: itemId, fileId: photoId, sortOrder: 0, createdAt: AT });
+      store.catalogItems.push({ id: itemId, supplierId: shop.id, supplierServiceId: serviceId, subcategoryCode,
+        name: `${kind} ${shop.id}`, description: 'Express printing', basePriceMinor: 1000, pricingUnit, express: shop.express,
+        printLayouts: ['fit_to_paper'], expressPricing, turnaroundMode: 'inherit', fileFormatMode: 'inherit',
+        active: true, sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
+      // The paper sizes the shop set up at onboarding; A3 needs its own.
+      store.catalogOptionGroups.push({ id: `size_${itemId}`, catalogItemId: itemId, name: 'Size', kind: 'spec', required: true,
+        sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
+      sizes.forEach((size, sortOrder) => store.catalogOptions.push({ id: `size_${itemId}_${size}`, optionGroupId: `size_${itemId}`,
+        label: size, specBinding: { fieldCode: 'size', value: size }, active: true, priceModifierMinor: 0, sortOrder,
+        version: 1, createdAt: AT, updatedAt: AT }));
+    }
+  }
+}
+
+test('Express previews queued behind upload analyses are ready in seconds, and the printer list stays complete and fast while the domain lock is held', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
+  // Only the seeded Express shops: the fixture's flyer shops are not printers.
+  for (const item of store.catalogItems) item.active = false;
+  seedShops(store);
+  const objects = new Map();
+  const sources = [['backlog_1', previewPdf(), 2, 'other'], ['backlog_2', previewPdf(), 2, 'other'],
+    ['doc', previewPdf(), 2, 'client'], ['a3', planPdf(842, 1191), 1, 'client'], ['plan', planPdf(1728, 2592), 1, 'client']];
+  for (const [fileId, bytes, pageCount, ownerId] of sources) {
+    const file = artwork(fileId, bytes, pageCount, ownerId);
+    objects.set(file.objectKey, bytes);
+    store.files.push(file);
+    // Just uploaded: each waits for its upload-time source analysis.
+    queueColourRequest(file, sourceColourRequest(store.settings), AT);
+  }
+  await db.transaction(() => saveStore(db, store));
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: async (req, res) => {
+    const [, bucket, ...parts] = new URL(req.url, 'http://storage').pathname.split('/');
+    const key = parts.join('/');
+    if (!key && bucket) { res.writeHead(200).end(); return; }
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      objects.set(key, Buffer.concat(chunks));
+      res.writeHead(200, { ETag: '"fixture"' }).end();
+      return;
+    }
+    const bytes = objects.get(key);
+    if (!bytes) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'Content-Length': bytes.length, ETag: '"fixture"' }).end(req.method === 'HEAD' ? undefined : bytes);
+  } });
+
+  const common = { copies: 1, printVersion: 2, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  const kinds = {
+    documents: { productType: 'documents', file: { ...common, fileId: 'doc', paper: 'a4', colourMode: 'auto', orientation: 'auto' } },
+    a3: { productType: 'documents', file: { ...common, fileId: 'a3', paper: 'a3', colourMode: 'auto', orientation: 'auto' } },
+    plans: { productType: 'plans', file: { ...common, fileId: 'plan', paper: '24x36', planType: 'whiteprint', colour: 'bw', orientation: 'auto' } },
+  };
+  // The client's Preview step: every print type asks at once and polls until ready.
+  const started = performance.now();
+  const prepared = Object.fromEntries(await Promise.all(Object.entries(kinds).map(async ([kind, { productType, file }]) => {
+    let result;
+    do {
+      result = await api('client', 'POST', '/express/preview', { productType, files: [file] });
+      if (result.status !== 202) break;
+      await delay(250);
+    } while (performance.now() - started < PREVIEW_BUDGET_MS);
+    const elapsed = Math.round(performance.now() - started);
+    t.diagnostic(`${kind} preview ready after ${elapsed} ms`);
+    assert.equal(result.status, 200, `${kind} still preparing after ${elapsed} ms: ${JSON.stringify(result.body)}`);
+    assert.equal(result.body.files[0].status, 'ready', JSON.stringify(result.body.files[0].fallback));
+    return [kind, { ...file, previewKey: result.body.files[0].analysisKey }];
+  })));
+
+  const expected = {
+    documents: SHOPS.filter(shop => shop.express),
+    a3: SHOPS.filter(shop => shop.express && shop.a3),
+    plans: SHOPS.filter(shop => shop.express && shop.plans),
+  };
+  const printers = kind => api('client', 'POST', '/express/shops', { location, fulfillmentMode: 'pickup',
+    productType: kinds[kind].productType, files: [prepared[kind]], sort: 'nearest', shopsOnly: false, verifiedOnly: false,
+    acceptFirst: true, includeUnavailable: true });
+  const serverTiming = response => Object.fromEntries(String(response.headers.get('server-timing')).split(',')
+    .map(part => /^\s*(\w+);dur=([\d.]+)/.exec(part)).filter(Boolean).map(([, name, value]) => [name, Number(value)]));
+
+  // A long mutation (a whole-store save, a sweep) holds the domain lock.
+  const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await holder.connect();
+  t.after(() => holder.end());
+  await holder.query('BEGIN');
+  await holder.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
+  try {
+    for (const kind of Object.keys(kinds)) {
+      const before = performance.now();
+      const response = await printers(kind);
+      const elapsed = performance.now() - before;
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      const timing = serverTiming(response);
+      t.diagnostic(`${kind} printer list: ${Math.round(elapsed)} ms, ${response.body.shops.length} cards, ${JSON.stringify(timing)}`);
+      assert.ok(elapsed < PRINTER_LIST_BUDGET_MS, `${kind} printer list took ${Math.round(elapsed)} ms`);
+      assert.equal(timing.lock, 0);
+      const ids = shops => shops.map(shop => shop.supplierId).sort();
+      const available = response.body.shops.filter(shop => shop.expressAvailable !== false);
+      assert.deepEqual(ids(available), expected[kind].map(shop => shop.id));
+      assert.ok(available.every(shop => shop.selectable && Number.isSafeInteger(shop.quote?.totalMinor)));
+      // Every other approved shop of the product family is still on the map, greyed after the printers.
+      const greyed = response.body.shops.filter(shop => shop.expressAvailable === false);
+      assert.deepEqual(ids(greyed), SHOPS.filter(shop => (kind !== 'plans' || shop.plans) && !expected[kind].includes(shop)).map(shop => shop.id));
+    }
+    // A poll whose preparation is already queued or done writes nothing and answers.
+    const poll = await api('client', 'POST', '/express/preview', { productType: 'documents', files: [kinds.documents.file] });
+    assert.equal(poll.status, 200);
+    assert.equal(serverTiming(poll).lock, 0);
+    // A poll that must queue a preparation still commits it under the lock.
+    let answered = false;
+    const queueing = api('client', 'POST', '/express/preview', { productType: 'documents',
+      files: [{ ...kinds.documents.file, orientation: 'landscape' }] }).then(response => { answered = true; return response; });
+    await delay(750);
+    assert.equal(answered, false, 'a preparation was queued without the domain lock');
+    await holder.query('COMMIT');
+    const queued = await queueing;
+    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    const saved = (await loadStore(db)).files.find(file => file.fileId === 'doc').colourAnalyses;
+    assert.ok(saved.some(job => job.key === queued.body.files[0].analysisKey));
+  } finally {
+    await holder.query('ROLLBACK').catch(() => {});
+  }
+});

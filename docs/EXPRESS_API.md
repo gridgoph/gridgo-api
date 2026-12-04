@@ -924,6 +924,12 @@ existing colour worker. It returns `202 {files:[{fileId,analysisKey,status}]}` w
 pending; repeat the same POST to read the result without adding another job.
 A failed job may be retried with top-level `retry:true` after 30 seconds. No
 renderer runs inside the HTTP mutation transaction.
+The worker runs these preparations before upload-time source analyses and keeps
+taking jobs until none is pending: one queued while another file converts is
+next, never left for the lifecycle tick. A poll that queues nothing, and the
+file-aware printer read `POST /express/shops`, read one database snapshot
+without waiting for the domain lock; a poll that must queue runs again as a
+mutation.
 Plans previously refused at the document raster limit are requeued on the
 next preview request after that cooldown.
 
