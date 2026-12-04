@@ -5,7 +5,7 @@ import { createDatabase } from '../src/database.js';
 import {
   loadStore,
   saveStore,
-  loadUploadIntakeStore,
+  loadUploadIntakeStore, loadUploadMetadataStore,
   loadClientSaveStore,
 } from '../src/postgres-store.js';
 import {
@@ -311,3 +311,22 @@ test(
     });
   }
 );
+
+test('a personal upload rechecks current identity in one query and reads the team graph for shop context', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  await db.query("INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at) VALUES('supplier','client','staff','active',$1,$1)", [AT]);
+  const { db: probe, queries } = instrument(db);
+  const metadata = await loadUploadMetadataStore(probe, 'clerk_client', { role: 'client' });
+  const intake = await loadUploadIntakeStore(db, 'clerk_client');
+  assert.equal(queries.length, 1);
+  assert.deepEqual(metadata.users, intake.users.filter(user => user.id === 'client'));
+  assert.deepEqual(metadata.approvalCases, intake.approvalCases.filter(row => row.userId === 'client'));
+  assert.deepEqual(metadata.settings, intake.settings);
+  await db.query("UPDATE users SET account_status='suspended',account_status_reason='test',account_status_by='ops',account_status_at=now() WHERE id='client'");
+  const rechecked = await loadUploadMetadataStore(db, 'clerk_client', {});
+  assert.equal(rechecked.users[0].accountStatus, 'suspended');
+  const shop = await loadUploadMetadataStore(db, 'clerk_client', { role: 'supplier', shopId: 'supplier' });
+  assert.ok(shop.shopMemberships.some(row => row.userId === 'client' && row.shopId === 'supplier'));
+});

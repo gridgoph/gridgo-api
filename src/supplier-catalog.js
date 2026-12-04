@@ -626,7 +626,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
 export function publicSupplierShop(store,supplierId) {
   return homePrinterResponse(store,publicSupplierShopInternal(store,supplierId),null);
 }
-function publicSupplierShopInternal(store, supplierId) {
+function publicSupplierShopInternal(store, supplierId, summaryOnly = false) {
   const owner = (store.users || []).find(row => row.id === supplierId);
   if (!supplierAccountIsActive(owner?.accountStatus)) return null;
   const membership = (store.userRoleMemberships || []).some(
@@ -639,19 +639,23 @@ function publicSupplierShopInternal(store, supplierId) {
   const profile = (store.supplierProfiles || []).find((candidate) => candidate.userId === supplierId);
   if (!profile) return null;
   if(approval?.status!=='approved'&&supplierMatchBlockersFor(store)(supplierId,profile).length)return null;
+  const published = approvedCatalogView(store);
+  const revisions = summaryOnly && published !== store ? new Map(published.catalogItems.map(item => [item.id, item])) : null;
   const services = (store.supplierServices || [])
     .filter((service) => service.supplierId === supplierId && service.state === "live")
     .sort(compareSortOrder)
     .map((service) => {
-      const items = (store.catalogItems || [])
-        .filter((item) => item.supplierServiceId === service.id)
-        .sort(compareSortOrder)
-        .map((item) => publicCatalogItem(store, item))
-        .filter(Boolean);
+      const own = (store.catalogItems || []).filter(item => item.supplierServiceId === service.id);
+      const categoryCode = activeCategory(store, service.categoryCode)?.code || service.categoryCode;
+      if (summaryOnly) {
+        const count = own.filter(item => !catalogItemBlockers(published, revisions?.get(item.id) || item, { publicOnly: true }).length).length;
+        return count ? { categoryCode, count } : null;
+      }
+      const items = own.sort(compareSortOrder).map(item => publicCatalogItem(published, item)).filter(Boolean);
       return items.length ? {
         id: service.id,
         version: service.version || 1,
-        categoryCode: activeCategory(store, service.categoryCode)?.code || service.categoryCode,
+        categoryCode,
         pricingBasis: service.pricingBasis,
         ...productionProjection(service, displayProductionDayMinutes(store, service.supplierId), ["turnaround", "standardTurnaround"]),
         turnaroundHours: Object.hasOwn(service, "standardTurnaroundHours")
@@ -675,11 +679,11 @@ function publicSupplierShopInternal(store, supplierId) {
     shop: profile.shop,
     media: profile.homePrinter ? [] : publicShopMedia(store, supplierId),
     categories: [...new Set(services.map((service) => service.categoryCode))],
-    services,
+    ...(summaryOnly ? { itemCount: services.reduce((n, service) => n + service.count, 0) } : { services }),
   };
 }
 
-export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } = {}) {
+export function publicSupplierShops(store, { categoryCode, cursor, includeBoards = false, limit = includeBoards ? 4 : 20 } = {}) {
   const resolved = categoryCode ? activeCategory(store, categoryCode)?.code : null;
   if (categoryCode && !resolved) {
     throw new CatalogError(400, "invalid_category_code", "Choose an active governed category.", { categoryCode });
@@ -689,7 +693,9 @@ export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } 
     .sort((left, right) => left.userId.localeCompare(right.userId));
   const shops = [];
   for (const profile of profiles) {
-    const shop = publicSupplierShop(store, profile.userId);
+    // Only the existence of the next visible shop is needed for the cursor.
+    const summaryOnly = !includeBoards || shops.length === limit;
+    const shop = homePrinterResponse(store, publicSupplierShopInternal(store, profile.userId, summaryOnly), null);
     if (!shop) continue;
     if (resolved && !shop.categories.includes(resolved)) continue;
     shops.push({
@@ -700,7 +706,8 @@ export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } 
       shop: shop.shop,
       media: shop.media,
       categories: shop.categories,
-      itemCount: shop.services.reduce((count, service) => count + service.items.length, 0),
+      itemCount: shop.itemCount ?? shop.services.reduce((count, service) => count + service.items.length, 0),
+      ...(includeBoards ? { services: shop.services } : {}),
     });
     if (shops.length > limit) break;
   }
