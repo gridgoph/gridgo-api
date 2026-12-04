@@ -1,7 +1,7 @@
 # GRIDGO Storage API contract
 
 [Shop handover](SHOP_HANDOVER_API.md) adds `finished_product_photo` (supplier,
-JPEG/PNG/WebP, 200 MiB, production only) and permits the assigned rider to upload
+JPEG/PNG/WebP, 100 MB, production only) and permits the assigned rider to upload
 and attach `packing_photo` after a version-2 unpacked inspection. Both follow
 private production-photo retention. Legacy packing-photo permissions remain as
 below; rider packing/signature references bind to the current inspection.
@@ -12,12 +12,12 @@ This is the authoritative contract for all three mobile apps. It covers client a
 
 GRIDGO uses the API as the **control plane** and MinIO as the **download data plane**:
 
-1. `POST /files` streams multipart bytes through the API. The API counts bytes, captures only signature bytes in memory, writes the upload to a temporary file, validates magic bytes, and then streams that file to MinIO. It never buffers the complete upload in RAM.
+1. `POST /files` streams file bytes from the multipart request to a temporary file and retains signature bytes for validation. After validation the API reads the spool into the MinIO SDK. The SDK buffers single PUTs up to 64 MiB and sends larger originals in bounded parts.
 2. The API creates a durable `pending_upload` file record **before** `PutObject`. A successful response is sent only after MinIO confirms the put and the record is durably changed to `ready`.
 3. `POST /files/:fileId/attach` separately binds a ready file to a domain record. It rechecks lifecycle state, uploader, purpose, detected media type, target ownership/state, metadata integrity, and MinIO object existence and byte size.
 4. `GET /files/:fileId/download-url` authorizes the caller from current domain relationships, checks the object, and returns a short-lived presigned GET. MinIO serves the bytes.
 
-Presigned GETs avoid routing 50–200 MiB artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
+Presigned GETs avoid routing large artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
 
 The prior NestJS API's broader shape—upload, presigned URL, inspect, get, delete, and my-uploads—was evaluated. This contract adopts upload, metadata get, presigned GET, and safe delete. The opt-in client library is `GET /me/files` below; it lists only files explicitly saved by the client. Binary inspection remains deferred.
 
@@ -139,13 +139,13 @@ Validation uses the filename extension, the declared part MIME when it is specif
 
 | Purpose | Upload role | Allowed detected types | Maximum |
 |---|---|---|---|
-| `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 200 MiB (`209715200`); DOCX 16 MiB (`16777216`) |
+| `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 100 MB (`99000000` bytes), DOCX 16 MiB (`16777216` bytes) |
 | `mockup` | client | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `payment_proof` | client | JPEG, PNG, WebP | 15 MiB (`15728640`) |
-| `production_photo` | supplier | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `finished_product_photo` | supplier | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `packing_photo` | supplier or rider; flow and assignment checked on attach | JPEG, PNG, WebP | 200 MiB (`209715200`) |
-| `fulfilment_proof` | supplier or rider; assignment checked on attach | JPEG, PNG, WebP, PDF | 200 MiB (`209715200`) |
+| `production_photo` | supplier | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `finished_product_photo` | supplier | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `packing_photo` | supplier or rider; flow and assignment checked on attach | JPEG, PNG, WebP | 100 MB (`99000000` bytes) |
+| `fulfilment_proof` | supplier or rider; assignment checked on attach | JPEG, PNG, WebP, PDF | 100 MB (`99000000` bytes) |
 | `delivery_photo` | rider | JPEG, PNG, WebP | 20 MiB (`20971520`) |
 | `handoff_signature` | rider | PNG | 2 MiB (`2097152`) |
 | `service_image` | supplier | JPEG, PNG, WebP | 20 MiB (`20971520`) |
@@ -153,6 +153,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 | `supplier_shop_image` | supplier | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `verification_document` | supplier, including pending | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `supplier_payout_qr` | supplier, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
+| `rider_payout_qr` | rider, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_logo` | ops/super | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `promotion_card_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `promotion_image` | ops/super | JPEG, PNG, WebP | 15 MiB (`15728640`) |
@@ -203,7 +204,7 @@ registry's uploadable types); clients must permit entering `measurement.pages`
 when a DOCX's detected count is null. This API change does not update any app.
 
 
-The upload request timeout defaults to 15 minutes. Clients may show transfer progress, but progress reaching 100% is **not success**. Only a `201` response containing `file.fileId` means MinIO storage and `ready` metadata both completed. Retry after any lost connection or non-201 response; never invent or reuse a guessed ID.
+The upload request timeout defaults to 15 minutes. Clients may show transfer progress. Wait for a successful response containing `file.fileId` before using the file. That response confirms both MinIO storage and `ready` metadata.
 
 ## POST /files — streamed upload
 
@@ -237,7 +238,25 @@ const response = await fetch(`${apiUrl}/files`, {
 
 Do not manually set the request `Content-Type`; React Native supplies the multipart boundary. The native fetch body streams from the file URI. Do not read the URI into base64 or a JavaScript buffer.
 
+Put `purpose` before `file` when the uploader controls part order. That lets the
+API enforce the purpose and DOCX limits while receiving the file. Native
+uploaders that put the file first still work. A declared multipart request over
+100,000,000 bytes gets `413 file_too_large` before the API reads its body,
+including when the request uses `Expect: 100-continue`. The 99,000,000-byte
+file cap leaves 1,000,000 bytes for multipart framing within that request limit.
+Once the API has the purpose and file headers, a smaller file limit allows up
+to 1 MiB beyond that limit for framing. The API also counts actual file bytes,
+including when the request has no declared length. Compare against `maxBytes`
+for exact validation and display the server's “100 MB” limit for these uploads.
+If a client is already sending, the API sends the refusal and briefly discards
+incoming bytes without spooling them, so an immediate socket close does not
+hide the response.
+
 Success: `201 { "file": File }`; returned `file.state` is always `ready`, `references` is initially `[]`, and `objectKey` is absent.
+
+An optional `Idempotency-Key` header accepts 1–200 letters, digits, dots, underscores, colons, or hyphens. Generate one key per upload and reuse it after a lost response, with the same file bytes, filename, MIME type, purpose, and saved-files choice. A matching ready upload returns `200 { "file": File }` with its original ID. Keys are scoped to the authorized uploader, file owner, and purpose. Reusing a key with changed upload details returns `409 idempotency_key_conflict`. While the original attempt is pending, the API returns `409 upload_in_progress` with `Retry-After: 1`. A compensated attempt that never became ready may be retried with its key. A file removed after it became ready returns `409 idempotency_file_unavailable`; start a new upload with a new key.
+
+Upload `Server-Timing` adds `receive`, `check`, `meta`, `store`, and `total` in milliseconds. The metadata phase combines both transactions, including lock waits. The request log records the phases with an opaque request ID.
 
 For an opted-in upload, quota is reserved in the same transaction that creates `pending_upload`, before MinIO receives bytes. Concurrent uploads/saves cannot overspend it. A failed upload's durable pending row counts until compensation or normal unused-upload cleanup tombstones it; opt-in retention protects only ready files, not abandoned uploads. Saving payment, invoice, verification, delivery or any other evidence is refused with `400 saved_file_purpose_not_allowed`. Invalid save-flag text is `400 invalid_saved_file_choice`.
 
@@ -410,6 +429,8 @@ For older order-level references, the API uses the line snapshots when available
 
 Auth for `verification_document` is intentionally stricter and never inherits order/service visibility: only the supplier owner, `ops_admin`, or `super_admin` may read metadata or request a download URL. Another supplier, client, and rider always receive `403 forbidden`, even if a malformed legacy reference points at one of their orders/services. Supplier document lists use `GET /users/:id/verification-documents` as specified in `docs/OPERATIONAL_MODEL_V2_API.md`.
 
+`rider_payout_qr` is bound through [the rider payout account](RIDER_ONBOARDING_API.md#private-rider-payout-qr). Only the rider owner and Operations/Super Admin can read it.
+
 `rider_verification_document` is likewise private to its rider owner and Operations/Super Admin. It never inherits order or service visibility.
 
 Success: `200 { "file": File }`.
@@ -566,14 +587,14 @@ The retired states `supplier_proof_review`, `supplier_proof_changes_requested`, 
 | 409 | `transition_not_allowed` | Requested order step is not reachable from the current state/role; refresh and use an available action. |
 | 409 | `storage_object_missing` | Ready metadata has no MinIO object; upload and attach a replacement. |
 | 409 | `storage_object_mismatch` | MinIO byte size differs from metadata; upload and attach a replacement. |
-| 413 | `file_too_large` | Purpose limit exceeded; choose a smaller file. Response includes `purpose`, `maxBytes`, `maxMiB` when known. |
+| 413 | `file_too_large` | The file or multipart request exceeds the applicable limit. Response includes `maxBytes`, `maxMiB` and `purpose` when known. |
 | 413 | `request_body_too_large` | Non-file JSON exceeds 1 MiB; remove extra data. |
 | 415 | `multipart_required` | Upload is not multipart; send `FormData`. |
 | 415 | `invalid_file_type` | Unsupported, mismatched, or purpose-ineligible format. Response includes a plain `message`, `purpose`, `allowedContentTypes`, and `reason`: `content_type_not_allowed`, `file_type_mismatch`, `purpose_media_type_not_allowed`, or `heic_not_supported`. Export to an accepted format. |
 | 503 | `minio_unavailable` | MinIO is unreachable; run `docker compose up -d --wait` and retry. Non-file endpoints remain available. |
 | 503 | `storage_initializing` | Boot-time MinIO recovery is still running; wait briefly and retry the file action. |
 
-Upload validation runs before storage access, including during storage recovery. Dashboards should show the response `message` for `invalid_file_type`, and the `maxMiB`/`maxBytes` limit for `file_too_large`; reserve a storage-unavailable message for `503 minio_unavailable` or `storage_initializing`. Type errors formerly returned the individual reason as the top-level `error`; that detail now lives in `reason`.
+Upload validation runs before storage access, including during storage recovery. Dashboards should show the response `message` for `invalid_file_type` and `file_too_large`. Use `maxBytes` for exact size checks. Reserve a storage-unavailable message for `503 minio_unavailable` or `storage_initializing`. Type errors formerly returned the individual reason as the top-level `error`. That detail now lives in `reason`.
 
 No file route returns raw SDK exceptions, stack traces, credentials, or standalone bucket/key metadata. The one deliberate exception is the authorized presigned URL, whose signed path necessarily contains the bucket and key and must remain opaque.
 
@@ -587,7 +608,7 @@ No file route returns raw SDK exceptions, stack traces, credentials, or standalo
 | Persist signed/raw URLs as identity | Prohibited; persist only `fileId`. URLs are ephemeral response data. |
 | Rewrite host after signing | Prohibited; signer uses fixed `MINIO_PUBLIC_URL`. |
 | Trust extension or declared MIME alone | Prohibited; extension, optional specific declared MIME, and magic bytes must agree. |
-| Turn 200 MiB into multiple buffers | Avoided; multipart is streamed to disk, with only parser tail/signature bytes retained, then disk is streamed to MinIO. |
+| Create multiple whole-file buffers for a large upload | Multipart intake retains the parser tail and signature bytes while spooling to disk. The MinIO SDK uses bounded multipart buffers for a large transfer. |
 | Assume object put + database commit are atomic | Avoided; pending record first, ready commit second, compensating delete, and boot reconciliation. |
 | Delete referenced evidence on uploader request | Only Super Admin with a reason, or a client’s own artwork after completion; open cases always block. |
 | API uses root credentials | Prohibited; Compose provisions a separate bucket-policy API user. Root credentials are init/console only. |
@@ -630,9 +651,13 @@ Progress images use the same private read gate as artwork. The client gallery an
 
 ## Artwork visual previews
 
-PDF artwork has a **first-page PNG rendition**, generated once
-when the upload becomes ready. Existing ready files are rendered lazily on the
-first preview request. JPEG/PNG/WebP use their original image bytes. Original
+PDF artwork has a **first-page PNG rendition**. `POST /files` returns the ready
+original with `file.preview.status: "pending"`, then the API renders the first
+page in the background. Read `GET /files/:fileId` for the updated state or use
+`preview.downloadUrlPath` to resolve and sign the preview. That route renders
+on demand if needed, including for older ready uploads. An owning client
+stream receives a `files` invalidation when the preview state changes.
+JPEG/PNG/WebP use their original image bytes. Original
 upload/download behavior, inspection measurements, page-count metadata and
 Operations' print-readiness decision are unchanged. A preview is advisory,
 not a print-ready conversion. Word previews are deferred to a separate isolated
@@ -723,8 +748,9 @@ are not included. Poppler rasterizes only page 1 to at most 1600 pixels on the
 long edge. There is no new npm runtime dependency. Each render has a private
 temporary directory, no inherited API credentials, a 25-second wall-clock
 timeout, 20 CPU seconds, 1 GiB virtual-memory and 8 MiB per-output-file limits.
-PDF source reads are bounded at 64 MiB. One render runs across API replicas at
-a time. Temporary data is removed after success or failure.
+PDF source reads are bounded at 64 MiB. PDFs above that size can still be uploaded
+up to the artwork cap and downloaded as originals. One render runs across API
+replicas at a time. Temporary data is removed after success or failure.
 
 The existing DOCX upload/package limits and stricter preview inspection helper
 remain intact, including guards against active content disguised by extension.

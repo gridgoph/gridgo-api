@@ -30,10 +30,19 @@ export function documentCapabilities(value) {
   return result;
 }
 
-/** Absence preserves released listings. New capabilities fail closed on an explicit unsupported request. */
+/** Ask price listings follow the shop's declared service capabilities per print. */
+export function declaredDocumentRequestSupported(store, supplierId, request) {
+  const services = (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.documentCapabilities);
+  return !services.length || services.some(service => service.state === 'live' && documentRequestSupported(store,
+    { supplierId, supplierServiceId: service.id, subcategoryCode: 'document_printing' }, request));
+}
+
+/** Absence on ordinary released listings preserves their existing behavior. */
 export function documentRequestSupported(store,item,request={}) {
   const home=store.supplierProfiles?.find(p=>p.userId===item?.supplierId&&p.homePrinter);
   if(home&&(!request.expressPrint||item?.subcategoryCode!=='document_printing'||!['short','a4','long'].includes(request.expressPrint.paper)))return false;
+  if (item?.subcategoryCode === 'document_printing' && item.templateData?.expressAskPrice
+    && !declaredDocumentRequestSupported(store, item.supplierId, request)) return false;
   const service=(store.supplierServices||[]).find(s=>s.id===item?.supplierServiceId);
   const capability=service?.documentCapabilities;
   if (!capability || item?.subcategoryCode!=='document_printing') return true;

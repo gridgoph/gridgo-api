@@ -19,7 +19,7 @@ GRIDGO is a centralized Davao printing platform connecting clients, accredited p
 |---|---|---|
 | client | Clerk sign-in then `POST /auth/clerk/activate`; optional fixed business application | personal access is immediate; business capabilities require approval |
 | supplier | Clerk sign-in then fixed supplier enrollment; an existing identity keeps its other memberships | Live service review remains required; complete pending shops may match online under verification limits |
-| rider | Clerk sign-in then fixed rider enrollment, document intake, and explicit submit | Operations approval required for dispatch |
+| rider | Clerk sign-in then fixed rider enrollment, document intake, and explicit submit | Starter dispatch after required evidence, then unlimited dispatch after approval |
 | ops_admin | Super Admin role assignment | database role is authoritative |
 | super_admin | one-time CLI bootstrap for the first admin; later audited role assignment | database role is authoritative |
 

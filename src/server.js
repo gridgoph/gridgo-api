@@ -1,10 +1,19 @@
+import { publicExpressLocation } from './express-unavailable-shops.js';
+import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
+  expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
+import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
 import { scanChatMedia } from './chat-media-privacy.js';
 import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
-import { riderVerification, requestRiderReupload, notifyRiderReview } from './rider-onboarding.js';
+import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
+import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
+  resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
+import { riderCase, hasStartedRiding, STARTER_JOB_LIMIT, RIDER_PAYOUT_QR_PURPOSE } from './rider-starter.js';
+import { RIDER_PAYOUT_CONSENT, riderPayoutAccountProjection, saveRiderPayoutAccount } from './rider-payout-account.js';
 import { completeRiderCommission, routeRiderCommissionFree, commissionReminderDue, queueCommissionReminders } from './rider-commission-free.js';
+import { creditRiderDelivery, routeRiderPayouts, riderPayoutWorkDue, runRiderPayouts } from './rider-payouts.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { homePrinterResponse, homePrinterStatus, homeSettings, homeProfile, snapshotHomePrinter } from './home-printers.js';
 import { routeHomePrinters } from './home-printer-routes.js';
@@ -31,13 +40,14 @@ import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './sho
 import { isExpressDocumentOrder } from './express-offers.js';
 import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
-import { expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
+import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
-import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, offerTimeoutSeconds } from './dispatch-offers.js';
+import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, recordStarterAcceptance, offerTimeoutSeconds } from './dispatch-offers.js';
 import { routeCash, collectCash, cashRequest, settleCashRedelivery } from './cash-routes.js';
 import { hydrateCashWallets, reserveCash } from './cash-ledger.js';
 import { cashAmounts, cashCovered, cashFail, cashSettings } from './cash-policy.js';
@@ -69,7 +79,7 @@ import { matchTesterInvites, reconcileTesterInvite, publicTesterInvites } from '
 import { testerBudget } from './tester-rewards.js';
 import { testerProgress, publicFoundingTester, reconcileFoundingTester, recordTesterCartStep, remindFoundingTesters } from './founding-testers.js';
 import { isReviewData, sameReviewData, setReviewData, reviewReportView, includeReviewData, enforceReviewData, labelReviewNotifications, assertReviewMoneyAllowed, markReviewPayment } from './review-data.js';
-import { orderFileReadStore } from './order-file-access.js';
+import { canReadOrderArtwork, orderFileReadStore } from './order-file-access.js';
 import { mapConcurrent } from './concurrent-map.js';
 import { syncSupplierPerformance, routeSupplierPerformance } from './supplier-performance.js';
 import { gatherIssueEvidence, problemPhotos, publicIssue } from './issue-evidence.js';
@@ -91,7 +101,7 @@ import { feeSchedule, feeSettings, nextFeeSettings, serviceFeePreview } from './
 import { organizationFeeMoney } from './organization-money.js';
 import { riderPackingFlow, finishedProductPhotos, currentInspection, inspectedPackingPhotos, claimBlocksHandover, handoverRequirements } from './shop-handover.js';
 import { createArtworkPreviews, isPreviewDocument, logPreviewFailure } from './artwork-preview.js';
-import { appendAudit, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
+import { appendAudit, currentAuditActor, deriveMissingAudit, readAudit, setAuditActor, withAuditRequest } from './audit.js';
 import { parseGridgoApp, riderPacksMinimumBuilds, isRiderCustodyRoute, riderPacksUpdateRequired } from './app-builds.js';
 import { syncSupplierInvoiceExpectations, routeSupplierInvoices } from './supplier-invoices.js';
 import { routeSurveys } from './survey-routes.js';
@@ -160,11 +170,11 @@ import { createTokenValidator } from "./push-token-validation.js";
 import { pushStats } from "./push-stats.js";
 import { deriveDomainEvents, notifyAdmins } from "./domain-events.js";
 import { originalDomainStore } from "./postgres-store.js";
-import { clientSaveScope, isClientSavePath, saveMaintenanceView } from './save-scope.js';
+import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceView } from './save-scope.js';
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
 import { TEST_OPERATIONS_FORBIDDEN, isTestOperationsUser, mergeTestOperationsView, reviewSubject, testOperationsRouteAllowed, testOperationsView } from "./test-operations.js";
-import { hasRole, hasSupplierAppAccess, approvedRole, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible } from "./notifications.js";
+import { hasRole, hasSupplierAppAccess, approvedRole, riderCanWork, riderCanReceiveOrder, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible } from "./notifications.js";
 import { availableDispatch, dispatchWorkHeld, riderOfferVisible } from "./dispatch-policy.js";
 import { requireShopDispatchHours } from './shop-dispatch-hours.js';
 import http from "node:http";
@@ -390,12 +400,21 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isOrderSubresourceReadPath,
-  loadHotReadStore,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
+  loadCheckoutPreflightStore,
   loadStore,
-  loadUploadIntakeStore,
+  loadUploadIntakeStore, loadUploadMetadataStore,
+  readFileRecord,
+  saveArtworkPreviewPage,
+  readUploadReplay,
+  recordUploadKey,
+  savedUploadBytes,
+  insertPendingUpload,
+  finishPendingUpload,
+  appendUploadAudit,
   loadColourSourceStore,
   loadColourSaveStore,
   loadClientBootstrapStore,
@@ -425,7 +444,16 @@ validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
 const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
   loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
-const artworkPreviews = createArtworkPreviews({ database, storage: objectStorage, load: () => load(), save: store => save(store), now });
+const artworkPreviews = createArtworkPreviews({
+  database, storage: objectStorage, now,
+  readFile: (fileId, options) => readFileRecord(database, fileId, options),
+  savePage: (file, page, state) => saveArtworkPreviewPage(database, file, page, state),
+  onChange: async file => {
+    const store = await loadDeliveryStore(database, { userIds: [file.ownerId] });
+    queueInvalidate(store, { resource: 'files', id: file.fileId, userIds: [file.ownerId] });
+    await realtimeTransport.enqueue(store, []);
+  },
+});
 // Push is optional configuration, not a startup requirement. A hosted pilot
 // without a usable service-account file must still serve every route — the
 // phones simply fall back to in-app and SSE delivery — because the deploy that
@@ -524,7 +552,45 @@ async function broadcastPlayOptin({ app, recipientIds, actor, at }) {
   return announcement;
 }
 
-async function save(view, { notificationsOnly = false } = {}) {
+function shortExpressArtworkUrl(store, user, file) {
+  return user.role === 'supplier' && file?.purpose === 'artwork' && file.references?.some(ref => ref.type === 'order'
+    && store.orders.some(order => order.id === ref.id && expressScopedArtworkActive(store.settings, order)));
+}
+
+function scopedShopArtwork(store, user, orderId, fileId) {
+  const order = store.orders.find(order => order.id === orderId);
+  const file = findFile(store, fileId);
+  if (user?.role !== 'supplier' || order?.supplierId !== user.id || !supplierCanWork(store, user.id)
+    || !expressScopedArtworkReads(order).some(read => read.fileId === fileId)
+    || !canReadOrderArtwork(user, store, order, fileId, 'artwork', file)) {
+    throw new AttachmentError(403, 'forbidden', 'This artwork is unavailable on this Express order.');
+  }
+  authorizeFileRead(user, store, file);
+  if (file.state !== 'ready' || file.purpose !== 'artwork' || !file.objectKey || file.deleteRequestedAt || file.deletedAt) {
+    throw new AttachmentError(409, 'artwork_not_ready', 'This artwork is no longer ready to download.');
+  }
+  return { order, file };
+}
+
+async function recordArtworkDownloadAuthorization(req, store, user, file, orderIds) {
+  for (const orderId of orderIds) {
+    const order = store.orders.find(order => order.id === orderId);
+    if (order && fileAccessJobs(store, user, order, file).length) {
+      recordShopFileAccess(store, user, order, file, { action: 'download_authorized',
+        deviceId: req.headers['x-gridgo-device-id'] || 'unspecified', at: now() });
+    }
+  }
+  audit(store, { actor: user, action: 'artwork.download_authorized', entityType: 'file', entityId: file.fileId,
+    orderId: orderIds.length === 1 ? orderIds[0] : null,
+    detail: { purpose: file.purpose }, before: null, after: { authorized: true } });
+  await save(store);
+}
+
+function save(view, options) {
+  return timeRequestPhase('save', () => saveDomain(view, options));
+}
+
+async function saveDomain(view, { notificationsOnly = false } = {}) {
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -603,8 +669,17 @@ async function save(view, { notificationsOnly = false } = {}) {
   const before = new Map((originalDomainStore(store)?.orders || []).map(order => [order.id, order]));
   if (scope) await assertStoredOrderPaymentGuards(database);
   for (const order of maintenance.orders || []) {
+    if (order.state === 'cancelled' && discussionActive(order)) {
+      resolvePriceDiscussion(store, order, 'cancelled', { at: now(), id, actor: currentAuditActor() });
+      order.shopAcceptance.status = 'withdrawn';
+    }
     if(!scope) awardExpressFriendPass(store,order,before.get(order.id),{id,at:now()});
     if(order.orderType==='express' && order.expressOrder.events.at(-1)?.state!==expressStatus(order)) expressEvent(store,order,expressStatus(order),{id,at:now()});
+    const previous = before.get(order.id);
+    if (replacementWorkHold(order) && previous && (previous.state !== order.state
+        || previous.supplierId !== order.supplierId || previous.shopRecovery?.status !== order.shopRecovery?.status)) {
+      throw Object.assign(new Error('Resolve the pending file replacement before changing the order.'), { status: 409, code: 'express_file_replacement_pending' });
+    }
     if (before.get(order.id)?.state !== order.state && ["payment_authorized", "production"].includes(order.state)) assertApprovalBeforeProceeding(order);
     const topUpPending = changesFor(store, order).some(row => row.status === 'pending_confirmation' && awaitedTopUp(order, row));
     if (changePaymentPending(store, order) && (!changeWindowOpen(order)
@@ -626,6 +701,12 @@ async function save(view, { notificationsOnly = false } = {}) {
     if (before.get(order.id)?.state !== order.state && ['ready_for_dispatch', 'awaiting_collection'].includes(order.state)) {
       prepareHandover(store, order, { at: now() });
     }
+    if (order.state === 'cancelled' && before.get(order.id)?.state !== 'cancelled' && order.starterRiderAcceptances) {
+      for (const riderId of Object.keys(order.starterRiderAcceptances)) {
+        queueInvalidate(store, { resource: 'identity', userIds: [riderId] });
+        queueInvalidate(store, { resource: 'approvals', id: riderCase(store, riderId)?.id });
+      }
+    }
   }
   syncSupplierPerformance(store, { at: now(), id, clockStore: originalDomainStore(store) || store,
     ...(scope ? { orderIds: maintenance.orders.map(order => order.id) } : {}) });
@@ -646,7 +727,12 @@ async function save(view, { notificationsOnly = false } = {}) {
   deriveMissingAudit(store, originalDomainStore(store));
   recordOrderActions(store, originalDomainStore(store));
   await syncShopChatEvents(database, store, originalDomainStore(store), now());
-  deriveDomainEvents(store, originalDomainStore(store), {createId:id,at:now()});
+  // Shop details invalidate the public catalogue and every supplier's
+  // availability. Resolve those audiences without hydrating their accounts.
+  const catalogueAudience = scope?.supplierProfileSave ? (await database.query(`SELECT u.id, EXISTS (
+    SELECT 1 FROM user_role_memberships m WHERE m.user_id=u.id AND m.role='supplier'
+  ) AS supplier FROM users u ORDER BY u.position`)).rows : null;
+  deriveDomainEvents(store, originalDomainStore(store), { createId: id, at: now(), catalogueAudience });
   sweepGroups(store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
@@ -733,7 +819,7 @@ async function legalResponse(req, res, url, user = null) {
   if (result.csv != null) {
     res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="legal-acceptances.csv"',
-      'Access-Control-Expose-Headers': 'X-Next-Offset',
+      'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset, Date',
       ...(result.nextOffset != null ? {'X-Next-Offset':String(result.nextOffset)} : {}) });
     res.end(result.csv);
   } else send(res,result.status,result.body);
@@ -805,29 +891,62 @@ function now() {
 
 async function compensatePendingFile(fileId, objectKey) {
   try {
+    // A commit may have reached PostgreSQL even if the connection lost its reply.
+    const pending = await readFileRecord(database, fileId);
+    if (pending?.state !== 'pending_upload') return;
     await objectStorage.deleteObject(objectKey);
     await enqueueMutation(async () => {
-      const latestStore = await load();
-      const latestFile = findFile(latestStore, fileId);
+      const latestFile = await readFileRecord(database, fileId);
       if (latestFile?.state !== "pending_upload") return;
       markFileDeleted(latestFile, now());
-      await save(latestStore);
+      await finishPendingUpload(database, latestFile);
     });
   } catch {
     // The pending record is the durable reconciliation marker for the next successful boot.
   }
 }
 
+let previewDrainBusy = false;
+let previewRetryTimer;
+async function drainArtworkPreviews() {
+  if (previewDrainBusy || storageInitializing) return;
+  previewDrainBusy = true;
+  try {
+    for (;;) {
+      const { rows: [job] } = await database.query(
+        'SELECT file_id FROM artwork_preview_queue ORDER BY queued_at, file_id LIMIT 1',
+      );
+      if (!job) break;
+      await artworkPreviews.prewarm(job.file_id);
+      await database.query('DELETE FROM artwork_preview_queue WHERE file_id=$1', [job.file_id]);
+    }
+  } catch (error) {
+    if (error.code === 'preview_busy') {
+      previewRetryTimer ??= setTimeout(() => {
+        previewRetryTimer = undefined;
+        void drainArtworkPreviews();
+      }, 1_000).unref();
+    } else {
+      console.warn('artwork preview queue deferred');
+    }
+  } finally {
+    previewDrainBusy = false;
+  }
+}
+
+function validateUploadKey(value) {
+  if (value === undefined) return;
+  if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(value)) {
+    throw new AttachmentError(400, 'invalid_idempotency_key', 'Use a 1 to 200 character Idempotency-Key.');
+  }
+}
+
 function writeJsonResponse(res, status, body) {
   if (res.writableEnded || res.destroyed) return;
-  if (status >= 400 && body && typeof body === "object") {
-    res.gridgoError = typeof body.error === "string" ? body.error : "";
-    res.gridgoErrorFields =
-      body.fields && typeof body.fields === "object" ? Object.keys(body.fields) : [];
-  }
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    ...(res.requestTrace?.upload && { "Content-Length": Buffer.byteLength(payload) }),
     ...(res.gridgoCorsHeaders || {}),
   });
   res.end(payload);
@@ -931,6 +1050,7 @@ async function verifiedClerkWebhookEvent(req) {
 }
 
 function readBody(req) {
+  if (req.gridgoBodyError) return Promise.reject(req.gridgoBodyError);
   if (Object.hasOwn(req, "gridgoParsedBody")) return Promise.resolve(req.gridgoParsedBody);
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -1035,6 +1155,8 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
+    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
+    expressFileReplacementDirectUrlsDrainUntil: settings.expressFileReplacementDirectUrlsDrainUntil ?? null,
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
@@ -1181,7 +1303,7 @@ async function verifiedClerkClaimsFor(req) {
   const token = m?.[1] || null;
   if (!token) return null;
   if (!req.gridgoVerifiedClaims) {
-    req.gridgoVerifiedClaims = await verifyClerkClaims(token, AUTH);
+    req.gridgoVerifiedClaims = await timeRequestPhase("auth", () => verifyClerkClaims(token, AUTH));
   }
   return req.gridgoVerifiedClaims;
 }
@@ -1200,7 +1322,7 @@ async function testOperationsSession(req) {
 async function authenticateRequest(req, store) {
   const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   const verified = await verifiedClerkClaimsFor(req);
-  const auth = await authenticateBearerToken(m?.[1] || null, store, AUTH, verified);
+  const auth = await timeRequestPhase("auth", () => authenticateBearerToken(m?.[1] || null, store, AUTH, verified));
   if (auth.user) {
     bindShopDeviceRequest(store,req,auth.user);
     setAuditActor(auth.user);
@@ -1301,7 +1423,7 @@ async function recordStaffSignIn(req, store, user) {
  */
 async function verifyClerkBeforeMutation(req, pathname) {
   const verified = await verifiedClerkClaimsFor(req);
-  await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+  await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
   const needsClerkProfile = [
     "/auth/staff/redeem",
     "/auth/shop-invites",
@@ -1624,6 +1746,8 @@ function approvalCaseDetail(store, approvalCase) {
       riderProfile: riderProfileProjection(store, approvalCase.userId),
       riderDocuments: riderDocumentsForApproval(store, approvalCase.userId),
       riderVerification: riderVerification(store, approvalCase),
+      riderPayoutAccount: riderPayoutAccountProjection(store, approvalCase.userId),
+      ...riderDocumentReview(store, approvalCase.userId, now()),
     };
   }
   const services = (store.supplierServices || [])
@@ -1697,7 +1821,10 @@ function approvalQueue(store, url) {
     status: 200,
     approvalCases: page.map((approvalCase) => ({
       ...approvalCaseForApprover(store, approvalCase),
-      ...(approvalCase.kind === "rider" ? { riderVerification: riderVerification(store, approvalCase) } : {}),
+      ...(approvalCase.kind === "rider" ? {
+        riderVerification: riderVerification(store, approvalCase),
+        ...riderDocumentReview(store, approvalCase.userId, now()),
+      } : {}),
       ...(approvalCase.kind === "supplier" ? {verification:verificationSummary(store,approvalCase.userId,now()),verificationDocuments:verificationDocumentsFor(store,store.users.find(u=>u.id===approvalCase.userId))}:{}),
       applicant: publicIdentity(
         (store.users || []).find((candidate) => candidate.id === approvalCase.userId),
@@ -1748,7 +1875,9 @@ function fixedAuthProjection(store, auth, role) {
   if (role === "rider") {
     const approvalCase = approvalCaseFor(context, "rider");
     const documents = currentRiderDocuments(store, auth.user.id);
-    const approved = approvalCase?.status === "approved";
+    const approved = approvalCase?.status === "approved" && approvedRole(store, auth.user.id, 'rider');
+    const review = riderDocumentReview(store, auth.user.id, now());
+    const canTakeWork = approved || (review.starter.active && !review.starter.missing.length && review.starter.jobsUsed < STARTER_JOB_LIMIT);
     return {
       ...base,
       riderProfile: riderProfileProjection(store, auth.user.id),
@@ -1756,12 +1885,14 @@ function fixedAuthProjection(store, auth, role) {
       onboardingIncomplete: approvalCase?.status === "pending" && approvalCase.submittedAt == null,
       documents,
       riderVerification: riderVerification(store, approvalCase),
+      riderPayoutAccount: riderPayoutAccountProjection(store, auth.user.id),
+      ...review,
       capabilities: {
         maintainProfile: true,
         uploadDocuments: true,
-        receiveDispatchOffers: approved,
-        acceptAssignments: approved,
-        startTracking: approved,
+        receiveDispatchOffers: canTakeWork,
+        acceptAssignments: canTakeWork,
+        startTracking: approved || review.starter.active,
       },
     };
   }
@@ -2016,7 +2147,7 @@ function audit(store, entry) {
  */
 
 async function load() {
-  return hydrateCashWallets(database,await loadStore(database));
+  return timeRequestPhase("load", async () => hydrateCashWallets(database, await loadStore(database)));
 }
 
 async function expireElapsedIssueWindows() {
@@ -2210,7 +2341,15 @@ async function publicOrder(order, user, orderStore, unreadCounts = null, signing
   };
   await signProductionPhotos(record, signing);
   await signProductionPhotos(record, signing, "packingProgress");
-  await signArtworkAttachments(record, signing);
+  const scoped = user.role === 'supplier' && record.expressOrder && expressScopedArtworkActive(orderStore.settings, order);
+  if (scoped) record.expressOrder.artworkReads = expressScopedArtworkReads(order)
+    .filter(read => canReadOrderArtwork(user, fileStore, order, read.fileId, 'artwork'));
+  if (!record.expressOrder?.artworkReads?.length) {
+    await signArtworkAttachments(record, { ...signing, presignGet: (key, file) => {
+      const short = scoped || shortExpressArtworkUrl(fileStore, user, file);
+      return objectStorage.presignGet(key, short ? { maxTtlSeconds: EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, privateFinancial: true } : {});
+    } });
+  }
   if (record.logo) await decorateCatalogPhotoUrls(orderStore, {order:record});
   return record;
 }
@@ -2285,7 +2424,7 @@ function materialMatches(orderMaterial, materialCodes, taxonomy) {
 }
 
 function serviceCoversOrder(service, order, product, taxonomy) {
-  if (service.state !== "live") return { ok: false, reason: "service_not_live" };
+  if (service.state !== "live" || service.expressAskPriceOnly) return { ok: false, reason: "service_not_live" };
   const family = product?.family;
   if (family && Array.isArray(service.productFamilyIds) && service.productFamilyIds.length) {
     if (!service.productFamilyIds.includes(family)) {
@@ -2502,11 +2641,11 @@ async function custodyAppUpdateRequired(req, pathname) {
   return riderPacksUpdateRequired(database, app, req.method, pathname, body);
 }
 
-function handleRequest(req, res) {
-  return withAuditRequest(req, () => handleAuditedRequest(req, res));
+function handleRequest(req, res, expectContinue = false) {
+  return withAuditRequest(req, () => handleAuditedRequest(req, res, expectContinue));
 }
 
-async function handleAuditedRequest(req, res) {
+async function handleAuditedRequest(req, res, expectContinue) {
   let pathname = "/";
   try {
     const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin : null;
@@ -2523,7 +2662,9 @@ async function handleAuditedRequest(req, res) {
       res.gridgoCorsHeaders = {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Kiosk-Coin-Key",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id, X-Kiosk-Coin-Key",
+        "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset, Date" + (res.requestTrace.upload ? ", Retry-After" : ""),
+        "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
         Vary: "Origin",
       };
@@ -2536,7 +2677,7 @@ async function handleAuditedRequest(req, res) {
     // Mutations also check before provider/preflight work and recheck here under their lock.
     if (hasBearerToken(req) || req.headers['x-gridgo-worker-token']) {
       const verified=await verifiedClerkClaimsFor(req);
-      await enforceShopWorkerBoundary(database,req,verified?.claims,now());
+      await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
     }
 
     if (publicKiosk) {
@@ -2793,41 +2934,79 @@ async function handleAuditedRequest(req, res) {
 
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
-      ? await loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req)) : null;
+      ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
+      }))
+      : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
+        ? await timeRequestPhase("load", () => loadHotReadStore(database, null, pathname))
+        : null;
     // Unrelated lifecycle upkeep runs on the existing candidate timers. The
     // legacy graph (including checkout) retains its established boundary.
-    if (!scopedClientStore) await expireElapsedIssueWindows();
-    let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
+    const uploadIntake = req.method === 'POST' && pathname === '/files';
+    const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
+    const printerDirectory = req.method === 'GET' && pathname === '/express/shops/locations';
+    // Lock-free Express reads never wait for this upkeep's domain lock; the
+    // lifecycle sweep and the next locked request expire elapsed windows.
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    const inboxRead = req.method === 'GET' && pathname === '/notifications';
+    let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
-    const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
+    hotRead ||= filePreviewRead;
+    const personalRead = hotRead && isPersonalClientReadPath(pathname);
+    const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
         WHERE u.clerk_user_id=$1 AND s.session_hash=$2 AND s.expires_at IS NOT NULL LIMIT 1`,
         [notificationClaims.claims.sub,notificationClaims.claims.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : '']);
-      if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
+      if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; streamRead = false; }
     }
-    const uploadIntake = req.method === 'POST' && pathname === '/files';
-    let store = uploadIntake
-      ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null)
-      : notificationRead
-      ? await (pathname === '/notifications' ? loadInboxStore : loadNotificationStore)(database, notificationClaims?.claims?.sub || null, {
-        limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || req.headers['x-gridgo-role'], replay: pathname === '/notifications/stream',
-        lastEventId: pathname === '/notifications/stream' ? String(req.headers['last-event-id'] || '').trim() || null : null,
+    const clientContext = {
+      role: req.headers['x-gridgo-role'], shopId: req.headers['x-gridgo-shop-id'],
+      hasWorkerToken: Boolean(req.headers['x-gridgo-worker-token']),
+    };
+    const hotReadOptions = {
+      at: now(), after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
+      role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+      clientTeamContext: personalRead ? clientContext : null,
+      sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
+    };
+    const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
+    const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
+    let expressFiles;
+    if (expressRead && (await verifiedClerkClaimsFor(req))?.claims?.sub) {
+      if (req.method === 'POST') {
+        // Finish receiving before opening a database snapshot. Keep JSON errors
+        // for the route so authentication and standing refusals still come first.
+        try { expressFiles = (await readBody(req))?.files; } catch (error) { req.gridgoBodyError = error; }
+      } else {
+        try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
+      }
+    }
+    let store = await timeRequestPhase("load", async () => uploadIntake
+      ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
+      : inboxRead ? await loadInboxStore(database, notificationClaims?.claims?.sub || null, {
+        limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || clientContext.role,
+        inboxContext: { ...clientContext, sessionHash: hotReadOptions.sessionHash },
       })
-      : hotRead ? await loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, {
-        at: now(),
-        after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
-        role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
-        sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
-      }) : scopedClientStore || await load();
+      : streamRead ? await loadNotificationStore(database, notificationClaims?.claims?.sub || null, {
+        replay: true, lastEventId: String(req.headers['last-event-id'] || '').trim() || null,
+      })
+      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
+      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
 
-    res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
-    // These subresources project frozen order facts, never rider wallet balances.
-    if (!(hotRead && isOrderSubresourceReadPath(pathname))) await hydrateCashWallets(database,store);
+    if (personalRead && originalDomainStore(store)) hotRead = false;
+    res.gridgoHomePrivacy = body => {
+      const safe = homePrinterResponse(store, body, res.gridgoHomeUser);
+      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
+    };
+    // Files and these order subresources use their own persisted facts.
+    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+      await timeRequestPhase("load", () => hydrateCashWallets(database, store));
+    }
     if (clientSaveScope(store)) {
       const maintenance = saveMaintenanceView(store);
       const pending = new Set(maintenance.orders.filter(order => order.state === 'issue_window_open').map(order => order.id));
@@ -3191,7 +3370,7 @@ async function handleAuditedRequest(req, res) {
         user = selectActorRole(store, user, selectedRole, { restrictMemberships: Boolean(eventRole) });
       }
       if (/^\/(orders|jobs|dispatch|payouts|claims|issues|escalations|refund-requests)(\/|$)/.test(pathname)) {
-        if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !approvedRole(store,user.id,user.role)))) return send(res,403,{error:'forbidden'});
+        if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !riderCanWork(store,user.id)))) return send(res,403,{error:'forbidden'});
       }
     }
 
@@ -3260,6 +3439,10 @@ async function handleAuditedRequest(req, res) {
     const testOperations = Boolean(user) && isTestOperationsUser(store, user.id);
     if (testOperations) {
       store = testOperationsView(store, user);
+      const commissionRiderId = /^\/ops\/riders\/([^/]+)\/commission-free$/.exec(pathname)?.[1];
+      if (commissionRiderId && !isReviewData(store.users.find(row => row.id === commissionRiderId))) {
+        return send(res, 403, TEST_OPERATIONS_FORBIDDEN);
+      }
       const orderId = pathname === '/dispatch/offers' ? null : /^\/(?:orders|dispatch)\/([^/]+)/.exec(pathname)?.[1];
       if (orderId && !store.orders.some(order => order.id === orderId)) return send(res, 404, { error: 'order_not_found' });
     }
@@ -3276,7 +3459,7 @@ async function handleAuditedRequest(req, res) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -3301,14 +3484,15 @@ async function handleAuditedRequest(req, res) {
       || pathname.startsWith("/me/supplier-services")
       || pathname.startsWith("/me/catalog-items")
       || pathname.startsWith("/me/catalog-option-groups");
-    if (!user && (privateCatalogRoute || isPrivateRiderProfileRoute(pathname) || isPrivatePayoutAccountRoute(pathname))) {
+    if (!user && (privateCatalogRoute || isPrivateRiderProfileRoute(pathname) || isPrivatePayoutAccountRoute(pathname)
+      || pathname === '/me/rider/start' || pathname === '/me/rider/payout-account')) {
       return send(res, 401, {
         error: "unauthorized",
         message: "Sign in to GRIDGO, then retry this request with the new access token.",
       });
     }
 
-    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview"
+    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview" || pathname === "/express/shops" || printerDirectory
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
@@ -3370,6 +3554,12 @@ async function handleAuditedRequest(req, res) {
       if (organizationResponse.mutated) await save(store);
       return send(res, organizationResponse.status, organizationResponse.body);
     }
+    const mapVisibilityResponse = await routeShopMapVisibility({ req, url, store, user, readBody, now, id });
+    if (mapVisibilityResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (mapVisibilityResponse.mutated) await save(store);
+      return send(res, mapVisibilityResponse.status, mapVisibilityResponse.body);
+    }
     const catalogResponse = await routeSupplierCatalog({
       req,
       url,
@@ -3386,6 +3576,28 @@ async function handleAuditedRequest(req, res) {
         await decorateCatalogPhotoUrls(store, catalogResponse.body);
       }
       return send(res, catalogResponse.status, catalogResponse.body);
+    }
+
+    if (pathname === '/me/rider/payout-account' && ['GET', 'PATCH'].includes(req.method)) {
+      if (!hasRole(store, user.id, 'rider') || (eventRole && eventRole !== 'rider')) return send(res, 403, { error: 'forbidden' });
+      res.setHeader('Cache-Control', 'private, no-store');
+      const current = riderPayoutAccountProjection(store, user.id);
+      if (req.method === 'GET') return send(res, 200, { payoutAccount: current, consentWording: RIDER_PAYOUT_CONSENT });
+      const body = await readBody(req);
+      const at = now();
+      if (saveRiderPayoutAccount(store, user, body, { at, id, audit })) {
+        if (current?.qr?.fileId !== body.qrFileId) {
+          resubmitRejectedRider(store, user, { id: body.qrFileId, kind: 'payout_qr' }, { at, id });
+        }
+        await save(store);
+      }
+      return send(res, current ? 200 : 201, { payoutAccount: riderPayoutAccountProjection(store, user.id), consentWording: RIDER_PAYOUT_CONSENT });
+    }
+    if (req.method === 'POST' && pathname === '/me/rider/start') {
+      if (!hasRole(store, user.id, 'rider') || (eventRole && eventRole !== 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (startRiding(store, user, await readBody(req), { at: now(), id, audit })) await save(store);
+      res.setHeader('Cache-Control', 'private, no-store');
+      return send(res, 200, { approvalCase: approvalCaseSummary(riderCase(store, user.id)), ...riderDocumentReview(store, user.id, now()) });
     }
 
     const riderProfileResponse = await routeRiderProfile({
@@ -3416,6 +3628,12 @@ async function handleAuditedRequest(req, res) {
     if(leaderboardResponse){res.setHeader('Cache-Control','private, no-store');if(leaderboardResponse.mutated)await save(store);return send(res,leaderboardResponse.status,leaderboardResponse.body);}
     const moneyResponse=await routeShopMoney({req,url,store,user,readBody,now,id,database});
     if(moneyResponse){res.setHeader('Cache-Control','private, no-store');if(moneyResponse.mutated)await save(store);return send(res,moneyResponse.status,moneyResponse.body);}
+    const riderPayoutResponse = await routeRiderPayouts({ req, url, db: database, store, user, readBody, now, testOperations, id, audit });
+    if (riderPayoutResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (riderPayoutResponse.mutated) await save(store);
+      return send(res, 200, riderPayoutResponse.body);
+    }
 
     const payoutAccountResponse = await routePayoutAccount({
       req,
@@ -3732,7 +3950,7 @@ async function handleAuditedRequest(req, res) {
       if (refundGuard && !["issues", "physical-invoice"].includes(refundGuard[2])) {
         const guardedOrder = store.orders.find((order) => order.id === refundGuard[1]);
         if (pathname.startsWith("/dispatch/") && refundGuard[2] === "accept"
-          && user.role === "rider" && approvedRole(store, user.id, "rider")
+          && user.role === "rider" && riderCanWork(store, user.id)
           && guardedOrder?.state === "ready_for_dispatch" && !guardedOrder.riderId
           && !isContainedPickup(guardedOrder) && dispatchWorkHeld(store, guardedOrder)) {
           return send(res, 409, { error: "dispatch_paused",
@@ -3749,7 +3967,9 @@ async function handleAuditedRequest(req, res) {
           && guardedOrder && isOps(user) && deliveryPinPaymentPending(guardedOrder);
         const reconcileSupplier=req.method==='POST'&&isOps(user)
           && /^(payout-reservations\/(reconcile|cancel)|milestones\/[^/]+\/cancel-reservation)$/.test(refundGuard[2]);
-        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier) assertRefundWorkAllowed(store, guardedOrder);
+        const replacementRoute = guardedOrder?.expressOrder?.fileReplacementRefund
+          && /^express\/(reroute|cancel|file-replacement(?:\/respond)?)$/.test(refundGuard[2]);
+        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) assertRefundWorkAllowed(store, guardedOrder);
       }
     }
 
@@ -3827,6 +4047,7 @@ async function handleAuditedRequest(req, res) {
     }
     const expressResponse=await routeExpressOrders({req,url,store,user,readBody,id,now,audit,database});
     if(expressResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
       if(expressResponse.mutated) await save(store);
       return send(res,expressResponse.status,expressResponse.body);
     }
@@ -3840,8 +4061,13 @@ async function handleAuditedRequest(req, res) {
       now,
     });
     if (orderMatchResponse) {
+      // A lock-free preview poll that queued a preparation commits it as a mutation.
+      if (orderMatchResponse.mutated && req.gridgoLockFreeRead) throw new RetryUnderDomainLock();
+      // The bounded poll proves whether a preparation changes. A real enqueue
+      // reloads and saves the complete graph under the lock: surveys, vouchers,
+      // member perks, verification holds and notifications commit with the job.
       if (orderMatchResponse.mutated) await save(store);
-      if (isArtworkCheckout(req.method, pathname) && orderMatchResponse.status < 400) {
+      if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
         const orders = result.basket
@@ -3910,7 +4136,11 @@ async function handleAuditedRequest(req, res) {
       if (!isOps(user)) return send(res, 403, { error: "forbidden" });
       const [, , caseId, action] = pathname.split("/");
       const targetCase = store.approvalCases.find(c => c.id === caseId);
-      if (!isSuper(user) && (targetCase?.kind !== 'rider' || action !== 'approve')) return send(res, 403, { error: 'forbidden' });
+      const opsRiderDecision = targetCase?.kind === 'rider' && (
+        action === 'approve' || (action === 'reject' && !testOperations && targetCase.submittedAt)
+        || (action === 'suspend' && hasStartedRiding(targetCase) && targetCase.status !== 'approved')
+      );
+      if (!isSuper(user) && !opsRiderDecision) return send(res, 403, { error: 'forbidden' });
       if (!APPROVAL_DECISIONS.has(action)) return send(res, 404, { error: "not_found", path: pathname });
       const input = approvalDecisionInput(action, await readBody(req));
       if (input.error) {
@@ -3949,6 +4179,14 @@ async function handleAuditedRequest(req, res) {
         restoredServiceIds: outcome.restoredServiceIds,
         replayed: outcome.replayed,
       });
+    }
+
+    if (req.method === 'POST' && /^\/approval-cases\/[^/]+\/remind$/.test(pathname)) {
+      if (!isOps(user)) return send(res, 403, { error: 'forbidden' });
+      const approvalCase = store.approvalCases.find(row => row.id === pathname.split('/')[2]);
+      const sent = remindRider(store, approvalCase, user, await readBody(req), { at: now(), id, audit });
+      if (sent) await save(store);
+      return send(res, 200, { ok: true, replayed: !sent });
     }
 
     if (req.method === 'POST' && /^\/approval-cases\/[^/]+\/needs-reupload$/.test(pathname)) {
@@ -4018,8 +4256,33 @@ async function handleAuditedRequest(req, res) {
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
-      const { fields, file } = await parseMultipartStream(req, req.headers["content-type"], {
-        tempDir: path.join(ROOT, ".tmp", "uploads"),
+      let continued = false;
+      const authorizePurpose = purpose => {
+        assertStaffFile(user, store, null, { upload: true, purpose });
+        authorizeFileUpload(user, purpose);
+      };
+      const { fields, file } = await timeRequestPhase('receive', () =>
+        parseMultipartStream(req, req.headers["content-type"], {
+          tempDir: path.join(ROOT, ".tmp", "uploads"),
+          contentLength: Number(req.headers["content-length"]),
+          authorizePurpose,
+          onReady: expectContinue ? () => {
+            res.writeContinue();
+            continued = true;
+          } : undefined,
+        })).catch(error => {
+        if (expectContinue && !continued) {
+          res.setHeader("Connection", "close");
+        } else if (!req.readableEnded) {
+          // Let a sending client read the refusal before closing the socket.
+          res.once("finish", () => {
+            if (req.destroyed || req.readableEnded) return;
+            const drainTimeout = setTimeout(() => req.destroy(), 1_000).unref();
+            req.once("close", () => clearTimeout(drainTimeout));
+            req.resume();
+          });
+        }
+        throw error;
       });
       try {
         const unexpectedFields = Object.keys(fields).filter((name) => !['purpose', 'saveToMyFiles'].includes(name));
@@ -4032,8 +4295,7 @@ async function handleAuditedRequest(req, res) {
           );
         }
         const purpose = String(fields.purpose || "");
-        assertStaffFile(user, store, null, { upload: true, purpose });
-        authorizeFileUpload(user, purpose);
+        authorizePurpose(purpose);
         if (fields.saveToMyFiles !== undefined && !['true', 'false'].includes(fields.saveToMyFiles)) {
           throw new AttachmentError(400, 'invalid_saved_file_choice', 'Send saveToMyFiles as true or false.');
         }
@@ -4041,72 +4303,89 @@ async function handleAuditedRequest(req, res) {
         if (saveToMyFiles && !['artwork', 'mockup'].includes(purpose)) {
           throw new AttachmentError(400, 'saved_file_purpose_not_allowed', 'Only artwork and design mockups can be saved to My files.');
         }
-        let detectedContentType = await validateUploadFromDisk(file, purpose);
-        if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
-        if (storageInitializing) {
-          throw new AttachmentError(503, "storage_initializing", "MinIO file recovery is still finishing. Wait a moment, then try the file action again.");
-        }
-        const fileId = id("file");
-        const createdAt = now();
-        const datePath = createdAt.slice(0, 10).replaceAll("-", "/");
-        const extension = path.extname(file.originalFilename).toLowerCase();
-        const objectKey = `${purpose}/${datePath}/${fileId}${extension}`;
-        // Read before the bytes leave for storage: this is the one moment the
-        // file is on local disk, and re-downloading it later to measure it
-        // would cost a round trip per upload.
-        const detected = await readArtworkMeasurements(file, detectedContentType, purpose);
-        const artworkCheck = purpose === "artwork" ? await checkArtworkUpload(file, detectedContentType, createdAt) : null;
-        const pending = createPendingFile({
-          fileId,
-          objectKey,
-          user,
-          purpose,
-          file,
-          detectedContentType,
-          detected,
-          at: createdAt,
+        const key = req.headers['idempotency-key'];
+        validateUploadKey(key);
+        const requestHash = key !== undefined && crypto.createHash('sha256').update(JSON.stringify([
+          file.sha256, file.originalFilename, file.declaredContentType ?? null, saveToMyFiles,
+        ])).digest('hex');
+        const pending = await timeRequestPhase('check', async () => {
+          let detectedContentType = await validateUploadFromDisk(file, purpose);
+          if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
+          if (storageInitializing) {
+            throw new AttachmentError(503, "storage_initializing", "MinIO file recovery is still finishing. Wait a moment, then try the file action again.");
+          }
+          const createdAt = now();
+          const fileId = id("file");
+          const datePath = createdAt.slice(0, 10).replaceAll("-", "/");
+          const extension = path.extname(file.originalFilename).toLowerCase();
+          const objectKey = `${purpose}/${datePath}/${fileId}${extension}`;
+          const detected = await readArtworkMeasurements(file, detectedContentType, purpose);
+          const record = createPendingFile({ fileId, objectKey, user, purpose, file, detectedContentType, detected, at: createdAt });
+          if (purpose === 'client_shop_chat_attachment') {
+            if (detectedContentType.startsWith('image/')) record.metadataSanitizedAt = createdAt;
+            record.chatSafety = await scanChatMedia(file.tempPath, detectedContentType);
+          }
+          if (purpose === 'artwork') record.artworkCheck = await checkArtworkUpload(file, detectedContentType, createdAt);
+          return record;
         });
-
-        if (purpose === 'client_shop_chat_attachment') {
-          if (detectedContentType.startsWith('image/')) pending.metadataSanitizedAt = createdAt;
-          pending.chatSafety = await scanChatMedia(file.tempPath, detectedContentType);
-        }
-        if (artworkCheck) pending.artworkCheck = artworkCheck;
-
-        await enqueueMutation(async () => {
-          const latestStore = await loadClientSaveStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, '/files', { fileId }) || await load();
+        const { fileId, objectKey, createdAt, detectedContentType } = pending;
+        const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
+        const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
+          const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
+          return work(latestStore, latestUser);
+        }));
+        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+
+        const replay = await uploadTransaction(async (latestStore, latestUser) => {
           if (!latestUser) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
           }
           authorizeFileUpload(latestUser, purpose);
+          if (latestUser.id !== pending.ownerId) {
+            throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
+          }
           pending.createdByUserId = actorUserId(latestUser);
+          const keyHash = key === undefined ? null : crypto.createHash('sha256')
+            .update(JSON.stringify([key, latestUser.actorPinStaffId ?? null])).digest('hex');
+          if (keyHash) {
+            const prior = await readUploadReplay(database, pending.ownerId, pending.createdByUserId, purpose, keyHash);
+            if (prior && prior.requestHash !== requestHash) {
+              throw new AttachmentError(409, 'idempotency_key_conflict', 'Use a new Idempotency-Key for a different upload.');
+            }
+            if (prior?.file.state === 'ready') return prior.file;
+            if (prior?.file.state === 'pending_upload') {
+              res.setHeader('Retry-After', '1');
+              throw new AttachmentError(409, 'upload_in_progress', 'This upload is finishing. Retry with the same key.');
+            }
+            if (prior && (prior.file.state !== 'deleted' || prior.file.readyAt)) {
+              throw new AttachmentError(409, 'idempotency_file_unavailable', 'This upload was removed. Use a new key to upload again.');
+            }
+          }
           latestStore.files.push(pending);
           if (saveToMyFiles) {
+            latestStore.savedFilesPage = { ownerId: latestUser.id, usedBytes: await savedUploadBytes(database, latestUser.id) };
             setFileSaved(latestStore, latestUser, fileId, true, createdAt, { pendingUpload: true });
             audit(latestStore, { actor: latestUser, action: 'file.saved', entityType: 'file', entityId: fileId });
           }
-          await save(latestStore);
+          await insertPendingUpload(database, pending);
+          if (keyHash) await recordUploadKey(database, pending, keyHash, requestHash);
+          if (saveToMyFiles) await appendUploadAudit(database, latestStore);
+          return null;
         });
+        if (replay) return send(res, 200, projectUpload(replay));
 
         try {
-          await objectStorage.ensureBucket();
-          await objectStorage.putObject({
+          await timeRequestPhase('store', () => objectStorage.putObject({
             key: objectKey,
             body: fs.createReadStream(file.tempPath),
+            sha256: file.sha256,
             contentType: detectedContentType,
             size: file.size,
-            privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature"].includes(purpose),
-          });
-        } catch (error) {
-          await compensatePendingFile(fileId, objectKey);
-          throw error;
-        }
-        try {
-          const ready = await enqueueMutation(async () => {
-            const latestStore = await loadClientSaveStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, '/files', { fileId }) || await load();
-            const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
-            const latestFile = findFile(latestStore, fileId);
+            privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
+          }));
+          const ready = await uploadTransaction(async (latestStore, latestUser) => {
+            const latestFile = await readFileRecord(database, fileId);
             if (!latestUser || latestUser.id !== pending.ownerId || !latestFile) {
               throw new AttachmentError(
                 401,
@@ -4115,28 +4394,26 @@ async function handleAuditedRequest(req, res) {
               );
             }
             authorizeFileUpload(latestUser, purpose);
+            const previous = purpose === 'supplier_invoice' ? { ...latestFile } : null;
             markFileReady(latestFile, now());
-            if (purpose === 'supplier_invoice') {
+            const colour = queueColourRequest(latestFile, sourceColourRequest(latestStore.settings), now());
+            await finishPendingUpload(database, latestFile);
+            if (isPreviewDocument(latestFile)) {
+              await database.query('INSERT INTO artwork_preview_queue(file_id, queued_at) VALUES ($1,$2)', [fileId, latestFile.readyAt]);
+            }
+            if (previous) {
+              latestStore.files.push(latestFile);
               audit(latestStore, { actor: latestUser, action: 'supplier_invoice.scan_uploaded', entityType: 'file', entityId: fileId,
                 detail: { fileId, supplierId: latestUser.id, contentType: latestFile.detectedContentType, size: latestFile.size } });
+              await appendUploadAudit(database, latestStore, previous);
             }
-            queueColourRequest(latestFile, sourceColourRequest(latestStore.settings), now());
-            await save(latestStore);
+            if (colour) database.afterCommit(() => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); });
             return latestFile;
           });
-          if (isPreviewDocument(ready)) {
-            try {
-              await artworkPreviews.resolve(fileId, { sourcePath: file.tempPath,
-                authorize: (current, record) => authorizeFileRead(user, current, record) });
-            } catch (error) {
-              // Original upload remains usable even when rendering/storage fails.
-              logPreviewFailure(fileId, 'upload', error);
-            }
-            try { ready.preview = findFile(await loadHotReadStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, `/files/${fileId}`), fileId)?.preview; }
-            catch (error) { logPreviewFailure(fileId, 'upload_metadata', error); }
-          }
           // A fileId is the readiness signal and is returned only after PutObject and ready metadata both persist.
-          return send(res, 201, { file: publicFile(ready, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+          send(res, 201, projectUpload(ready));
+          if (isPreviewDocument(ready)) setImmediate(() => { void drainArtworkPreviews(); });
+          return;
         } catch (error) {
           await compensatePendingFile(fileId, objectKey);
           throw error;
@@ -4144,6 +4421,40 @@ async function handleAuditedRequest(req, res) {
       } finally {
         await fs.promises.unlink(file.tempPath).catch(() => {});
       }
+    }
+
+    const scopedExpressArtwork = req.method === 'GET' && EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
+    if (scopedExpressArtwork) {
+      const [, orderId, fileId, action] = scopedExpressArtwork;
+      const { file } = scopedShopArtwork(store, user, orderId, fileId);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
+      const maxTtlSeconds = EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS;
+      const reload = hotRead
+        ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname)
+        : () => loadStore(database);
+      const authorize = async current => {
+        const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
+        return { ...scopedShopArtwork(current, actor, orderId, fileId), actor };
+      };
+      let signed;
+      if (action === 'preview') {
+        const selected = url.searchParams.get('page');
+        const page = selected === null ? 1 : /^[1-9]\d{0,2}$/.test(selected) ? Number(selected) : NaN;
+        signed = await artworkPreviews.resolve(fileId, { authorize, loadRead: reload, page, maxTtlSeconds });
+      } else {
+        const stat = await objectStorage.statObject(file.objectKey);
+        if (stat.size !== file.size) throw new AttachmentError(409, 'storage_object_mismatch', 'The stored object size does not match its file record.');
+        await enqueueMutation(async () => {
+          const latest = await load();
+          const allowed = await authorize(latest);
+          await recordArtworkDownloadAuthorization(req, latest, allowed.actor, allowed.file, [orderId]);
+        });
+        signed = await objectStorage.presignGet(file.objectKey, { maxTtlSeconds, privateFinancial: true });
+      }
+      await authorize(await reload());
+      res.setHeader('Location', signed.url);
+      return send(res, 307, {});
     }
 
     if ((req.method === 'GET' && /^\/files\/[^/]+\/preview-url$/.test(pathname))
@@ -4170,7 +4481,9 @@ async function handleAuditedRequest(req, res) {
         }
         if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
-        const preview = await artworkPreviews.resolve(fileId, { authorize, page, retry: req.method === 'POST' });
+        const maxTtlSeconds = shortExpressArtworkUrl(store, user, findFile(store, fileId)) ? EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS : undefined;
+        const preview = await artworkPreviews.resolve(fileId, { authorize, page, maxTtlSeconds, retry: req.method === 'POST',
+          loadRead: hotRead ? readHotStore : () => loadStore(database) });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
     }
@@ -4178,7 +4491,8 @@ async function handleAuditedRequest(req, res) {
     if (req.method === "GET" && /^\/files\/[^/]+$/.test(pathname)) {
       const file = findFile(store, pathname.split("/")[2]);
       authorizeFileRead(user, store, file);
-      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature"].includes(file.purpose)) res.setHeader("Cache-Control", "private, no-store, max-age=0");
+      if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
+          || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       return send(res, 200, { file: publicFile(file, user) });
     }
 
@@ -4219,9 +4533,12 @@ async function handleAuditedRequest(req, res) {
         stream.pipe(res);
         return;
       }
-      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature"].includes(file.purpose);
+      const privateFinancial = (file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
+        || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'));
       if (privateFinancial) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      const signed = await objectStorage.presignGet(file.objectKey, { privateFinancial });
+      const short = shortExpressArtworkUrl(store, user, file);
+      const signed = await objectStorage.presignGet(file.objectKey, short
+        ? { privateFinancial: true, maxTtlSeconds: EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS } : { privateFinancial });
       if (['artwork', 'mockup'].includes(file.purpose)) {
         res.setHeader('Cache-Control', 'private, no-store');
         await enqueueMutation(async () => {
@@ -4230,16 +4547,7 @@ async function handleAuditedRequest(req, res) {
           const latestFile = findFile(latest, file.fileId);
           authorizeFileRead(latestUser, latest, latestFile);
           const orderIds = [...new Set((latestFile.references || []).filter(ref => ref.type === 'order').map(ref => ref.id))];
-          for (const orderId of orderIds) {
-            const order = latest.orders.find(order => order.id === orderId);
-            if (order && fileAccessJobs(latest,latestUser,order,latestFile).length) {
-              recordShopFileAccess(latest,latestUser,order,latestFile,{action:'download_authorized',deviceId:req.headers['x-gridgo-device-id'] || 'unspecified',at:now()});
-            }
-          }
-          audit(latest, { actor: latestUser, action: 'artwork.download_authorized', entityType: 'file', entityId: file.fileId,
-            orderId: orderIds.length === 1 ? orderIds[0] : null,
-            detail: { purpose: file.purpose }, before: null, after: { authorized: true } });
-          await save(latest);
+          await recordArtworkDownloadAuthorization(req, latest, latestUser, latestFile, orderIds);
         });
       }
       return send(res, 200, { fileId: file.fileId, ...signed });
@@ -4301,6 +4609,7 @@ async function handleAuditedRequest(req, res) {
             documentId: id("rdoc"),
             at: attachedAt,
           });
+          resubmitRejectedRider(latestStore, latestUser, attached.document, { at: attachedAt, id });
           audit(latestStore, { actor: latestUser, action: 'rider.document_attached', entityType: 'rider_document',
             entityId: attached.document.id, detail: { kind: attached.document.kind } });
           queueInvalidate(latestStore, { resource: 'approvals', id: attached.approvalCase?.id });
@@ -4523,7 +4832,8 @@ async function handleAuditedRequest(req, res) {
       const unsubscribe = notificationEvents.subscribe(user.id, writeNotification);
       const unsubscribeInvalidate = notificationEvents.subscribeInvalidate(user.id, (payload, committedStore = store) => {
         if (workerSessionLocked(committedStore)) {res.end();return;}
-        if (!invalidateFrameVisible(payload.resource, eventRole)) return;
+        const requiredRole = eventRole || (payload.resource === 'files' ? user.role : undefined);
+        if (!invalidateFrameVisible(payload.resource, requiredRole)) return;
         if (testOperations && !reviewSubject(committedStore, payload)) return;
         if (streamShopId && payload.resource === 'identity') {
           const current = shopMembershipsFor(committedStore, user.id).find(m => m.shopId === streamShopId);
@@ -4532,7 +4842,7 @@ async function handleAuditedRequest(req, res) {
             res.end(); return;
           }
         }
-        if (eventRole && !(eventRole === 'supplier' ? hasSupplierAppAccess(committedStore, user.id) : hasRole(committedStore,user.id,eventRole)) && payload.resource !== 'identity') return;
+        if (requiredRole && !(requiredRole === 'supplier' ? hasSupplierAppAccess(committedStore, user.id) : hasRole(committedStore,user.id,requiredRole)) && payload.resource !== 'identity') return;
         if (payload.resource === 'calls' && !['delivery', 'pickup'].some(pair => callParty(
           { id: user.id, role: eventRole || user.role }, (committedStore.orders || []).find(o => o.id === payload.id), committedStore, pair))) return;
         if (payload.resource === 'location' && payload.id && !canAccessOrder(committedStore,user.id,(committedStore.orders || []).find(o=>o.id===payload.id),{role:eventRole,location:true})) return;
@@ -4770,6 +5080,7 @@ async function handleAuditedRequest(req, res) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
+        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -4845,6 +5156,20 @@ async function handleAuditedRequest(req, res) {
           }) : artworkGuidanceSettings(store.settings),
       };
       validateOperationalSettings(next);
+      const scopedReads = next.expressFileReplacementScopedReadsEnabled === true;
+      if (scopedReads) {
+        next.expressFileReplacementDirectUrlsDrainUntil = store.settings.expressFileReplacementScopedReadsEnabled === true
+          && store.settings.expressFileReplacementDirectUrlsDrainUntil
+          || new Date(Date.parse(now()) + EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS).toISOString();
+      } else delete next.expressFileReplacementDirectUrlsDrainUntil;
+      if (next.expressFileReplacementEnabled === true) {
+        if (!scopedReads) return send(res, 409, { error: 'express_file_replacement_scoped_reads_required' });
+        const drainUntil = Date.parse(next.expressFileReplacementDirectUrlsDrainUntil);
+        if (!Number.isFinite(drainUntil) || Date.parse(now()) < drainUntil) {
+          return send(res, 409, { error: 'express_file_replacement_direct_urls_draining',
+            drainUntil: next.expressFileReplacementDirectUrlsDrainUntil });
+        }
+      }
       assertVerificationPolicyChange(store,next);
       next.deliveryFeeBands = next.deliveryFeeBands.map((band) => ({
         zone: band.zone,
@@ -5049,6 +5374,16 @@ async function handleAuditedRequest(req, res) {
       list = list.map(u => u.role === 'client' ? { ...u, foundingTester: publicFoundingTester(store, u.id, now()).label !== null } : u);
       if (testerFilter != null) list = list.filter(u => u.role === 'client' && u.foundingTester === (testerFilter === 'true'));
       res.setHeader('Cache-Control', 'private, no-store');
+      if (role === 'rider') {
+        const at = now();
+        const documentStatusCounts = Object.fromEntries(RIDER_DOCUMENT_STATUSES.map(status => [status, 0]));
+        list = list.map(row => {
+          const { documentStatus, starter } = riderDocumentReview(store, row.id, at);
+          documentStatusCounts[documentStatus] += 1;
+          return { ...row, approvalCaseId: riderCase(store, row.id)?.id ?? null, documentStatus, starter };
+        });
+        return send(res, 200, staffPageBody(store, url, { users: list, documentStatusCounts }));
+      }
       return send(res, 200, staffPageBody(store, url, { users: list }));
     }
 
@@ -6273,6 +6608,7 @@ async function handleAuditedRequest(req, res) {
       notifyShopPayoutHeld(store, order, { createId: id, at: ts });
       notifyOpsIssueReported(store, order, { createId: id, at: ts });
       queueOrderInvalidate(store, order, ["orders", "claims"]);
+      if (order.deliveryEvidence?.riderId) queueInvalidate(store, { resource: 'payouts', id: order.id, userIds: [order.deliveryEvidence.riderId] });
       await save(store);
       return send(res, 201, { issue: publicIssue(issue, user), claim });
     }
@@ -6388,6 +6724,7 @@ async function handleAuditedRequest(req, res) {
       });
       if (order) queueOrderInvalidate(store, order, ["orders", "claims"]);
       else queueInvalidate(store, { resource: "claims", id: issue.orderId });
+      if (order?.deliveryEvidence?.riderId) queueInvalidate(store, { resource: 'payouts', id: order.id, userIds: [order.deliveryEvidence.riderId] });
       await save(store);
       return send(res, 200, { issue: publicIssue(issue, user) });
     }
@@ -6530,7 +6867,7 @@ async function handleAuditedRequest(req, res) {
       if (result.csv != null) {
         res.writeHead(200, { ...res.gridgoCorsHeaders, 'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': 'attachment; filename="gridgo-audit.csv"', 'X-Content-Type-Options': 'nosniff',
-          'Access-Control-Expose-Headers': 'X-Next-Offset', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
+          'Access-Control-Expose-Headers': 'X-Request-Id, Server-Timing, X-Next-Offset, Date', 'X-Next-Offset': result.nextOffset == null ? '' : String(result.nextOffset) });
         return res.end(result.csv);
       }
       return send(res, result.status, result.body);
@@ -7010,7 +7347,7 @@ async function handleAuditedRequest(req, res) {
       }
       const referenceCandidates = [(product?.basePriceMinor || 10000) * qty];
       for (const service of store.supplierServices || []) {
-        if (service.state !== "live" || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
+        if (service.state !== "live" || service.expressAskPriceOnly || !Number.isSafeInteger(Number(service.referenceRateMinor))) continue;
         if (Array.isArray(service.productFamilyIds) && service.productFamilyIds.includes(product?.family)) {
           referenceCandidates.push(Number(service.referenceRateMinor) * qty);
         }
@@ -7252,7 +7589,7 @@ async function handleAuditedRequest(req, res) {
       }
       if (order.handover && ['delivered', 'issue_window_open', 'completed', 'payout_released'].includes(next)
           && !order.handover.consumedAt) return send(res, 409, { error: 'handover_verification_required' });
-      if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !approvedRole(store,user.id,user.role)))) return send(res,403,{error:'forbidden'});
+      if (!hasRole(store,user.id,user.role) || (['supplier','rider'].includes(user.role) && (user.role==='supplier' ? !supplierCanWork(store,user.id) : !riderCanWork(store,user.id)))) return send(res,403,{error:'forbidden'});
       if (body.paymentMethod != null && String(body.paymentMethod).trim().toLowerCase() !== "qr_manual") {
         return send(res, 400, {
           error: "payment_method_not_allowed",
@@ -7260,6 +7597,9 @@ async function handleAuditedRequest(req, res) {
           allowed: ["qr_manual"],
         });
       }
+      if (order.state === 'supplier_assigned' && user.role === 'supplier'
+          && (order.expressOrder?.priceDiscussion || order.expressOrder?.fileReplacementResend || order.expressOrder?.fileReplacementChoiceId)
+          && order.shopAcceptance?.status !== 'accepted') return send(res, 409, { error: 'express_price_discussion_route_required' });
       if (order.state === "supplier_assigned" && user.role === "supplier" && order.supplierId === user.id) {
         if (!order.shopAcceptance) startShopAcceptance(store, order, now());
         if (Date.parse(now()) >= Date.parse(order.shopAcceptance.deadlineAt)) {
@@ -7343,8 +7683,8 @@ async function handleAuditedRequest(req, res) {
             message: "That rider account no longer exists. Refresh approved riders and choose another.",
           });
         }
-        if (!approvedRole(store,rider.id,"rider")) {
-          return send(res, user.role === "rider" ? 403 : 409, {
+        if (user.role !== "rider" && !approvedRole(store,rider.id,"rider")) {
+          return send(res, 409, {
             error: "rider_not_approved",
             message: "Operations must approve this rider profile before dispatch assignment.",
             verificationStatus: rider.verificationStatus || "unverified",
@@ -7364,6 +7704,7 @@ async function handleAuditedRequest(req, res) {
         // has.
         order.cancelledAt = now();
         order.cancelledBy = user.id;
+        if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }
 
@@ -7399,6 +7740,9 @@ async function handleAuditedRequest(req, res) {
       if (next === 'rider_assigned') requireShopDispatchHours(order, store.settings, now());
       if (order.state === "proof_approval" && next === "approved_for_matching") {
         approveSample({ store, order, user, approval: body.approval, at: now(), id, req });
+      }
+      if (replacementWorkHold(order) && (expressReady || ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next))) {
+        return send(res, 409, { error: 'express_file_replacement_pending' });
       }
       if (expressReady) assertApprovalBeforeProceeding(order);
       if (PACKAGING_STATES.includes(next)) {
@@ -7717,6 +8061,7 @@ async function handleAuditedRequest(req, res) {
       if (next === "rider_assigned") {
         order.riderId = user.role === "rider" ? user.id : body.riderId || order.riderId;
         order.riderAssignedAt = now();
+        if (user.role === 'rider') recordStarterAcceptance(store, order, user.id, { at: order.riderAssignedAt, id, audit });
         delete order.riderProgress;
       }
       // The moment the shop's own work is done. Its on-time record is measured
@@ -7813,7 +8158,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/arrived-packed$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(row => row.id === pathname.split('/')[2] && row.riderId === user.id);
       if (!order) return send(res, 404, { error: 'order_not_found' });
       if (!riderPackingFlow(order) || order.state !== 'rider_assigned' || currentInspection(order)) return send(res, 409, { error: 'arrived_packed_not_available' });
@@ -7837,18 +8182,12 @@ async function handleAuditedRequest(req, res) {
       if (user.role !== "rider" && user.role !== "ops_admin" && user.role !== "super_admin") {
         return send(res, 403, { error: "forbidden" });
       }
-      if (user.role === "rider" && user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before dispatch offers become available.",
-        });
-      }
       // A collected order is offered too. It is carried from the shop to
       // GRIDGO Office rather than to the client's door, which is a different
       // destination and not a different job. Only the unfinished
       // counter-collection shape has no journey to offer.
       const offers = store.orders.filter(
-        (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || riderOfferVisible(o, user.id))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
+        (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || (riderOfferVisible(o, user.id) && riderCanReceiveOrder(store, user.id, o)))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
           && o.state === "rider_assigned" && o.riderId === user.id),
       );
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
@@ -7863,7 +8202,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/decline$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(o => o.id === pathname.split('/')[2]);
       const body = await readBody(req);
       if (declineDispatchOffer(store, order, user.id, body.offerId, { at: now(), id, audit })) await save(store);
@@ -7871,13 +8210,8 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/accept$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
-      if (user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before the rider can accept a dispatch.",
-        });
-      }
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
+
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((o) => o.id === orderId);
       const acceptBody = await readBody(req);
@@ -7908,6 +8242,7 @@ async function handleAuditedRequest(req, res) {
       }
       order.riderId = user.id;
       order.riderAssignedAt = now();
+      recordStarterAcceptance(store, order, user.id, { at: order.riderAssignedAt, id, audit });
       delete order.riderProgress;
       order.state = "rider_assigned";
       order.updatedAt = now();
@@ -7924,13 +8259,8 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/(pickup-checklist|pickup-confirm)$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
-      if (user.verificationStatus !== "approved") {
-        return send(res, 403, {
-          error: "rider_not_approved",
-          message: "Operations must approve this rider profile before pickup checks can begin.",
-        });
-      }
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
+
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((candidate) => candidate.id === orderId && candidate.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });
@@ -8195,7 +8525,7 @@ async function handleAuditedRequest(req, res) {
 
     // Rider-reported progress never advances the governed pickup or delivery state.
     if (req.method === 'POST' && /^\/dispatch\/[^/]+\/milestones$/.test(pathname)) {
-      if (user.role !== 'rider' || !approvedRole(store, user.id, 'rider')) return send(res, 403, { error: 'forbidden' });
+      if (user.role !== 'rider' || !riderCanWork(store, user.id)) return send(res, 403, { error: 'forbidden' });
       const order = store.orders.find(row => row.id === pathname.split('/')[2] && row.riderId === user.id);
       if (!order) return send(res, 404, { error: 'order_not_found' });
       const { milestone } = await readBody(req);
@@ -8230,7 +8560,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/location$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((o) => o.id === orderId && o.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });
@@ -8304,7 +8634,7 @@ async function handleAuditedRequest(req, res) {
     }
 
     if (req.method === "POST" && /^\/dispatch\/[^/]+\/delivery$/.test(pathname)) {
-      if (user.role !== "rider" || !approvedRole(store,user.id,"rider")) return send(res, 403, { error: "forbidden" });
+      if (user.role !== "rider" || !riderCanWork(store,user.id)) return send(res, 403, { error: "forbidden" });
       const orderId = pathname.split("/")[2];
       const order = store.orders.find((candidate) => candidate.id === orderId && candidate.riderId === user.id);
       if (!order) return send(res, 404, { error: "order_not_found" });
@@ -8387,6 +8717,7 @@ async function handleAuditedRequest(req, res) {
       recordDeliveryProof(order, evidenceFileId, store.files);
       if (carriedToOffice(order)) {
         await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
+        await creditRiderDelivery(database, store, order, user, { at: deliveredAt, audit });
         order.state = "awaiting_collection";
         order.awaitingCollectionAt = deliveredAt;
         order.updatedAt = deliveredAt;
@@ -8412,6 +8743,7 @@ async function handleAuditedRequest(req, res) {
       recordAcknowledgementSignature({ store, order, user, receipt, signature: body.acknowledgementSignature,
         at: deliveredAt, id, audit, digitalRequired: body.receiptMode === 'digital' });
       await completeRiderCommission({ db: database, store, order, user, at: deliveredAt, id, audit });
+      await creditRiderDelivery(database, store, order, user, { at: deliveredAt, audit });
       if (order.cashProgress?.redelivery?.paidAt) await settleCashRedelivery({db:database,store,order,user,at:deliveredAt,id,audit});
       completeHandover(store, order, { actor: user, at: deliveredAt, id,
         note: body.evidenceType === 'photo' ? 'Delivery completed with photo evidence' : 'Delivery completed with signature evidence', fileId: evidenceFileId,
@@ -8496,6 +8828,7 @@ async function handleAuditedRequest(req, res) {
 
     return send(res, 404, { error: "not_found", path: pathname });
   } catch (err) {
+    if (err instanceof RetryUnderDomainLock) throw err;
     if (res.gridgoTransitionRefusal && Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 && err.code) {
       return sendDomainError(res, err);
     }
@@ -8509,12 +8842,15 @@ async function handleAuditedRequest(req, res) {
     }
     if (isEarlyAccessRoute(pathname) || isStaffEarlyAccessRoute(pathname)) {
       console.error({ event: 'early_access_request_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
+    } else if (req.method === 'POST' && pathname === '/files') {
+      console.error({ event: 'file_upload_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     } else if (pathname.startsWith('/me/shop-team')) {
       // PostgreSQL errors can include entire invite rows in detail/message.
       // Keep hashes and recipient data out of diagnostics, including failed saves.
       console.error({ event: 'shop_invite_request_failed', code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     } else {
-      console.error(err);
+      console.error({ event: 'request_failed', requestId: res.requestTrace?.id,
+        code: /^[0-9A-Z]{5}$/.test(err?.code || '') ? err.code : 'unknown' });
     }
     return send(res, 500, {
       error: "server_error",
@@ -8523,25 +8859,42 @@ async function handleAuditedRequest(req, res) {
   }
 }
 
-function logHttpRequest(req, res, pathname, started) {
-  if (req.method === "GET" && pathname === "/health") return;
-  res.on("finish", () => {
-    const claims = req.gridgoVerifiedClaims?.claims;
-    let clerk = "clerk=none";
-    if (claims?.sub) clerk = `clerk=${String(claims.sub).slice(0, 10)}…`;
-    else if (hasBearerToken(req)) clerk = "clerk=unverified";
-    const error = res.gridgoError ? ` error=${res.gridgoError}` : "";
-    const fields =
-      Array.isArray(res.gridgoErrorFields) && res.gridgoErrorFields.length
-        ? ` fields=${res.gridgoErrorFields.join(",")}`
-        : "";
-    console.log(
-      `[gridgo-api] ${req.method} ${pathname} ${res.statusCode} ${Date.now() - started}ms auth=${hasBearerToken(req) ? "bearer" : "none"} ${clerk}${error}${fields}`,
-    );
-  });
+const loggedPaths = new Set([
+  '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
+  '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
+  '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/express/ask-price', '/me/carts',
+]);
+
+function requestLogPath(pathname) {
+  if (loggedPaths.has(pathname)) return pathname;
+  if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
+  if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
+  if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
+  if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
+  if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
+  return '/:other';
 }
 
-const server = http.createServer((req, res) => {
+function logHttpRequest(req, res, pathname) {
+  const trace = res.requestTrace;
+  const log = aborted => {
+    const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${aborted ? ' aborted=1' : ''}`);
+  };
+  res.once('finish', () => log(false));
+  res.once('close', () => { if (!res.writableFinished) log(true); });
+}
+
+/** Thrown by a lock-free read that found work to commit; nothing was sent. */
+class RetryUnderDomainLock extends Error {}
+const LOCK_FREE_EXPRESS_READS = new Set(["/express/shops", "/express/preview"]);
+
+const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) => {
+  traceRequest(req, res, () => dispatchRequest(req, res));
+});
+server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
+
+function dispatchRequest(req, res, expectContinue = false) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
   // would let dot-segment paths reach a route the dispatch classified
@@ -8552,7 +8905,9 @@ const server = http.createServer((req, res) => {
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
   }
-  logHttpRequest(req, res, pathname, Date.now());
+  res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
+  if (expectContinue && !res.requestTrace.upload) res.writeContinue();
+  logHttpRequest(req, res, pathname);
   const mutatesStore = (req.method === "GET" && (isPickupChatRoute(pathname) || isClientShopChatRoute(pathname) || isOrderCallRoute(pathname))) || req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
   // Upload/attach routes queue their own transactions. Deletion commits intent
   // first, then holds the domain lock through the final case check and storage call.
@@ -8566,8 +8921,21 @@ const server = http.createServer((req, res) => {
     void handleRequest(req, res);
     return;
   }
+  // The file-aware printer list persists nothing, and an Express preview poll
+  // writes only when it queues a preparation: both read one snapshot instead
+  // of waiting behind the domain lock (each poll held it for a whole-store
+  // load). A read that must write after all runs again, whole, as a mutation.
+  if (req.method === "POST" && LOCK_FREE_EXPRESS_READS.has(pathname)) {
+    req.gridgoLockFreeRead = true;
+    void handleRequest(req, res).catch((error) => {
+      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+      req.gridgoLockFreeRead = false;
+      dispatchDomainMutation(req, res, pathname);
+    });
+    return;
+  }
   if (isSelfQueuedFileMutation) {
-    void handleRequest(req, res);
+    void handleRequest(req, res, expectContinue);
     return;
   }
   // Auth is checked before the release handler enters its domain transaction.
@@ -8684,63 +9052,68 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (mutatesStore) {
-    // Only a mutation bearing a verified Clerk subject enters the global
-    // domain transaction. Without one, no store-mutating route is reachable:
-    // anonymous or garbage-token requests end at 401/404, and the two
-    // documented anonymous device routes commit through their own targeted
-    // device-token transaction inside handleRequest.
-    void readBody(req)
-      .then(() => verifyClerkBeforeMutation(req, pathname))
-      .then(async (verified) => {
-        if (!verified?.claims?.sub) return handleRequest(req, res);
-        const appUpdate = await custodyAppUpdateRequired(req, pathname);
-        if (appUpdate) {
-          // Refuse before opening the domain mutation transaction. The handler
-          // still applies its normal CORS policy, using this request's verdict.
-          req.gridgoAppUpdateRequired = appUpdate;
-          return handleRequest(req, res);
-        }
-        if (isCartArtworkWrite(req.method, pathname)) {
-          const body = await readBody(req);
-          if (hasShortArtworkLinks(body?.artworkAttachments ?? body?.artworkLinks)) {
-            const store = await loadClientSavePreflightStore(database, verified.claims.sub, pathname, body) || await load();
-            const auth = await authenticateRequest(req, store);
-            if (auth.user && !accountHoldDenial(auth.user)) {
-              const role = req.headers["x-gridgo-role"];
-              const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
-              await prepareCartArtworkLinks({ req, pathname, store, user, body });
-            }
-          }
-        }
-        if (isArtworkCheckout(req.method, pathname)) {
-          const store = await load();
+    dispatchDomainMutation(req, res, pathname);
+    return;
+  }
+  void handleRequest(req, res);
+}
+
+/** A mutation (or a lock-free read that must write after all) in the domain transaction. */
+function dispatchDomainMutation(req, res, pathname) {
+  // Only a mutation bearing a verified Clerk subject enters the global
+  // domain transaction. Without one, no store-mutating route is reachable:
+  // anonymous or garbage-token requests end at 401/404, and the two
+  // documented anonymous device routes commit through their own targeted
+  // device-token transaction inside handleRequest.
+  void readBody(req)
+    .then(() => verifyClerkBeforeMutation(req, pathname))
+    .then(async (verified) => {
+      if (!verified?.claims?.sub) return handleRequest(req, res);
+      const appUpdate = await custodyAppUpdateRequired(req, pathname);
+      if (appUpdate) {
+        // Refuse before opening the domain mutation transaction. The handler
+        // still applies its normal CORS policy, using this request's verdict.
+        req.gridgoAppUpdateRequired = appUpdate;
+        return handleRequest(req, res);
+      }
+      if (isCartArtworkWrite(req.method, pathname)) {
+        const body = await readBody(req);
+        if (hasShortArtworkLinks(body?.artworkAttachments ?? body?.artworkLinks)) {
+          const store = await loadClientSavePreflightStore(database, verified.claims.sub, pathname, body) || await load();
           const auth = await authenticateRequest(req, store);
           if (auth.user && !accountHoldDenial(auth.user)) {
             const role = req.headers["x-gridgo-role"];
             const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
-            await prepareArtworkCheckout({ req, pathname, store, user });
+            await prepareCartArtworkLinks({ req, pathname, store, user, body });
           }
         }
-        return enqueueMutation(() => handleRequest(req, res));
-      })
-      .catch((error) => {
-        if (res.headersSent) {
-          res.destroy(error);
-          return;
+      }
+      if (isArtworkCheckout(req.method, pathname)) {
+        const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
+        const auth = await authenticateRequest(req, store);
+        if (auth.user && !accountHoldDenial(auth.user)) {
+          const role = req.headers["x-gridgo-role"];
+          const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
+          await prepareArtworkCheckout({ req, pathname, store, user });
         }
-        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
-          sendDomainError(res, error);
-          return;
-        }
-        send(res, 500, {
-          error: "server_error",
-          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
-        });
+      }
+      return enqueueMutation(() => handleRequest(req, res));
+    })
+    .catch((error) => {
+      if (res.headersSent) {
+        res.destroy(error);
+        return;
+      }
+      if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+        sendDomainError(res, error);
+        return;
+      }
+      send(res, 500, {
+        error: "server_error",
+        message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
       });
-    return;
-  }
-  void handleRequest(req, res);
-});
+    });
+}
 
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
 
@@ -8837,6 +9210,19 @@ async function runLifecycleWork() {
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
       async () => {if(await shopMoneyWorkDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(sweepShopMoney(s,{at:now(),id}))await save(s);});},
+      async () => {
+        if (!await riderPayoutWorkDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          const at = now();
+          let changed = false;
+          for (const reviewData of [false, true]) {
+            const result = await runRiderPayouts(database, store, { at, reviewData, id, audit });
+            changed ||= result.mutated;
+          }
+          if (changed) await save(store);
+        });
+      },
       sweepRescheduleRequests,
       async () => {
         const candidate=await database.query(`SELECT 1 FROM orders o JOIN order_payments p ON p.order_id=o.id AND p.code='initial' WHERE ${activeOrderSql('o.id')} AND o.state='awaiting_initial_payment'
@@ -8953,7 +9339,9 @@ async function runLifecycleWork() {
           if (remindFoundingTesters(store, { id, at: now() })) await save(store);
         });
       },
-      drainColourAnalyses,
+      // A drain now runs its queue back to back; the tick only wakes it.
+      () => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); },
+      () => { void drainArtworkPreviews(); },
       async () => {
         // Term end, unanswered requests and unclaimed list contacts.
         if (!await memberListWorkDue(database, now())) return;
@@ -9016,6 +9404,7 @@ server.listen(PORT, HOST, () => {
     })
     .finally(() => {
       storageInitializing = false;
+      void drainArtworkPreviews();
       void runFileRetention();
       setInterval(runFileRetention, 24 * 60 * 60 * 1000).unref();
     });

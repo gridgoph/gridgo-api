@@ -28,6 +28,23 @@ test('order subresources and team reads use targeted dispatch without admitting 
     '/orders/a_active/eligible-suppliers', '/me/shop-team', '/me/shop-team/stats']) assert.equal(isHotReadPath(path), false, path);
 });
 
+test('a personal client with a shop membership keeps scoped Browse, Orders, and file reads', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupOrders(db);
+  await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)
+    VALUES('supplier','client','staff','active',$1,$1)`, [AT]);
+  const baseline = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
+  const scoped = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true });
+  for (const path of ['/orders', '/orders/a_active', '/orders/a_active/refund-requests', '/orders/a_active/survey',
+    '/orders/review/refund-requests', '/orders/review/survey', '/taxonomy', '/catalog/shops', '/files/art_a_active']) {
+    const before = await baseline('client', 'GET', path);
+    const after = await scoped('client', 'GET', path);
+    assert.equal(after.status, before.status, path);
+    assert.deepEqual(after.body, before.body, path);
+  }
+});
+
 test('subresource and team graphs reject saves and avoid unrelated history', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
   await setupOrders(database);

@@ -383,12 +383,17 @@ test('an "I\'m on my way" PIN order keeps its PIN across a move and takes cash a
   assert.deepEqual(publicExpress(order, ctx.shop('shop_c')).handedOver, { at: later(600), method: 'pickup_pin', cashReceived: true });
 });
 
-test('accept-first rerouting applies the monthly boost only for the saved Nearest sort',async()=>{
-  for(const [sort,expected] of [['nearest','shop_c'],['nearby','shop_c'],['cheapest','shop_b'],['all_davao','shop_b']]) {
+test('accept-first rerouting preserves older Nearest ranking and uses distance in new Nearest requests',async()=>{
+  for(const [sort,legacy,expected] of [
+    ['nearest',false,'shop_b'],['nearest',true,'shop_c'],['nearby',false,'shop_c'],
+    ['cheapest',false,'shop_b'],['all_davao',false,'shop_b'],
+  ]) {
     const ctx=setup();
     Object.assign(ctx.store.supplierProfiles.find(row=>row.userId==='shop_b').shop,{lat:7.065,lng:125.6085});
     ctx.store.shopLeaderboardMonths=[{month:'2026-08',validFrom:'2026-08-31T16:00:00.000Z',validUntil:'2026-09-30T16:00:00.000Z',winners:[{supplierId:'shop_c'}]}];
     const {order}=await send(ctx,{sort});
+    if(legacy)delete order.expressOrder.routing.nearestByDistance;
+    ctx.store.supplierProfiles.find(row=>row.userId===expected).mapVisibility={clients:false,shops:true,riders:true,version:2};
     await ctx.express('decline',ctx.shop('shop_a'),order.id,{reason:'Capacity reached'});
     assert.equal(current(ctx.store,order).supplierId,expected,sort);
   }

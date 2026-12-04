@@ -63,7 +63,8 @@ Sort is `nearest | top_rated | fewest_jobs`. Response:
 Active Verified shops and eligible Starter shops use the existing supplier
 verification gates. Open shops follow their shop calendar.
 They must have a public, approved `document_printing`, `per_page` listing with
-`express: true`, and the shop-wide `expressEnabled` must not be false.
+`express: true` and at least one supported print layout. The shop-wide
+`expressEnabled` must not be false.
 The listing switch remains its individual opt-in; staff
 visibility/approval holds still apply. Shop setup must offer the print layouts
 and option selections it accepts. Busy means at least three assigned/accepted/
@@ -86,11 +87,13 @@ exact `quote` and `paymentTiming`. Do not add display prices to estimate checkou
 
 Optional fields:
 
-- `sort`: `nearby` (default; `nearest` is an alias), `all_davao`, `fastest`,
+- `sort`: `nearest` (default), `nearby`, `all_davao`, `fastest`,
   `ready_soonest`, `top_rated`, `cheapest`, `lowest_price`, or the retained
   `fewest_jobs`. `ready_soonest` orders by `readyAt` (the same order as
   `fastest`). `cheapest` orders by the card's `price.totalMinor`, so delivery is
   included on Deliver; it is available for every paper and product type.
+  Nearest lists eligible printers in every zone by distance, with selectable
+  printers first. Only an explicit Nearby sort applies zone expansion.
 - `shopsOnly`, `verifiedOnly`: booleans, default false. Filtering precedes
   expansion. `lowest_price` compares the complete printing subtotal and is
   available for A3 and plans.
@@ -104,7 +107,7 @@ Optional fields:
   in ordinary ordering. Plans use daytime scheduling.
 
 The response is `{shops,sort,expanded,expandedZones,expansionReason,fareBands,
-walkingEstimateSource}`. Nearby starts with zone A, adds B if fewer than three
+walkingEstimateSource}`. Explicit Nearby starts with zone A, adds B if fewer than three
 selectable printers remain, then C if still fewer than three. It never fabricates
 three printers or expands beyond C. `expandedZones` contains the added letters;
 `expansionReason:"fewer_than_three_open_printers"` supports the widening notice.
@@ -157,8 +160,8 @@ Closed or unquoted cards omit `price`. All cards (POST and GET) also carry:
 - `topShop`: whether this printer holds the current monthly Top Shop award.
 - `topShopBadge`: `{type:"top_shop",month:"YYYY-MM",validFrom,validUntil}` or
   `null`. The month is the earned month; the badge is valid during the following
-  Manila calendar month. Only Nearest (including the `nearby` alias) receives
-  the placement boost. See [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
+  Manila calendar month. Explicit Nearby and the legacy file-free GET Nearest
+  list retain the monthly placement boost. See [Shop leaderboards](SHOP_LEADERBOARDS_API.md).
   No ranks, scores or score parts appear on client printer cards.
 - Existing `rating` (`{average,count}` or `null`), `jobsAhead`, `readyAt`,
   `verified`, `isOpenNow` and the home-printer privacy fields are unchanged.
@@ -202,7 +205,7 @@ saved settings are preserved. Beyond C is `out_of_zone` (null letter), using the
 existing editable `baseFeeMinor + perKmMinor × ceil(distanceMeters/1000)` formula.
 Super Admin reads `GET /settings` and patches the complete `deliveryFeeBands`
 array with `expectedVersion` and `reason`; no new fee table, seed or migration is
-needed. “All Davao”/“Any” can show that out-of-zone charge. Nearby never does.
+needed. Nearest, All Davao and Any can show that out-of-zone charge.
 
 For **Just print it**, call **`POST /express/drafts`** with that same preview body,
 `selection:"just_print_it"` and a required `fareLimit`, omitting `supplierId`:
@@ -228,6 +231,111 @@ Explicit new sorts (`nearby | all_davao | fastest | ready_soonest`) opt into the
 query booleans `shopsOnly=true|false`, `verifiedOnly=true|false` are supported.
 It cannot quote `lowest_price`. The new screen should use the POST read with its
 files to avoid counting printers that cannot accept that Preview.
+
+The Clients switch filters map responses from `GET /express/shops` and
+`POST /express/shops`. Express drafts, checkout and reroutes use ordinary
+ordering eligibility. See
+[Shop map visibility](SHOP_MAP_VISIBILITY_API.md).
+
+### Printer locations before upload
+
+An authenticated client can prefetch `GET /express/shops/locations?productType=documents&paper=a4&fulfillmentMode=pickup` when entering Express. The file-free directory accepts `productType` (default `documents`), optional `paper` and `fulfillmentMode` (`pickup` by default or `delivery`). It requires neither a device location nor an upload.
+
+```json
+{"shops":[{"supplierId":"shop_example","name":"Example Print Shop","printerType":"shop","barangay":null,"location":{"lat":7.07,"lng":125.61,"label":"Shop counter"},"availability":"closed_now"}]}
+```
+
+Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now`, `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+
+Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
+
+### Unavailable shops on the Express map
+
+Send `includeUnavailable: true` to the file-aware POST or
+`includeUnavailable=true` on GET with `files`. The opted-in response appends
+approved shops with a live, public listing in the requested product family
+after the Express choices. Send `productType: "plans"` for Plans and
+`productType: "documents"` for document printing, including A3. Documents are
+the default. The client map switch and review-data scope also apply to these
+shops. Older requests receive the existing response.
+
+Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
+`catalogItemIds` array, and one `unavailableReason` value.
+
+| Reason | Meaning |
+| --- | --- |
+| `express_off` | The shop or the relevant listing has Express switched off. |
+| `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
+| `closed_now` | The shop or requested service is temporarily unavailable. |
+| `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
+
+Use these cards to show the shop on the map and offer the regular ordering
+path. They carry no Express quote, payment option or fare. The usual home
+printer pin and name privacy applies. Existing Express choices carry
+`expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
+prompt for Deliver where applicable.
+
+### Shops while the preview is preparing
+
+The priced read waits for every file's print preparation. To show the shops
+that offer the chosen print at once, send `allowPendingPreviews: true` to the
+file-aware `POST /express/shops`. The flag must be a boolean
+(`400 invalid_express_filter`); only the POST takes it.
+
+- **No flag, or `false`.** The read is unchanged: `409 express_preview_pending`
+  while any file is pending. Released clients, 1.0.763 included, keep this.
+- **Flag sent, nothing pending.** The response is exactly the unflagged
+  response, with full quotes and none of the fields below.
+- **Flag sent, a file pending.** `200` with the usual response plus:
+
+```json
+{
+  "pricesPending": true,
+  "pendingPreviews": [
+    { "fileId": "file_document", "analysisKey": "3f2c…", "status": "pending" }
+  ],
+  "shops": [
+    { "supplierId": "user_shop", "name": "Shop", "location": { "lat": 7.07, "lng": 125.61, "label": "Pickup" },
+      "expressAvailable": true, "selectable": true, "isOpenNow": true, "openStatus": "open",
+      "pricePending": true, "quote": null, "price": null, "deliveryMinimumMet": true,
+      "readyAt": "2026-12-04T03:00:00.000Z", "deliveryFareMinor": 4900 }
+  ]
+}
+```
+
+`pendingPreviews` lists each pending file with its `analysisKey`. `status` is
+`pending` (queued or converting) or `not_requested` (no preparation exists yet;
+call `POST /express/preview` to queue it).
+
+Shops that offer the print come first, as cards with `pricePending: true`:
+
+- Each shop is checked like a priced card: product family and listing, paper or
+  plan size, plan type, layout, sides, file format, opening hours, night
+  capacity, home-printer limits and delivery reach. The prepared pages are
+  replaced by the original file.
+- A document whose colour depends on its pages (`colourMode` `auto` or
+  `choose`) counts as offered if the shop prints it in black and white or in
+  colour. Each file is checked on its own, so one shop can take an A4 file in
+  black and white and an A3 file in colour through different listings. The
+  whole order is then checked once, for the night window, the home-printer
+  limit and other order-wide rules.
+- `quote` and `price` are `null`.
+- `readyAt` is the shop's earliest finish; the priced read gives the job's.
+- `paymentMethods` is the shop's list before the order amount is known.
+- `deliveryFareMinor` is the distance fare.
+- `deliveryMinimumMet` is `true` for pickup and `null` for delivery until
+  prices settle; `selectable` follows opening hours only.
+
+Greyed `includeUnavailable` cards and Ask price pins are built as in the priced
+read. Price sorts (`cheapest`, `lowest_price`) order pending cards by distance.
+
+A pending card cannot be drafted: `POST /express/drafts` still answers
+`409 express_preview_pending`. Keep polling `POST /express/preview`, and repeat
+this read when every file is `ready` or `failed`. The settled read then returns
+the same offering shops with their quotes. The one exception is a shop whose
+listing lacks the colour or tier price the prepared pages turn out to need: it
+leaves the priced list, or moves to Ask price. Like the priced read, this read
+does not wait for the domain lock.
 
 ## Files, Preview and Pay
 
@@ -719,12 +827,24 @@ The prior listing/scheduling contract remains: `supplier_catalog_items.express`
 is a boolean, default false, writable through `POST /me/catalog-items` or
 `PATCH /me/catalog-items/:id` with `expectedVersion` (or `If-Match`). Invalid
 non-booleans return `400 invalid_catalog_item`; stale versions return
-`409 catalog_item_stale`. The switch remains non-review-sensitive metadata and
-writes the existing `catalog_item.update` audit. Approved catalogue projections
-retain the current switch even while a private review-sensitive revision waits.
+`409 catalog_item_stale`. Enabling Express for a document listing or clearing
+its last layout while Express is enabled returns `400 express_requires_print_layout`
+with `field: "printLayouts"` and the `allowed` layout codes. A shop can save
+layouts and enable Express in the same request, or turn Express off and clear
+the layouts in the same request. New listings created from a document template
+start with Express off.
+
+The switch itself does not reopen review and writes the existing
+`catalog_item.update` audit. Customer availability uses the approved layouts
+while a revision waits for review. An enabled listing without an approved
+layout cannot enter Express matching. The staff listing index and review
+queue show `express: false` with
+`expressUnavailableReason: "express_requires_print_layout"`. The owner sees
+the same reason alongside the saved switch value.
 
 Custom match/cart `expressPromise` remains false. Calendar `expressAvailable`
-reports the listing switch, not whether today is reachable. Scheduling still
+reports whether the listing has Express enabled and, for documents, has a
+layout. Scheduling still
 respects production time, queue, capacity, shop/GRIDGO hours and dispatch cutoff.
 Historical `order.express` tags and stored promises keep their existing pilot
 behavior. New document Express uses **orderType**, not that retired scheduling
@@ -878,6 +998,17 @@ existing colour worker. It returns `202 {files:[{fileId,analysisKey,status}]}` w
 pending; repeat the same POST to read the result without adding another job.
 A failed job may be retried with top-level `retry:true` after 30 seconds. No
 renderer runs inside the HTTP mutation transaction.
+A wake-up runs pending jobs back to back, up to 50; a wake-up that arrives while
+it runs continues the same drain, so a preparation queued while another file
+converts runs next. Jobs left past the 50th wait for the next lifecycle tick
+(every 30 seconds by default). Preparations run before upload-time source
+analyses, at most three in a row: then the oldest waiting source analysis runs,
+so a stream of previews cannot starve uploads. A poll that queues nothing, and
+the file-aware printer read `POST /express/shops`, read one database snapshot
+without waiting for the domain lock or running request-time upkeep; a poll that
+must queue runs again as a mutation.
+Plans previously refused at the document raster limit are requeued on the
+next preview request after that cooldown.
 
 ```json
 {
@@ -926,8 +1057,8 @@ original contains pale colours. Ready results include `pages` with original
 cart `expressPrint` additionally expose measured/applied tiers, `youSet` and counts
 without shop page prices.
 
-Document orientation is `auto | portrait | landscape`; Auto follows each source
-page independently. Layout is `fit_to_paper | actual_size_centered |
+Documents and Plans accept `orientation` of `auto | portrait | landscape`.
+Auto follows each source page independently. Layout is `fit_to_paper | actual_size_centered |
 actual_size_original_position` (Fit to page, Centred, Top-left). Measurement and
 production share the same placement calculation, including margins and clipping.
 The ready `outputFileId` is a private PDF containing exactly the selected pages
@@ -1015,7 +1146,7 @@ its released response and cannot quote a cheapest total.
 
 New Plans requests use `productType:"plans"`, `planType:"whiteprint"|"blue_ink"|
 "blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0`.
-Orientation must be Auto and sides must be One. Whiteprint accepts
+Orientation defaults to Auto, and sides must be One. Whiteprint accepts
 `colour:"bw"|"colour"`; Blue ink and Blue paper require `colour:"blue"` and convert
 all marks to blue ink. Blue paper uses a blue viewer backdrop; unmarked areas in
 the production PDF remain transparent so the printer adds no background ink.
@@ -1027,15 +1158,23 @@ aliases for 20×30/24×36. Unconfigured types/sizes are unavailable rather than
 receiving an invented price. Plan prices are fixed per printed page, not the
 three document tiers. Home printers continue to offer documents only.
 
+Listing Size options match A-sizes case-insensitively. Inch dimensions can be
+written in either order with `x`, `×` or `by` between them, and with inch marks
+or `in`, `inch` or `inches` after either number. Client requests and prices
+still use the exact paper keys above.
+
 ### Bounds, fallback and production privacy
 
 Preparation accepts PDF, PNG, JPEG and WebP, up to 64 MiB and 200 PDF pages.
-PDF rasterization preserves at least 300 dpi at the final placement (rather
-than stretching a small source raster), with a 10000-pixel long-side cap and
-100 MiB decoded-page limit; oversized pages fail explicitly rather than silently
-lowering resolution. The complete private PDF is capped at 64 MiB. Jobs run in a bounded worker thread, off the HTTP event loop, with the
-existing single renderer lock, restricted subprocess environment, per-command
-25-second timeout, roughly 90-second overall budget and temporary-file cleanup.
+PDF rasterization preserves at least 300 dpi at final placement. Documents have
+a 10000-pixel long-side cap and a 100 MiB decoded-page limit. Large Plans render
+in strips of up to 48 MiB across a canvas up to A0 at 300 dpi. Their colour
+coverage is sampled from a separate 1200-pixel render. Dense whiteprint strips
+can use high-quality JPEG compression at the same resolution. The complete
+private PDF is capped at 64 MiB. Jobs run in a bounded worker thread, off the
+HTTP event loop, with the existing single renderer lock, restricted subprocess
+environment, per-command 25-second timeout, roughly 90-second overall budget
+and temporary-file cleanup.
 At most 32 immutable analysis/render variants are retained per upload.
 
 Pending preparation returns `409 express_preview_pending` from draft/map quoting;
@@ -1289,6 +1428,315 @@ Unanswered `price_check` and `exhausted` waits close after **10 minutes**
 Errors: `409 express_reroute_not_waiting`, `400 invalid_express_reroute`,
 `400 express_expected_total_required`, `409 express_shop_unavailable`.
 
+### Price discussion
+
+An unpaid, accept-first Express offer supports one discussion and one price
+card for its assigned shop. Each reroute uses a new attempt under the same
+request ID. The offer clock must still be open when the shop starts discussing.
+A discussion pauses that clock and gives both parties the same five-minute
+deadline. The server owns both clocks. Clients display the timestamps in the
+existing Express countdown components and refresh when they pass.
+
+| Method and path | Caller | Request and result |
+|---|---|---|
+| `POST /orders/:id/express/price-discussion` | Assigned shop | `{}`. Starts the discussion, posts the opening line in the existing Express chat and sends the client a notification. |
+| `POST /orders/:id/express/price-offer` | Assigned shop | `{ printingMinor, reason, note?, specialInstructionsRead? }`. Posts the card. Read and acknowledge existing special instructions when required. |
+| `POST /orders/:id/express/price-offer/respond` | Owning client | `{ offerId, decision: "agree" \| "disagree" }`. Agree accepts the order and opens Pay. Disagree starts the choice flow below. |
+| `GET /orders/:id/express/price-discussion` | Owning client or assigned shop | `{ orderId, state, priceDiscussion }`. Returns `null` for an attempt without a discussion. The original shop can read the result here after its work and artwork access ends. |
+
+Each successful write returns HTTP 200 with `{ orderId, state, expressOrder }`.
+The relevant fields are also on the normal order read:
+
+```json
+{
+  "acceptBy": null,
+  "payBy": null,
+  "priceDiscussion": {
+    "status": "price_sent",
+    "startedAt": "2026-12-03T00:00:15.000Z",
+    "deadlineAt": "2026-12-03T00:05:15.000Z",
+    "listedPrintingMinor": 3600,
+    "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
+    "offer": {
+      "id": "<chat message UUID>",
+      "source": "discussion",
+      "product": { "type": "documents", "code": "documents", "unit": "page", "unitCount": 12, "requiresManualSelection": false },
+      "sentAt": "2026-12-03T00:01:00.000Z",
+      "reason": "heavy_ink_or_photos",
+      "note": "Full-page photos",
+      "oldPrice": { "printingMinor": 3600, "perUnitMinor": 300, "gridgoFeeMinor": 750 },
+      "newPrice": { "printingMinor": 5001, "perUnitMinor": 417, "gridgoFeeMinor": 1049 },
+      "extrasMinor": 0,
+      "deliveryFeeMinor": 0,
+      "totalMinor": 6050
+    },
+    "resolvedAt": null,
+    "choiceDeadlineAt": null,
+    "destination": null
+  }
+}
+```
+
+Before the discussion, `acceptBy` is the shop offer deadline and
+`priceDiscussion` is omitted from the order. During the discussion,
+`shopAcceptance.status` is `discussing` and `acceptBy` is null. The discussion
+starts in `discussing` with `offer: null`, then moves to `price_sent` after the
+card is posted. Final statuses are `agreed`, `disagreed`, `timed_out`,
+`declined` and `cancelled`. Only `price_sent` before `deadlineAt` lets the
+owning client respond. The shop can still use the existing Express decline
+route during the discussion. A manual shop decline follows the existing
+decline behavior. Agree, Disagree and discussion timeout do not affect its
+accept rate or missed-offer counts.
+
+`printingMinor` is the new printing subtotal in integer PHP minor units. It
+must exceed `listedPrintingMinor`. Reasons are `heavy_ink_or_photos`,
+`special_paper`, `file_needs_fixing` and `other`. The optional note is at most
+100 characters and uses the existing chat contact masking.
+`expressOrder.product` is available before the discussion. The same snapshot
+appears on `priceDiscussion.product`, `offer.product`, and staff report rows.
+`type` is the request's Express product family and `code` identifies the
+display product. Current codes are `documents`, `a3`, and `plans`. If a
+document request contains any A3 pages, it uses the A3 product code. Use
+`product.unit` for the per-unit label and `product.unitCount` for the billable
+quantity across the selected files and copies. Documents and A3 use `page`,
+and Plans use `sheet`. `perUnitMinor` divides the printing subtotal by that
+quantity, rounded half-up to a centavo. The data comes from the existing
+Express print selection and pricing, with the unit and manual-selection flag
+defined in the shared Express product settings. `gridgoFeeMinor` uses the
+order's existing fee schedule and rounding. If the shop previously entered agreed
+extras, it can see them as a separate `extrasMinor` amount. The fee base
+includes them under the existing extras rule and they are held fixed during
+the discussion. Listed colour tiers, individual print line prices and
+fulfillment charges keep their original snapshots.
+
+Agree moves directly to `awaiting_initial_payment` and opens the existing
+five-minute Pay window at `payBy`. The client still chooses a payment method
+through `/express/pay`. The order, payment allocation, invoice and shop
+payout use the agreed price. The invoice includes
+`priceAdjustment: { source, offerId, product, oldPrintingMinor, newPrintingMinor,
+increaseMinor }` alongside the original line snapshots. Current payment
+eligibility applies both when the shop sends the card and when the client
+agrees. For example, an above-limit home-printer total is refused, and an
+above-limit delivery may lose QR availability when manual review closes.
+The API returns `409 express_price_unpayable` with a displayable `message`,
+`paymentReasons` and, for a capped home printer, `maximumPayableTotalMinor`.
+A refused send leaves the shop able to send its one card. A refused Agree
+leaves the card open for Disagree or expiry. No payment is taken by the card.
+
+#### No deal and map handoff
+
+For documents, Disagree and discussion expiry set
+`expressOrder.reroute.status: "discussion_choice"` and
+`priceDiscussion.choiceDeadlineAt`. The deadline is one minute from
+Disagree or from the discussion deadline when it expires. `reroute.expiresAt`
+has the same value. Send either action to the existing
+`POST /orders/:id/express/reroute`:
+
+- `{ "action": "same_price" }` sends the request to the nearest eligible
+  untried shop within the existing routing scope, at the original price or
+  lower. It uses one slot in the request's existing round and opens a fresh
+  shop offer window. Follow the returned `orderId` or the old attempt's
+  `request.nextOrderId`.
+- `{ "action": "find_shop" }` opens the request's map.
+- At the deadline the server attempts `same_price` automatically. It opens
+  the map if a payable replacement is unavailable, the round is full, or a
+  new attempt requires approval proof. Products with
+  `requiresManualSelection: true`, including Plans and A3, go directly to the
+  map after Disagree or expiry. These decisions never charge the client.
+
+The map sets `reroute.status: "discussion_map"` with the existing ten-minute
+manual-pick window and the request's `excludedSupplierIds`. Get file-aware
+shop cards with `GET /orders/:id/express/reroute/shops`, which returns
+`{ orderId, shops }` and excludes every shop already asked on this request.
+Post `{ action: "pick", supplierId, expectedTotalMinor, approval? }` to
+`/express/reroute` to send to an eligible map shop using the existing manual
+selection flow. The map cannot reselect an excluded shop. `/express/cancel`
+remains available before payment. The old shop can read its prior chat and
+the discussion outcome, with `priceDiscussion.destination` set to
+`another_shop` or `map` when the destination is known.
+
+#### Chat, notifications, and staff read
+
+The same [Express chat](ORDER_CLIENT_SHOP_CHAT_API.md#express-order-chat-and-shared-shop-inbox)
+carries `systemEvent: "price_discussion_started"` and `systemEvent: "price_offer"`.
+The card message adds `priceOffer` with the offer shape above. The message ID
+is the offer ID. The chat projection includes `priceDiscussion` with the
+current status and timers. The ordinary `accepted` system event records the
+client's agreement after a successful Agree.
+
+Use the existing `/notifications/stream`. The client receives
+`express_price_discussion_started` and `express_price_offer_sent` to open the
+order chat, `express_price_timed_out` on expiry, and `express_price_find_shop`
+for the map fallback. The shop receives `express_price_agreed`,
+`express_price_disagreed`, `express_price_timed_out`, and
+`express_price_rerouted` once a no-deal attempt goes to another shop. A client
+cancellation during the discussion sends `express_price_cancelled` to the
+shop. A manual shop decline during the discussion sends
+`express_price_declined` to the client. Ordinary Express accept, payment and
+reroute notifications still apply. Open or refresh the chat using the order ID
+in the notification. Parties also refetch on their existing `orders` or
+`jobs` invalidates. The Operations and Super Admin inboxes receive the
+discussion events, and both roles can refresh the staff list on `chat`
+invalidates. Device notification data uses the existing shared allowlist.
+
+`GET /ops/express/price-changes?limit=50&offset=0` is read-only for Operations and
+Super Admin. It follows the [review-data report rules](REVIEW_DATA_API.md)
+and returns `{ priceChanges, nextOffset }`, newest result first,
+with `at`, `orderId`, `orderNumber`, `supplierId`, `shopName`, `source`,
+`product`, `listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
+`chat: { path, messageId }`. Results are `agreed`, `disagreed` and `timed_out`.
+A discussion that times out before the shop sends a card returns null for
+the new price, reason and note. Its chat target points to the opening line.
+The list records terminal results even after the attempt moves. The audit log
+records the start, offer, decision and destination with the appropriate actor.
+
+#### Price discussion errors
+
+- `401 unauthorized`, `403 forbidden`, `403 supplier_not_approved`,
+  `404 order_not_found` use the normal access rules.
+- `400 invalid_request`, `400 invalid_express_price_offer`,
+  `400 express_price_must_increase`, `400 invalid_money`,
+  `400 invalid_express_price_response`, and `400 invalid_express_price_page`
+  cover request validation.
+- `409 express_price_discussion_unavailable`, `409 express_price_discussion_used`
+  and `409 shop_acceptance_expired` refuse a start outside its eligible offer.
+- `409 express_price_discussion_closed`, `409 express_price_discussion_expired`,
+  `409 express_price_discussion_active`, `409 express_price_offer_used`,
+  and `409 express_price_offer_not_current` cover conflicting actions, stale
+  cards and late requests. Use the Express routes to decline or respond.
+- `409 express_price_unpayable`, `409 express_price_payment_started`,
+  `409 express_extra_discount_requote_required`, and existing artwork,
+  instruction, shop and refund holds protect the payment boundary.
+- `409 express_price_choice_expired` means the server owns the next move.
+  Refresh the order. The existing reroute errors still apply to map picks.
+
+### Ask price (B5D1C667, EFF9504F)
+
+Ask price is an accept-first Express offer for a shop without a live rate for
+the requested product. Its prepared artwork, offer alert, chat, reroute and
+payment use the usual Express order. Read the product and its unit from
+`product` on the shop pin, order, pricing form and price card. Use the existing
+waiting countdown for `acceptBy` and chat countdown for
+`priceDiscussion.deadlineAt`. The server controls both deadlines.
+
+| Method and path | Caller | Contract |
+|---|---|---|
+| `GET /express/shops?acceptFirst=true&lat=…&lng=…` | Client | Includes Ask price pins alongside the existing pins. Pass `productType` and, for a paper-specific product, `paper`. |
+| `POST /express/shops` | Client | Send the existing file-aware map request with `acceptFirst: true` for the exact print selection. The file-aware GET has the same opt-in. |
+| `POST /express/ask-price` | Client | Send the usual Express draft fields (`supplierId`, `productType`, `files`, `location`, `fulfillmentMode`, `dropoff` when delivering, and sort/filters), plus `acceptFirst: true` and `looksRight: true`. Upload and prepare the files in the usual preview first. Include the normal optional pickup handover and required approval or consent fields. Returns HTTP 201 with `{ order }`. |
+| `GET /orders/:id/express/ask-price` | Assigned shop Owner | Returns `{ orderId, acceptBy, product, priceGroups, printSettings }` while prices are due. |
+| `POST /orders/:id/express/ask-price` | Assigned shop Owner | Saves the requested fields. Send `{ pricesMinor, specialInstructionsRead? }`. Returns `{ orderId, state, expressOrder, listingStatus, listings }`. |
+| `POST /orders/:id/express/ask-price/not-now` | Assigned shop Owner | Send `{}`. Returns `{ orderId, state, expressOrder }` and immediately resolves the attempt. |
+| `GET /me/express-settings` | Shop Owner | `askPrice.noPricesYet` controls the Documents banner. `askPrice.products` exposes billing units and live-price flags for each product. |
+| `GET /ops/shops/map-visibility` | Operations or Super Admin | Each shop has `noPricesYet` and `expressPricing: [{ product, noPricesYet }]`. Query `product=<product.code>` to choose the product for the row flag, and `noPricesYet=true` or `false` to filter on it. The default flag is Documents. The existing Test Operations scope applies. |
+
+An Ask price pin has `askPrice: true`, `expressAvailable: false` and
+`selectable: false` for the ordinary instant-price action. Use `askPrice` to
+show **Ask this shop**. The pin has the public shop name, location, open state
+and distance, with no `quote` or catalogue item IDs. A shop must be approved,
+visible to Clients, open for the selected fulfillment mode, and eligible for
+an Express offer. A shop uses the priced flow when its live listings cover
+every requested file. Different listings can cover different files. A mixed
+selection with a missing rate stays on the map as Ask price, with existing
+rates available as prefill. Review-data clients and shops match only each
+other. The send rechecks eligibility under the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
+refresh the map. The client may retry the same send with the same
+`Idempotency-Key`.
+
+An Ask price order has `expressOrder.askPrice: true`, `acceptBy` exactly one
+minute from send, and `priceDiscussion.status: "awaiting_prices"`.
+The usual new Express job notice carries the countdown and unit. The shop
+uses the price form instead of ordinary Accept. The order is unpaid and its
+client total is null before Agree. The delivery fare can be shown separately.
+The invoice opens after Agree. The initial send requires the same owning-file
+readiness, artwork and approval checks as Express checkout. Pay, vouchers
+and shop extras have no entry point on the unpriced send.
+
+Render each `priceGroups` entry with its `key`, `product`, optional
+`paper`, `planType` and `ink`, and `fields: [{ key, label, unit }]`.
+`valuesMinor` contains matching recorded catalogue and onboarding prices,
+or null for an empty input. Conflicting recorded prices leave the field
+empty. `unitCounts` counts the selected units including copies for each
+field. Sum each field’s units times the entered unit rate for the shop’s
+live job earnings preview. The server calculates the committed subtotal
+from the immutable print settings and ignores client totals.
+
+For example, a Documents form submits
+`{ "pricesMinor": { "documents": { "bwMinor": 400, "colourMinor": 700 } } }`.
+The two rates apply to A4, Short and Long. A3 has its own two per-page rates.
+For a black-and-white whiteprint in 20×30, Plans submits
+`{ "pricesMinor": { "whiteprint:20x30:bw": { "sheetMinor": 3500 } } }`.
+Plans only asks for the chosen type, size and ink, and multiple selections
+have separate groups. Render the returned keys and units so the screen also
+supports additional product definitions. The write accepts exactly the
+returned fields and positive safe-integer minor amounts in whole pesos,
+consistent with Express catalogue rates.
+
+A successful save creates or updates a product listing with Express on and
+returns its `id`, `version` and `reviewStatus`. The initial send creates no
+catalogue listing. The resulting rates are for Express; existing general
+catalogue prices and colour tiers stay intact. For a shop without a matching
+service line, the saved listing has an Express-only service parent.
+Document offers, quotes and checkout use the shop's declared paper, colour
+and duplex capabilities, including for listings with an Express-only
+parent. These listings are editable in the shop's Catalogue.
+
+- `listingStatus: "live"` commits the listing and the standard chat
+  `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
+  `offer.oldPrice` and `offer.reason` are null. The shop clock ends and the
+  five-minute price-card clock starts at save. The client uses the unchanged
+  Agree/Disagree endpoint. Agree commits the price and opens the five-minute
+  Pay window. The invoice records the new principal as an Ask price
+  adjustment to the unpriced line snapshots.
+- `listingStatus: "pending_review"` submits the listing to the normal
+  Operations/Super Admin catalogue queue and releases the client immediately
+  into the no-deal flow. Later approval publishes the listing for new
+  requests. It does not reopen a past request. The shop receives a review
+  notification.
+- `Not now` and time elapsing before save use the same no-deal flow. The
+  shop Owner receives `express_ask_price_missed` with the message “You missed
+  a job. Set your prices so students can order from you.” A late save returns
+  `409 shop_acceptance_expired` or `409 express_ask_price_closed` after the
+  timeout commits.
+- Products requiring manual selection, such as Plans and A3, open the map
+  immediately. Other products enter `discussion_choice` with
+  `samePriceAvailable: false`. An Ask price request has no agreed ceiling,
+  so choosing `same_price` or reaching the choice deadline opens the map.
+  `find_shop` and `cancel` continue to work. In the map, use the normal priced
+  pick payload for a quoted shop or
+  `{ "action": "pick", "supplierId": "…", "askPrice": true }` for another
+  Ask price pin. The existing tried-shop exclusion and request ID apply.
+  Ordinary price-discussion clients can add `acceptFirst=true` to the
+  reroute-map GET to receive Ask price pins.
+
+All expected validation errors retain the standard `{ error }` response.
+`invalid_express_ask_price` and `invalid_express_ask_prices` cover invalid
+initial or pricing requests. The usual artwork, instruction, refund, shop
+setting and payment-availability checks still apply. An ineligible price,
+including one below the locked delivery minimum, leaves the live-mode
+offer open for correction within the original minute. Staff price-change
+rows label these attempts `source: "ask_price"` and show the product and
+unit. An attempt before a card has no new price or card message ID.
+
+#### Ask price rollout controls
+
+`GET /settings` returns `expressAskPriceVisible` and
+`expressAskPriceAutoLive`. A Super Admin can patch them with
+`expectedVersion` and a reason. Both default to false.
+
+- With `expressAskPriceVisible: false`, real clients cannot see or send
+  Ask price to real shops. Review-data clients can still ask review-data
+  shops.
+- With `expressAskPriceAutoLive: false`, all saves use catalogue review.
+  With it on, review-data saves can publish immediately. Real saves can
+  publish immediately only while real-client visibility is also on. The
+  server reads both switches again at save, so an in-flight request can
+  finish gracefully through review after rollout is disabled.
+
+Keep both switches off on release. An isolated production acceptance run
+can use review-data accounts with real-client visibility off and
+temporarily enable automatic publication to prove the price-card path.
+
 ### Paying after acceptance (5 minutes)
 
 On acceptance the order moves to `awaiting_initial_payment` with
@@ -1433,3 +1881,282 @@ Home printers use the same five-review threshold and summary without addresses.
 The additive owner Money/Jobs contract, production release controls, immutable
 scheduled-payout boundary, receipt confirmation, missed-offer pause and daily
 printer-demand budget are in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md).
+
+## File replacement (EFF9504F)
+
+The API supports unpaid re-send, paid replacements that keep the original
+charge, and verified QR top-ups for higher totals.
+The Super Admin settings `expressFileReplacementEnabled`,
+`expressFileReplacementScopedReadsEnabled`, and
+`expressFileReplacementAcknowledgementRequired` default to `false`. Change them
+through the existing versioned `PATCH /settings`. Authenticated apps read them
+from `GET /settings`.
+
+Deploy the scoped read routes to every API replica and release the companion
+apps before enabling `expressFileReplacementScopedReadsEnabled`. This switches
+the shop order views to guarded artwork paths, caps new direct shop links for
+Express artwork at ten seconds, and sets
+`expressFileReplacementDirectUrlsDrainUntil` 15 minutes ahead. Keep
+`expressFileReplacementEnabled` off until that timestamp and until the
+previously issued long-lived links have expired. Their configured TTL was at
+most 15 minutes. Enabling replacement before scoped reads returns
+`409 express_file_replacement_scoped_reads_required`. Enabling during the
+drain returns `409 express_file_replacement_direct_urls_draining` with
+`drainUntil`. Enable acknowledgement enforcement only after the client apps
+send the new field. Disabling replacement prevents new requests. Open payment
+windows, shop decisions, and refunds can still resolve. Applied replacements
+remain effective.
+
+### Acknowledge before paying
+
+The owning client may include `"fileReplacementAcknowledged": true` in
+`POST /orders/:id/express/pay`, alongside the existing payment fields. A
+successful pay or top-up opening records the server timestamp once.
+Acknowledgement is required before paying when both rollout settings are true. In that case,
+omission without a recorded acknowledgement returns
+`409 express_file_replacement_acknowledgement_required`. Released clients can
+continue to omit the field with the default settings.
+
+### Preview and send
+
+Use the normal Express artwork upload and Prepare preview. On a single-client,
+single-shop Express order, choose a line ID from `order.productionItems`.
+Both owning-client routes take the line and file:
+
+```json
+{
+  "lineItemId": "line_…",
+  "file": {
+    "fileId": "file_…", "copies": 1, "colour": "bw", "paper": "a4",
+    "sides": "one", "layout": "fit_to_paper", "acceptedWarnings": [],
+    "pageRange": "1-2"
+  }
+}
+```
+
+`file` uses the same fields as one file in `POST /express/drafts`, including
+the prepared result fields when using print version 2. The replacement must
+use a different, ready, client-owned upload that passes the artwork checks.
+Product family, assigned shop, fulfillment and existing print notes come from
+the order. An unpaid re-send may include the standard checkout `approval`
+object when required by the platform approval policy. Preview and send use the current price for the new size/type at
+that shop in the product's billing unit. A new size within the family may
+change the product code and its manual selection policy.
+
+- `POST /orders/:id/express/file-replacement/preview` returns
+  `{preview: {orderId,lineItemId,mode,quoteStatus,product,oldUnitCount,newUnitCount,canSend}}`.
+  Mode is `resend` or `paid_reaccept`. For `paid_reaccept`, it also returns
+  `paidTotalMinor`, `quotedTotalMinor`, `differenceMinor` and
+  `requiresPayment: true` for a positive difference. Payment unavailable
+  returns `canSend: false` and `error`. If the shop has no price, the quote
+  instead has `quoteStatus: "no_shop_price"`, both counts, and `canSend: false`.
+  An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
+  with the order, line and original count. The shop prices it in the existing
+  Ask price flow. Preview writes no order state and reserves no price. Send
+  validates and prices again.
+- `POST /orders/:id/express/file-replacement` requires an `Idempotency-Key`
+  (at most 200 characters). Exact retries of a recorded send return the current
+  result for that request. A different request under the same key returns
+  `409 idempotency_key_conflict`. Success is
+  `200 {orderId,state,expressOrder,previousOrderId?}`.
+  When shown a higher total send `expectedTotalMinor` equal to
+  `preview.quotedTotalMinor`. Send `confirmNoShopPrice: true` when the client
+  chooses to continue to Disagree after an unpriced quote. The send reprices
+  under the order lock. A mismatched expected amount or a newly priced
+  `confirmNoShopPrice` request returns `409 express_file_replacement_quote_changed`.
+- **Before the first payment is submitted.** Follow the returned new `orderId`.
+  The superseded order points to the successor in `expressOrder.request.nextOrderId`.
+  The same shop receives a fresh one-minute offer and uses the existing accept
+  or price discussion routes. This also applies during the original open Pay
+  window after the shop accepts. If it declines or times out, the unpaid request
+  uses the price discussion's Disagree choices. Products with
+  `requiresManualSelection: true` go directly to the map.
+- **After payment, before Printing.** For a same or lower quote, the order
+  retains its paid total, fee, allocations, and shop earnings. The shop receives
+  a one-minute replacement offer with no additional payment. Original invoice
+  totals and billed lines stay intact. The owning client and authorized staff
+  see accepted production amendments in `invoice.expressFileReplacements`,
+  including old and new counts and the product unit. A higher quote opens the
+  payment window below and sends the offer on verified payment.
+- Each sent offer or confirmed no-price decision uses one of two slots for
+  the request. Previewing, cancelling an unsubmitted top-up, or letting it
+  expire uses no slot. Printing permanently locks replacement.
+
+When there is an acknowledgement or replacement history, client and shop order
+reads expose `expressOrder.fileReplacement` with `changesLeft`, `locked`,
+`pending` and `latest`. The owner and staff also get `acknowledgedAt`.
+`pending` includes `id`, `lineItemId`, `answerBy`, `product`, both unit
+counts and `printSettings`. The shop's existing print and artwork projections
+show the pending replacement during the review window. The client sees the
+current production file in regular order fields and the proposed file under
+`pending`. Shop owners and Operations also see `shopEarningsMinor` and
+`previousShopEarningsMinor` on the pending offer. Shop staff keep their
+work-only view.
+
+### Pay the difference
+
+An eligible higher quote opens the existing five-minute QR payment window
+using the platform QR from `GET /settings`. Use
+`expressOrder.fileReplacement.payment` on the opening response or order
+read. It contains `id` (replacement), `changeId`, `status`, `amountMinor`,
+`payBy`, `version`, `confirmedAt`, and `paymentOptions`. The options use the
+same QR policy and shape as initial Express payment. Shop release always
+requires verification. The cash option is omitted. The home printer cap
+still applies to the resulting full order total.
+
+1. Upload a new `payment_proof` and use the regular supplement route
+   `POST /orders/:id/change-requests/:changeId/payment` with
+   `{expectedVersion, reference, proofFileId}`. Send before `payBy`. The
+   response contains `changeRequest`; its version advances. Use
+   `GET /orders/:id/change-requests/:changeId` to refresh. Both this write
+   and the staff writes take the usual supplement `Idempotency-Key`.
+2. Operations verifies the incoming transfer and calls the same endpoint
+   with `/confirm` appended and `{expectedVersion, amountMinor, reason}`.
+   `amountMinor` must equal the difference exactly. The transfer reference
+   and proof must be unique across collections. `/reject` takes
+   `{expectedVersion, reason}` and returns to the same window while time
+   remains. An already submitted receipt can be verified after `payBy`.
+3. Confirmation writes the supplement and starts the one-minute shop
+   clock in the same transaction. The shop sees the original file until
+   then. Work waits while the payment window or shop review is open.
+
+The client can close an unsubmitted window with
+`POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.
+Expiry at `payBy` closes an unsubmitted window automatically. Both leave
+the original paid order and artwork available to the shop. A submitted
+proof must receive an Operations decision before the window can close.
+
+The original invoice and payment allocation remain the records of the
+initial collection. `invoice.expressReplacementPayments` lists verified
+top-ups and `invoice.totalIncludingSupplementsMinor` includes them.
+Operations also sees the supplier-principal and signed fee adjustments per
+top-up. The principal difference pays at the existing final supplier payout
+stage. The platform ledger collects the signed fee difference. Delivery and
+existing voucher funding stay fixed. A lower or equal quote after a
+top-up keeps the entire amount already collected.
+
+For pickup examples below the frozen rule is the higher of ₱5 or 20%,
+rounded with the printing subtotal up to the next ₱0.50. These examples
+have no discounts or delivery charge.
+
+| Product and quote | Printing | Fee | Total | Additional payment | Shop earnings after acceptance |
+|---|---:|---:|---:|---:|---:|
+| Documents, 12 pages at ₱3 paid | ₱36.00 | ₱7.50 | ₱43.50 | — | ₱36.00 |
+| Documents, quote for 2 pages | ₱6.00 | ₱5.00 | ₱11.00 | ₱0 | ₱36.00 |
+| Documents, quote for 12 pages | ₱36.00 | ₱7.50 | ₱43.50 | ₱0 | ₱36.00 |
+| Plans, 12 sheets at ₱3 paid | ₱36.00 | ₱7.50 | ₱43.50 | — | ₱36.00 |
+| Plans, quote for 2 sheets | ₱6.00 | ₱5.00 | ₱11.00 | ₱0 | ₱36.00 |
+| Plans, quote for 12 sheets | ₱36.00 | ₱7.50 | ₱43.50 | ₱0 | ₱36.00 |
+| Plans, quote for 24 sheets | ₱72.00 | ₱14.50 | ₱86.50 | ₱43.00 | ₱72.00 |
+| Documents, 11 pages at ₱0.55 paid | ₱6.05 | ₱5.45 | ₱11.50 | — | ₱6.05 |
+| Documents, quote for 12 pages at ₱0.55 | ₱6.60 | ₱5.40 | ₱12.00 | ₱0.50 | ₱6.60 |
+
+The last row books **+₱0.55** supplier principal and **−₱0.05** fee.
+A refusal after the Plans top-up owes ₱86.50. An unpriced Plans replacement
+with only the original collection owes ₱43.50.
+
+### Shop response and refusal
+
+Assigned shop accounts with work access use
+`POST /orders/:id/express/file-replacement/respond` with
+`{"id":"exreplace_…","decision":"accept"}` or `"decision":"decline"`.
+The production transitions return `409 express_file_replacement_pending`
+during the response window. Accept binds the new production file on the same
+order. The server records Decline or expiry in `fileReplacement.latest`.
+An unpaid refusal or confirmed missing price opens the existing Disagree
+choices. A paid refusal or confirmed missing price withdraws the shop
+assignment for work, revokes its artwork access, and creates a full
+pre-production cancellation refund request. The client and Operations see
+`fileReplacement.refund: {id, status, amountMinor}` with status `owed`.
+Reroute and shop-map routes return
+`409 express_file_replacement_refund_pending` until settlement and transfer
+evidence are recorded.
+
+Use the existing refund workflow for the request ID. The client supplies a
+receiving QR. Operations reviews collection, verifies the destination,
+approves the exact amount, reserves the transfer, and records evidence of
+payment. Without a verified destination or a confirmed transfer, the amount
+stays owed and visible to Operations. The full refund returns unused delivery
+and every verified cash component, including earlier replacement top-ups,
+with zero shop or rider obligation. The original checkout stays available as
+history and any promotion remedy follows the existing refund rules.
+
+Once reconciled, use the Disagree actions on the same request. The proposed
+file and any earlier accepted replacements follow into the new unpaid order.
+Products marked `requiresManualSelection` go straight to the map. The new
+order has its own price and payment window.
+
+### Shop artwork reads
+
+When scoped reads are enabled, shop order views expose
+`expressOrder.artworkReads: [{fileId,downloadPath,previewPath}]` for current
+print files. The shop app should use these paths with its Clerk session and
+selected shop context. Both are GET routes:
+
+- `/orders/:orderId/express/artwork/:fileId/download` serves the current
+  production file, including the prepared output for print version 2.
+- `/orders/:orderId/express/artwork/:fileId/preview?page=N` serves preview
+  page N, defaulting to page 1.
+
+Both respond with `307` and a private, non-cacheable redirect to MinIO.
+Each request rechecks the assigned shop's work authorization and the current
+file. An inactive assignment or superseded file returns `403 forbidden`.
+Printing locks file replacement. The assigned shop can still use the same
+paths for its current file during production. The old order-scoped path
+stops working as soon as the replacement commits. A MinIO URL minted before
+that commit can still be used for the remainder of its at-most-ten-second
+lifetime once the rollout drain is complete. The legacy shop preview resolver
+and manual preview retry use that same signature limit. Copies already downloaded stay on the
+receiving device. Refusal after a new paid offer withdraws both files from
+that shop. Clients, Operations, Super Admin, and a shop
+with an independent order for the same file retain their respective access.
+
+Other errors include `404 express_file_replacement_disabled`,
+`404 express_file_replacement_line_not_found`,
+`409 express_file_replacement_limit`, `409 express_file_replacement_locked`,
+`409 express_file_replacement_new_file_required`,
+`409 express_file_replacement_no_shop_price`,
+`409 express_file_replacement_not_available`, and
+`409 express_file_replacement_not_pending`. If QR cannot be offered, the
+send returns `409 express_file_replacement_payment_unavailable` and the
+original order continues. Cash due, unconfirmed initial payments, group
+orders, and basket orders do not enter the paid flow.
+
+### Dashboard
+
+`GET /ops/express/file-replacements?limit=50&offset=0` is read-only and
+requires Operations or Super Admin. It returns
+`{fileReplacements:[{id,orderId,orderNumber,lineItemId,at,product,oldUnitCount,
+newUnitCount,differencePaidMinor,shopAnswer,answeredAt,answerBy}],nextOffset}`.
+Rows are newest first and `limit` is 1–100. Unpaid re-sends link to the
+successor and derive the first shop answer from that attempt. `at` is the
+send time (confirmation time for a top-up) or the confirmed no-price decision
+time. `differencePaidMinor` records the verified top-up even after a refund.
+Unsubmitted and cancelled payment attempts are absent from the shop log.
+The list uses
+the standard staff review-data scope. Entries carry no file IDs or payment
+proofs. The send and each paid decision also write a durable audit entry and
+inbox notifications.
+
+
+### Rollback
+
+Turn `expressFileReplacementEnabled` and
+`expressFileReplacementAcknowledgementRequired` off before an application
+rollback. Keep the API version serving existing replacements in place while
+open top-up windows, shop offers, and refunds resolve. Disable scoped reads only after companion app
+compatibility has been checked. Re-enabling scoped reads starts a new legacy
+URL drain.
+
+An API version that predates the production-file overlay cannot safely serve
+orders with accepted replacements or enforce their old-file access decisions.
+Use a corrective API release that preserves those reads, or have Operations
+reconcile those orders and access before pinning an older image.
+
+Migrations `1796286000000_express_file_replacement`,
+`1796286100000_express_replacement_sweep_read`,
+`1796286200000_express_replacement_topups`, and
+`1796286300000_express_replacement_refund_events` are forward-only.
+An application rollback leaves them applied. Any corrective migration must
+preserve signed collections, system-opened refund records, file references,
+and audit history.

@@ -12,7 +12,7 @@ import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
 import { approvedCatalogView } from "./catalog-review-state.js";
 import { listingPrintLayouts } from "./print-layout.js";
-import { listingExpress } from "./express.js";
+import { documentExpressNeedsLayout, listingExpress } from "./express.js";
 import { coverSpineApplies } from "./hardbound-cover.js";
 import { publicShopRating } from "./shop-rating.js";
 import { resolveCategoryCode } from "./taxonomy.js";
@@ -362,7 +362,7 @@ export function validateSpecBinding(store, service, specBinding) {
   };
 }
 
-export function catalogItemBlockers(store, item, { publicOnly = false, at } = {}) {
+export function catalogItemBlockers(store, item, { publicOnly = false, at, express = false } = {}) {
   const blockers = [];
   const service = (store.supplierServices || []).find((candidate) => candidate.id === item?.supplierServiceId);
   if (!item || !service || service.supplierId !== item.supplierId) return ["owning_service"];
@@ -384,13 +384,14 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at } = {}
     .filter((photo) => photo.catalogItemId === item.id)
     .filter((photo) => readyFile(store, photo.fileId));
   // A quote listing is the shop's price for one client's brief; it has no sample photo.
-  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item)) blockers.push("photo");
+  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice) blockers.push("photo");
   for (const group of catalogGroupsForItem(store, item.id)) {
     if (group.options.filter((option) => option.active !== false).length === 0) {
       blockers.push(`option_group:${group.id}`);
     }
   }
   if (publicOnly) {
+    if (!express && (item.templateData?.expressAskPrice || service.expressAskPriceOnly)) blockers.push("express_only");
     if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
@@ -527,10 +528,10 @@ function clientModifierMinor(store, amount) {
   return amount < 0 ? -clientMoneyMinor(store, -amount) : clientMoneyMinor(store, amount);
 }
 
-export function publicCatalogItem(store, item, { selectedOptionIds, at } = {}) {
+export function publicCatalogItem(store, item, { selectedOptionIds, at, express = false } = {}) {
   store = approvedCatalogView(store);
   item = (store.catalogItems || []).find(row => row.id === item.id) || item;
-  if (catalogItemBlockers(store, item, { publicOnly: true, at }).length) return null;
+  if (catalogItemBlockers(store, item, { publicOnly: true, at, express }).length) return null;
   const service = store.supplierServices.find((candidate) => candidate.id === item.supplierServiceId);
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false }).map((group) => ({
     id: group.id,
@@ -591,7 +592,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at } = {}) {
     oneColour: item.oneColour === true,
     colourPricing: publicColourListing(item.colourPricing),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
-    // Same-day availability the shop switched on (docs/EXPRESS_API.md).
+    // Express opt-in with the approved layout requirement (docs/EXPRESS_API.md).
     express: listingExpress(item),
     // "Order a sample first" (docs/SAMPLE_FIRST_API.md).
     ...publicSampleOffer(store, item),
@@ -625,7 +626,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at } = {}) {
 export function publicSupplierShop(store,supplierId) {
   return homePrinterResponse(store,publicSupplierShopInternal(store,supplierId),null);
 }
-function publicSupplierShopInternal(store, supplierId) {
+function publicSupplierShopInternal(store, supplierId, summaryOnly = false) {
   const owner = (store.users || []).find(row => row.id === supplierId);
   if (!supplierAccountIsActive(owner?.accountStatus)) return null;
   const membership = (store.userRoleMemberships || []).some(
@@ -638,19 +639,23 @@ function publicSupplierShopInternal(store, supplierId) {
   const profile = (store.supplierProfiles || []).find((candidate) => candidate.userId === supplierId);
   if (!profile) return null;
   if(approval?.status!=='approved'&&supplierMatchBlockersFor(store)(supplierId,profile).length)return null;
+  const published = approvedCatalogView(store);
+  const revisions = summaryOnly && published !== store ? new Map(published.catalogItems.map(item => [item.id, item])) : null;
   const services = (store.supplierServices || [])
     .filter((service) => service.supplierId === supplierId && service.state === "live")
     .sort(compareSortOrder)
     .map((service) => {
-      const items = (store.catalogItems || [])
-        .filter((item) => item.supplierServiceId === service.id)
-        .sort(compareSortOrder)
-        .map((item) => publicCatalogItem(store, item))
-        .filter(Boolean);
+      const own = (store.catalogItems || []).filter(item => item.supplierServiceId === service.id);
+      const categoryCode = activeCategory(store, service.categoryCode)?.code || service.categoryCode;
+      if (summaryOnly) {
+        const count = own.filter(item => !catalogItemBlockers(published, revisions?.get(item.id) || item, { publicOnly: true }).length).length;
+        return count ? { categoryCode, count } : null;
+      }
+      const items = own.sort(compareSortOrder).map(item => publicCatalogItem(published, item)).filter(Boolean);
       return items.length ? {
         id: service.id,
         version: service.version || 1,
-        categoryCode: activeCategory(store, service.categoryCode)?.code || service.categoryCode,
+        categoryCode,
         pricingBasis: service.pricingBasis,
         ...productionProjection(service, displayProductionDayMinutes(store, service.supplierId), ["turnaround", "standardTurnaround"]),
         turnaroundHours: Object.hasOwn(service, "standardTurnaroundHours")
@@ -674,11 +679,11 @@ function publicSupplierShopInternal(store, supplierId) {
     shop: profile.shop,
     media: profile.homePrinter ? [] : publicShopMedia(store, supplierId),
     categories: [...new Set(services.map((service) => service.categoryCode))],
-    services,
+    ...(summaryOnly ? { itemCount: services.reduce((n, service) => n + service.count, 0) } : { services }),
   };
 }
 
-export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } = {}) {
+export function publicSupplierShops(store, { categoryCode, cursor, includeBoards = false, limit = includeBoards ? 4 : 20 } = {}) {
   const resolved = categoryCode ? activeCategory(store, categoryCode)?.code : null;
   if (categoryCode && !resolved) {
     throw new CatalogError(400, "invalid_category_code", "Choose an active governed category.", { categoryCode });
@@ -688,7 +693,9 @@ export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } 
     .sort((left, right) => left.userId.localeCompare(right.userId));
   const shops = [];
   for (const profile of profiles) {
-    const shop = publicSupplierShop(store, profile.userId);
+    // Only the existence of the next visible shop is needed for the cursor.
+    const summaryOnly = !includeBoards || shops.length === limit;
+    const shop = homePrinterResponse(store, publicSupplierShopInternal(store, profile.userId, summaryOnly), null);
     if (!shop) continue;
     if (resolved && !shop.categories.includes(resolved)) continue;
     shops.push({
@@ -699,7 +706,8 @@ export function publicSupplierShops(store, { categoryCode, cursor, limit = 20 } 
       shop: shop.shop,
       media: shop.media,
       categories: shop.categories,
-      itemCount: shop.services.reduce((count, service) => count + service.items.length, 0),
+      itemCount: shop.itemCount ?? shop.services.reduce((count, service) => count + service.items.length, 0),
+      ...(includeBoards ? { services: shop.services } : {}),
     });
     if (shops.length > limit) break;
   }
@@ -885,7 +893,7 @@ export function createOrderLineSnapshot(store, selection, createId) {
     });
   }
   const item = (store.catalogItems || []).find((candidate) => candidate.id === selection.catalogItemId);
-  if (!item || catalogItemBlockers(store, item, { publicOnly: true }).length) {
+  if (!item || catalogItemBlockers(store, item, { publicOnly: true, express: selection.express === true }).length) {
     throw new CatalogError(409, "catalog_item_stale", "The catalog item changed or is no longer available.");
   }
   if (selection.expectedVersion !== item.version) {
@@ -1309,12 +1317,13 @@ export function staffCatalogListing(store, item) {
     : null;
   return {
     shop: { supplierId: item.supplierId, shopName },
-    item: privateCatalogItem(store, item),
+    item: privateCatalogItem(store, item, { staff: true }),
   };
 }
 
-export function privateCatalogItem(store, item) {
+export function privateCatalogItem(store, item, { staff = false } = {}) {
   const groups = catalogGroupsForItem(store, item.id);
+  const expressMissingLayout = item.express === true && documentExpressNeedsLayout(item.approvedSnapshot?.item ?? item);
   return {
     id: item.id,
     ...(item.templateData ? { template: structuredClone(item.templateData) } : {}),
@@ -1344,7 +1353,8 @@ export function privateCatalogItem(store, item) {
     colourPricing: canonicalColourPricing(item.colourPricing),
     ...(item.expressPricing == null ? {} : {expressPricing:structuredClone(item.expressPricing)}),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
-    express: listingExpress(item),
+    express: item.express === true && !(staff && expressMissingLayout),
+    ...(expressMissingLayout ? { expressUnavailableReason: "express_requires_print_layout" } : {}),
     sampleAvailable: item.sampleAvailable === true,
     samplePriceMinor: item.samplePriceMinor ?? null,
     coverSpineForm: coverSpineApplies(item),

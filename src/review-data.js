@@ -1,5 +1,6 @@
 import { identityHasMembership } from './authorization-context.js';
 import { appendAudit } from './audit.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
 
 export const isReviewData = row => row?.reviewData === true;
 export const sameReviewData = (a, b) => isReviewData(a) === isReviewData(b);
@@ -28,7 +29,16 @@ export const REVIEW_CATALOG_TABLES = ['catalogItems', 'supplierProfiles', 'suppl
 export function reviewCatalogView(store, viewer, all = false) {
   if (all) return store;
   const marked = new Set((store.users || []).filter(isReviewData).map(row => row.id));
-  const allowed = supplierId => marked.has(supplierId) === isReviewData(viewer);
+  return filterCatalog(store, supplierId => marked.has(supplierId) === isReviewData(viewer));
+}
+
+/** Shop map index, before projecting or paginating pins. */
+export function shopMapCatalogView(store, viewer) {
+  const hidden = new Set((store.supplierProfiles || []).filter(profile => !shopVisibleTo(profile, viewer)).map(profile => profile.userId));
+  return hidden.size ? filterCatalog(store, supplierId => !hidden.has(supplierId)) : store;
+}
+
+function filterCatalog(store, allowed) {
   const items = (store.catalogItems || []).filter(row => allowed(row.supplierId));
   const itemIds = new Set(items.map(row => row.id));
   return { ...store, catalogItems: items,

@@ -1,4 +1,6 @@
+import { priceDiscussion } from './express-price-discussion.js';
 import { hideChatMedia } from './chat-media-privacy.js';
+import { clientShopChatPage, chatMessageLimit as limitOf } from './client-shop-chat-reads.js';
 import { actorUserId } from './shop-team.js';
 import { parseDeliveryMessage, parseDeliveryPhotoIds } from './delivery-chat.js';
 import { activeOrderSql } from './order-removal.js';
@@ -14,21 +16,17 @@ import { CLIENT_SHOP_CHAT_PURPOSE, CLIENT_SHOP_CHAT_MAX_BYTES, CLIENT_SHOP_CHAT_
 const ROUTE = /^\/orders\/([^/]+)\/client-shop-chat(?:\/(messages|typing|calls)(?:\/([0-9a-f-]{36})\/(reports))?)?$/;
 const LABELS = { client: 'Client', supplier: 'Print shop', gridgo: 'GRIDGO' };
 const REPORT_REASONS = new Set(['contact_sharing', 'inappropriate', 'change_request', 'other']);
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const iso = value => value instanceof Date ? value.toISOString() : value;
 export const isClientShopChatRoute = pathname => ROUTE.test(pathname);
 const invalid = error => Object.assign(new Error(error), { status: 400, code: error });
-function limitOf(search) {
-  const value = search.get('limit') ?? '50';
-  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) throw invalid('invalid_chat_limit');
-  return Number(value);
-}
 function mapMessage(row, user, store) {
   const files = new Map((store.files || []).map(file => [file.fileId, file]));
+  const offer = row.system_event === 'price_offer' ? priceDiscussion(store.orders.find(order => order.id === row.order_id) ?? {})?.offer : null;
   return {
     id: row.id, senderLabel: row.sender_first_name && row.sender_shop ? `${row.sender_first_name} · ${row.sender_shop}` : LABELS[row.sender_role], body: row.masked_body,
     ...(row.sender_first_name ? { senderFirstName: row.sender_first_name, senderShop: row.sender_shop, senderPhotoFileId: row.sender_photo_file_id || null } : {}),
     ...(row.system_event ? { systemEvent: row.system_event } : {}),
+    ...(offer?.id === row.id ? { priceOffer: offer } : {}),
     ...(row.hidden_attachment_count ? { hiddenAttachments: Array.from({length:row.hidden_attachment_count}, () => ({ marker: 'number hidden' })) } : {}),
     mine: row.sender_worker_key ? row.sender_worker_key === chatWorkerKey(user) : row.sender_user_id === actorUserId(user), createdAt: iso(row.created_at),
     attachments: (row.attachment_file_ids || []).map(id => files.get(id)).filter(file => file?.state === 'ready' && !(file.references || []).some(ref => ref.type === 'client_shop_chat_message' && ref.id === row.id && ref.hidden)).map(file => ({
@@ -88,22 +86,11 @@ function checkFiles(store, user, ids) {
   }
 }
 async function listMessages(database, store, order, user, search) {
-  const limit = limitOf(search);
-  const after = search.get('after');
-  if (after && !UUID.test(after)) throw invalid('invalid_chat_cursor');
-  const supplier = user.role === 'supplier' ? user.id : null;
-  if (after) {
-    const cursor = await database.query('SELECT 1 FROM client_shop_chat_messages WHERE id=$1 AND order_id=$2 AND ($3::text IS NULL OR supplier_id=$3)', [after, order.id, supplier]);
-    if (!cursor.rowCount) throw invalid('invalid_chat_cursor');
-  }
-  const result = await database.query(`SELECT * FROM client_shop_chat_messages m WHERE order_id=$1 AND ($2::text IS NULL OR supplier_id=$2)
-    AND ($3::uuid IS NULL OR m.position>(SELECT position FROM client_shop_chat_messages WHERE id=$3))
-    ORDER BY position LIMIT $4`, [order.id, supplier, after || null, limit + 1]);
-  const page = result.rows.slice(0, limit);
+  const { page, nextAfter } = await clientShopChatPage(database, order.id, user.role === 'supplier' ? user.id : null, search);
   // Only mark the returned page read; later pages retain their unread status.
   if (page.length) await database.query(`INSERT INTO client_shop_chat_reads (order_id,user_id,last_read_at,last_read_position) VALUES ($1,$2,$3,$4)
     ON CONFLICT (order_id,user_id) DO UPDATE SET last_read_at=GREATEST(client_shop_chat_reads.last_read_at,EXCLUDED.last_read_at),last_read_position=GREATEST(client_shop_chat_reads.last_read_position,EXCLUDED.last_read_position)`, [order.id, actorUserId(user), page.at(-1).created_at, page.at(-1).position]);
-  return { messages: page.map(row => mapMessage(row, user, store)), nextAfter: result.rows.length > limit ? page.at(-1).id : null };
+  return { messages: page.map(row => mapMessage(row, user, store)), nextAfter };
 }
 async function staffList(database, store, user, search, at) {
   const limit = limitOf(search);

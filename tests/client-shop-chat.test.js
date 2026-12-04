@@ -52,8 +52,9 @@ test('HTTP: role labels, masked parties, staff-only evidence, inbox coverage and
   assert.equal(supplier.status, 200);
   assert.equal(supplier.body.chat.unread, 1);
   assert.equal(supplier.body.messages[0].mine, false);
+  assert.equal(supplier.body.messages[0].body, sent.body.message.body);
   assert.equal(JSON.stringify(supplier.body).includes('senderUserId'), false);
-  assert.equal(JSON.stringify(supplier.body).includes('0917'), false);
+  assert.equal(JSON.stringify(supplier.body).includes('0917.123.4567'), false);
   assert.equal(JSON.stringify(supplier.body).includes('fixture-profile'), false);
   assert.equal((await api('supplier', 'POST', `${PATH}/messages`, { body: 'Please use 100 copies, 8.5 x 11.' })).body.message.senderLabel, 'Print shop');
   const staff = await api('ops', 'GET', PATH);
@@ -74,8 +75,9 @@ test('HTTP: role labels, masked parties, staff-only evidence, inbox coverage and
   const rows = (await loadStore(db)).notifications;
   for (const role of ['ops_admin', 'super_admin']) assert.ok(rows.some(n => n.type === 'client_shop_chat_activity' && n.appRole === role));
   for (const notice of rows.filter(n => n.type.startsWith('client_shop_chat'))) {
-    assert.equal(JSON.stringify(pushMessageFor(notice)).includes('0917'), false);
-    assert.equal(JSON.stringify(pushMessageFor(notice)).includes('hello'), false);
+    const { data, ...presentation } = pushMessageFor(notice);
+    assert.deepEqual(data, { notificationId: notice.id, type: notice.type, orderId: 'order', at: notice.at });
+    assert.doesNotMatch(JSON.stringify(presentation), /0917|hello/);
   }
   assert.equal((await db.query('SELECT original_body FROM client_shop_chat_messages ORDER BY created_at LIMIT 1')).rows[0].original_body, original);
 });

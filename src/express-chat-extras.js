@@ -7,8 +7,7 @@ import { queueOrderInvalidate } from './notifications.js';
 import { notifyAdmins } from './domain-events.js';
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 const safe = n => { if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) fail(400, 'invalid_money'); return Number(n); };
-export function extraPrice(order, items) {
-  const printingMinor = order.expressOrder?.shopExtras?.printingMinor ?? order.supplierSubtotalMinor;
+export function extraPrice(order, items, printingMinor = order.expressOrder?.shopExtras?.printingMinor ?? order.supplierSubtotalMinor) {
   const extrasMinor = safe(items.reduce((n, item) => n + BigInt(item.unitPriceMinor) * BigInt(item.quantity), 0n));
   const principal = safe(BigInt(printingMinor) + BigInt(extrasMinor));
   const fee = serviceFeeMoney(principal, order.serviceFeeSchedule);
@@ -30,7 +29,7 @@ export function publicShopExtras(order) {
 }
 export async function setShopExtras(database, store, user, order, body, { at, id }) {
   if (user?.role !== 'supplier' || order.supplierId !== user.id) fail(403, 'forbidden');
-  if (!isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
+  if (order.expressOrder?.askPrice || !isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
     || !Number.isFinite(Date.parse(order.shopAcceptance.deadlineAt)) || Date.parse(at) >= Date.parse(order.shopAcceptance.deadlineAt)
     || order.basketId || order.groupOrder) fail(409, 'express_extras_not_pending');
   if (!body || !Number.isSafeInteger(body.expectedVersion) || !Array.isArray(body.items) || body.items.length > 20
@@ -67,9 +66,19 @@ export async function setShopExtras(database, store, user, order, body, { at, id
 export function applyShopExtras(store, order, at) {
   const extras = order.expressOrder?.shopExtras;
   if (!extras || extras.appliedAt || !extras.items.length) return;
-  if (Object.entries(order.payments || {}).some(([code, p]) => code === 'initial' ? p.status !== 'not_submitted' : p.amountMinor !== 0)
-    || order.payoutMilestones.some(p => p.status !== 'pending_pof')) fail(409, 'express_extras_payment_started');
-  const money = extraPrice(order, extras.items);
+  assertExpressPriceUnpaid(order, 'express_extras_payment_started');
+  applyExpressPrice(store, order, extraPrice(order, extras.items), at);
+}
+
+export function assertExpressPriceUnpaid(order, code) {
+  if (order.payments?.initial?.status !== 'not_submitted'
+    || Object.entries(order.payments).some(([code, payment]) => code !== 'initial' && payment.amountMinor !== 0)
+    || order.payoutMilestones.some(stage => stage.status !== 'pending_pof')) fail(409, code);
+}
+
+/** Commit a pre-payment total while retaining the original print/colour line snapshots. */
+export function applyExpressPrice(store, order, money, at, priceAdjustment = null) {
+  const extras = order.expressOrder.shopExtras;
   const principalDelta = money.supplierSubtotalMinor - order.supplierSubtotalMinor;
   const feeDelta = money.serviceFeeMinor - order.serviceFeeMinor;
   const delta = money.totalMinor - order.totalMinor;
@@ -87,12 +96,18 @@ export function applyShopExtras(store, order, at) {
   }
   order.payoutMilestones = createPayoutMilestones(order, { version: order.payoutPlanVersion });
   for (const job of store.orderJobs.filter(j => j.orderId === order.id)) job.supplierSubtotalMinor += principalDelta;
-  extras.price = money; extras.appliedAt = at;
+  if (extras) {
+    extras.printingMinor = money.printingMinor;
+    extras.price = money;
+    if (extras.items.length) extras.appliedAt = at;
+  }
   const invoice = store.orderInvoices.find(i => i.orderId === order.id)?.snapshot;
   if (invoice) {
     Object.assign(invoice, { itemSubtotalMinor: money.supplierSubtotalMinor, serviceFeeMinor: money.serviceFeeMinor,
       grossServiceFeeMinor: money.grossServiceFeeMinor, serviceFeeWorking: money.serviceFeeWorking,
-      organizationDiscountMinor: money.organizationDiscountMinor, totalMinor: money.totalMinor, shopExtras: publicShopExtras(order) });
+      organizationDiscountMinor: money.organizationDiscountMinor, totalMinor: money.totalMinor,
+      ...(extras ? { shopExtras: publicShopExtras(order) } : {}),
+      ...(priceAdjustment ? { priceAdjustment } : {}) });
     if (order.clientServiceFeeMinor != null) invoice.clientServiceFeeMinor = order.clientServiceFeeMinor;
     if (order.clientSupplierSubtotalMinor != null) invoice.clientSupplierSubtotalMinor = order.clientSupplierSubtotalMinor;
     invoice.paymentPlan.downpaymentMinor = order.payments.initial.amountMinor;

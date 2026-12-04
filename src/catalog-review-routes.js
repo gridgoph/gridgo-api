@@ -69,7 +69,7 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
     const after = url.searchParams.get("after") || "";
     const items = (store.catalogItems || []).filter(item => !isQuoteListing(item) && (item.reviewStatus || "approved") === status && item.id > after)
       .sort((a, b) => a.id.localeCompare(b.id)).slice(0, 51);
-    return { status: 200, body: { items: items.slice(0, 50).map(item => ({ ...privateCatalogItem(store, item), reviewBlockers: listingReviewBlockers(store, item) })),
+    return { status: 200, body: { items: items.slice(0, 50).map(item => ({ ...privateCatalogItem(store, item, { staff }), reviewBlockers: listingReviewBlockers(store, item) })),
       nextCursor: items.length > 50 ? items[49].id : null } };
   }
   const match = path.match(/^\/(ops\/catalog-reviews|me\/catalog-items)\/([^/]+)\/(decision|submit)$/);
@@ -90,7 +90,9 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
         if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");
         complete(store, item);
         if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
-        if (!(item.templateData?.managed && item.templateData?.priceOnly && !(store.catalogItemPhotos || []).some(p => p.catalogItemId === item.id)) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
+        const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);
+        const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id);
+        if ((!priceOnly || hasPhotos) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
         if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: now() };
         item.approvedSnapshot = null;
         retainApprovedPhotos(store, item);
@@ -109,7 +111,7 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
       templateNotice(store, item, context, live ? "template_product_live" : "template_product_price_checked", live ? "Your product passed the price check and is live." : "Your product passed the price check. Open Products to check its availability.");
     }
     catalogReviewNotice(store, item, context, staff ? "catalog_review_decided" : "catalog_review_pending");
-    return { status: 200, body: { item: privateCatalogItem(store, item) }, mutated: true };
+    return { status: 200, body: { item: privateCatalogItem(store, item, { staff }) }, mutated: true };
   }
   if (/^\/(me|ops)\/product-type-requests(?:\/[^/]+\/decision)?$/.test(path)) {
     store.productTypeRequests ||= [];

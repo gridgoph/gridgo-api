@@ -11,10 +11,11 @@ export function staffExpressProjection(express) {
   if (!express || typeof express !== 'object') return null;
   return {
     ...(express.shopExtras ? { shopExtras: structuredClone(express.shopExtras) } : {}),
-    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'pickedUpAt', 'pickupHandover', 'onMyWay',
+    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'askPrice', 'product', 'priceDiscussion', 'pickedUpAt', 'pickupHandover', 'onMyWay',
       'pickupPinIssued', 'pickupPinLocked', 'pickupPinRetryAfter', 'riderPin']),
     // Counter staff take the client's cash at hand-over, so they see that one
     // amount (never shop earnings) and what was recorded.
+    ...(express.fileReplacement ? { fileReplacement: workValue(express.fileReplacement) } : {}),
     ...(express.counterCollection ? { counterCollection: { amountMinor: express.counterCollection.amountMinor } } : {}),
     ...(express.handedOver ? { handedOver: { ...express.handedOver } } : {}),
     printSettings: (express.printSettings || []).map(print => ({

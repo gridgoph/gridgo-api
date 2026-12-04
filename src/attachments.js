@@ -1,3 +1,5 @@
+import { PAYOUT_QR_CONTENT_TYPES, PAYOUT_QR_MAX_BYTES } from './payout-qr.js';
+import { RIDER_PAYOUT_QR_PURPOSE, starterWorkActive } from './rider-starter.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { teamPhotoReadable } from './shop-team-work.js';
 import { activeAcknowledgementHandover } from './acknowledgement-receipts.js';
@@ -29,8 +31,10 @@ import { payoutPlanFor, payoutStageFor } from "./payout-plan.js";
 import { MAX_PROOFS_PER_MILESTONE, addStageProof, distinctProofIds, stageListsProof } from "./payout-proofs.js";
 import { publicCatalogMediaFile, publicSupplierShop } from "./supplier-catalog.js";
 
-export const MAX_FILE_SIZE = 200 * 1024 * 1024;
-export const MAX_MULTIPART_SIZE = MAX_FILE_SIZE + 1024 * 1024;
+// Leave 1 MB for multipart framing under the public edge's 100 MB body limit.
+export const MAX_MULTIPART_SIZE = 100_000_000;
+export const MAX_FILE_SIZE = 99_000_000;
+const MAX_MULTIPART_OVERHEAD = 1024 * 1024;
 
 const KINDS = new Set([
   "artwork",
@@ -50,6 +54,7 @@ const KINDS = new Set([
   "announcement_image",
   "payment_qr",
   "supplier_payout_qr",
+  RIDER_PAYOUT_QR_PURPOSE,
   "refund_qr", "refund_receipt", "refund_evidence",
   "payout_receipt",
   "verification_document",
@@ -142,11 +147,8 @@ export const PURPOSE_POLICIES = Object.freeze({
   refund_qr: { roles: ["client"], maxBytes: 5 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
   refund_receipt: { roles: ["ops_admin", "super_admin"], maxBytes: 15 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
   refund_evidence: { roles: ["client", "ops_admin", "super_admin"], maxBytes: 15 * 1024 * 1024, contentTypes: ["image/jpeg", "image/png", "image/webp"] },
-  supplier_payout_qr: {
-    roles: ["supplier"],
-    maxBytes: 5 * 1024 * 1024,
-    contentTypes: ["image/jpeg", "image/png", "image/webp"],
-  },
+  supplier_payout_qr: { roles: ['supplier'], maxBytes: PAYOUT_QR_MAX_BYTES, contentTypes: PAYOUT_QR_CONTENT_TYPES },
+  [RIDER_PAYOUT_QR_PURPOSE]: { roles: ['rider'], maxBytes: PAYOUT_QR_MAX_BYTES, contentTypes: PAYOUT_QR_CONTENT_TYPES },
   // The wallet receipt Operations keeps after paying a shop, bound at release.
   payout_receipt: {
     roles: ["ops_admin", "super_admin"],
@@ -197,7 +199,7 @@ export const PURPOSE_POLICIES = Object.freeze({
     contentTypes: ["image/jpeg", "image/png", "image/webp"],
   },
 });
-export const RIDER_DOCUMENT_TYPES = Object.freeze(["drivers_license", "drivers_license_back", "or_cr", "selfie", "motorcycle_photo", "resume"]);
+export const RIDER_DOCUMENT_TYPES = Object.freeze(["drivers_license", "drivers_license_back", "plate_photo", "or_cr", "selfie", "motorcycle_photo", "resume"]);
 const RIDER_DOCUMENT_TYPE_SET = new Set(RIDER_DOCUMENT_TYPES);
 const GENERIC_CONTENT_TYPES = new Set(["", "application/octet-stream"]);
 const EXTENSION_CONTENT_TYPES = new Map([
@@ -235,6 +237,16 @@ function fail(status, code, message, details) {
   throw new AttachmentError(status, code, message, details);
 }
 
+function rejectOversizeFile(maxBytes, purpose) {
+  const maxMiB = maxBytes / 1024 / 1024;
+  const label = maxBytes === MAX_FILE_SIZE ? "100 MB" : `${maxMiB} MiB`;
+  fail(413, "file_too_large", `This file exceeds the ${label} limit. Choose a smaller file and try again.`, {
+    maxBytes,
+    maxMiB,
+    ...(purpose && { purpose }),
+  });
+}
+
 function parseDisposition(value) {
   const result = {};
   for (const match of value.matchAll(/(?:^|;)\s*([^=;]+)="((?:\\.|[^"])*)"/g)) {
@@ -263,8 +275,9 @@ function multipartBoundary(contentType) {
 export async function parseMultipartStream(stream, contentType, options = {}) {
   const boundary = multipartBoundary(contentType);
   const tempDir = options.tempDir || path.join(process.cwd(), ".tmp", "uploads");
-  const maxFileSize = options.maxFileSize || MAX_FILE_SIZE;
-  const maxRequestSize = maxFileSize + 1024 * 1024;
+  const maxFileSize = options.maxFileSize ?? MAX_FILE_SIZE;
+  const maxRequestSize = Math.min(MAX_MULTIPART_SIZE, maxFileSize + MAX_MULTIPART_OVERHEAD);
+  if (options.contentLength > maxRequestSize) rejectOversizeFile(maxFileSize);
   const firstDelimiter = Buffer.from(`--${boundary}`);
   const delimiter = Buffer.from(`\r\n--${boundary}`);
   const headerSeparator = Buffer.from("\r\n\r\n");
@@ -280,6 +293,7 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
   let partCount = 0;
 
   await fs.mkdir(tempDir, { recursive: true });
+  options.onReady?.();
 
   async function cleanup() {
     if (fileHandle) {
@@ -308,6 +322,13 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
       if (disposition.name !== "file" || file || fileHandle) {
         fail(400, "file_required", "Upload one file at a time using the `file` form field.");
       }
+      const { purpose } = fields;
+      const policy = Object.hasOwn(PURPOSE_POLICIES, purpose) ? PURPOSE_POLICIES[purpose] : null;
+      if (purpose !== undefined) options.authorizePurpose?.(purpose);
+      const isArtworkDocx = purpose === "artwork" && path.extname(disposition.filename).toLowerCase() === ".docx";
+      const limit = Math.min(maxFileSize, policy?.maxBytes ?? maxFileSize, isArtworkDocx ? DOCX_MAX_BYTES : maxFileSize);
+      // The request length includes framing and optional trailing fields.
+      if (options.contentLength > limit + MAX_MULTIPART_OVERHEAD) rejectOversizeFile(limit, policy ? purpose : undefined);
       tempPath = path.join(
         tempDir,
         `upload-${Date.now()}-${crypto.randomBytes(8).toString("hex")}.part`,
@@ -317,6 +338,8 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
         type: "file",
         originalFilename: disposition.filename,
         declaredContentType: String(headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase(),
+        maxBytes: limit,
+        purpose: policy ? purpose : undefined,
         size: 0,
         sniffBytes: Buffer.alloc(0),
         // Hashed while it streams, so finding the same picture uploaded twice
@@ -347,18 +370,13 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
       return;
     }
     current.size += bytes.length;
-    if (current.size > maxFileSize) {
-      fail(413, "file_too_large", "The selected file is larger than 200 MiB. Choose a smaller file and try again.", {
-        maxBytes: MAX_FILE_SIZE,
-        maxMiB: 200,
-      });
-    }
+    if (current.size > current.maxBytes) rejectOversizeFile(current.maxBytes, current.purpose);
     if (current.sniffBytes.length < 32) {
       const needed = 32 - current.sniffBytes.length;
       current.sniffBytes = Buffer.concat([current.sniffBytes, bytes.subarray(0, needed)]);
     }
     current.hash.update(bytes);
-    await fileHandle.write(bytes);
+    await fileHandle.writeFile(bytes);
   }
 
   async function finishPart() {
@@ -440,15 +458,12 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
   }
 
   try {
-    for await (const chunk of stream) {
+    // Let HTTP send a JSON refusal before closing an unread request.
+    for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
       requestSize += chunk.length;
-      if (requestSize > maxRequestSize) {
-        fail(413, "file_too_large", "The selected file is larger than 200 MiB. Choose a smaller file and try again.", {
-          maxBytes: MAX_FILE_SIZE,
-          maxMiB: 200,
-        });
-      }
-      buffer = Buffer.concat([buffer, chunk]);
+      if (requestSize > maxRequestSize) rejectOversizeFile(maxFileSize);
+      if (complete) continue;
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
       await processBuffer();
     }
     await processBuffer();
@@ -492,14 +507,7 @@ export function validateUpload(file, purpose = "artwork") {
   if (file.size === 0) {
     fail(400, "file_empty", "The selected file is empty. Choose a file that contains an image or PDF and try again.");
   }
-  if (file.size > policy.maxBytes) {
-    const maxMiB = policy.maxBytes / 1024 / 1024;
-    fail(413, "file_too_large", `The selected ${purpose} file is larger than ${maxMiB} MiB. Choose a smaller file and try again.`, {
-      purpose,
-      maxBytes: policy.maxBytes,
-      maxMiB,
-    });
-  }
+  if (file.size > policy.maxBytes) rejectOversizeFile(policy.maxBytes, purpose);
   const originalFilename = String(file.originalFilename || "").trim();
   if (!originalFilename) {
     fail(400, "filename_required", "The selected file has no filename. Rename it and try again.");
@@ -623,14 +631,14 @@ function manilaDate(value = new Date()) {
 // File registry contract. Parent records contain only opaque file IDs; object keys never cross the API boundary.
 export function authorizeFileUpload(user, purpose) {
   assertStaffFile(user, null, null, { upload: true, purpose });
-  const policy = PURPOSE_POLICIES[purpose];
-  if (!policy) {
+  if (!Object.hasOwn(PURPOSE_POLICIES, purpose)) {
     fail(400, "invalid_file_purpose", "Choose a supported file purpose, including rider_verification_document for rider evidence.", {
       allowedPurposes: Object.entries(PURPOSE_POLICIES)
         .filter(([, candidate]) => candidate.roles.some(role => hasRole(user, role)))
         .map(([name]) => name),
     });
   }
+  const policy = PURPOSE_POLICIES[purpose];
   if (!user || !policy.roles.some((role) => hasRole(user, role))) forbidden();
 }
 
@@ -638,7 +646,7 @@ export function authorizeFileUpload(user, purpose) {
  * How much of an upload to read back when looking for its measurements.
  *
  * Sixteen mebibytes from the front. A document states its page tree and its
- * page box near the beginning; the rest of the file is ink. Reading a 200 MiB
+ * page box near the beginning; the rest of the file is ink. Reading a 100 MB
  * banner in full to learn it is 3x6 feet would spend the upload's whole budget
  * on a field the client can type in four keystrokes.
  */
@@ -746,7 +754,7 @@ export function invalidateRiderDocumentsForFile(store, file, at) {
           (candidate) => candidate.fileId === document.fileId && candidate.state === "ready",
         ),
     );
-    if (hasReadyLicense && !invalidated.some(d => d.riderId === riderId && ['drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume'].includes(d.kind))) continue;
+    if (hasReadyLicense && !invalidated.some(d => d.riderId === riderId && ['drivers_license_back', 'plate_photo', 'or_cr', 'motorcycle_photo', 'resume'].includes(d.kind))) continue;
     const approvalCase = (store.approvalCases || []).find(
       (candidate) => candidate.userId === riderId && candidate.kind === "rider",
     );
@@ -833,6 +841,9 @@ export function resolveFileTarget(store, purpose, body, user = null) {
     );
   }
   if(purpose==='supplier_price_list')fail(400,'supplier_price_list_not_attachable','Send price-list file IDs to POST /me/supplier-signup/setup-help.');
+  if (purpose === RIDER_PAYOUT_QR_PURPOSE) {
+    fail(400, 'rider_payout_qr_not_attachable', 'Save the QR through PATCH /me/rider/payout-account.');
+  }
   if (purpose === "supplier_payout_qr") {
     fail(
       400,
@@ -1110,6 +1121,7 @@ export function authorizeFileAttachOwner(user, file) {
 function hasApprovedWorkRole(user, role, store) {
   if (!hasRole(user, role)) return false;
   const approval = approvalCaseFor(authorizationContextFor(user), role);
+  if (role === "rider" && starterWorkActive(store || {}, user.id)) return true;
   if(role === "supplier") {
     if(Array.isArray(store?.userRoleMemberships) && store.approvalCases?.some(c=>c.userId===user.id&&c.kind==='supplier')) return supplierCanWork(store,user.id);
     if(approval?.status==='pending')return (user.accountStatus??'active')==='active';
@@ -1231,7 +1243,7 @@ export function authorizeFileAttach(user, file, target, store = null) {
   }
   if (file.purpose === "rider_verification_document") {
     if (target?.type !== "rider_document" || !hasRole(user, "rider") || target.record.id !== user.id) forbidden();
-    if (['drivers_license', 'drivers_license_back', 'motorcycle_photo'].includes(target.kind)
+    if (['drivers_license', 'drivers_license_back', 'plate_photo', 'motorcycle_photo'].includes(target.kind)
       && !['image/jpeg', 'image/png', 'image/webp'].includes(file.detectedContentType)) {
       fail(400, 'invalid_document_content_type', 'Upload an image for this document.');
     }
@@ -1442,6 +1454,13 @@ export function authorizeFileRead(user, store, file) {
     fail(404, "file_not_found", "That ready file no longer exists. Refresh the record and try again.");
   }
   if (!user) forbidden();
+  const riderReceipt = file.purpose === 'payout_receipt'
+    ? (file.references || []).find(ref => ref.type === 'rider_payout' && ref.field === 'receipt') : null;
+  if (riderReceipt || file.purpose === RIDER_PAYOUT_QR_PURPOSE) {
+    if (hasRole(user, 'rider') && user.id === (riderReceipt?.riderId ?? file.ownerId)) return;
+    if (['ops_admin', 'super_admin'].includes(user.role) && hasRole(user, user.role)) return;
+    forbidden();
+  }
   if (file.purpose === 'product_setup') {
     if (file.ownerId === user.id || ['ops_admin', 'super_admin'].some(role => identityHasMembership(user, role))) return;
     forbidden();

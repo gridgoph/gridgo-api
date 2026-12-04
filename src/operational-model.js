@@ -1,4 +1,7 @@
+import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
+import { expressAskPriceDefaults } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
@@ -115,7 +118,8 @@ export function checklistDigest(orderId, checks, counts) {
 export function pickupCountItemsFor(store, order) {
   const lines = (store?.orderLineItems || []).filter((line) => line.orderId === order.id)
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)));
-  const items = lines.length ? lines.map((line) => {
+  const effective = expressProductionLines(order, lines);
+  const items = effective.length ? effective.map((line) => {
     const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
     const expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
       && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
@@ -290,6 +294,8 @@ export function defaultOperationalSettings() {
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
+    ...expressAskPriceDefaults,
+    ...expressReplacementDefaults,
     paymentGatewayDisplayName: paymentGatewayDisplayName(),
     expressLightColourMaxBps: 2500,
     orderChatCloseAfterPickupHours: 24,
@@ -363,6 +369,12 @@ export function defaultOperationalSettings() {
 
 export function validateOperationalSettings(settings) {
   validateExpressDisplaySettings(settings, fail);
+  for (const key of Object.keys(expressAskPriceDefaults)) {
+    if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_ask_price_settings');
+  }
+  for (const key of Object.keys(expressReplacementDefaults)) {
+    if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_file_replacement_settings');
+  }
   validateSupplierOnboardingSettings(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
@@ -949,6 +961,7 @@ export function collectedDeliveryForOrder(order) {
 export function moneyReportingForOrder(order, store = null) {
   const settlement = refundSettlementFor(store, order);
   const deductionsMinor = orderPenaltyMinor(order);
+  const replacement = paidReplacementTotals(order);
   // A substitute shop is paid on its own price; GRIDGO's cover comes out of its service fee.
   const shopMove = shopMoveTotals(order);
   const entitlementMinor = settlement?.shopEntitlementMinor ?? Math.max(0, (order.supplierSubtotalMinor || 0) + supplementTotals(store, order).principalMinor - deductionsMinor + shopMove.priceAdjustmentMinor);
@@ -1012,8 +1025,8 @@ export function moneyReportingForOrder(order, store = null) {
       ...(order.coversOrderTotal ? { supplierMinor: order.voucherSupplierMinor, gridgoSupplierTopupMinor: order.gridgoSupplierTopupMinor, gridgoRiderTopupMinor: order.gridgoRiderTopupMinor } : {}) } } : {}),
     platformRevenue: {
       ...(order.voucher ? { voucherDiscountMinor: order.voucherDiscountMinor } : {}),
-      grossServiceFeeMinor: order.grossServiceFeeMinor ?? order.serviceFeeMinor ?? 0,
-      organizationDiscountMinor: order.organizationDiscountMinor ?? 0,
+      grossServiceFeeMinor: (order.grossServiceFeeMinor ?? order.serviceFeeMinor ?? 0) + replacement.grossFeeMinor,
+      organizationDiscountMinor: (order.organizationDiscountMinor ?? 0) + replacement.grossFeeMinor - replacement.feeMinor,
       ...(order.memberPerkMinor ? { memberPerkMinor: order.memberPerkMinor } : {}),
       netServiceFeeMinor: (order.serviceFeeMinor ?? 0) - (order.voucherServiceFeeMinor || 0) + supplementTotals(store, order).feeMinor - shopMove.gridgoCoverMinor,
       ...(order.shopMoves?.length ? { shopMoveCoverMinor: shopMove.gridgoCoverMinor, shopMoveClientRefundMinor: shopMove.clientRefundMinor, shopMoveClientTopUpMinor: shopMove.clientTopUpMinor } : {}),
@@ -1215,8 +1228,9 @@ function productionItemsFor(store, order, user) {
     (user?.role === "supplier" && job.supplierId === user.id)
     || (user?.role === "rider" && job.riderId === user.id)
   )).map((job) => job.id));
-  return (store?.orderLineItems || [])
-    .filter((line) => line.orderId === order.id && (allLines || jobIds.has(line.jobId))
+  const items = (store?.orderLineItems || []).filter(line => line.orderId === order.id);
+  return expressProductionLines(order, items, { includePending: user?.role === 'supplier' })
+    .filter((line) => (allLines || jobIds.has(line.jobId))
       && (!order.groupOrder||user?.role!=='client'||line.expressPrint?.groupMemberId===user.id))
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)))
     .map((line) => {
@@ -1262,7 +1276,7 @@ function productionItemsFor(store, order, user) {
           effectiveUnitPriceMinor: line.effectiveUnitPriceMinor ?? null,
           lineSubtotalMinor: line.lineSubtotalMinor ?? null,
         } : {}),
-        options: (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
+        options: line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
           .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
           .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot })),
         artworkFileId: line.artworkFileId || null, mockupFileId: line.mockupFileId || null,
@@ -1348,7 +1362,8 @@ export function publicOrderFor(order, user, store = null) {
   }
   delete publicRecord.changeRequests;
   if (['client','supplier','ops_admin','super_admin'].includes(user?.role)) {
-    publicRecord.changeRequests = changesFor(store, order).map(row => publicChange(store, row, user.role));
+    publicRecord.changeRequests = changesFor(store, order).filter(row => user.role !== 'supplier'
+      || !row.data.expressReplacement || row.status === 'applied').map(row => publicChange(store, row, user.role));
     publicRecord.specialInstructionLines = instructionLines(store, order, user);
   } else { delete publicRecord.specialInstructions; delete publicRecord.specialInstructionsAcknowledgement; }
   if (user?.role === 'client' && publicRecord.specialInstructionsAcknowledgement) delete publicRecord.specialInstructionsAcknowledgement.supplierId;
@@ -1427,6 +1442,12 @@ export function publicOrderFor(order, user, store = null) {
     const unchanged = publicRecord.artworkFileIds.length === artworkIds.length;
     publicRecord.artworkName = (store?.files || []).find((file) => file.fileId === lastId)?.originalFilename
       || (lastId && unchanged ? publicRecord.artworkName : null) || null;
+  }
+  if (replacementHistory(order).some(row => row.print)) {
+    const prints = expressProductionPrints(order, { includePending: user?.role === 'supplier' });
+    const fileIds = [...new Set(prints.map(print => print.fileId))].filter(fileId => canReadOrderArtwork(user, store, order, fileId, 'artwork'));
+    publicRecord.artworkFileIds = fileIds;
+    publicRecord.artworkName = (store?.files || []).find(file => file.fileId === fileIds.at(-1))?.originalFilename ?? null;
   }
   publicRecord.artworkPreviews = (publicRecord.artworkFileIds || [])
     .map(fileId => (store?.files || []).find(file => file.fileId === fileId))
@@ -1510,6 +1531,8 @@ export function publicOrderFor(order, user, store = null) {
   if (order.fulfillmentMode === "delivery") publicRecord.dropoff = structuredClone(deliveryDestination(order));
   const ops = user && ["ops_admin", "super_admin"].includes(user.role);
   delete publicRecord.dispatchOfferAttempts;
+  delete publicRecord.starterRiderAcceptances;
+  delete publicRecord.starterCancellationRole;
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
@@ -1914,8 +1937,21 @@ export function publicOrderFor(order, user, store = null) {
   if (ops || assignedSupplier) publicRecord.actions = (store?.orderActions || []).filter(row => row.orderId === order.id)
     .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
     .map(row => ({ id: row.id, at: row.at, action: row.action, actor: { userId: row.actorUserId, name: row.actorName, role: row.actorRole, ...(row.actorPinStaffId ? {pinStaffId:row.actorPinStaffId} : {}) } }));
+  if (order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed'
+    && ['client', 'supplier'].includes(user?.role)) {
+    for (const field of ['totalMinor', 'clientItemSubtotalMinor', 'subtotalMinor', 'supplierSubtotalMinor', 'serviceFeeMinor', 'onlineDueMinor']) {
+      if (Object.hasOwn(publicRecord, field)) publicRecord[field] = null;
+    }
+    if (publicRecord.payments?.initial) publicRecord.payments.initial.amountMinor = null;
+  }
   if (['staff','manager'].includes(user?.shopRole)) return staffOrderProjection(publicRecord);
-  return homePrinterResponse(store, owningClient && order.orderType === "express" ? expressClientProjection(publicRecord) : publicRecord, user);
+  const projected = homePrinterResponse(store, owningClient && order.orderType === "express" ? expressClientProjection(publicRecord) : publicRecord, user);
+  if (rider && !relatedRider && !shopVisibleTo(store?.supplierProfiles?.find(row => row.userId === order.supplierId), user)) {
+    // A job can keep its offer without publishing the shop's pickup pin before acceptance.
+    projected.pickup = null;
+    for (const field of ['supplierId', 'supplierName', 'supplierContact']) delete projected[field];
+  }
+  return projected;
 }
 
 export function issueWindowExpiresAt(openedAt, issueWindowHours) {
