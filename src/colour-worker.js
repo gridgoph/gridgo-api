@@ -14,7 +14,7 @@ import { privilegedAdminMemberships, queueInvalidate } from './notifications.js'
 
 /** Jobs one drain call may run back to back; the lifecycle tick resumes the rest. */
 export const COLOUR_DRAIN_MAX_JOBS = 50;
-/** Express preparations run in a row before the oldest pending job of any kind. */
+/** Express preparations run in a row before a waiting upload-time analysis. */
 export const COLOUR_EXPRESS_STREAK = 3;
 
 // One bounded job at a time across replicas; renderer lock is independent of
@@ -23,9 +23,9 @@ export const COLOUR_EXPRESS_STREAK = 3;
 // while it runs is kept, never dropped: a client's Express preparation queued
 // during another file's conversion is the next job, not the next lifecycle
 // tick's. Interactive Express preparations run before upload-time source
-// analyses, at most COLOUR_EXPRESS_STREAK in a row, so a stream of previews
-// cannot starve them. Pending records survive crashes and are picked up at
-// startup/tick.
+// analyses, at most COLOUR_EXPRESS_STREAK in a row: then the oldest waiting
+// analysis runs, so a stream of previews cannot starve them. Pending records
+// survive crashes and are picked up at startup/tick.
 export function createColourWorker({database,load,loadSource,loadForSave,save,storage,render=renderColourAnalysis,renderExpress=renderExpressPrintInWorker,now=()=>new Date().toISOString(),id=()=>crypto.randomUUID(),maxJobs=COLOUR_DRAIN_MAX_JOBS}) {
   let running = null, wake = false, expressStreak = 0;
   /** Runs the next pending job; true when one ran, even if a changed file discarded its result. */
@@ -37,12 +37,12 @@ export function createColourWorker({database,load,loadSource,loadForSave,save,st
       const candidate = await database.query(`SELECT file_id FROM files
         WHERE state = 'ready' AND COALESCE(data->>'deleteRequestedAt', '') = ''
           AND data @? '$.colourAnalyses[*] ? (@.status == "pending")'
-        ORDER BY ${expressFirst ? `(data @? '$.colourAnalyses[*] ? (@.status == "pending" && exists(@.request.express))') DESC, ` : ''}position LIMIT 1`);
+        ORDER BY (data @? '$.colourAnalyses[*] ? (@.status == "pending" && ${expressFirst ? '' : '!'}(exists(@.request.express)))') DESC, position LIMIT 1`);
       if (!candidate.rowCount) return;
       const fileId = candidate.rows[0].file_id;
       const store = await (loadSource ? loadSource(fileId) : load());
       const file = store.files.find(file => file.fileId === fileId && file.state === 'ready' && !file.deleteRequestedAt && file.colourAnalyses?.some(job => job.status === 'pending'));
-      const job = (expressFirst ? file?.colourAnalyses.find(job => job.status === 'pending' && job.request?.express) : null)
+      const job = file?.colourAnalyses.find(job => job.status === 'pending' && Boolean(job.request?.express) === expressFirst)
         ?? file?.colourAnalyses.find(job => job.status === 'pending');
       if (!job) return;
       const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(),'gridgo-colour-source-'));

@@ -108,32 +108,35 @@ test('a wake-up during a running colour drain is kept, Express preparations go f
   assert.equal(pending.length, 1);
 });
 
-test('Express priority is bounded: a stream of preparations cannot starve an upload analysis', { skip }, async t => {
-  const db = createDatabase(process.env);
-  t.after(() => db.close());
-  await reset(db);
-  const store = fixture();
-  store.orders = []; store.orderJobs = []; store.orderLineItems = []; store.orderLineItemOptions = []; store.orderInvoices = [];
-  const bytes = previewPdf();
-  const upload = artwork('other_upload', bytes, 2, 'other'), client = artwork('client_upload', bytes, 2);
-  store.files.push(upload, client);
-  queueColourRequest(upload, sourceColourRequest(store.settings), AT);
-  // Five distinct preparations of one file, all queued after that upload.
-  for (const [paper, orientation] of [['a4', 'auto'], ['a4', 'portrait'], ['a4', 'landscape'], ['short', 'auto'], ['long', 'auto']]) {
-    assert.equal(ensureExpressPreview(store, client, { fileId: client.fileId, copies: 1, printVersion: 2, paper, colourMode: 'auto',
-      orientation, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }, 'documents', AT).queued, true);
-  }
-  await db.transaction(() => saveStore(db, store));
-  const order = [];
-  const pages = [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }];
-  await createColourWorker({ database: db, load: () => loadStore(db), loadSource: fileId => loadColourSourceStore(db, fileId),
-    loadForSave: file => loadColourSaveStore(db, file), save: value => saveStore(db, value), id, now: () => AT,
-    storage: { statObject: async () => ({ size: bytes.length }), getObject: async () => Readable.from(bytes), putObject: async () => {} },
-    render: async (_input, file) => { order.push(`${file.fileId}:source`); return pages; },
-    renderExpress: async (_input, file) => { order.push(`${file.fileId}:express`); return { bytes: Buffer.from('%PDF-prepared'), pages }; } })();
-  assert.deepEqual(order, [...Array(COLOUR_EXPRESS_STREAK).fill('client_upload:express'), 'other_upload:source',
-    ...Array(5 - COLOUR_EXPRESS_STREAK).fill('client_upload:express')]);
-});
+for (const layout of ['analysis file older', 'analysis file newer', 'analysis and preparations on one file']) {
+  test(`Express priority is bounded: a stream of preparations cannot starve an upload analysis (${layout})`, { skip }, async t => {
+    const db = createDatabase(process.env);
+    t.after(() => db.close());
+    await reset(db);
+    const store = fixture();
+    store.orders = []; store.orderJobs = []; store.orderLineItems = []; store.orderLineItemOptions = []; store.orderInvoices = [];
+    const bytes = previewPdf();
+    const shared = layout === 'analysis and preparations on one file';
+    const client = artwork('client_upload', bytes, 2), upload = shared ? client : artwork('other_upload', bytes, 2, 'other');
+    store.files.push(...(shared ? [client] : layout === 'analysis file older' ? [upload, client] : [client, upload]));
+    queueColourRequest(upload, sourceColourRequest(store.settings), AT);
+    // Five distinct preparations, the first queued before the worker starts.
+    for (const [paper, orientation] of [['a4', 'auto'], ['a4', 'portrait'], ['a4', 'landscape'], ['short', 'auto'], ['long', 'auto']]) {
+      assert.equal(ensureExpressPreview(store, client, { fileId: client.fileId, copies: 1, printVersion: 2, paper, colourMode: 'auto',
+        orientation, sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }, 'documents', AT).queued, true);
+    }
+    await db.transaction(() => saveStore(db, store));
+    const order = [];
+    const pages = [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }];
+    await createColourWorker({ database: db, load: () => loadStore(db), loadSource: fileId => loadColourSourceStore(db, fileId),
+      loadForSave: file => loadColourSaveStore(db, file), save: value => saveStore(db, value), id, now: () => AT,
+      storage: { statObject: async () => ({ size: bytes.length }), getObject: async () => Readable.from(bytes), putObject: async () => {} },
+      render: async (_input, file) => { order.push(`${file.fileId}:source`); return pages; },
+      renderExpress: async (_input, file) => { order.push(`${file.fileId}:express`); return { bytes: Buffer.from('%PDF-prepared'), pages }; } })();
+    assert.deepEqual(order, [...Array(COLOUR_EXPRESS_STREAK).fill('client_upload:express'), `${upload.fileId}:source`,
+      ...Array(5 - COLOUR_EXPRESS_STREAK).fill('client_upload:express')]);
+  });
+}
 
 // About forty Davao shops: production's whole shop table on 2 December 2026
 // was thirty rows, a handful with Express.
@@ -184,7 +187,7 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
   t.after(() => db.close());
   await reset(db);
   const store = fixture();
-  Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
+  store.taxonomy = defaultTaxonomy();
   // Only the seeded Express shops: the fixture's flyer shops are not printers.
   for (const item of store.catalogItems) item.active = false;
   seedShops(store);
@@ -248,6 +251,19 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
   const serverTiming = response => Object.fromEntries(String(response.headers.get('server-timing')).split(',')
     .map(part => /^\s*(\w+);dur=([\d.]+)/.exec(part)).filter(Boolean).map(([, name, value]) => [name, Number(value)]));
 
+  // An unrelated order's issue window has elapsed: request-time upkeep takes
+  // the domain lock to complete it, which a lock-free read must not wait for.
+  await db.transaction(async () => {
+    const current = await loadStore(db);
+    Object.assign(current.orders.find(order => order.id === 'order'), { state: 'issue_window_open',
+      issueWindowOpenedAt: '2026-10-02T00:00:00.000Z', issueWindowExpiresAt: '2026-10-04T23:00:00.000Z' });
+    await saveStore(db, current);
+  });
+  const orderState = async () => (await db.query("SELECT state FROM orders WHERE id = 'order'")).rows[0].state;
+  // A read that waits for the lock fails here instead of hanging the test.
+  const unlocked = (request, label) => Promise.race([request, delay(5 * PRINTER_LIST_BUDGET_MS)
+    .then(() => { throw new Error(`${label} waited for the domain lock`); })]);
+
   // A long mutation (a whole-store save, a sweep) holds the domain lock.
   const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await holder.connect();
@@ -257,13 +273,14 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
   try {
     for (const kind of Object.keys(kinds)) {
       const before = performance.now();
-      const response = await printers(kind);
+      const response = await unlocked(printers(kind), `${kind} printer list`);
       const elapsed = performance.now() - before;
       assert.equal(response.status, 200, JSON.stringify(response.body));
       const timing = serverTiming(response);
       t.diagnostic(`${kind} printer list: ${Math.round(elapsed)} ms, ${response.body.shops.length} cards, ${JSON.stringify(timing)}`);
       assert.ok(elapsed < PRINTER_LIST_BUDGET_MS, `${kind} printer list took ${Math.round(elapsed)} ms`);
       assert.equal(timing.lock, 0);
+      assert.equal(timing.save, 0);
       const ids = shops => shops.map(shop => shop.supplierId).sort();
       const available = response.body.shops.filter(shop => shop.expressAvailable !== false);
       assert.deepEqual(ids(available), expected[kind].map(shop => shop.id));
@@ -273,9 +290,11 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
       assert.deepEqual(ids(greyed), SHOPS.filter(shop => (kind !== 'plans' || shop.plans) && !expected[kind].includes(shop)).map(shop => shop.id));
     }
     // A poll whose preparation is already queued or done writes nothing and answers.
-    const poll = await api('client', 'POST', '/express/preview', { productType: 'documents', files: [kinds.documents.file] });
+    const poll = await unlocked(api('client', 'POST', '/express/preview', { productType: 'documents', files: [kinds.documents.file] }), 'preview poll');
     assert.equal(poll.status, 200);
     assert.equal(serverTiming(poll).lock, 0);
+    assert.equal(serverTiming(poll).save, 0);
+    assert.equal(await orderState(), 'issue_window_open', 'a lock-free read ran domain upkeep');
     // A poll that must queue a preparation still commits it under the lock.
     let answered = false;
     const queueing = api('client', 'POST', '/express/preview', { productType: 'documents',
@@ -287,6 +306,8 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     assert.equal(queued.status, 202, JSON.stringify(queued.body));
     const saved = (await loadStore(db)).files.find(file => file.fileId === 'doc').colourAnalyses;
     assert.ok(saved.some(job => job.key === queued.body.files[0].analysisKey));
+    // Locked requests keep the request-time upkeep.
+    assert.equal(await orderState(), 'completed');
   } finally {
     await holder.query('ROLLBACK').catch(() => {});
   }

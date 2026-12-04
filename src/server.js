@@ -2903,7 +2903,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // legacy graph (including checkout) retains its established boundary.
     const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead) await expireElapsedIssueWindows();
+    // Lock-free Express reads never wait for this upkeep's domain lock; the
+    // lifecycle sweep and the next locked request expire elapsed windows.
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
