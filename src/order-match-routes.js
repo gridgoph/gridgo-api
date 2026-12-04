@@ -3056,25 +3056,38 @@ function pendingExpressPreviews(store,user,body) {
 
 /** Whether a shop offers the print before its pages are prepared: the draft
  * quote with each pending file's original standing in for its prepared pages.
- * A document whose colour depends on its pages (auto or chosen pages) is
- * offered by a shop that prints it in either colour. */
+ * A document whose colour depends on its pages (auto or chosen pages) may print
+ * in black and white or colour; each such file takes its own choice, because
+ * one shop can price the files of an order through different listings. */
 function pendingPreviewOffer(store,user,body,at,pendingPreviews,shopRows) {
  const pending=new Set(pendingPreviews.map(row=>row.index));
  const original=body.files.map((input,index)=>pending.has(index)?{...input,[EXPRESS_ACCEPTED_ORIGINAL]:true}:input);
- const pagesDecide=(input,index)=>pending.has(index)&&(input.colourMode??'auto')!=='all_bw';
- const variants=[original];
- if((body.productType||'documents')==='documents'&&original.some(pagesDecide))
-  variants.push(original.map((input,index)=>pagesDecide(input,index)?{...input,colourMode:'all_bw',colourPages:null}:input));
- for(const files of variants) {
+ const quote=files=>{
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
    const result=createExpressDraft(preview,user,{...body,files},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true,shopRows:shopRows()}).body;
-   if(result.quote.status==='priced')return result;
+   return result.quote.status==='priced'?result:null;
   } catch(error) {
    if(!EXPRESS_UNQUOTED_SHOP_ERRORS.includes(error.code))throw error;
+   return null;
   }
+ };
+ // Colour for every such file: one quote settles most shops.
+ const whole=quote(original);
+ const flexible=(body.productType||'documents')!=='documents'?[]:[...original.keys()].filter(index=>pending.has(index)&&(original[index].colourMode??'auto')!=='all_bw');
+ if(whole||!flexible.length)return whole;
+ // Otherwise each file alone takes the cheaper colour this shop prints it in,
+ // and the whole order is quoted once more for its order-wide checks (night
+ // window, home-printer limit, readiness). Two quotes per file, never 2^n.
+ const files=[...original];
+ for(const index of flexible) {
+  const input=original[index];
+  const priced=[input,{...input,colourMode:'all_bw',colourPages:null}].map(choice=>({choice,result:quote([choice])})).filter(row=>row.result);
+  if(!priced.length)return null;
+  priced.sort((a,b)=>a.result.quote.clientItemSubtotalMinor-b.result.quote.clientItemSubtotalMinor);
+  files[index]=priced[0].choice;
  }
- return null;
+ return quote(files);
 }
 
 /** Use the standard Express draft and checkout checks with transient product facts.

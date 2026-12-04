@@ -8,6 +8,7 @@ import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from
 import { createColourWorker, COLOUR_EXPRESS_STREAK } from '../src/colour-worker.js';
 import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { ensureExpressPreview } from '../src/express-print.js';
+import { quotedExpressPrinters } from '../src/order-match-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, id, AT } from './fixtures/reschedule.js';
@@ -426,4 +427,61 @@ test('an opted-in printer read lists the shops offering each print while its pre
     assertPrinterSets(settled, kind);
     assert.ok(availableCards(settled).every(shop => !Object.hasOwn(shop, 'pricePending') && Number.isSafeInteger(shop.quote?.totalMinor)));
   }
+});
+
+test('a pending two-file order offers a shop that prints one file only in black and white and the other only in colour', async () => {
+  const store = fixture();
+  store.taxonomy = defaultTaxonomy();
+  for (const item of store.catalogItems) item.active = false;
+  seedShops(store);
+  // shop_01 prints A4 only in black and white, and A3 only in colour, through two listings.
+  const a4Item = store.catalogItems.find(item => item.id === 'item_shop_01_documents');
+  a4Item.expressPricing = { a4: { bw: 200 } };
+  store.catalogOptions = store.catalogOptions.filter(option => option.id !== 'size_item_shop_01_documents_A3');
+  const a3Id = 'item_shop_01_a3';
+  store.catalogItems.push({ ...structuredClone(a4Item), id: a3Id, name: 'A3 colour', expressPricing: { a3: { light: 1200, full: 1200 } } });
+  store.files.push({ ...structuredClone(store.files.find(file => file.fileId === 'photo_shop_01_documents')), fileId: 'photo_shop_01_a3' });
+  store.catalogItemPhotos.push({ catalogItemId: a3Id, fileId: 'photo_shop_01_a3', sortOrder: 0, createdAt: AT });
+  store.catalogOptionGroups.push({ ...structuredClone(store.catalogOptionGroups.find(group => group.id === 'size_item_shop_01_documents')), id: `size_${a3Id}`, catalogItemId: a3Id });
+  store.catalogOptions.push({ ...structuredClone(store.catalogOptions.find(option => option.id === 'size_item_shop_01_documents_A4')),
+    id: `size_${a3Id}_A3`, optionGroupId: `size_${a3Id}`, label: 'A3', specBinding: { fieldCode: 'size', value: 'A3' } });
+
+  const client = store.users.find(user => user.id === 'client');
+  const files = [{ ...COMMON, fileId: 'mixed_a4', paper: 'a4', colourMode: 'auto', orientation: 'auto' },
+    { ...COMMON, fileId: 'mixed_a3', paper: 'a3', colourMode: 'auto', orientation: 'auto' }];
+  const settledPages = { mixed_a4: [{ page: 1, strongColourBps: 0, printColour: 'bw' }, { page: 2, strongColourBps: 0, printColour: 'bw' }],
+    mixed_a3: [{ page: 1, strongColourBps: 5000, printColour: 'colour' }] };
+  const previews = files.map(input => {
+    const source = artwork(input.fileId, previewPdf(), settledPages[input.fileId].length);
+    store.files.push(source);
+    return { input, source, ...ensureExpressPreview(store, source, input, 'documents', AT) };
+  });
+  const read = (body, extra = {}) => quotedExpressPrinters(structuredClone(store), client, { location, fulfillmentMode: 'pickup',
+    productType: 'documents', files: body, sort: 'nearest', shopsOnly: false, verifiedOnly: false, acceptFirst: true, includeUnavailable: true, ...extra }, AT, { forMap: true });
+  const offered = body => ids(body.shops.filter(shop => shop.expressAvailable !== false));
+
+  const pending = read(files, { allowPendingPreviews: true });
+  assert.equal(pending.pricesPending, true);
+  assert.deepEqual(pending.pendingPreviews.map(row => row.fileId), ['mixed_a4', 'mixed_a3']);
+  const card = pending.shops.find(shop => shop.supplierId === 'shop_01');
+  assert.equal(card?.expressAvailable, true, JSON.stringify(card));
+  assert.equal(card.pricePending, true);
+  assert.equal(card.quote, null);
+  assert.equal(card.price, null);
+
+  // The previews settle: A4 pages measure black and white, the A3 page colour.
+  for (const { input, source, analysis, key } of previews) {
+    Object.assign(analysis, { status: 'ready', outputFileId: `${input.fileId}_prepared`, completedAt: AT, pages: settledPages[input.fileId] });
+    store.files.push({ ...structuredClone(source), fileId: `${input.fileId}_prepared`, objectKey: `private/${input.fileId}_prepared.pdf`,
+      colourAnalyses: [], expressRendering: { key, sourceFileId: input.fileId }, references: [] });
+  }
+  const prepared = previews.map(({ input, key }) => ({ ...input, previewKey: key }));
+  const settled = read(prepared, { allowPendingPreviews: true });
+  assert.deepEqual(settled, read(prepared));
+  const priced = settled.shops.find(shop => shop.supplierId === 'shop_01');
+  assert.equal(Object.hasOwn(priced, 'pricePending'), false);
+  assert.ok(Number.isSafeInteger(priced.quote?.totalMinor), JSON.stringify(priced));
+  // The same shops before and after settling: every A3 printer, shop_01 included.
+  assert.deepEqual(offered(pending), offered(settled));
+  assert.deepEqual(offered(settled), EXPECTED.a3.map(shop => shop.id));
 });

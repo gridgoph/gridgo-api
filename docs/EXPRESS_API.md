@@ -302,8 +302,11 @@ Shops that offer the print come first, as cards with `pricePending: true`:
   capacity, home-printer limits and delivery reach. The prepared pages are
   replaced by the original file.
 - A document whose colour depends on its pages (`colourMode` `auto` or
-  `choose`) is offered by a shop that prints it in either black and white or
-  colour.
+  `choose`) counts as offered if the shop prints it in black and white or in
+  colour. Each file is checked on its own, so one shop can take an A4 file in
+  black and white and an A3 file in colour through different listings. The
+  whole order is then checked once, for the night window, the home-printer
+  limit and other order-wide rules.
 - `quote` and `price` are `null`.
 - `readyAt` is the shop's earliest finish; the priced read gives the job's.
 - `paymentMethods` is the shop's list before the order amount is known.
