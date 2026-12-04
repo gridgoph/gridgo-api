@@ -104,7 +104,7 @@ export function collectedRefundComponents(order, store = null) {
   components.deliveryMinor = sumMinor([components.deliveryMinor, deliveryPinCollectedMinor(order)]);
   const supplement = supplementTotals(store, order);
   components.principalMinor = sumMinor([components.principalMinor, supplement.principalMinor]);
-  components.feeMinor = sumMinor([components.feeMinor, supplement.feeMinor]);
+  components.feeMinor = refundMinor(Number(BigInt(components.feeMinor) + BigInt(supplement.feeMinor)), 'feeMinor');
   return components;
 }
 

@@ -17,6 +17,7 @@ export function publicChange(store, row, role) {
   const result = { ...base, ...structuredClone(data) };
   if (!['ops_admin', 'super_admin'].includes(role)) {
     delete result.feeSchedule; delete result.originalPrincipalMinor; delete result.feeMinor;
+    delete result.expressReplacement;
     delete result.originalReadyBy; delete result.originalPromiseBy; delete result.priorLapse;
   }
   if (row.data.colourCorrection) result.colourCorrection = publicColourChange(store,(store.orders || []).find(order => order.id === row.orderId),row,role);
