@@ -1,3 +1,4 @@
+import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
   expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
 import { TimedResponse, traceRequest, requestTiming, timeRequestPhase } from "./request-timing.js";
@@ -383,8 +384,8 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isOrderDetailReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  loadHotReadStore,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -1033,6 +1034,7 @@ async function verifiedClerkWebhookEvent(req) {
 }
 
 function readBody(req) {
+  if (req.gridgoBodyError) return Promise.reject(req.gridgoBodyError);
   if (Object.hasOwn(req, "gridgoParsedBody")) return Promise.resolve(req.gridgoParsedBody);
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -2903,17 +2905,18 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // legacy graph (including checkout) retains its established boundary.
     const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
+    const printerDirectory = req.method === 'GET' && pathname === '/express/shops/locations';
     // Lock-free Express reads never wait for this upkeep's domain lock; the
     // lifecycle sweep and the next locked request expire elapsed windows.
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     let notificationRead = req.method === 'GET' && ['/notifications', '/notifications/stream'].includes(pathname);
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
-    const orderDetailRead = hotRead && isOrderDetailReadPath(pathname);
+    const personalRead = hotRead && isPersonalClientReadPath(pathname);
     const notificationClaims = notificationRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     // Targeted team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !orderDetailRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || notificationRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -2921,26 +2924,45 @@ async function handleAuditedRequest(req, res, expectContinue) {
         [notificationClaims.claims.sub,notificationClaims.claims.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : '']);
       if (team.rowCount || worker.rowCount || req.headers['x-gridgo-worker-token']) { hotRead = false; notificationRead = false; }
     }
+    const clientContext = {
+      role: req.headers['x-gridgo-role'], shopId: req.headers['x-gridgo-shop-id'],
+      hasWorkerToken: Boolean(req.headers['x-gridgo-worker-token']),
+    };
+    const hotReadOptions = {
+      at: now(), after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
+      role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+      clientTeamContext: personalRead ? clientContext : null,
+      sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
+    };
+    const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
+    const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
+    let expressFiles;
+    if (expressRead && (await verifiedClerkClaimsFor(req))?.claims?.sub) {
+      if (req.method === 'POST') {
+        // Finish receiving before opening a database snapshot. Keep JSON errors
+        // for the route so authentication and standing refusals still come first.
+        try { expressFiles = (await readBody(req))?.files; } catch (error) { req.gridgoBodyError = error; }
+      } else {
+        try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
+      }
+    }
     let store = await timeRequestPhase("load", async () => uploadIntake
-      ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null)
+      ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
       : notificationRead
       ? await (pathname === '/notifications' ? loadInboxStore : loadNotificationStore)(database, notificationClaims?.claims?.sub || null, {
         limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || req.headers['x-gridgo-role'], replay: pathname === '/notifications/stream',
         lastEventId: pathname === '/notifications/stream' ? String(req.headers['last-event-id'] || '').trim() || null : null,
       })
-      : hotRead ? await loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, {
-        at: now(),
-        after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
-        role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
-        orderTeamContext: orderDetailRead ? {
-          shopId: req.headers['x-gridgo-shop-id'], hasWorkerToken: Boolean(req.headers['x-gridgo-worker-token']),
-        } : null,
-        sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
-      }) : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
+      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
+      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
 
-    res.gridgoHomePrivacy = body => homePrinterResponse(store,body,res.gridgoHomeUser);
+    if (personalRead && originalDomainStore(store)) hotRead = false;
+    res.gridgoHomePrivacy = body => {
+      const safe = homePrinterResponse(store, body, res.gridgoHomeUser);
+      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
+    };
     // Files and these order subresources use their own persisted facts.
-    if (!filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+    if (!expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3419,7 +3441,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
     }
 
-    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview" || pathname === "/express/shops"
+    if (isPublicSupplierCatalogRoute(req.method, pathname) || pathname.startsWith("/ops/catalog/") || pathname === "/me/catalog-preview" || pathname === "/express/shops" || printerDirectory
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
@@ -3990,6 +4012,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (orderMatchResponse) {
       // A lock-free preview poll that queued a preparation commits it as a mutation.
       if (orderMatchResponse.mutated && req.gridgoLockFreeRead) throw new RetryUnderDomainLock();
+      // The bounded poll proves whether a preparation changes. A real enqueue
+      // reloads and saves the complete graph under the lock: surveys, vouchers,
+      // member perks, verification holds and notifications commit with the job.
       if (orderMatchResponse.mutated) await save(store);
       if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
@@ -4255,7 +4280,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const { fileId, objectKey, createdAt, detectedContentType } = pending;
         const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
         const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
-          const latestStore = await loadUploadIntakeStore(database, clerkSubject);
+          const latestStore = await loadUploadIntakeStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);
         }));
@@ -4406,7 +4431,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const page = url.searchParams.has('page') ? (/^[1-9]\d{0,2}$/.test(url.searchParams.get('page')) ? Number(url.searchParams.get('page')) : NaN) : 1;
         const maxTtlSeconds = shortExpressArtworkUrl(store, user, findFile(store, fileId)) ? EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS : undefined;
         const preview = await artworkPreviews.resolve(fileId, { authorize, page, maxTtlSeconds, retry: req.method === 'POST',
-          loadRead: hotRead ? () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : () => loadStore(database) });
+          loadRead: hotRead ? readHotStore : () => loadStore(database) });
         return send(res, 200, preview);
       } catch (error) { logPreviewFailure(fileId, 'route', error); throw error; }
     }

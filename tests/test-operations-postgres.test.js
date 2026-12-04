@@ -364,6 +364,7 @@ const GET_ROUTES = [
   '/me/play-optin?app=client&platform=android&channel=sideload', '/me/tester-program?app=client', '/ops/testers?app=client',
   '/me', '/me/legal/pending', '/legal/documents', '/legal/versions/missing', '/featured-prints', '/season-windows',
   '/catalog', '/catalog/shops', '/catalog/shops?includeReviewData=1', '/catalog/shops/{shop}', '/catalog/items/{item}', '/catalog/media/{photo}',
+  '/express/shops/locations', '/express/shops?lat=7.06&lng=125.60',
   '/taxonomy', '/taxonomy/categories', '/taxonomy/subcategories', '/taxonomy/materials', '/taxonomy/finishes', '/zones',
   '/accepted-file-formats', '/listing-starters', '/supplier-payment-terms', '/settings', '/settings/payment-qr', '/settings/service-fee/preview', '/app-minimum-builds', '/announcements',
   '/web-push/public-key', '/devices', '/notifications', '/notifications?role=ops_admin', '/credits/balance?userId={user}',

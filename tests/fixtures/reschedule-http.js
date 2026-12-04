@@ -61,9 +61,9 @@ export async function apiForTest(t, env = {}, { storageHandler, onOutput } = {})
   }
   assert.ok(healthy, output);
   return async (key, method, path, body, opts = {}) => {
-    // Only upload intake requires completed storage initialization. Waiting on
-    // every route changes startup concurrency for unrelated auth/locking tests.
-    if (method === 'POST' && new URL(path, origin).pathname === '/files') {
+    // Uploads and tests of initialized file reads wait for boot recovery.
+    // Other callers can exercise requests made while storage is initializing.
+    if (opts.waitForStorage || (method === 'POST' && new URL(path, origin).pathname === '/files')) {
       for (let n = 0; n < 800 && !/MinIO ready:|MinIO unavailable;/.test(output); n++) {
         if (child.exitCode !== null) throw new Error(output);
         await new Promise(resolve => setTimeout(resolve, 25));

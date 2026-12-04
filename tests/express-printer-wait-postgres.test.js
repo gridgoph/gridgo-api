@@ -4,10 +4,13 @@ import { Readable } from 'node:stream';
 import pg from 'pg';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
-import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore } from '../src/postgres-store.js';
+import { loadStore, saveStore, loadColourSourceStore, loadColourSaveStore, loadExpressReadStore } from '../src/postgres-store.js';
 import { createColourWorker, COLOUR_EXPRESS_STREAK } from '../src/colour-worker.js';
 import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { ensureExpressPreview } from '../src/express-print.js';
+import { setupOrders, instrument } from './fixtures/order-reads.js';
+import { setupSaveParity } from './fixtures/save-parity.js';
+import { parityApiForTest } from './fixtures/read-parity.js';
 import { quotedExpressPrinters } from '../src/order-match-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -427,6 +430,189 @@ test('an opted-in printer read lists the shops offering each print while its pre
     assertPrinterSets(settled, kind);
     assert.ok(availableCards(settled).every(shop => !Object.hasOwn(shop, 'pricePending') && Number.isSafeInteger(shop.quote?.totalMinor)));
   }
+});
+
+test('file-free pins and unchanged polls avoid whole-store loads; changed preparations commit once', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await reset(db);
+  const store = fixture();
+  store.taxonomy = defaultTaxonomy();
+  for (const item of store.catalogItems) item.active = false;
+  seedShops(store);
+  store.settings.expressAskPriceVisible = true;
+  const a3Only = store.catalogItems.find(item => item.id === 'item_shop_09_documents');
+  delete a3Only.expressPricing.a4;
+  store.catalogOptions = store.catalogOptions.filter(option => option.id !== 'size_item_shop_09_documents_A4');
+  const profile = id => store.supplierProfiles.find(shop => shop.userId === id);
+  profile('shop_01').mapVisibility = { clients: false, shops: true, riders: true, version: 1 };
+  profile('shop_02').isClosed = true;
+  Object.assign(profile('shop_05'), { shopName: 'Private family name', homePrinter: {
+    barangay: 'Sample barangay', street: 'Private street', startedAt: AT, starterApprovedAt: AT,
+    online: true, location: { ...profile('shop_05').shop, at: AT }, pinConsent: { accepted: true },
+    privacyAgreement: { accepted: true },
+  } });
+  store.users.find(user => user.id === 'shop_03').reviewData = true;
+  const bytes = previewPdf();
+  store.files.push(artwork('doc', bytes, 2));
+  await db.transaction(() => saveStore(db, store));
+  const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true,
+    storageHandler: memoryStorage(new Map([['private/doc.pdf', bytes]])) });
+  const full = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
+  const legacy = printerRead('documents', { fileId: 'doc', copies: 2, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] });
+  const pending = printerRead('documents', KINDS.documents.file, { allowPendingPreviews: true });
+  for (const [client, options] of [['client', legacy], ['client', pending], ['other', pending]]) {
+    const baseline = await full(client, 'POST', '/express/shops', options);
+    const candidate = await api(client, 'POST', '/express/shops', options);
+    assert.equal(candidate.status, baseline.status);
+    assert.deepEqual(candidate.body, baseline.body);
+    if (options === legacy) {
+      assert.equal(candidate.status, 200, JSON.stringify(candidate.body));
+      assert.ok(candidate.body.shops.some(shop => Number.isSafeInteger(shop.quote?.totalMinor)));
+    }
+  }
+  const directory = '/express/shops/locations?productType=documents&paper=a4';
+  const holder = await holdLock(t, DOMAIN_MUTATION_LOCK);
+  try {
+    const response = await unlocked(api('client', 'GET', directory), 'file-free directory');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.match(response.headers.get('cache-control'), /private/);
+    const byId = new Map(response.body.shops.map(shop => [shop.supplierId, shop]));
+    assert.equal(byId.has('shop_01'), false);
+    assert.equal(byId.has('shop_03'), false);
+    assert.equal(byId.get('shop_02')?.availability, 'closed_now');
+    assert.equal(byId.get('shop_04')?.availability, 'open');
+    assert.equal(byId.get('shop_40')?.availability, 'express_off');
+    assert.equal(byId.get('shop_05')?.location, null);
+    assert.equal(byId.get('shop_05')?.name, 'Sample barangay');
+    const a3 = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a3');
+    assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_32')?.availability, 'product_not_offered');
+    const allDocuments = await api('client', 'GET', '/express/shops/locations?productType=documents');
+    assert.equal(allDocuments.body.shops.find(shop => shop.supplierId === 'shop_09')?.availability, 'open');
+    assert.equal(a3.body.shops.find(shop => shop.supplierId === 'shop_09')?.availability, 'open');
+    assert.equal(byId.get('shop_09')?.availability, 'product_not_offered');
+    for (const [paper, expected] of [['24x36', 'open'], ['a2', 'product_not_offered']]) {
+      const plans = await api('client', 'GET', '/express/shops/locations?productType=plans&paper=' + paper);
+      assert.equal(plans.status, 200);
+      assert.equal(plans.body.shops.find(shop => shop.supplierId === 'shop_04')?.availability, expected, paper);
+    }
+    for (const pin of byId.values()) assert.deepEqual(Object.keys(pin).sort(),
+      ['availability', 'barangay', 'location', 'name', 'printerType', 'supplierId']);
+    assert.equal((await api(null, 'GET', directory)).status, 401);
+  } finally { await holder.query('ROLLBACK'); }
+
+  const prep = { productType: 'documents', files: [KINDS.documents.file] };
+  assert.equal((await api('other', 'POST', '/express/preview', prep)).status, 409);
+  const invalid = await api('client', 'POST', '/express/preview',
+    { ...prep, files: [...prep.files, { ...KINDS.documents.file, fileId: 'missing' }] });
+  assert.equal(invalid.status, 409);
+  assert.equal((await db.query("SELECT data ? 'colourAnalyses' AS queued FROM files WHERE file_id='doc'")).rows[0].queued, false);
+  const writer = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, storageHandler: memoryStorage(new Map([['private/doc.pdf', bytes]])) });
+  const requests = await Promise.all([1, 2].map(() => writer('client', 'POST', '/express/preview', prep)));
+  assert.ok([200, 202].includes((await api('client', 'POST', '/express/preview', prep)).status));
+  assert.ok(requests.every(res => [200, 202].includes(res.status)), JSON.stringify(requests.map(res => res.body)));
+  const saved = (await db.query("SELECT data FROM files WHERE file_id='doc'")).rows[0].data;
+  assert.equal(saved.colourAnalyses.length, 1);
+  assert.equal(saved.colourAnalyses[0].key, requests[0].body.files[0].analysisKey);
+});
+
+test('a new preparation commits due survey, voucher, member perk and verification work', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  const store = await loadStore(db);
+  const at = new Date(Math.max(Date.now(), Date.parse(store.surveyLaunchedAt))).toISOString();
+  const later = new Date(Date.parse(at) + 86400000).toISOString();
+  Object.assign(store.orders.find(o => o.id === 'a_active'), { state: 'completed', issueWindowOpenedAt: at });
+  store.files.push(artwork('doc', previewPdf(), 2));
+  store.voucherCampaigns.push({ id: 'queue_campaign', name: 'Credit', code: 'QUEUE', purpose: 'manual', mode: 'assigned',
+    status: 'active', valueMinor: 500, totalLimit: 100, perAccountLimit: 1, validityDays: 30, createdAt: at, updatedAt: at });
+  store.vouchers.push({ id: 'queue_v', campaignId: 'queue_campaign', clientId: 'client', status: 'available', valueMinor: 500,
+    issuedAt: at, expiresAt: later, emailAllowed: false, data: {} });
+  store.voucherReservations.push({ id: 'queue_r', voucherId: 'queue_v', clientId: 'client', cartId: 'save_cart', status: 'reserved',
+    expiresAt: later, createdAt: at, data: { orderIds: ['z_history'] } });
+  store.supplierVerificationLedger.push({ id: 'queue_hold', supplierId: 'supplier', orderId: 'a_active', payoutKey: 'queue_stage',
+    kind: 'held', amountMinor: 100, at, actorId: null, data: { reason: 'verification_open_jobs' } });
+  await db.transaction(async () => {
+    await saveStore(db, store);
+    await db.query(`INSERT INTO organization_partners(user_id,label,status,partner_since,created_at,updated_at)
+      VALUES('other','Partner','active',$1::timestamptz::date,$1,$1)`, [at]);
+    await db.query(`INSERT INTO member_perk_settings(id,organization_user_id,enabled,amount_minor,max_orders_per_term,ends_at,budget_cap_minor,updated_at)
+      VALUES('other','other',true,100,1,$1,100,$2)`, [later, at]);
+    await db.query(`INSERT INTO organization_memberships(id,organization_user_id,client_id,status,source,term,term_ends_at,member_since,requested_at,created_at,updated_at)
+      VALUES('queue_member','other','client','active','link','term',$1,$2::timestamptz::date,$2,$2,$2)`, [later, at]);
+    await db.query(`INSERT INTO member_perk_uses(id,membership_id,organization_user_id,client_id,term,amount_minor,status,created_at,data)
+      VALUES('queue_use','queue_member','other','client','term',100,'reserved',$1,'{"orderIds":["a_active"]}')`, [at]);
+  });
+  const api = await parityApiForTest(t, false, Date.parse(at), { stableFixture: true });
+  await holdLock(t, 'gridgo-colour-renderer');
+  const surveyCount = async () => (await db.query("SELECT 1 FROM order_surveys WHERE order_id='a_active'")).rowCount;
+  assert.equal(await surveyCount(), 0);
+  const response = await api('client', 'POST', '/express/preview', { productType: 'documents', files: [KINDS.documents.file] });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  assert.equal(await surveyCount(), 1);
+  const after = await loadStore(db);
+  assert.equal(after.voucherReservations.find(row => row.id === 'queue_r').status, 'released');
+  assert.equal(after.memberPerkUses.find(row => row.id === 'queue_use').status, 'confirmed');
+  assert.deepEqual(after.supplierVerificationLedger.filter(row => row.payoutKey === 'queue_stage').map(row => row.kind), ['held', 'available']);
+});
+
+test('directory and recent offer reads exclude unrelated completed orders and payout history', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  const store = await setupOrders(db);
+  store.taxonomy.subcategories.push({ id: 'doc_family', code: 'document_printing', categoryCode: 'marketing_collateral',
+    name: 'Documents', active: true, sortOrder: 8 });
+  store.catalogItems.find(item => item.id === 'item_supplier').subcategoryCode = 'document_printing';
+  await db.transaction(() => saveStore(db, store));
+  const directory = async () => {
+    const { db: traced, queries } = instrument(db);
+    const pins = await loadExpressReadStore(traced, 'clerk_client', '/express/shops/locations', [], { productType: 'documents', at: AT });
+    assert.ok(!queries.some(q => /FROM (order_payments|payout_milestones|refund_supplier_payouts|order_change_payouts)\b/i.test(q.sql)));
+    assert.ok(!pins.orders.some(o => o.id === 'z_history' || o.id.startsWith('archived_')));
+    const workload = queries.find(q => /FROM orders WHERE .*state (?:<> ALL|NOT IN)/s.test(q.sql) && q.sql.includes('FROM order_jobs'));
+    assert.ok(workload, 'captured the actual active-parent query');
+    const assignments = queries.find(q => /FROM order_jobs WHERE/.test(q.sql) && !q.sql.includes('FROM orders WHERE'));
+    const lineItems = queries.find(q => /FROM order_line_items WHERE/.test(q.sql));
+    const scans = { orders: 0, order_jobs: 0, order_line_items: 0 };
+    for (const query of [workload, assignments, lineItems]) {
+      const { rows } = await db.query('EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF) ' + query.sql, query.values);
+      const visit = node => {
+        if (Object.hasOwn(scans, node['Relation Name'])) scans[node['Relation Name']] += node['Actual Loops'] *
+          (node['Actual Rows'] + (node['Rows Removed by Filter'] || 0) + (node['Rows Removed by Index Recheck'] || 0));
+        for (const child of node.Plans || []) visit(child);
+      };
+      visit(rows[0]['QUERY PLAN'][0].Plan);
+    }
+    assert.ok(scans.order_jobs > 0 && scans.orders > 0 && scans.order_line_items > 0);
+    assert.ok(pins.orderJobs.some(job => job.id === 'job_cancelled_job'), 'keep cancelled assignments on active parents for queue de-duplication');
+    return { rows: queries.reduce((n, q) => n + q.rows, 0), scans };
+  };
+  const before = await directory();
+  const historical = store.orders.find(order => order.id === 'z_history');
+  const job = store.orderJobs.find(row => row.orderId === historical.id);
+  const line = store.orderLineItems.find(row => row.orderId === historical.id);
+  for (let i = 0; i < 500; i++) {
+    const orderId = `archived_${i}`;
+    store.orders.push({ ...structuredClone(historical), id: orderId });
+    store.orderJobs.push({ ...structuredClone(job), id: `job_${orderId}`, orderId, state: 'cancelled' });
+    store.orderLineItems.push({ ...structuredClone(line), id: `line_${orderId}`, jobId: `job_${orderId}`, orderId });
+  }
+  await db.transaction(() => saveStore(db, store));
+  await db.query('ANALYZE orders, order_jobs, order_line_items');
+  const after = await directory();
+  assert.equal(after.rows, before.rows);
+  t.diagnostic(`rows inspected before/after 500 cancelled jobs: ${JSON.stringify(before.scans)} / ${JSON.stringify(after.scans)}`);
+  for (const [name, count] of Object.entries(after.scans)) assert.ok(count <= Math.max(before.scans[name], 50), name + JSON.stringify({ before, after }));
+  const priced = await loadExpressReadStore(db, 'clerk_client', '/express/shops', [], { at: AT });
+  assert.ok(priced.orders.some(o => o.id === 'z_history'), 'a rated order remains an input to the priced card');
+  assert.ok(!priced.orders.some(o => o.id.startsWith('archived_')));
+  const publicPin = store.supplierProfiles.find(profile => profile.userId === 'supplier').shop;
+  await db.query(`UPDATE orders SET data=jsonb_set(data,'{homePrinterHistory}',$1::jsonb)
+    WHERE id='archived_1'`, [JSON.stringify([{ supplierId: 'former_home', barangay: 'Old barangay', pin: publicPin }])]);
+  const pins = await loadExpressReadStore(db, 'clerk_client', '/express/shops/locations', [], { productType: 'documents', at: AT });
+  assert.ok(pins.directoryPrivateLocations.has('supplier'), 'a current public pin at a historic home location must be masked');
+  assert.ok(!pins.orders.some(o => o.id === 'archived_1'));
 });
 
 test('a pending two-file order offers a shop that prints one file only in black and white and the other only in colour', async () => {
