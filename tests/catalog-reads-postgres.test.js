@@ -173,7 +173,11 @@ test('pending colour revision projects legacy approved JSONB sizes and tiers can
 test('category Browse returns the same priced boards, signed photos and approved revisions in one read', { skip }, async t => {
   const db = createDatabase(process.env); t.after(() => db.close());
   await setup(db);
-  const api = await parityApiForTest(t, false, Date.now() + 120000, { stableFixture: true });
+  // A personal client may also work at a shop. The index and board must use
+  // the same personal visibility and pricing without loading the entire store.
+  await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)
+    VALUES('supplier','client','staff','active',$1,$1)`, [AT]);
+  const api = await parityApiForTest(t, false, Date.now() + 120000, { stableFixture: true, rejectFullLoad: true });
   const base = '/catalog/shops?categoryCode=marketing_collateral';
   const summaries = await api('client','GET',base);
   const included = await api('client','GET',base + '&includeBoards=true');
