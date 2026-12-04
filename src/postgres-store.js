@@ -3063,26 +3063,75 @@ export async function loadClientBootstrapStore(database, clientId) {
   });
 }
 
+// The shared HTTP privacy filter also masks old home names copied into notice
+// text. Include only homes that a notice or its parent order can identify.
+async function readInboxHomePrivacy(graph, userId) {
+  const { read, loaded } = graph;
+  const pageOrders = loaded.orders;
+  const orderIds = pageOrders.map(row => row.id);
+  const subjects = [...new Set([userId, ...loaded.notifications.map(row => row.id),
+    ...loaded.orders.map(row => row.supplier_id)].filter(Boolean))];
+  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [subjects]);
+  const homes = loaded.supplier_profiles.filter(row => row.home_printer).map(row => row.user_id);
+  if (homes.length) {
+    await read('users', 'WHERE id=ANY($1::text[])', [[...loaded.users.map(row => row.id), ...homes]]);
+  }
+  const snapshots = subjects.map(supplierId => JSON.stringify([{supplierId}]));
+  // Other orders contribute only historical redaction text and pickup labels.
+  await read('orders', `WHERE NOT (id=ANY($1::text[])) AND (supplier_id=ANY($2::text[])
+    OR (data ?| ARRAY['homePrinter','homePrinterHistory'] AND
+       (COALESCE(data->'homePrinterHistory','[]'::jsonb) || COALESCE(data->'homePrinter','[]'::jsonb)) @> ANY($3::jsonb[])))`,
+  [orderIds, homes, snapshots], { select: ['id', 'supplier_id', 'position', 'pickup_lat', 'pickup_lng', 'pickup_label',
+    "jsonb_strip_nulls(jsonb_build_object('homePrinter', data->'homePrinter', 'homePrinterHistory', data->'homePrinterHistory')) AS data"] });
+  loaded.orders = [...pageOrders, ...loaded.orders];
+}
+
 /** Fetch candidates in index order until the existing visibility policy fills a page.
  * Hidden rows never consume a public page slot. The watermark includes deleted
  * notices just as the complete-store inbox does. No audit/ping/outbox history.
  */
-export async function loadInboxStore(database, clerkSubject, { limit, role } = {}) {
+export async function loadInboxStore(database, clerkSubject, { limit, role, inboxContext } = {}) {
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const userId = loaded.users[0]?.id;
     if (!userId) return graph.finish();
     await readIdentity(graph, [userId]);
+    let personalTeamInbox = false;
+    if (inboxContext) {
+      // A membership at another shop does not select that shop on a personal
+      // client request. Check the device binding in the same snapshot as its page.
+      const { rows: [context] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id=$1
+          AND (shop_id<>user_id OR status<>'active' OR role<>'owner')) AS team,
+        EXISTS (SELECT 1 FROM shop_worker_sessions WHERE user_id=$1
+          AND session_hash=$2 AND expires_at IS NOT NULL) AS bound`, [userId, inboxContext.sessionHash]);
+      personalTeamInbox = context.team && loaded.users[0].role === 'client' && (!role || role === 'client')
+        && !inboxContext.shopId && loaded.user_role_memberships.every(row => row.role === 'client');
+      if (context.bound || inboxContext.hasWorkerToken || (context.team && !personalTeamInbox)) return loadStore(database);
+    }
     if (role && !loaded.user_role_memberships.some(row => row.role === role)) return graph.finish();
-    const watermark = (await database.query('SELECT id FROM notifications WHERE user_id = $1 ORDER BY position DESC LIMIT 1', [userId])).rows[0]?.id || null;
+    const watermark = (await database.query(`SELECT id FROM notifications WHERE user_id=$1 AND ${activeOrderSql('notifications.order_id')}
+      ORDER BY position DESC LIMIT 1`, [userId])).rows[0]?.id || null;
     const cap = parseNotificationListLimit(limit), candidates = [];
     let cursor = null, store;
+    const columns = [...TABLES.find(table => table.name === 'notifications').columns, 'created_at::text AS cursor_time',
+      "created_at <> date_trunc('milliseconds', created_at) AS submillisecond"];
+    const after = '(created_at < $2 OR (created_at = $2 AND position > $3))';
     do {
       await read('notifications', `WHERE user_id = $1 AND deleted_at IS NULL
-        ${cursor ? 'AND (created_at < $2 OR (created_at = $2 AND position > $3))' : ''}
-        ORDER BY created_at DESC, position ASC LIMIT 100`, cursor ? [userId, cursor.created_at, cursor.position] : [userId]);
+        ${cursor ? 'AND ' + after : ''} ORDER BY created_at DESC, position ASC LIMIT 100`,
+      cursor ? [userId, cursor.cursor_time, cursor.position] : [userId], { select: columns });
       const page = loaded.notifications;
+      const last = page.at(-1);
+      // The compatibility decoder sorts millisecond timestamps, breaking ties by
+      // position. Finish a split submillisecond group before choosing the page.
+      if (page.length === 100 && page.some(row => row.submillisecond && row.created_at === last.created_at)) {
+        await read('notifications', `WHERE user_id=$1 AND deleted_at IS NULL AND ${after}
+          AND created_at >= $4 ORDER BY created_at DESC, position ASC`,
+        [userId, last.cursor_time, last.position, last.created_at], { select: columns });
+        for (const row of loaded.notifications) page.push(row);
+      }
       candidates.push(...page);
       loaded.notifications = candidates;
       await readNotificationContext(database, graph, {
@@ -3093,6 +3142,10 @@ export async function loadInboxStore(database, clerkSubject, { limit, role } = {
       if (store.notifications.filter(row => notificationVisible(store, row, userId, role)).length >= cap || page.length < 100) break;
       cursor = page.at(-1);
     } while (true);
+    if (personalTeamInbox) {
+      await readInboxHomePrivacy(graph, userId);
+      store = graph.finish();
+    }
     store.inboxSnapshot = watermark;
     return store;
   });
