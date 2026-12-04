@@ -1923,12 +1923,14 @@ selected shop context. Both are GET routes:
   page N, defaulting to page 1.
 
 Both respond with `307` and a private, non-cacheable redirect to MinIO.
-Each request rechecks the assigned shop's work authorization, the order's
-Printing lock, and the current file. An inactive assignment, locked order,
-or superseded file returns `403 forbidden`. The old order-scoped path stops
-working as soon as the replacement commits. A MinIO URL minted before that
-commit can still be used for the remainder of its at-most-ten-second lifetime
-once the rollout drain is complete. Copies already downloaded stay on the
+Each request rechecks the assigned shop's work authorization and the current
+file. An inactive assignment or superseded file returns `403 forbidden`.
+Printing locks file replacement. The assigned shop can still use the same
+paths for its current file during production. The old order-scoped path
+stops working as soon as the replacement commits. A MinIO URL minted before
+that commit can still be used for the remainder of its at-most-ten-second
+lifetime once the rollout drain is complete. The legacy shop preview resolver
+and manual preview retry use that same signature limit. Copies already downloaded stay on the
 receiving device. A decline or expiry restores original-file access and
 withdraws the proposed file. Clients, Operations, Super Admin, and a shop
 with an independent order for the same file retain their respective access.

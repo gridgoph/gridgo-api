@@ -262,9 +262,31 @@ function rawRedirect(api, actor, path) {
 }
 const scopedFile = (path, fileId, action) => `${path}/express/artwork/${fileId}/${action}`;
 
+test('Express shop preview reads and retries share the ten-second cap before replacement', { skip }, async t => {
+  const { api, waitForStorage } = await setup(t, { copies: 12, configure: store => {
+    const original = store.files.find(row => row.fileId === 'discussion_art');
+    Object.assign(original, { objectKey: 'client/discussion.png', originalFilename: 'discussion.png',
+      declaredContentType: 'image/png', detectedContentType: 'image/png', detected: { pageCount: 1 } });
+    store.acceptedFileFormats.push({ code: 'png', displayName: 'PNG', inputKind: 'file',
+      extensions: ['png'], mimeTypes: ['image/png'], active: true });
+    store.supplierServiceFileFormats.push({ supplierServiceId: 'service_supplier', formatCode: 'png' });
+  } });
+  await waitForStorage();
+  for (const [method, subpath] of [['GET', 'preview-url'], ['POST', 'preview']]) {
+    const path = '/files/discussion_art/' + subpath;
+    const body = method === 'POST' ? {} : undefined;
+    const allowed = await api('supplier', method, path, body);
+    assert.equal(allowed.status, 200, JSON.stringify(allowed.body));
+    assert.equal(allowed.body.expiresInSeconds, 10);
+    assert.equal((await api('replacement', method, path, body)).status, 403);
+  }
+});
+
 test('a cached order-scoped download and preview immediately refuse the replaced file', { skip }, async t => {
   const { api, path, orderId, lineId, post, waitForStorage, independentOrder } = await setup(t, { shareFile: true, configure: store => {
-    store.files.find(row => row.fileId === 'discussion_art').preview = { status: 'ready', size: 100 };
+      for (const fileId of ['discussion_art', 'new_art']) {
+      store.files.find(row => row.fileId === fileId).preview = { status: 'ready', size: 100 };
+    }
   } });
   await waitForStorage();
   const orderView = (await api('supplier', 'GET', path)).body.order;
@@ -293,6 +315,18 @@ test('a cached order-scoped download and preview immediately refuse the replaced
     assert.equal(direct.status, 200);
     assert.equal(direct.body.expiresInSeconds, 300);
   }
+  const pending = sent.body.expressOrder.fileReplacement.pending;
+  assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'accept' })).status, 200);
+  const beforePrinting = (await api('supplier', 'GET', path)).body.order.expressOrder.artworkReads;
+  assert.equal((await api('supplier', 'POST', path + '/transition', { state: 'production' })).status, 200);
+  const printing = (await api('supplier', 'GET', path)).body.order;
+  assert.deepEqual(printing.expressOrder.artworkReads, beforePrinting);
+  assert.equal(printing.productionItems[0].artworkAttachments[0].downloadUrl, undefined);
+  for (const readPath of [beforePrinting[0].downloadPath, beforePrinting[0].previewPath]) {
+    assert.equal((await rawRedirect(api, 'supplier', readPath)).status, 307);
+  }
+  for (const path of [views[0].downloadPath, views[0].previewPath]) assert.equal((await rawRedirect(api, 'supplier', path)).status, 403);
+  assert.equal((await post('client', 'file-replacement', replace(lineId, file('third_art', '1')))).body.error, 'express_file_replacement_locked');
 });
 
 async function payOrder(api, path) {
@@ -363,7 +397,7 @@ async function checkoutFacts(db, orderId) {
 }
 
 test('Printing and replacement from different API processes serialize at the advisory lock', { skip }, async t => {
-  const { api, db, orderId, path, lineId, post } = await setup(t);
+  const { api, db, orderId, path, lineId, post, waitForStorage } = await setup(t);
   const otherApi = await apiForTest(t, domainClockEnv(AT));
   await payOrder(api, path);
   const before = await checkoutFacts(db, orderId);
@@ -381,7 +415,8 @@ test('Printing and replacement from different API processes serialize at the adv
     assert.equal(order.state, 'production');
     assert.equal(order.expressOrder.printSettings[0].fileId, 'discussion_art');
     assert.equal(sent.body.error, 'express_file_replacement_locked');
-    assert.equal((await rawRedirect(api, 'supplier', scopedFile(path, 'discussion_art', 'download'))).status, 403);
+    await waitForStorage();
+    assert.equal((await rawRedirect(api, 'supplier', scopedFile(path, 'discussion_art', 'download'))).status, 307);
   }
   assert.deepEqual(await checkoutFacts(db, orderId), before);
 });

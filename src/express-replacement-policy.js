@@ -26,8 +26,7 @@ export function expressScopedArtworkActive(settings, order) {
 }
 
 export function expressScopedArtworkReads(order) {
-  if (!order?.expressOrder || order.groupOrder || order.basketId || order.removedAt || order.state === 'cancelled'
-    || replacementLocked(order)) return [];
+  if (!order?.expressOrder || order.groupOrder || order.basketId || order.removedAt || order.state === 'cancelled') return [];
   const prints = expressProductionPrints(order, { includePending: true });
   const fileIds = [...new Set(prints.map(print => print.fileId).filter(Boolean))];
   return fileIds.map(fileId => {

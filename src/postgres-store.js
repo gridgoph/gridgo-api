@@ -1610,7 +1610,9 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   }
   const ratingOrders = loaded.orders.map(row => row.id);
   await read('orders', 'WHERE id = ANY($1::text[])', [[...referenceIds, ...ratingOrders, ...references.map(row => row.data?.orderId).filter(Boolean)]]);
-  if (/\/(?:download-url|preview-url)$/.test(pathname) && files.some(file => file.purpose === 'artwork')
+  const artworkResolver = pathname.endsWith('/download-url')
+    || isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
+  if (artworkResolver && files.some(file => file.purpose === 'artwork')
     && loaded.orders.some(order => order.data?.orderType === 'express')) await read('platform_settings', 'WHERE singleton');
   const orderIds = loaded.orders.map(row => row.id);
   for (const name of ['order_jobs', 'order_line_items', 'delivery_reminders']) await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
