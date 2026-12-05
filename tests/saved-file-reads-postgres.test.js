@@ -93,7 +93,8 @@ test('saved-file graph transfers only one page and a quota aggregate under unrel
     const { db, queries } = instrument(database);
     const store = await loadHotReadStore(db, 'clerk_client', '/me/files');
     assert.equal(store.files.length, 50); assert.equal(store.savedFilesPage.nextOffset, 50);
-    assert.equal(queries.length, 7);
+    assert.equal(queries.filter(q => /FROM users\b/.test(q.sql)).length, 1);
+    assert.equal(queries.length, 6);
     assert.ok(!queries.some(q => /FROM (audit_log|notifications|location_pings|notification_push_outbox|file_references|orders)\b/.test(q.sql)));
     await assert.rejects(database.transaction(() => saveStore(database, store)), /read-only/);
     return queries;
