@@ -18,7 +18,7 @@ const ok = response => {
   return response.body;
 };
 
-async function setup(t, configure = () => {}) {
+async function setup(t, configure = () => {}, legacyShopId = null) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -33,6 +33,7 @@ async function setup(t, configure = () => {}) {
     profile.schedule = { utcOffsetMinutes: 480, week: [0,1,2,3,4,5,6].map(weekday => ({ weekday, opensMinute: 0, closesMinute: 1440 })), closures: [] };
     const price = { bw: 200, light: 400, full: 600 };
     const documents = { papers: ['a4','long'], colours: ['bw','colour'], pricesMinor: { a4:price, long:price }, duplex:true, finishing:{} };
+    if (shopId === legacyShopId) delete documents.pricesMinor;
     createSignupDocuments(store, shopId, documents, { id, at: AT });
     store.supplierSignups.push({ clerkUserId: 'clerk_' + shopId, supplierId: shopId, version: 5, updatedAt: AT,
       steps: { prints: { documents }, finish: { at: AT, autoApproved: false } } });
@@ -98,8 +99,17 @@ for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','list
   test('bulk approval isolates ' + reason + ' and preserves nonstandard review and map visibility', { skip }, async t => {
     const { db, api } = await setup(t, store => {
       const docs = store.catalogItems.filter(i => i.supplierId === 'supplier' && i.signupDocumentStandard);
-      if (reason === 'no_document_prices') for (const item of docs) item.expressPricing = null;
-      if (reason === 'no_print_layouts') docs.at(-1).printLayouts = [];
+      if (reason === 'no_document_prices') for (const item of docs) {
+        Object.assign(item, { reviewStatus:'approved', expressPricing:null, basePriceMinor:0 });
+      }
+      if (reason === 'no_print_layouts') {
+        for (const item of docs) item.printLayouts = [];
+        // A custom pending draft cannot supply a layout until separately reviewed.
+        Object.assign(store.catalogItems.find(i => i.id === 'item_supplier'), {
+          reviewStatus:'pending', supplierServiceId:docs[0].supplierServiceId, subcategoryCode:'document_printing',
+          pricingUnit:'per_page', express:true, printLayouts:['fit_to_paper'],
+        });
+      }
       if (reason === 'no_map_pin') store.supplierProfiles = store.supplierProfiles.filter(p => p.userId !== 'supplier');
       if (reason === 'listing_incomplete') store.catalogOptionGroups.filter(g => g.catalogItemId === docs.at(-1).id).forEach(g => { g.required = false; });
       if (reason === 'supplier_profile_incomplete') store.supplierServices.filter(s => s.supplierId === 'supplier').forEach(s => { s.state = 'draft'; });
@@ -123,13 +133,59 @@ for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','list
     assert.equal(ok(await api('client','GET',map)).shops.some(s => s.supplierId === 'replacement'),false);
     const saved = await loadStore(db);
     assert.equal(saved.approvalCases.find(c => c.userId === 'supplier').status,'pending');
-    assert.ok(saved.catalogItems.filter(i => i.supplierId === 'supplier' && i.signupDocumentStandard).every(i => i.reviewStatus === 'pending'));
+    const originalStatus = reason === 'no_document_prices' ? 'approved' : 'pending';
+    assert.ok(saved.catalogItems.filter(i => i.supplierId === 'supplier' && i.signupDocumentStandard).every(i => i.reviewStatus === originalStatus));
     assert.equal(saved.catalogItems.find(i => i.id === 'item_replacement').reviewStatus,'pending');
     assert.deepEqual(saved.auditLog.filter(e => e.action === 'approval_case.approve').map(e => e.entityId),['case_replacement']);
     assert.equal(saved.auditLog.filter(e => e.action === 'catalog_item.review').length,4);
     assert.equal(ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'replacement').blockingReason,'manual_listing_review_required');
   });
 }
+
+test('a completed legacy shop with a reviewed per-page document price can be approved and seen on the map', { skip }, async t => {
+  const { api } = await setup(t, store => {
+    const shopId = 'supplier';
+    const signup = store.supplierSignups.find(s => s.supplierId === shopId);
+    delete signup.steps.finish;
+    store.shopTeamSettings.push({shopId, jobsHandledBy:'just_me', showRankingToStaff:false, updatedAt:AT});
+    const photo = store.files.find(f => f.fileId === 'photo_supplier');
+    store.files.push({...photo, fileId:'legacy_payout', objectKey:'private/legacy_payout', purpose:'supplier_payout_qr'});
+    store.supplierPayoutAccounts.push({ supplierId:shopId, provider:'other', accountName:'Shop', qrFileId:'legacy_payout', updatedAt:AT });
+    store.supplierPayoutPolicies.push({ supplierId:shopId, holder:'business', consent:{accepted:true,wording:'Saved consent',at:AT}, updatedAt:AT });
+    for (const item of store.catalogItems.filter(i => i.supplierId === shopId && i.express)) {
+      item.reviewStatus = 'approved';
+      const fileId = 'photo_' + item.id;
+      store.files.push({ ...photo, fileId, objectKey:'private/' + fileId });
+      store.catalogItemPhotos.push({ catalogItemId:item.id, fileId, sortOrder:0, createdAt:AT });
+    }
+  }, 'supplier');
+  const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.equal(row.finishedAt,null);
+  assert.equal(row.standardListingsWaiting,0);
+  assert.equal(row.documentPricesSet,true);
+  assert.equal(row.printLayoutsSet,true);
+  assert.equal(row.blockingReason,null);
+  assert.equal(ok(await api('admin','POST',base+'/supplier/approve',inputFor(row))).outcome,'approved');
+  assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+});
+
+test('one pending variant missing layouts does not hide other approved variants from Express', { skip }, async t => {
+  let missingLayoutId;
+  const { api } = await setup(t, store => {
+    const variant = store.catalogItems.find(i => i.supplierId === 'supplier' && i.signupDocumentStandard);
+    missingLayoutId = variant.id;
+    variant.printLayouts = [];
+  });
+  const row = ok(await api('admin','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.equal(row.printLayoutsSet,true);
+  assert.equal(row.blockingReason,null);
+  const result = ok(await api('admin','POST',base+'/supplier/approve',inputFor(row)));
+  assert.ok(result.approvedListingIds.includes(missingLayoutId));
+  assert.equal(result.approvedListingIds.length,4);
+  const visible = ok(await api('client','GET',map)).shops.find(s => s.supplierId === 'supplier');
+  assert.deepEqual(visible.catalogItemIds.sort(), result.approvedListingIds.filter(id => id !== missingLayoutId));
+  assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+});
 
 test('approved shops can clear pending listings while returned revisions stay with the shop', { skip }, async t => {
   const { db, api } = await setup(t, store => {

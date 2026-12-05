@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { decideApprovalCase, supplierApprovalReadiness } from './approval-cases.js';
 import { listingReviewBlockers, prepareCatalogDecision } from './catalog-review-routes.js';
-import { documentExpressNeedsLayout } from './express.js';
+import { approvedCatalogView } from './catalog-review-state.js';
+import { listingOffersPaper } from './express-ask-price.js';
+import { expressProductListing } from './express-orders.js';
+import { expressPriceSettings, listingExpress } from './express.js';
 import { queueInvalidate } from './notifications.js';
 import { isQuoteListing } from './quote-listings.js';
 import { standardSignupDocument, tierSignup } from './supplier-onboarding.js';
@@ -24,11 +27,18 @@ function reviewFor(store, signup) {
   const waiting = items.filter(item => item.reviewStatus === 'pending');
   const listingsNeedingRevision = items.filter(item => item.reviewStatus === 'needs_revision').length;
   const pending = waiting.filter(item => standardSignupDocument(store, item)).sort((a, b) => a.id.localeCompare(b.id));
-  const documents = items.filter(item => item.express && item.subcategoryCode === 'document_printing' && item.pricingUnit === 'per_page');
-  const hasPrices = item => ['a4', 'short', 'long'].some(paper =>
-    ['bw', 'light', 'full'].every(tier => Number.isSafeInteger(item.expressPricing?.[paper]?.[tier]) && item.expressPricing[paper][tier] > 0));
-  const documentPricesSet = documents.some(hasPrices) && documents.filter(item => item.signupDocumentStandard).every(hasPrices);
-  const printLayoutsSet = documents.some(item => !documentExpressNeedsLayout(item)) && pending.every(item => !documentExpressNeedsLayout(item));
+  // Price the versions the directory will see after this action. Other
+  // pending edits can contribute only through their last approved snapshot.
+  const publishing = new Set(pending.map(item => item.id));
+  const view = approvedCatalogView({ ...store, catalogItems: items.map(item => publishing.has(item.id)
+    ? { ...item, reviewStatus: 'approved', approvedSnapshot: null } : item) });
+  const config = expressPriceSettings('documents');
+  const documents = view.catalogItems.filter(item => (item.reviewStatus || 'approved') === 'approved' &&
+    item.active !== false && !item.suspendedAt && !item.suspendReason && item.express &&
+    expressProductListing(item, config.type));
+  const priced = documents.filter(item => listingOffersPaper(view, item, config));
+  const documentPricesSet = priced.length > 0;
+  const printLayoutsSet = (documentPricesSet ? priced : documents).some(listingExpress);
   const mapPinSet = Number.isFinite(profile?.shop?.lat) && Number.isFinite(profile?.shop?.lng);
   const reviewVersion = createHash('sha256').update(JSON.stringify([
     approval.id, approval.version, pending.map(item => [item.id, item.version]),

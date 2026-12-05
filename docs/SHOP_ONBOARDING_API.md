@@ -58,7 +58,7 @@ Super Admin and Operations can read `GET /ops/supplier-onboarding/waiting-shops`
 | `supplier_profile_incomplete`, `invalid_approval_transition` | Open Shop verification |
 | `listing_incomplete`, `manual_listing_review_required` | Open Listing reviews |
 
-The first missing setup column determines the reason in the order shown. Prices come from current shop-owned document listing tiers. At least one document listing must support a print layout and each pending standard listing must have one. The normal shop and listing checks also run at decision time.
+The first missing setup column determines the reason in the order shown. The queue evaluates approved document listings and the standard listings selected for approval. It uses the Express directory’s paper and colour price check, including a positive per-page price with selected options on older listings. One priced listing with a supported layout is enough. Express omits individual variants that lack layouts. The normal shop and listing checks also run at decision time.
 
 ### Approve shop and listings
 
