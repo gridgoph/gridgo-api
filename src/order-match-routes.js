@@ -2123,7 +2123,10 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   requireClient(user);
   const discard = req.method === "DELETE" && expressDraftPath.exec(pathname);
   if (discard) {
-    const cart = ownCart(store, user, decodeURIComponent(discard[1]));
+    let cartId;
+    try { cartId = decodeURIComponent(discard[1]); }
+    catch { fail(400, "invalid_cart_id", "Send a valid cart ID."); }
+    const cart = ownCart(store, user, cartId);
     if (cart.orderType !== "express") fail(409, "express_draft_required", "Choose an Express draft.");
     const body = { cartId: cart.id, state: "discarded" };
     if (cart.state === "discarded") return { status: 200, body, mutated: false };

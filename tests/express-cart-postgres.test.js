@@ -3,15 +3,16 @@ import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadHotReadStore, loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
-import { fixture, AT } from './fixtures/reschedule.js';
+import { fixture, AT, id } from './fixtures/reschedule.js';
 import { parityApiForTest } from './fixtures/read-parity.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { ensureExpressPreview } from '../src/express-print.js';
 import { retentionDecision } from '../src/file-retention-policy.js';
+import { issueVoucher } from '../src/vouchers.js';
 
 const skip = !process.env.DATABASE_URL;
 
-async function setup(t) {
+async function setup(t, { artworkCreatedAt = AT } = {}) {
   const database = createDatabase(process.env);
   t.after(() => database.close());
   await resetDatabase(database, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -25,7 +26,7 @@ async function setup(t) {
   });
   store.files.push({ fileId: 'express_art', ownerId: 'client', purpose: 'artwork', state: 'ready',
     objectKey: 'client/express.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
-    originalFilename: 'express.pdf', size: 100, createdAt: AT, detected: { pageCount: 4 }, artworkCheck: { status: 'passed' }, references: [] },
+    originalFilename: 'express.pdf', size: 100, createdAt: artworkCreatedAt, detected: { pageCount: 4 }, artworkCheck: { status: 'passed' }, references: [] },
   { fileId: 'express_qr', ownerId: 'client', purpose: 'payment_proof', state: 'ready', objectKey: 'client/qr.jpg',
     declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: 'qr.jpg', size: 100, createdAt: AT, references: [] });
   await database.transaction(() => saveStore(database, store));
@@ -157,6 +158,7 @@ test('only the owner can discard an Express draft and release its file reference
     ['supplier', original, 403, 'membership_required'],
     ['client', regular.body.cart.id, 409, 'express_draft_required'],
     ['client', 'unknown_cart', 404, 'cart_not_found'],
+    ['client', 'cart_%', 400, 'invalid_cart_id'],
   ]) {
     const result = await discard(actor, cartId);
     assert.equal(result.status, status);
@@ -198,6 +200,85 @@ test('only the owner can discard an Express draft and release its file reference
     const deleted = await api('client', 'DELETE', `/me/files/${fileId}`);
     assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
     assert.equal(deleted.body.file.state, 'deleted');
+  }
+});
+
+const pickupDraft = {
+  supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
+  files: [{ fileId: 'express_art', copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }],
+};
+
+test('discard preserves artwork in an Express group before Prepare', { skip }, async t => {
+  const { database, api } = await setup(t, { artworkCreatedAt: '2026-10-01T00:00:00Z' });
+  const draft = await api('client', 'POST', '/express/drafts', pickupDraft);
+  assert.equal(draft.status, 201);
+  const group = await api('other', 'POST', '/express/groups', {
+    location: pickupDraft.location, fulfillmentMode: 'pickup', timeLimitMinutes: 30,
+  });
+  assert.equal(group.status, 201);
+  const path = `/express/groups/${group.body.group.id}`;
+  assert.equal((await api('client', 'POST', `/express/groups/invites/${group.body.inviteToken}/join`)).status, 200);
+  assert.equal((await api('client', 'PUT', `${path}/files`, { files: pickupDraft.files })).status, 200);
+  assert.equal((await api('client', 'DELETE', `/express/drafts/${draft.body.cartId}`)).status, 200);
+
+  async function checkRetention(eligible) {
+    const store = await loadStore(database);
+    assert.equal(store.expressGroups[0].cartId, null);
+    const file = store.files.find(row => row.fileId === 'express_art');
+    assert.equal(retentionDecision(store, file, AT).eligible, eligible);
+    const report = await api('admin', 'GET', '/admin/files/retention');
+    assert.equal(report.status, 200);
+    assert.equal(report.body.byPurpose.artwork ?? 0, eligible ? 1 : 0);
+  }
+  const saveFile = saved => api('client', 'PATCH', '/me/files/express_art', { saved });
+  async function checkProtected() {
+    await checkRetention(false);
+    assert.equal((await saveFile(true)).status, 200);
+    const refused = await api('client', 'DELETE', '/me/files/express_art');
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, 'file_in_use');
+    assert.equal((await saveFile(false)).status, 200);
+  }
+  await checkProtected();
+  assert.equal((await api('other', 'POST', `${path}/close`)).status, 200);
+  await checkProtected();
+  assert.equal((await api('other', 'POST', `${path}/cancel`)).status, 200);
+  await checkRetention(true);
+  assert.equal((await saveFile(true)).status, 200);
+  assert.equal((await api('client', 'DELETE', '/me/files/express_art')).body.file.state, 'deleted');
+});
+
+test('discard releases only its own voucher reservation once', { skip }, async t => {
+  const { database, api } = await setup(t);
+  const voucherIds = await database.transaction(async () => {
+    const store = await loadStore(database);
+    const issued = ['FIRST', 'SECOND'].map(code => {
+      const campaign = { id: code, code, name: code, mode: 'assigned', status: 'active', valueMinor: 100,
+        totalLimit: 10, perAccountLimit: 1, validityDays: 7, createdAt: AT, updatedAt: AT };
+      store.voucherCampaigns.push(campaign);
+      return issueVoucher(store, campaign, 'client', { id, at: AT }).voucher.id;
+    });
+    await saveStore(database, store);
+    return issued;
+  });
+  for (const voucherId of voucherIds) {
+    const draft = await api('client', 'POST', '/express/drafts', pickupDraft);
+    assert.equal(draft.status, 201);
+    const selected = await api('client', 'POST', `/me/carts/${draft.body.cartId}/voucher`, { voucherId });
+    assert.equal(selected.status, 200, JSON.stringify(selected.body));
+  }
+  const before = await loadStore(database);
+  const [target, other] = voucherIds.map(voucherId =>
+    before.voucherReservations.find(row => row.voucherId === voucherId && row.status === 'reserved'));
+  assert.ok(target && other);
+  assert.notEqual(target.cartId, other.cartId);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal((await api('client', 'DELETE', `/express/drafts/${target.cartId}`)).status, 200);
+    const store = await loadStore(database);
+    assert.equal(store.voucherReservations.find(row => row.id === target.id).status, 'released');
+    assert.deepEqual(store.voucherReservations.find(row => row.id === other.id), other);
+    const releases = store.voucherLedger.filter(row => row.kind === 'released');
+    assert.deepEqual(releases.map(row => row.data.reservationId), [target.id]);
   }
 });
 

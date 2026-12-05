@@ -47,6 +47,9 @@ export async function readRetentionGraph(database, graph, actorIds) {
   await read('rider_documents', 'WHERE file_id = ANY($1::text[])', [files]);
   await read('client_cart_lines', `WHERE ${inverse('client_cart_lines')}`, [files]);
   await read('client_carts', 'WHERE id = ANY($1::text[])', [loaded.client_cart_lines.map(r => r.cart_id)]);
+  await read('express_group_members', `WHERE active AND group_id IN (SELECT id FROM express_groups WHERE state IN ('open','checkout_open'))
+    AND jsonb_path_exists(data, '$.files[*].fileId ? (@ == $ids[*])', jsonb_build_object('ids',$1::text[]))`, [files]);
+  await read('express_groups', 'WHERE id = ANY($1::text[])', [unique(loaded.express_group_members.map(r => r.group_id))]);
   await read('platform_settings', 'WHERE singleton');
   const imagePatterns = loaded.files.filter(r => r.purpose === 'announcement_image').map(r => `%/public/announcement-images/${r.file_id}%`);
   const images = imagePatterns.length ? (await database.query(`SELECT DISTINCT data->>'imageUrl' AS url FROM notifications

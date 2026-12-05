@@ -30,7 +30,7 @@ export function createFileRetention({ database, load, save, storage, enabled = f
       const links = file && fileRelationships(store, file);
       if (!file || file.state !== 'delete_pending' || !['early', 'retention', 'saved_file', 'account_closed'].includes(file.deletionSource)
         || (isSavedArtwork(file) && file.deletionSource !== 'saved_file')
-        || (file.deletionSource === 'saved_file' && (links.activeCart
+        || (file.deletionSource === 'saved_file' && (links.activeCart || links.activeGroup
           || links.orders.some(order => !['completed', 'payout_released'].includes(order.state))))
         || (file.deletionSource === 'account_closed' && !closureDeletable(store, file))
         || (file.deletionSource === 'retention' && (!enabled || !retentionDecision(store, file, now()).eligible))
