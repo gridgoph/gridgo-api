@@ -294,8 +294,11 @@ Every deployment runs `migrate` and `seed` before API start through compose depe
 
 Migration `1796490000000_supplier_service_stops` creates and backfills
 `supplier_service_stops`, one Ask price stop per shop that has a suspended line
-now, an account-suspension tag never restored, or a staff suspension in the
-audit log with no later staff reinstatement of that shop. It reads plainly, adds
+now, or a staff suspension with no later staff reinstatement of that shop:
+a line suspension or account suspension on record, an account-suspension tag
+never restored, or a shop change to a line its audit snapshot records as
+suspended (which recovers a legacy verification suspension of a line the shop
+has since deleted). It reads plainly, adds
 its only lock on `users` (the foreign key) last, just before commit, and bounds
 every lock wait with a 5 s `lock_timeout`; if it times out, rerun `migrate`.
 
@@ -312,7 +315,7 @@ docker compose run --rm --no-deps api npm run backfill:service-stops
 
 It prints `{"stopsWritten":n}`. It is idempotent: it adds a stop for a shop
 without one and reopens a cleared stop only on a staff suspension after that
-clear; it never clears or rewrites a held stop. Keep both Ask price switches
+clear, never on a shop's own edit; it never clears or rewrites a held stop. Keep both Ask price switches
 off until this rerun is done.
 
 ## 6. Durability and transaction model
