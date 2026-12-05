@@ -175,7 +175,8 @@ export function publicExpress(order,user) {
     result.fileReplacement = {
       changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
       ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null, payment: replacementPaymentView(latest),
-        ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId, status: e.fileReplacementRefund.status,
+        ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId ?? e.fileReplacementRefund.replacementId,
+          ...(e.fileReplacementRefund.simulated ? { simulated: true } : {}), status: e.fileReplacementRefund.status,
           amountMinor: e.fileReplacementRefund.amountMinor } } : {}) } : {}),
       pending: pending ? { ...replacementSummary(pending), printSettings: publicExpressPrint(pending.print,user.role),
         ...(shop || staff ? { shopEarningsMinor: earnings, previousShopEarningsMinor: earnings - (pending.payment?.principalMinor || 0) } : {}) } : null,

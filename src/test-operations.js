@@ -50,6 +50,9 @@ export const TEST_OPERATIONS_ROUTES = [
   route('POST', `/orders/${ID}/client-shop-chat/messages`),
   route('POST', `/orders/${ID}/(?:pickup-chat|delivery-chat)/messages`),
   route('POST', `/orders/${ID}/artwork-downloads`),
+  route('GET', `/orders/${ID}/change-requests/${ID}`),
+  route('POST', `/orders/${ID}/change-requests/${ID}/payment/(?:confirm|reject)`),
+  route('POST', `/orders/${ID}/express/file-replacement/reconcile`),
   route('POST', `/orders/${ID}/payments/(?:initial|final_online|downpayment|balance)/(?:confirm|reject)`),
   route('POST', `/orders/${ID}/(?:transition|qa-actions|qa-checks|production-review|production-no-communication|performance-no-fault|collection|issues)`),
   route('POST', `/orders/${ID}/(?:handover/escalate|hub-redelivery|dropoff-confirmation)`),
@@ -147,6 +150,9 @@ export function testOperationsView(store, viewer) {
   const keep = (key, row) => {
     if (key === 'users') return visible.users.has(row.id);
     if (key === 'orders') return visible.orders.has(row.id);
+    if (key === 'refundCommands' && row.response?.body?.changeRequest) {
+      return row.actorId === viewer.id && visible.orders.has(row.response.body.changeRequest.orderId);
+    }
     if (key === 'starterOrderFacts') return isReviewData(row);
     if (key === 'userRoleMemberships') return visible.users.has(row.userId) || PRIVILEGED.has(row.role);
     // Shared desk configuration is readable, but only Super Admin can write it.

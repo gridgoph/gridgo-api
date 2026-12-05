@@ -18,6 +18,7 @@ import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { homeProfile, homePrinterStatus } from './home-printers.js';
+import { isReviewData } from './review-data.js';
 import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
@@ -74,6 +75,8 @@ export function assertAcceptFirstPayable(store, order, client, at) {
 
 const clientOf = (store, order) => {
   const user = (store.users || []).find(row => row.id === order.clientId);
+  // A successor snapshots the client's current mark. Never move a simulated refund into a live checkout.
+  if (order.expressOrder?.fileReplacementRefund?.simulated && !isReviewData(user)) return null;
   return user ? { ...user, role: 'client' } : null;
 };
 const agreed = order => ({
@@ -170,8 +173,8 @@ function hold(store, order, status, ctx, extra = {}) {
   else queueOrderInvalidate(store, order, ['orders']);
 }
 
-/** Cancel an unpaid attempt or request; nothing was charged. */
-function closeAttempt(store, order, { at, id }, { reason, by = null, reroute }) {
+/** Close this attempt and its jobs while retaining confirmed payment history. */
+export function closeAttempt(store, order, { at, id }, { reason, by = null, reroute }) {
   const e = order.expressOrder;
   // The voucher returns to the client without forfeit; the member perk returns on save.
   releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));

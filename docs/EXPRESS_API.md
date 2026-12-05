@@ -2045,6 +2045,13 @@ still applies to the resulting full order total.
    clock in the same transaction. The shop sees the original file until
    then. Work waits while the payment window or shop review is open.
 
+On a marked review order, use those same endpoints with a sample receipt and
+reference. The payment carries `simulated: true`. Test Operations can inspect
+the change, reject the sample proof, or confirm the exact difference. Confirmation
+sets `confirmationSource: "review_data"` and starts the shop clock. The sample
+top-up appears on the order and invoice. It creates no collection or supplier
+payout. The immutable order mark selects this flow.
+
 The client can close an unsubmitted window with
 `POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.
 Expiry at `payBy` closes an unsubmitted window automatically. Both leave
@@ -2105,6 +2112,20 @@ stays owed and visible to Operations. The full refund returns unused delivery
 and every verified cash component, including earlier replacement top-ups,
 with zero shop or rider obligation. The original checkout stays available as
 history and any promotion remedy follows the existing refund rules.
+
+On a marked review order, a paid refusal (including timeout or a confirmed
+missing price) cancels the attempt and records a simulated refund on the order.
+The client and staff see `fileReplacement.refund` with `simulated: true`,
+`status: "owed"`, the replacement `id`, and the sum of the simulated initial
+payment and confirmed top-ups in `amountMinor`. Operations, including Test
+Operations, or Super Admin calls
+`POST /orders/:id/express/file-replacement/reconcile` with that
+`{id, amountMinor}`. An exact match marks it `paid`, audits the decision,
+and opens the same reroute choices. Repeating it is idempotent. A mismatched
+ID or amount on a review order returns
+`409 express_file_replacement_reconciliation_mismatch`. This flow needs no
+destination QR and creates no refund request, settlement, transfer or payout.
+A successor review checkout requires the client to still be marked.
 
 Once reconciled, use the Disagree actions on the same request. The proposed
 file and any earlier accepted replacements follow into the new unpaid order.

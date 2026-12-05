@@ -86,7 +86,8 @@ export function replacementSummary(row) {
 export function replacementPaymentView(row) {
   if (!row?.payment) return null;
   const { changeId, status, amountMinor, payBy, version, confirmedAt, paymentOptions } = row.payment;
-  return { id: row.id, changeId, status, amountMinor, payBy, version, confirmedAt: confirmedAt ?? null, paymentOptions };
+  return { id: row.id, changeId, status, amountMinor, payBy, version, confirmedAt: confirmedAt ?? null, paymentOptions,
+    ...(row.payment.simulated ? { simulated: true, confirmationSource: row.payment.confirmationSource ?? null } : {}) };
 }
 
 function visibleReplacements(order, includePending) {

@@ -196,6 +196,10 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
   `production-no-communication`, `performance-no-fault`, `collection`, `issues`,
   `handover/escalate`, `hub-redelivery`, `dropoff-confirmation`, `shop-recovery[/accept|/refund]`,
   `reschedule-request/resolve|rematch` and chat messages;
+- [Express file replacement](EXPRESS_API.md#pay-the-difference) on a review order:
+  `GET /orders/:id/change-requests/:changeId`, `POST` its `payment/confirm` and
+  `payment/reject` actions, and `POST /orders/:id/express/file-replacement/reconcile`
+  for the simulated refund after a paid refusal;
 - `GET /jobs`; `GET /baskets[/:id[/invoice]]` and `POST /baskets/:id/payment/confirm|reject`;
 - `GET /claims[/:id]`, `POST /claims/:id/hold|release`; `GET /issues[/:id]`,
   `POST /issues/:id/resolve|decision`; `GET /escalations`, `POST /escalations/:id/resolve`;

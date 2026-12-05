@@ -3847,7 +3847,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (pathname.endsWith('/transition') && ['rider_assigned','cancelled','delivered'].includes((await readBody(req)).state)) cashFail('cash_governed_handover_required');
     }
     if (cashOrder && pathname.endsWith('/cancellation-quote')) cashFail('cash_change_of_mind_refund_unavailable');
-    const changeResponse = await routeOrderChanges({ req, url, store, user, readBody, now, id, audit });
+    const changeResponse = await routeOrderChanges({ req, url, store, user, readBody, now, id, audit, testOperations });
     if (changeResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (changeResponse.mutated) await save(store);
