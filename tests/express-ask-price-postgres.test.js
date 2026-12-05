@@ -545,13 +545,13 @@ const lineStates = (store, supplierId, states) => {
   store.supplierServiceFileFormats = store.supplierServiceFileFormats.filter(row => !row.supplierServiceId.startsWith(`service_${supplierId}`));
   store.catalogItems = store.catalogItems.filter(row => row.supplierId !== supplierId);
   store.catalogItemPhotos = store.catalogItemPhotos.filter(row => row.catalogItemId !== `item_${supplierId}`);
-  lines.forEach(({ state, categoryCode = base.categoryCode, listings = [] }, index) => {
+  lines.forEach(({ state, categoryCode = base.categoryCode, listings = [], published = false }, index) => {
     const serviceId = `service_${supplierId}_${index}`;
     store.supplierServices.push({ ...base, id: serviceId, state, categoryCode, ...(state === 'suspended' ? suspension : {}) });
     store.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: 'pdf' });
     listings.forEach((subcategoryCode, position) => store.catalogItems.push({ id: `item_${serviceId}_${position}`, supplierId,
       supplierServiceId: serviceId, subcategoryCode, name: 'Fixture listing', description: '', basePriceMinor: 1000, pricingUnit: 'per_unit',
-      turnaroundMode: 'inherit', fileFormatMode: 'inherit', active: true, reviewStatus: 'pending', sortOrder: position, version: 1, createdAt: AT, updatedAt: AT }));
+      turnaroundMode: 'inherit', fileFormatMode: 'inherit', active: true, reviewStatus: published ? 'approved' : 'pending', sortOrder: position, version: 1, createdAt: AT, updatedAt: AT }));
   });
 };
 
@@ -570,7 +570,7 @@ const askable = (product = 'documents') => ({ pinned: product === 'documents' ? 
 const refused = (product = 'documents') => ({ pinned: product === 'documents' ? false : null, status: 409, error: 'express_ask_price_unavailable', created: { orders: 0, offers: 0 } });
 const visible = store => { store.settings.expressAskPriceVisible = true; };
 
-for (const [label, states, expected, product = 'documents'] of [
+for (const [label, states, expected, product = 'documents', extra] of [
   ['every line suspended', ['suspended', 'suspended'], refused],
   ['every line suspended or withdrawn', ['suspended', 'withdrawn'], refused],
   ['suspended lines plus a draft it added itself', ['suspended', 'draft'], refused],
@@ -579,22 +579,33 @@ for (const [label, states, expected, product = 'documents'] of [
   ['only a line awaiting verification and no staff stop', ['pending_verification'], askable],
   // Staff stopped the document line; another live line must not unlock Documents.
   ['a live line and a suspended document line', ['live', { state: 'suspended', categoryCode: 'document_publication' }], refused],
-  ['a live document line and a suspended one', [{ state: 'live', categoryCode: 'document_publication' }, { state: 'suspended', categoryCode: 'document_publication' }], askable],
+  // A live line overrides a stop only for the families its published listings name.
+  ['a live document line with a published Documents listing and a suspended one', [{ state: 'live', categoryCode: 'document_publication', listings: ['document_printing'], published: true },
+    { state: 'suspended', categoryCode: 'document_publication' }], askable],
+  ['a live document line with no published listing and a suspended one', [{ state: 'live', categoryCode: 'document_publication' }, { state: 'suspended', categoryCode: 'document_publication' }], refused],
+  ['a live Booklets line with an unreviewed Documents listing and a suspended Documents line', [
+    { state: 'live', categoryCode: 'document_publication', listings: ['booklets'], published: true },
+    { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], refused, 'documents', store => {
+    store.catalogItems.push({ ...store.catalogItems.find(row => row.id === 'item_service_supplier_0_0'), id: 'item_unreviewed', subcategoryCode: 'document_printing', reviewStatus: 'pending' });
+  }],
   // A draft or pending line is not a staff stop, so it never removes a first-use shop.
   ['a live line and a draft scoped to Booklets', ['live', { state: 'draft', categoryCode: 'document_publication', listings: ['booklets'] }], askable],
   ['a live line and a broad draft document line', ['live', { state: 'draft', categoryCode: 'document_publication' }], askable],
   ['a live line and a pending 3D line', ['live', { state: 'pending_verification', categoryCode: 'specialized_prototyping', listings: ['three_d_printing_scale_models'] }], askable, 'plans'],
   // A stop and the live line that may override it are judged on the same product family.
-  ['a live Booklets-only line and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication', listings: ['booklets'] },
+  ['a live Booklets-only line and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication', listings: ['booklets'], published: true },
     { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], refused],
-  ['a live line and a suspended Booklets-only line', ['live', { state: 'suspended', categoryCode: 'document_publication', listings: ['booklets'] }], askable],
-  ['a live broad document line and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication' },
-    { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], askable],
+  // With no stop record (an older API's suspension), the shop could have changed
+  // the line's listings since, so the suspension covers its whole category.
+  ['a live line and an unrecorded suspended Booklets-only line', ['live', { state: 'suspended', categoryCode: 'document_publication', listings: ['booklets'] }], refused],
+  ['a live document line with no published listing and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication' },
+    { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], refused],
 ]) {
   test(`Ask price pin and send for a shop with ${label}${product === 'documents' ? '' : ` (${product})`}`, { skip }, async t => {
     const context = await setup(t, store => {
       visible(store);
       lineStates(store, 'supplier', states);
+      extra?.(store);
     });
     assert.deepEqual(await askOutcome(context, product), expected(product));
   });
@@ -643,6 +654,18 @@ test('A staff stop keeps its category when the shop moves the stopped line to an
   assert.deepEqual(await askOutcome(context), refused());
 });
 
+test('A staff stop of a Booklets-only line keeps its Booklets scope and leaves Documents askable', { skip }, async t => {
+  const context = await setup(t, store => {
+    visible(store);
+    lineStates(store, 'supplier', ['live', { state: 'live', categoryCode: 'document_publication', listings: ['booklets'], published: true }]);
+  });
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier_1'), 200);
+  assert.deepEqual((await db.query('SELECT id, subcategory_codes FROM supplier_service_stops')).rows,
+    [{ id: 'service_supplier_1:document_publication', subcategory_codes: ['booklets'] }]);
+  assert.deepEqual(await askOutcome(context), askable());
+});
+
 test('A second staff stop after the shop moves the line keeps the first stop', { skip }, async t => {
   const context = await setup(t, store => {
     visible(store);
@@ -686,7 +709,9 @@ for (const shopMove of ['resubmits', 'withdraws', 'deletes', 'moves']) {
     if (shopMove === 'deletes') await deleteLine(api, db, line);
     if (shopMove === 'moves') check(await api('supplier', 'PATCH', `/supplier-services/${line}`, { categoryCode: 'marketing_collateral' }), 200);
     const category = shopMove === 'moves' ? 'document_publication' : 'marketing_collateral';
-    assert.deepEqual((await db.query('SELECT id, stopped_by FROM supplier_service_stops')).rows, [{ id: `${line}:${category}`, stopped_by: 'ops' }]);
+    // Recorded for the whole category: the line's listings may have changed since.
+    assert.deepEqual((await db.query('SELECT id, stopped_by, subcategory_codes FROM supplier_service_stops')).rows,
+      [{ id: `${line}:${category}`, stopped_by: 'ops', subcategory_codes: null }]);
     if (shopMove === 'withdraws') check(await api('supplier', 'POST', `/supplier-services/${line}/submit`, {}), 200);
     assert.deepEqual(await askOutcome(context), refused());
   });

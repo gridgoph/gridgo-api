@@ -15,7 +15,7 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { bumpVersion, catalogItemBlockers, effectiveAcceptedFormats } from './supplier-catalog.js';
-import { activeServiceStops, coversProduct, lineScope } from './service-stops.js';
+import { activeServiceStops, coversProduct, liveLineScope } from './service-stops.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { resolveCategoryCode } from './taxonomy.js';
@@ -132,7 +132,8 @@ export function askPriceStatus(store, supplierId, at) {
 // lines and no stop stays askable. The shop can delete, resubmit or move its
 // own lines, so stops come from their durable record (src/service-stops.js).
 // A stop and a live line that could override it are judged by the same
-// coverage answer on the published catalogue. The shop is refused when
+// coverage answer. A stop keeps the broad fallback; a live line overrides only
+// for the families of its published listings. The shop is refused when
 // - it has lines and each is suspended or withdrawn;
 // - a stop holds and it has no live line at all; or
 // - a stop covers the requested product family and no live line covers it.
@@ -147,7 +148,7 @@ function staffStopped(source, supplierId, config) {
   const family = store.taxonomy.subcategories.find(row => row.code === config.subcategoryCode);
   if (!family) return true;
   return stops.some(stop => coversProduct(store.taxonomy, stop, family))
-    && !live.some(line => coversProduct(store.taxonomy, lineScope(store, line), family));
+    && !live.some(line => coversProduct(store.taxonomy, liveLineScope(store, line), family));
 }
 
 // One gate for the pin list, the client's send and the shop's answer.

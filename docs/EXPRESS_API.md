@@ -1666,21 +1666,26 @@ service line writes in the same transaction: an Operations or Super Admin line
 suspension, an account suspension, or a legacy verification suspension or
 rejection. It is kept per line and category with the line's scope at the
 moment of the stop. The shop deleting, resubmitting, withdrawing or moving the
-line does not remove it; those shop routes also record the stop first for a
-suspended line that has none. A later stop of a line the shop moved adds a
+line does not remove it; those shop routes also record the stop first, for
+the whole category, for a suspended line that has none. A later stop of a line the shop moved adds a
 record for the new category, and a repeated stop in the same category only
 widens the scope. Staff making that line live again (verify, approval publish
-or restore) clears every record of the line. A line suspended right now also
-counts as a stop at its current scope. Lines stopped before the record existed
+or restore) clears every record of the line. A line suspended right now with
+no record in its current category also counts as a stop, for that whole
+category, because the shop may have changed its listings since. Lines stopped before the record existed
 are backfilled from their current suspension, an unrestored account
 suspension, or a staff suspension in the audit log with no later restore; a
 stopped line the shop had already deleted keeps a record with no category,
-which covers every product.
+which covers every product, when its deletion points to exactly one shop.
 
-A line's scope is its category and the product families (subcategories of
-that category) its published listings name, plus Documents for a declared
-document line; a line with neither is a legacy broad line that covers its
-whole category. One coverage check (`coversProduct` in
+A stop's scope is the line's category and the product families
+(subcategories of that category) its listings named when staff stopped it,
+plus Documents for a declared document line; a line with neither is a legacy
+broad line and its stop covers the whole category. A live line overrides a
+stop only for the families of its published listings (approved or
+grandfathered, active and not taken down) in its current category; a live line
+with no published listing overrides nothing, so an unreviewed listing or a
+deleted one never widens it. One coverage check (`coversProduct` in
 `src/service-stops.js`) decides both whether a stop applies to the requested
 product and whether a live line overrides it. Documents and A3 are the
 `document_printing` family and Plans is `blueprint_cad_plotting`; a live

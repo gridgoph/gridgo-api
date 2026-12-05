@@ -56,11 +56,15 @@ export const up = pgm => pgm.sql(`
   ), latest_stop AS (
     SELECT DISTINCT ON (line) line, at, by, reason, shop FROM stop_events ORDER BY line, at DESC
   ), deleted_by AS (
-    -- The shop that deleted a line: a team member acts for its shop.
+    -- The shop that deleted a line, only when the deleting person points to
+    -- exactly one shop (their own supplier account or one active membership).
+    -- Anything ambiguous is skipped rather than pinned on a guessed shop.
     SELECT DISTINCT ON (entry.entity_id) entry.entity_id AS line,
-      COALESCE((SELECT membership.shop_id FROM shop_memberships membership WHERE membership.user_id = entry.actor_id
-        ORDER BY (membership.status = 'active') DESC, membership.shop_id LIMIT 1),
-        (SELECT person.id FROM users person WHERE person.id = entry.actor_id AND person.role = 'supplier')) AS shop
+      (SELECT CASE WHEN count(*) = 1 THEN min(candidate.shop) END FROM (
+        SELECT membership.shop_id AS shop FROM shop_memberships membership
+          WHERE membership.user_id = entry.actor_id AND membership.status = 'active'
+        UNION SELECT person.id FROM users person WHERE person.id = entry.actor_id AND person.role = 'supplier'
+      ) candidate) AS shop
       FROM audit_log entry WHERE entry.action = 'supplier_service.delete' AND entry.entity_id IS NOT NULL
       ORDER BY entry.entity_id, entry.at DESC
   ), candidates AS (

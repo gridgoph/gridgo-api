@@ -1642,8 +1642,14 @@ test('Supplier service stops backfill every line staff stopped and did not make 
     await client.query(`
       INSERT INTO users (id, clerk_user_id, email, name, role, account_type, verification_status, created_at, position)
         VALUES ('shop','clerk_shop','shop@test.invalid','Shop','supplier',NULL,'approved',now(),0),
-               ('ops','clerk_ops','ops@test.invalid','Ops','ops_admin',NULL,NULL,now(),1);
-      INSERT INTO user_role_memberships (user_id, role, created_at) VALUES ('shop','supplier',now()), ('ops','ops_admin',now());
+               ('ops','clerk_ops','ops@test.invalid','Ops','ops_admin',NULL,NULL,now(),1),
+               ('other','clerk_other','other@test.invalid','Other shop','supplier',NULL,'approved',now(),2),
+               ('staffer','clerk_staffer','staffer@test.invalid','Staffer','client','individual',NULL,now(),3),
+               ('helper','clerk_helper','helper@test.invalid','Helper','client','individual',NULL,now(),4);
+      INSERT INTO user_role_memberships (user_id, role, created_at) VALUES ('shop','supplier',now()), ('ops','ops_admin',now()), ('other','supplier',now());
+      -- One shop for the staffer; two for the helper, so its deletion is ambiguous.
+      INSERT INTO shop_memberships (shop_id, user_id, role, status, created_at, updated_at) VALUES
+        ('shop','staffer','staff','active',now(),now()), ('shop','helper','staff','active',now(),now()), ('other','helper','staff','active',now(),now());
       INSERT INTO taxonomy_categories (id, code, name, active, sort_order, position)
         VALUES ('docs','document_publication','Documents',true,0,0), ('marketing','marketing_collateral','Marketing',true,1,1);
       INSERT INTO taxonomy_subcategories (id, code, category_code, name, active, sort_order, position)
@@ -1673,7 +1679,11 @@ test('Supplier service stops backfill every line staff stopped and did not make 
         ('a4','2026-10-12T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','verified',3,'{}'),
         ('a5','2026-10-13T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','gone',4,'{"reason":"Deleted later"}'),
         ('a6','2026-10-14T00:00:00Z','shop','supplier','supplier_service.delete','supplier_service','gone',5,'{}'),
-        ('a7','2026-10-15T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','orphan',6,'{"reason":"No shop known"}');
+        ('a7','2026-10-15T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','orphan',6,'{"reason":"No shop known"}'),
+        ('a8','2026-10-13T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','gone_by_staff',7,'{"reason":"Staff deleted"}'),
+        ('a9','2026-10-14T00:00:00Z','staffer','supplier','supplier_service.delete','supplier_service','gone_by_staff',8,'{}'),
+        ('a10','2026-10-13T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','gone_ambiguous',9,'{"reason":"Ambiguous"}'),
+        ('a11','2026-10-14T00:00:00Z','helper','supplier','supplier_service.delete','supplier_service','gone_ambiguous',10,'{}');
       INSERT INTO approval_case_events (id, approval_case_id, application_revision, from_status, to_status, actor_user_id, actor_kind, reason, request_id, snapshot, created_at)
         VALUES ('e1','case_shop',1,'approved','suspended','ops','approver','Account hold','r1','{"action":"suspend","suspendedServiceIds":["gone_by_case"]}','2026-10-16T00:00:00Z');
     `);
@@ -1692,6 +1702,8 @@ test('Supplier service stops backfill every line staff stopped and did not make 
       // Deleted lines keep a stop with no known category: it covers every product.
       stop('gone', null, null, '2026-10-13T00:00:00', 'ops', 'Deleted later'),
       stop('gone_by_case', null, null, '2026-10-16T00:00:00', 'ops', 'Account hold'),
+      // A one-shop staff member's deletion is the shop's; a two-shop helper's is skipped.
+      stop('gone_by_staff', null, null, '2026-10-13T00:00:00', 'ops', 'Staff deleted'),
       // Suspended, then resubmitted to pending by the shop.
       stop('resubmitted', 'document_publication', null, '2026-10-10T00:00:00', 'ops', 'Quality'),
       stop('scoped', 'document_publication', ['booklets', 'document_printing'], '2026-10-03T00:00:00', null, null),
