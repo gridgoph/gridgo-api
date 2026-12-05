@@ -1777,6 +1777,10 @@ the choices, computed at acceptance:
       "reviewHours": { "opens": "08:00", "closes": "17:00", "timeZone": "Asia/Manila" } } ] }
 ```
 
+Marked review orders, including rerouted attempts, offer simulated QR payment.
+Counter cash is unavailable with reason `review_data_money_forbidden`. The same
+order mark blocks cash selection and collection if an older payment window offered cash.
+
 The client pays with `POST /orders/:id/express/pay`:
 
 - `{ "method": "cash_at_pickup" }`. Offered, and then the default, only where

@@ -27,7 +27,7 @@ import { projectExpressNightFinish, projectShopFinish, projectListingGroup } fro
 import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
-import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime } from './express-checkout-rules.js';
+import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime, restrictReviewPaymentOptions } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 
@@ -230,7 +230,7 @@ function acceptFirstProjection(order,{own,staff,shop}) {
   }
   out.payment={method:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease?structuredClone(e.paymentRelease):null,
     review:e.paymentReview?structuredClone(e.paymentReview):null,status:order.payments?.initial?.status||null,
-    options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(e.paymentOptions||null):null};
+    options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(restrictReviewPaymentOptions(order,e.paymentOptions)||null):null};
   const point=order.homePrinter?.supplierId===order.supplierId?order.homePrinter.pickupPoint:null;
   out.pickupPoint=null;
   if(own&&point&&order.fulfillmentMode==='pickup'&&['accepted','printing','ready'].includes(status)&&order.shopAcceptance?.status==='accepted') {

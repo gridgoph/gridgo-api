@@ -18,7 +18,7 @@ import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { homeProfile, homePrinterStatus } from './home-printers.js';
-import { isReviewData } from './review-data.js';
+import { assertReviewMoneyAllowed, isReviewData } from './review-data.js';
 import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
@@ -484,6 +484,7 @@ function pay(store, user, order, body, ctx) {
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
+    assertReviewMoneyAllowed(order);
     if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     order.paymentMethod = 'counter_cash';
     Object.assign(installment, { method: 'cash', status: 'not_submitted', submittedAt: at });
@@ -563,6 +564,7 @@ export function acceptFirstPickupPayment(order, body) {
   // After a rejected receipt, only a confirmed payment hands the print over.
   if (release.receiptRejected) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
+    assertReviewMoneyAllowed(order);
     if (body.cashReceived !== true) fail(409, 'express_cash_confirmation_required');
     return 'cash';
   }

@@ -5,6 +5,8 @@ import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from '../src/express-accept-first.js';
+import { shopMoneyBalances } from '../src/shop-money.js';
+import { verificationSummary } from '../src/supplier-verification.js';
 import { analysisKey } from '../src/colour-analysis.js';
 import { expressPrintRequest } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
@@ -591,6 +593,73 @@ async function reviewReplacementJourney(t, shopAnswer) {
 for (const answer of ['declined', 'timed_out']) {
   test('review Plans replacement and its successor stay simulated when ' + answer, { skip }, t => reviewReplacementJourney(t, answer));
 }
+
+test('cash-enabled review successor refuses counter cash and legacy cash pickup without booking a receivable', { skip }, async t => {
+  const { api, db, path, lineId, post } = await setup(t, { productType: 'plans', paper: 'a1', configure: store => {
+    for (const user of store.users) if (['client', 'supplier', 'replacement'].includes(user.id)) user.reviewData = true;
+    store.settings.cash = { ...store.settings.cash, enabled: true };
+    store.settings.shopMoney = { ...store.settings.shopMoney, weeklyNettingEnabled: false };
+    store.shopMoneyEvents.push({ id: 'replacement-cash-policy', key: 'policy:replacement:1', kind: 'policy',
+      supplierId: 'replacement', at: AT, data: { counterCashEnabled: true, version: 1 } });
+  } });
+  await payOrder(api, path);
+  const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-12', 'a1')));
+  const { pending } = sent.body.expressOrder.fileReplacement;
+  assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'decline' })).status, 200);
+  assert.equal((await post('ops', 'file-replacement/reconcile', { id: pending.id, amountMinor: 4350 })).status, 200);
+  const moved = await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 4350 });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const successorId = moved.body.orderId, successorPath = '/orders/' + successorId;
+  assert.equal((await api('replacement', 'POST', successorPath + '/express/accept', {})).status, 200);
+
+  const options = async () => (await api('client', 'GET', successorPath)).body.order.expressOrder.payment.options;
+  const offered = await options();
+  assert.equal(offered.defaultMethod, 'qr_ph');
+  assert.deepEqual(offered.methods.find(method => method.method === 'cash_at_pickup'), {
+    method: 'cash_at_pickup', available: false, reason: 'review_data_money_forbidden',
+  });
+  // Previously saved options and a later account mark change must not authorize cash.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const savedOptions = store.orders.find(order => order.id === successorId).expressOrder.paymentOptions;
+    savedOptions.defaultMethod = 'cash_at_pickup';
+    Object.assign(savedOptions.methods.find(method => method.method === 'cash_at_pickup'), { available: true, reason: null });
+    await saveStore(db, store);
+  });
+  await markAccount(api, 'client', false);
+  assert.deepEqual(await options(), offered);
+  const selection = await api('client', 'POST', successorPath + '/express/pay', { method: 'cash_at_pickup' });
+  assert.equal(selection.status, 409, JSON.stringify(selection.body));
+  assert.equal(selection.body.error, 'review_data_money_forbidden');
+
+  // An older build may already have released the job after the client selected counter cash.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const order = store.orders.find(row => row.id === successorId);
+    assert.equal(order.state, 'awaiting_initial_payment');
+    order.state = 'ready_for_dispatch';
+    order.paymentMethod = 'counter_cash';
+    order.paymentStatus = 'cash_due';
+    order.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: AT };
+    Object.assign(order.payments.initial, { method: 'cash', submittedAt: AT });
+    await saveStore(db, store);
+  });
+  const before = await loadStore(db);
+  const code = before.orders.find(order => order.id === successorId).expressOrder.pickupCode;
+  for (const body of [{ code }, { code, cashReceived: true }, { code, cashReceived: true }]) {
+    const result = await api('replacement', 'POST', successorPath + '/express/pickup', body);
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.error, 'review_data_money_forbidden');
+  }
+  const after = await loadStore(db);
+  const order = after.orders.find(row => row.id === successorId);
+  assert.equal(order.state, 'ready_for_dispatch');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  assert.equal(order.expressOrder.pickedUpAt, undefined);
+  assert.ok(!after.shopMoneyEvents.some(event => event.kind === 'counter_cash' && event.data.orderId === successorId));
+  assert.equal(shopMoneyBalances(after, 'replacement', AT).owingMinor, shopMoneyBalances(before, 'replacement', AT).owingMinor);
+  assert.equal(verificationSummary(after, 'replacement', AT).recoveryDueMinor, verificationSummary(before, 'replacement', AT).recoveryDueMinor);
+});
 
 test('switching to Test Operations preserves private live command keys', { skip }, async t => {
   const { api, path, db, lineId, post } = await setup(t, { configure: store => {

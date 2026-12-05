@@ -1,5 +1,6 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { homeDistance } from './home-printers.js';
+import { isReviewData } from './review-data.js';
 import { paymentSettled } from './operational-model.js';
 import { writeDraft } from './client-order-notifications.js';
 import { notifyAdmins } from './domain-events.js';
@@ -44,7 +45,7 @@ export function wantsPickupPin(body, { fulfillmentMode, group }) {
  */
 export function counterCashDueMinor(order) {
   const release = order?.expressOrder?.paymentRelease;
-  if (order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected
+  if (isReviewData(order) || order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected
     || paymentSettled(order.payments?.initial)) return 0;
   return order.payments?.initial?.amountMinor || 0;
 }

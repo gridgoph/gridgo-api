@@ -11,6 +11,7 @@ import {shopMoneySettings,manilaClock,businessDate,nextShopPayout,weeklyShopPeri
 import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed} from './shop-money-policy.js';
 import {clientPaymentSnapshot} from './shop-payment-method.js';
 import {identityHasMembership,selectActorRole} from './authorization-context.js';
+import {assertReviewMoneyAllowed,isReviewData} from './review-data.js';
 import {refundSettlementFor} from './refund-policy.js';
 import {supplierPayoutStatus,assertSupplierPayoutAllowed} from './supplier-payout-policy.js';
 export {clientPaymentSnapshot} from './shop-payment-method.js';
@@ -102,6 +103,7 @@ export function syncShopMoney(store,ctx) {
 /** Cash the shop took at its counter: the shop keeps its price and owes GRIDGO's
  * share, recorded once per order. Used by staff and by the Express pickup PIN. */
 export function recordCounterCash(store,order,{amountMinor,reason},ctx) {
+  assertReviewMoneyAllowed(order);
   const c=context(ctx);
   const existing=events(store).find(e=>e.key===`counter:${order.id}`);if(existing)return existing;
   syncShopMoney(store,c);
@@ -199,8 +201,17 @@ export function runShopSettlement(store,ctx) {
   const c=context(ctx),p=shopMoneySettings(store.settings),clock=manilaClock(c.at),period=weeklyShopPeriod(store.settings,c.at),key=p.weeklyNettingEnabled?`weekly:${period.start}`:`run:${clock.date}`;
   const previous=events(store).find(e=>e.key===key);if(previous)return previous;
   if(p.weeklyNettingEnabled?Date.parse(c.at)<Date.parse(period.runAt):clock.time<p.payoutTime||!businessDate(clock.date,p))return null;
-  if(p.weeklyNettingEnabled)for(const e of events(store).filter(e=>e.kind==='counter_cash'&&e.data.weekly&&Date.parse(e.at)<Date.parse(`${period.end}T00:00:00+08:00`)))
-    recordShopRecovery(store,e.supplierId,`counter:${e.data.orderId}`,e.data.shareMinor,c,{debt:true});
+  // Older counter handovers may already have an event awaiting its first weekly settlement.
+  let counterEvents = [];
+  if (p.weeklyNettingEnabled) {
+    const reviewIds = new Set((store.orders || []).filter(isReviewData).map(order => order.id));
+    counterEvents = events(store).filter(event => event.kind === 'counter_cash'
+      && !reviewIds.has(event.data.orderId) && !store.removedReviewOrderIds?.has(event.data.orderId)
+      && Date.parse(event.at) < Date.parse(`${period.end}T00:00:00+08:00`));
+    for (const event of counterEvents) {
+      if (event.data.weekly) recordShopRecovery(store,event.supplierId,`counter:${event.data.orderId}`,event.data.shareMinor,c,{debt:true});
+    }
+  }
   syncShopMoney(store,c);
   const shops=[];
   for(const supplierId of new Set((store.userRoleMemberships||[]).filter(m=>m.role==='supplier').map(m=>m.userId))) {
@@ -211,10 +222,10 @@ export function runShopSettlement(store,ctx) {
     const reservedRecovery=total((store.supplierVerificationLedger||[]).filter(e=>e.supplierId===supplierId&&e.kind==='reserved'
       &&(store.supplierVerificationLedger||[]).filter(x=>x.payoutKey===e.payoutKey).at(-1)===e).map(e=>e.data.recoveryMinor||0));
     const dueMinor=p.weeklyNettingEnabled?Math.max(0,verificationSummary(store,supplierId,c.at).recoveryDueMinor-offsetMinor-reservedRecovery):Math.max(0,-balances.netMinor);
+    const periodCash = counterEvents.filter(event => event.supplierId === supplierId && Date.parse(event.at) >= Date.parse(`${period.start}T00:00:00+08:00`));
     shops.push({supplierId,...balances,availableMinor:available,rolloverMinor:eligible?0:available,amountMinor:eligible?available:0,
       ...(p.weeklyNettingEnabled?{offsetMinor,payGridgoMinor:dueMinor,period,qrEarningsMinor:prepared.grossAmountMinor,
-        cashOrderCount:events(store).filter(e=>e.kind==='counter_cash'&&e.supplierId===supplierId&&Date.parse(e.at)>=Date.parse(`${period.start}T00:00:00+08:00`)&&Date.parse(e.at)<Date.parse(`${period.end}T00:00:00+08:00`)).length,
-        cashFeesMinor:total(events(store).filter(e=>e.kind==='counter_cash'&&e.supplierId===supplierId&&Date.parse(e.at)>=Date.parse(`${period.start}T00:00:00+08:00`)&&Date.parse(e.at)<Date.parse(`${period.end}T00:00:00+08:00`)).map(e=>e.data.shareMinor)),qrOrderCount:new Set(prepared.items.map(i=>i.orderId)).size}:{}),
+        cashOrderCount:periodCash.length, cashFeesMinor:total(periodCash.map(e=>e.data.shareMinor)),qrOrderCount:new Set(prepared.items.map(i=>i.orderId)).size}:{}),
       items:eligible?prepared.items.map(i=>({key:i.key,orderId:i.orderId,amountMinor:i.amountMinor,netAmountMinor:i.netAmountMinor})):[],held:prepared.held});
     if((p.weeklyNettingEnabled||shopMoneyPolicy(store,supplierId).counterCashEnabled)&&dueMinor>0&&!events(store).some(e=>e.kind==='pay_request'&&e.supplierId===supplierId&&!payRequestClosed(store,e.id))) {
       append(store,{key:`pay:${key}:${supplierId}`,supplierId,kind:'pay_request',data:{amountMinor:dueMinor,reference:`GG-${c.id('pay').replace(/[^a-z0-9]/gi,'').slice(-24).toUpperCase()}`,
