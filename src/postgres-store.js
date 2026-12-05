@@ -1659,7 +1659,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -2864,6 +2864,27 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (pathname === '/ops/supplier-onboarding/waiting-shops') {
+      if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
+      await read('supplier_signups', `WHERE supplier_id IS NOT NULL AND (
+        EXISTS (SELECT 1 FROM approval_cases c WHERE c.user_id = supplier_signups.supplier_id AND c.kind = 'supplier' AND c.status <> 'approved')
+        OR EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id = supplier_signups.supplier_id AND i.review_status <> 'approved')
+      )`);
+      const shops = loaded.supplier_signups.map(row => row.supplier_id);
+      if (!shops.length) return graph.finish();
+      await readCatalogueGraph(graph, ids, { supplierIds: shops, ratings: false, recoveryOnly: true });
+      // Legacy signup completion derives from owner, team and payout facts.
+      await read('shop_team_settings', 'WHERE shop_id = ANY($1::text[])', [shops]);
+      await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [shops]);
+      // The manual home verification checklist reads ready documents and their user references.
+      const homes = loaded.supplier_profiles.filter(row => row.home_printer).map(row => row.user_id);
+      if (homes.length) {
+        await read('files', "WHERE file_id = ANY($1::text[]) OR (owner_id = ANY($2::text[]) AND purpose = 'verification_document')",
+          [loaded.files.map(row => row.file_id), homes]);
+        await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+      }
+      return graph.finish();
+    }
     if (isShopMapVisibilityPath(pathname)) {
       const staff = loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role));
       if (!staff) return graph.finish();
