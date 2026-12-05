@@ -16,6 +16,8 @@ import { bindClientSaveScope, clientSaveScope, isProfileSavePath } from './save-
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
+import { nightWindow } from './shop-availability.js';
+import { riderPickupShops } from './rider-pickup-shops.js';
 import { shopMapVisibility } from './shop-map-visibility.js';
 import { isShopMapVisibilityPath } from './shop-map-visibility-routes.js';
 import { isStaffDeskRead, readStaffDesk } from './staff-desk-reads.js';
@@ -25,7 +27,7 @@ import { identityHasMembership, selectActorRole } from './authorization-context.
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { testerProgramTables, emptyTesterProgram, testerProgramRows, loadTesterProgramRows } from './tester-program-store.js';
 import { foundingTesterTable, foundingTesterRows, loadFoundingTesterRows } from './founding-tester-store.js';
-import { enforceReviewData, labelReviewNotifications, reviewReportView } from './review-data.js';
+import { enforceReviewData, labelReviewNotifications, reviewReportView, reviewCatalogView, shopMapCatalogView } from './review-data.js';
 import { performanceTable, performanceRows, loadPerformanceRows } from './supplier-performance-store.js';
 import { hasPendingSupplierPerformanceOutside } from './supplier-performance.js';
 import { parsePaperSize } from './print-layout.js';
@@ -1423,7 +1425,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  */
 async function readCatalogueGraph(graph, actorIds, {
   supplierIds = null, listingSupplierIds = supplierIds, itemIds = null, fileId = null, subcategoryCode = null,
-  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false,
+  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false, publishedOnly = false,
   includeShopMedia = !listingOnly,
 } = {}) {
   const { loaded, read } = graph;
@@ -1445,7 +1447,8 @@ async function readCatalogueGraph(graph, actorIds, {
         AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id=item.supplier_id
           AND approval.kind='supplier' AND approval.status='approved')))` : '';
     await read('supplier_catalog_items', `WHERE ${matches('')} ${pendingDocuments}`, [subcategoryCode || itemIds]);
-  } else if (listingSupplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [listingSupplierIds]);
+  } else if (listingSupplierIds) await read('supplier_catalog_items', `WHERE supplier_id = ANY($1::text[])
+    ${publishedOnly ? "AND active AND (review_status='approved' OR approved_snapshot IS NOT NULL)" : ''}`, [listingSupplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
     ...loaded.supplier_shop_media.map(row => row.supplier_id)])];
@@ -1463,7 +1466,7 @@ async function readCatalogueGraph(graph, actorIds, {
     await read(name, 'WHERE catalog_item_id = ANY($1::text[])', [items]);
   }
   await read('supplier_catalog_options', 'WHERE option_group_id = ANY($1::text[])', [loaded.supplier_catalog_option_groups.map(row => row.id)]);
-  if (includeShopMedia) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+  if (includeShopMedia && !publishedOnly) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   const photos = loaded.supplier_catalog_items.flatMap(row => row.approved_snapshot?.catalogItemPhotos || []).map(row => row.fileId);
   if (ratings) {
     await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
@@ -1491,6 +1494,42 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
+// Page by a persistent random key so even an empty window can advance without
+// disclosing an excluded supplier's ID. Hydrate at most one window per request.
+export async function readRiderPickupPage(database, rider, cursor, at) {
+  const pageSize = 20;
+  return database.snapshot(async () => {
+    const { rows } = await database.query(`SELECT p.rider_map_key,
+        CASE WHEN u.account_status='active' AND u.review_data=$2
+          AND EXISTS (SELECT 1 FROM approval_cases a WHERE a.user_id=p.user_id AND a.kind='supplier' AND a.status='approved')
+          AND EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=p.user_id AND i.active
+            AND (i.review_status='approved' OR i.approved_snapshot IS NOT NULL))
+        THEN p.user_id END AS supplier_id
+      FROM (
+        SELECT rider_map_key, user_id FROM supplier_profiles
+        WHERE home_printer IS NULL AND visible_to_riders AND NOT is_closed
+          AND rider_map_key > $1::uuid
+        ORDER BY rider_map_key LIMIT $3
+      ) p JOIN users u ON u.id=p.user_id ORDER BY p.rider_map_key`,
+      [cursor ?? '00000000-0000-0000-0000-000000000000', rider.reviewData === true, pageSize + 1]);
+    const batch = rows.slice(0, pageSize);
+    const nextCursor = rows.length > pageSize ? batch.at(-1).rider_map_key : null;
+    const ids = batch.map(row => row.supplier_id).filter(Boolean);
+    if (!ids.length) return { shops: [], nextCursor };
+    const graph = readGraph(database);
+    // An Express listing can depend on document capabilities declared on a sibling service.
+    await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, publishedOnly: true });
+    const expressOwners = new Set(graph.loaded.supplier_catalog_items.filter(item => item.express).map(item => item.supplier_id));
+    const nightShops = graph.loaded.supplier_profiles
+      .filter(profile => profile.express_enabled && expressOwners.has(profile.user_id) && nightWindow(profile, at))
+      .map(profile => profile.user_id);
+    if (nightShops.length) await readExpressQueue(database, graph, nightShops);
+    const visible = shopMapCatalogView(reviewCatalogView(graph.finish(), rider), rider);
+    const pins = new Map(riderPickupShops(visible, at).map(shop => [shop.supplierId, shop]));
+    return { shops: ids.map(id => pins.get(id)).filter(Boolean), nextCursor };
+  });
+}
+
 async function readCatalogueRoute(database, graph, ids, pathname, searchParams) {
   const callerUsers = graph.loaded.users;
   const identityOnly = async () => {
@@ -1507,6 +1546,10 @@ async function readCatalogueRoute(database, graph, ids, pathname, searchParams) 
   try { id = parts[3] ? decodeURIComponent(parts[3]) : null; } catch { return identityOnly(); }
   if (id?.includes('\0')) return identityOnly();
   const summaryOnly = path === '/catalog/shops' && searchParams.get('includeBoards') !== 'true';
+  if (pathname === '/catalog/shops' && searchParams.get('view') === 'rider-map') {
+    // The authenticated handler reads the requested page after role selection.
+    return identityOnly();
+  }
   const category = pathname === '/catalog/shops' && searchParams.get('categoryCode')?.trim();
   if (category && !category.includes('\0')) {
     // Keep every shop's identity and home-privacy facts. Only hydrate listing
@@ -2323,6 +2366,27 @@ export async function appendUploadAudit(database, store, previousFile) {
   }
 }
 
+async function readExpressQueue(database, graph, suppliers, { includeLines = false } = {}) {
+  const { loaded, read } = graph;
+  // Correlate the job lookup to one active parent. An uncorrelated supplier
+  // subquery builds a hash containing every historical job at that supplier.
+  await read('orders', `WHERE ${unfinishedOrder}
+    AND (supplier_id=ANY($1::text[]) OR (SELECT true FROM order_jobs j
+      WHERE j.order_id=orders.id AND j.supplier_id=ANY($1::text[]) LIMIT 1))`, [suppliers]);
+  const active = loaded.orders.map(row => row.id);
+  // Each parent already passed the removal policy in this snapshot. Probe its
+  // indexed children directly; even a cancelled assignment on a current parent
+  // is needed to avoid counting a legacy parent twice in the queue.
+  for (const name of includeLines ? ['order_jobs', 'order_line_items'] : ['order_jobs']) {
+    const jobs = name === 'order_jobs';
+    const { columns } = TABLES.find(table => table.name === name);
+    loaded[name] = (await database.query(`SELECT child.* FROM unnest($1::text[]) active(id)
+      CROSS JOIN LATERAL (SELECT ${columns.join(', ')} FROM ${name} WHERE order_id=active.id
+        ${jobs ? 'AND supplier_id=ANY($2::text[])' : ''} OFFSET 0) child`, jobs ? [active, suppliers] : [active])).rows;
+  }
+  return active;
+}
+
 /** Printer quotes reuse checkout's policy on the current catalogue and shop
  * workload. Only the file-aware read needs the client's discount/voucher facts.
  * Neither the directory nor a poll needs the platform audit/inbox histories. */
@@ -2354,22 +2418,7 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
   // Queue calendars consult current work and all its job assignments. An old
   // job left in production on a terminal parent cannot reserve capacity.
   const ratingOrderIds = loaded.orders.map(row => row.id);
-  // Correlate the job lookup to one active parent. An uncorrelated supplier
-  // subquery builds a hash containing every historical job at that supplier.
-  await read('orders', `WHERE ${unfinishedOrder}
-    AND (supplier_id=ANY($1::text[]) OR (SELECT true FROM order_jobs j
-      WHERE j.order_id=orders.id AND j.supplier_id=ANY($1::text[]) LIMIT 1))`, [suppliers]);
-  const active = loaded.orders.map(row => row.id);
-  // Each parent already passed the removal policy in this snapshot. Probe its
-  // indexed children directly; even a cancelled assignment on a current parent
-  // is needed to avoid counting a legacy parent twice in the queue.
-  for (const name of ['order_jobs', 'order_line_items']) {
-    const jobs = name === 'order_jobs';
-    const { columns } = TABLES.find(table => table.name === name);
-    loaded[name] = (await database.query(`SELECT child.* FROM unnest($1::text[]) active(id)
-      CROSS JOIN LATERAL (SELECT ${columns.join(', ')} FROM ${name} WHERE order_id=active.id
-        ${jobs ? 'AND supplier_id=ANY($2::text[])' : ''} OFFSET 0) child`, jobs ? [active, suppliers] : [active])).rows;
-  }
+  const active = await readExpressQueue(database, graph, suppliers, { includeLines: true });
   // Acceptances can belong to a shop the order has since left. Read just the
   // seven-day facts used by homePrinterStatus, including completed parents.
   const fromWeek = new Date(Date.parse(at) - 7 * 86400000).toISOString();

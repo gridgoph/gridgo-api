@@ -1,3 +1,4 @@
+import { inheritShopMoneyDeadlines } from './shop-money-policy.js';
 /** Approved composite snapshots isolate supplier drafts from every client price path. */
 import { canonicalColourPricing } from './colour-pricing.js';
 import { inheritQuoteViewer } from './quote-listings.js';
@@ -70,6 +71,7 @@ export function approvedCatalogView(store) {
   const revisions = (store.catalogItems || []).filter(item => item.approvedSnapshot);
   if (!revisions.length) return store;
   const view = inheritQuoteViewer(store, { ...store, [APPROVED_VIEW]: true });
+  inheritShopMoneyDeadlines(store, view);
   for (const key of CATALOG_REVIEW_TABLES) view[key] = [...(store[key] || [])];
   for (const draft of revisions) {
     const snapshot = draft.approvedSnapshot;

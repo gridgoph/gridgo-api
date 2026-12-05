@@ -559,3 +559,28 @@ test("paper-invoice promises notify only the owning client and changes notify ag
   assert.match(updated[1].body, /October 7, 2026/);
   assert.notEqual(updated[0].occurrenceKey, updated[1].occurrenceKey);
 });
+
+test("a shop approval tells riders to refresh without sending the case id", () => {
+  const before = fixture();
+  const approval = before.approvalCases[0];
+  approval.id = "case_supplier";
+  approval.status = "pending";
+  const store = structuredClone(before);
+  store.approvalCases[0].status = "approved";
+  deriveDomainEvents(store, before, options);
+  const events = takeQueuedInvalidates(store);
+  const hint = events.find(event => event.resource === "catalog");
+  assert.ok(hint && !hint.id && hint.userIds.includes("r1") && hint.userIds.includes("r2"));
+  assert.ok(!events.some(event => event.id === approval.id && event.userIds?.includes("r1")));
+});
+
+test("adding a supplier membership refreshes other riders' directories", () => {
+  const before = fixture();
+  const store = structuredClone(before);
+  store.userRoleMemberships.push({ userId: "c", role: "supplier" });
+  deriveDomainEvents(store, before, options);
+  const hint = takeQueuedInvalidates(store).find(event => event.resource === "catalog");
+  assert.ok(hint);
+  assert.equal(hint.id, undefined);
+  assert.deepEqual(hint.userIds.sort(), ["r1", "r2"]);
+});
