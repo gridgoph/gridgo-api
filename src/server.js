@@ -9177,12 +9177,14 @@ async function runLifecycleWork() {
       },
       () => sweepDispatchOffers(true),
       async () => {
+        // Judge the deadline on the same clock expireShopAcceptances uses, so
+        // the preflight never takes the domain lock for work the sweep skips.
         const candidate = await database.query(`SELECT 1 FROM orders
           WHERE ${activeOrderSql('orders.id')} AND state = 'supplier_assigned' AND supplier_id IS NOT NULL AND (
             data->'shopAcceptance' IS NULL
             OR data #>> '{shopAcceptance,supplierId}' IS DISTINCT FROM supplier_id
             OR (data #>> '{shopAcceptance,status}' = 'pending'
-              AND (data #>> '{shopAcceptance,deadlineAt}')::timestamptz <= now())) LIMIT 1`);
+              AND (data #>> '{shopAcceptance,deadlineAt}')::timestamptz <= $1::timestamptz)) LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;
         await enqueueMutation(async () => {
           const store = await load();

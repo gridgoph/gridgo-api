@@ -45,6 +45,19 @@ async function setup(t, change = () => {}, onOutput) {
   const api = await apiForTest(t,env,{onOutput});
   return {db,api,env};
 }
+// The API's boot lifecycle pass journals this fixture's committed order as
+// shop money in its own transaction, after /health already answers; any due
+// settlement commits in that same transaction and the next pass is an hour
+// away. Wait for that commit before a snapshot that must hold only the
+// request's own effects.
+async function shopMoneyJournaled(db, orderId) {
+  for (let n = 0; n < 800; n++) {
+    const { rowCount } = await db.query("SELECT 1 FROM shop_money_ledger WHERE order_id=$1 AND kind='entitlement'", [orderId]);
+    if (rowCount) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.fail('the API boot lifecycle never journaled the fixture order');
+}
 async function mutate(db, fn) { return db.transaction(async()=>{const store=await loadStore(db);await fn(store);await saveStore(db,store);}); }
 async function invite(api,kind='link',identity) {
   const r=await api('supplier','POST','/me/shop-team/invites',{kind,identity},supplier);
@@ -231,6 +244,7 @@ test('HTTP failed replacement rolls back revocation and audit together', {skip},
   let output = '';
   const {db,api} = await setup(t,()=>{},chunk=>{output+=chunk;});
   const original = await invite(api);
+  await shopMoneyJournaled(db, 'order');
   const before = await loadStore(db);
   await db.query(`CREATE FUNCTION reject_test_invite() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN RAISE EXCEPTION 'test issuance failure %', NEW.token_hash USING DETAIL = row_to_json(NEW)::text; END $$;
