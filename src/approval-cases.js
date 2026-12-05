@@ -1,3 +1,4 @@
+import { clearServiceStop, recordServiceStop } from './service-stops.js';
 import { hasStartedRiding } from './rider-starter.js';
 import { notifyRiderReview } from './rider-onboarding.js';
 import { homeVerificationMissing } from './home-printers.js';
@@ -263,6 +264,8 @@ function restoreSupplierServices(store, approvalCase, serviceIds, context) {
     delete service.approvalSuspensionPreviousState;
     delete service.approvalSuspensionCaseId;
     service.updatedAt = at;
+    // Reinstatement by staff lifts the shop's Ask price stop, whatever state the line returns to.
+    clearServiceStop(store, service, { at, actorId });
     store.auditLog.push({
       id: createId("aud"),
       at,
@@ -297,6 +300,7 @@ function suspendSupplierServices(store, approvalCase, actorId, at, reason) {
     service.suspendedBy = actorId;
     service.suspendReason = reason;
     service.updatedAt = at;
+    recordServiceStop(store, service, { at, actorId, reason });
     suspended.push(service.id);
   }
   return suspended;
@@ -315,6 +319,7 @@ function publishSupplierServices(store, approvalCase, serviceIds, actorId, at) {
     service.suspendedBy = null;
     service.suspendReason = null;
     service.updatedAt = at;
+    clearServiceStop(store, service, { at, actorId });
     published.push(service.id);
   }
   return published;

@@ -1660,7 +1660,29 @@ An Ask price pin has `askPrice: true`, `expressAvailable: false` and
 show **Ask this shop**. The pin has the public shop name, location, open state
 and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
-an Express offer. A shop uses the priced flow when its live listings cover
+an Express offer, and staff must not have stopped the shop. The stop is
+shop-level, deliberately conservative: while a shop holds a staff stop that
+staff have not cleared, or any of its service lines is `suspended`, it gets no
+Ask price pin, send or answer, whatever the product, category, listings or
+line moves. Its live lines keep working in the priced flow and regular
+matching; only the first-use shortcut is withheld. A staff stop is the durable
+record (`supplier_service_stops`, one row per shop) that any staff suspension
+of one of its lines writes in the same transaction: an Operations or Super
+Admin line suspension, an account suspension, or a legacy verification
+suspension or rejection. A held stop keeps its first time, actor and reason.
+The shop deleting, resubmitting, withdrawing or moving a line does not remove
+it; those shop routes also record the stop first for a suspended line when
+none is held, which catches a suspension an older server wrote without a
+record. Staff making one of the shop's lines live again (verify, approval
+publish) or reinstating its lines (approval restore) clears the stop; a later
+staff suspension starts a new one. Shops stopped before the record existed are
+backfilled; see [Deployment](DEPLOYMENT.md). A `draft`, `pending_verification`
+or `withdrawn` line is the shop's own and never a stop. A refused shop is not a
+pin, a send to it returns `409 express_ask_price_unavailable`, and its answer
+to an ask that is already open returns `409 express_shop_unavailable` and
+creates no service line or listing, whether automatic publication is on or
+off. A shop with no lines and no stop stays eligible, because its
+first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
 every requested file. Different listings can cover different files. A mixed
 selection with a missing rate stays on the map as Ask price, with existing
 rates available as prefill. Review-data clients and shops match only each

@@ -15,6 +15,7 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { bumpVersion, catalogItemBlockers, effectiveAcceptedFormats } from './supplier-catalog.js';
+import { shopStopped } from './service-stops.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { resolveCategoryCode } from './taxonomy.js';
@@ -125,11 +126,20 @@ export function askPriceStatus(store, supplierId, at) {
     && row.product.code === row.product.type), products };
 }
 
+// Ask price creates a shop's first live line for a product, so it must never
+// do that for a shop staff stopped. The stop is shop-level (src/service-stops.js):
+// while the shop holds a stop staff have not cleared, or any of its lines is
+// suspended, it gets no pin, send or answer, whatever the product. A draft,
+// pending or withdrawn line is the shop's own and never a stop; a shop with no
+// lines and no stop stays askable.
+
+// One gate for the pin list, the client's send and the shop's answer.
 function eligibleProfile(store, profile, client, config, files, mode, at, blockers) {
   if (!profile || profile.homePrinter || profile.supplierType === 'home' || profile.expressEnabled === false
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
     || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
-    || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)) return false;
+    || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
+    || shopStopped(store, profile.userId)) return false;
   const owner = store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;
