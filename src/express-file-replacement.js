@@ -197,7 +197,7 @@ function openPayment(store, order, row, quote, basis, options, ctx) {
   appendAudit(store, { actor: ctx.actor, action: 'express.file_replacement_payment_opened', entityType: 'order',
     entityId: order.id, orderId: order.id, detail: { replacementId: row.id, changeId, amountMinor, payBy: options.payBy } }, ctx);
   order.updatedAt = ctx.at;
-  queueOrderInvalidate(store, order, ['orders']);
+  queueOrderInvalidate(store, order, ['orders', 'jobs']);
 }
 
 export function updateReplacementPayment(store, order, change, ctx) {
@@ -237,7 +237,7 @@ function closeReplacementPayment(store, order, row, answer, ctx) {
   appendAudit(store, { actor: ctx.actor, action: `express.file_replacement_${answer}`, entityType: 'order',
     entityId: order.id, orderId: order.id, detail: { replacementId: row.id, changeId: change.id } }, ctx);
   order.updatedAt = ctx.at;
-  queueOrderInvalidate(store, order, ['orders']);
+  queueOrderInvalidate(store, order, ['orders', 'jobs']);
 }
 
 export function sweepExpressReplacement(store, order, ctx) {

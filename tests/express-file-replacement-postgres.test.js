@@ -456,13 +456,17 @@ for (const example of [
     assert.equal(payment.simulated, undefined);
     const payPath = path + '/change-requests/' + payment.changeId + '/payment';
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
-    assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 200);
+    assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 403);
     assert.equal((await api('supplier', 'POST', path + '/transition', { state: 'production' })).body.error,
       'express_file_replacement_pending');
     const submitted = await api('client', 'POST', payPath, {
       expectedVersion: payment.version, reference: 'REPLACEMENT-DIFFERENCE', proofFileId: 'topup_payment',
     });
     assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    const underReview = (await api('supplier', 'GET', path)).body.order.expressOrder;
+    assert.deepEqual(underReview.fileReplacement.workHold, { reason: 'awaiting_client_top_up', deadlineAt: null });
+    assert.equal(underReview.fileReplacement.payment, undefined);
+    assert.deepEqual(underReview.artworkReads, []);
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
     const confirmation = { expectedVersion: submitted.body.changeRequest.version, amountMinor: difference, reason: 'Verified settled QR transfer',
       simulated: true, confirmationSource: 'review_data' }; // Client-supplied labels cannot change collection scope.
@@ -470,6 +474,9 @@ for (const example of [
       'change_payment_mismatch');
     const verified = await api('ops', 'POST', payPath + '/confirm', confirmation);
     assert.equal(verified.status, 200, JSON.stringify(verified.body));
+    const offered = (await api('supplier', 'GET', path)).body.order.expressOrder;
+    assert.equal(offered.fileReplacement.workHold, undefined);
+    assert.equal(offered.fileReplacement.pending.printSettings.fileId, 'new_art');
     const { pending } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
     assert.equal(pending.answerBy, at(60));
     assert.equal(pending.differencePaidMinor, difference);
@@ -865,10 +872,30 @@ test('an unpriced Plans replacement records exactly the verified original paymen
 });
 
 test('an unsubmitted QR top-up can be cancelled or expires at five minutes without sending artwork', { skip }, async t => {
-  const { api, db, path, lineId, post, orderId } = await setup(t);
+  const { api, db, path, lineId, post, orderId } = await setup(t, { configure: store => {
+    store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+  } });
   await payOrder(api, path);
   const input = { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 };
   const first = await post('client', 'file-replacement', input);
+  const staffContext = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
+  const owner = (await api('supplier', 'GET', path)).body.order;
+  const staff = (await api('other', 'GET', '/jobs', null, staffContext)).body.jobs.find(job => job.id === orderId);
+  for (const job of [owner, staff]) {
+    assert.deepEqual(job.expressOrder.fileReplacement.workHold, { reason: 'awaiting_client_top_up', deadlineAt: at(300) });
+    assert.equal(job.expressOrder.fileReplacement.pending, null);
+    assert.equal(job.expressOrder.fileReplacement.latest, null);
+    assert.equal(job.expressOrder.fileReplacement.payment, undefined);
+    assert.deepEqual(job.expressOrder.printSettings, []);
+    assert.deepEqual(job.expressOrder.artworkReads, []);
+    assert.deepEqual(job.artworkFileIds, []);
+    assert.deepEqual(job.productionItems, []);
+    assert.equal(job.transitionReadiness.ready_for_dispatch.allowed, false);
+  }
+  const download = scopedFile(path, 'discussion_art', 'download');
+  assert.equal((await rawRedirect(api, 'supplier', download)).status, 403);
+  assert.equal((await api('supplier', 'POST', path + '/transition', { state: 'ready_for_dispatch' })).body.error,
+    'express_file_replacement_pending');
   assert.equal((await post('supplier', 'file-replacement/respond', {
     id: first.body.expressOrder.fileReplacement.payment.id, decision: 'decline',
   })).body.error, 'express_file_replacement_not_pending');
@@ -876,6 +903,10 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
   assert.equal(cancelled.body.expressOrder.fileReplacement.changesLeft, 2);
   assert.equal(cancelled.body.expressOrder.fileReplacement.latest.shopAnswer, 'payment_cancelled');
+  const resumed = (await api('supplier', 'GET', path)).body.order.expressOrder;
+  assert.equal(resumed.fileReplacement?.workHold, undefined);
+  assert.equal(resumed.artworkReads[0].downloadPath, download);
+  assert.equal(resumed.printSettings[0].fileId, 'discussion_art');
   const opened = await post('client', 'file-replacement', input);
   assert.equal(opened.status, 200, JSON.stringify(opened.body));
   const payPath = path + '/change-requests/' + opened.body.expressOrder.fileReplacement.payment.changeId + '/payment';

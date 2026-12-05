@@ -1,4 +1,4 @@
-import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementCount,
+import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
@@ -148,7 +148,9 @@ export function publicExpress(order,user) {
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
-  if (result.printSettings && replacementCount(order)) {
+  const shopTopUp = shop && replacementAwaitingPayment(order);
+  if (shopTopUp) result.printSettings = [];
+  else if (result.printSettings && replacementCount(order)) {
     const withdrawn = e.fileReplacementRefund || replacementHistory(order).some(row => row.successorOrderId);
     result.printSettings = shop && withdrawn ? [] : expressProductionPrints(order, { includePending: shop });
   }
@@ -168,12 +170,13 @@ export function publicExpress(order,user) {
       previousOrderId: e.previousOrderId || null, nextOrderId: e.reroute?.nextOrderId || null };
   }
   const visibleHistory = replacementHistory(order).filter(row => !shop || !['awaiting_payment', 'payment_cancelled', 'payment_expired'].includes(row.shopAnswer));
-  if ((own || staff || shop) && (visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
+  if ((own || staff || shop) && (shopTopUp || visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
     const pending = pendingReplacement(order);
     const latest = visibleHistory.at(-1);
     const earnings = pending && replacementPaidBasis(order).principalMinor;
     result.fileReplacement = {
       changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
+      ...(shopTopUp ? { workHold: { reason: 'awaiting_client_top_up', deadlineAt: e.fileReplacementAnswerBy ?? null } } : {}),
       ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null, payment: replacementPaymentView(latest),
         ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId ?? e.fileReplacementRefund.replacementId,
           ...(e.fileReplacementRefund.simulated ? { simulated: true } : {}), status: e.fileReplacementRefund.status,
