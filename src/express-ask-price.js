@@ -125,11 +125,14 @@ export function askPriceStatus(store, supplierId, at) {
     && row.product.code === row.product.type), products };
 }
 
-// Staff stopped every line this shop had. A shop that never had a line stays
-// askable: Ask price is how it gets its first one.
-function everyLineStopped(store, supplierId) {
-  const lines = (store.supplierServices || []).filter(row => row.supplierId === supplierId);
-  return lines.length > 0 && lines.every(row => row.state === 'suspended' || row.state === 'withdrawn');
+// Only a live line is usable. A shop can add a draft or resubmit a suspended
+// line by itself, so no other state may unlock Ask price, whose answer would
+// otherwise publish a parallel live line. A shop, or a product category, with
+// no lines at all stays askable: Ask price is how it gets its first one.
+function noUsableLine(store, supplierId, config) {
+  const unusable = lines => lines.length > 0 && !lines.some(row => row.state === 'live');
+  return unusable((store.supplierServices || []).filter(row => row.supplierId === supplierId))
+    || unusable(categoryServices(store, supplierId, config));
 }
 
 // One gate for the pin list, the client's send and the shop's answer.
@@ -138,7 +141,7 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
     || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
     || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
-    || everyLineStopped(store, profile.userId)) return false;
+    || noUsableLine(store, profile.userId, config)) return false;
   const owner = store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;

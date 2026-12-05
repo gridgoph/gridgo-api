@@ -535,13 +535,14 @@ test('An agreed Ask price delivery matches normal Express fees, client total and
 
 const lineStates = (store, supplierId, states) => {
   const base = store.supplierServices.find(row => row.id === `service_${supplierId}`);
+  const lines = states.map(entry => typeof entry === 'string' ? { state: entry } : entry);
   store.supplierServices = store.supplierServices.filter(row => row.supplierId !== supplierId);
   store.supplierServiceFileFormats = store.supplierServiceFileFormats.filter(row => !row.supplierServiceId.startsWith(`service_${supplierId}`));
   store.catalogItems = store.catalogItems.filter(row => row.supplierId !== supplierId);
   store.catalogItemPhotos = store.catalogItemPhotos.filter(row => row.catalogItemId !== `item_${supplierId}`);
-  states.forEach((state, index) => {
+  lines.forEach(({ state, categoryCode = base.categoryCode }, index) => {
     const serviceId = `service_${supplierId}_${index}`;
-    store.supplierServices.push({ ...base, id: serviceId, state,
+    store.supplierServices.push({ ...base, id: serviceId, state, categoryCode,
       ...(state === 'suspended' ? { suspendedAt: AT, suspendReason: 'Temporary fixture suspension' } : {}) });
     store.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: 'pdf' });
   });
@@ -552,6 +553,13 @@ for (const [label, states, askable] of [
   ['every line suspended or withdrawn', ['suspended', 'withdrawn'], false],
   ['one live and one suspended line', ['live', 'suspended'], true],
   ['no service lines at all', [], true],
+  // The shop can add a draft or resubmit a suspended line itself; neither is usable.
+  ['suspended lines plus a draft it added itself', ['suspended', 'draft'], false],
+  ['only a resubmitted line awaiting verification', ['pending_verification'], false],
+  // Staff stopped the document line; another live line must not unlock Documents.
+  ['a live line and a suspended document line', ['live', { state: 'suspended', categoryCode: 'document_publication' }], false],
+  ['a live line and a draft document line', ['live', { state: 'draft', categoryCode: 'document_publication' }], false],
+  ['a live document line and a suspended one', [{ state: 'live', categoryCode: 'document_publication' }, { state: 'suspended', categoryCode: 'document_publication' }], true],
 ]) {
   test(`Ask price pin and send for a shop with ${label}`, { skip }, async t => {
     const { shops, ask } = await setup(t, store => {
@@ -567,8 +575,8 @@ for (const [label, states, askable] of [
   });
 }
 
-for (const autoLive of [true, false]) {
-  test(`An open ask fails closed when the shop's lines are all suspended before it answers (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+for (const [autoLive, addsDraft] of [[true, false], [false, false], [true, true]]) {
+  test(`An open ask fails closed when the shop's lines are all suspended before it answers (auto-live ${autoLive ? 'on' : 'off'}${addsDraft ? ', shop then adds a draft line' : ''})`, { skip }, async t => {
     const { api, ask, db } = await setup(t, store => {
       store.settings.expressAskPriceVisible = true;
       store.settings.expressAskPriceAutoLive = autoLive;
@@ -581,6 +589,7 @@ for (const autoLive of [true, false]) {
       }
       await saveStore(db, current);
     });
+    if (addsDraft) check(await api('supplier', 'POST', '/me/supplier-services', { categoryCode: 'marketing_collateral', turnaroundHours: 2 }), 201);
     const saves = async () => Number((await db.query(`SELECT count(*) FROM audit_log WHERE action = 'catalog_item.express_ask_price_saved'`)).rows[0].count);
     const before = await loadStore(db);
     const refused = await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices });
@@ -592,7 +601,7 @@ for (const autoLive of [true, false]) {
       listings: store.catalogItems.filter(row => row.supplierId === 'supplier').map(row => [row.id, row.reviewStatus ?? null]),
     });
     assert.deepEqual(mine(after), mine(before));
-    assert.deepEqual(mine(after).services, [['service_supplier', 'suspended']]);
+    assert.deepEqual(mine(after).services.filter(([, state]) => state !== 'draft'), [['service_supplier', 'suspended']]);
     assert.equal(await saves(), 0);
     const discussion = after.orders.find(row => row.id === asked.id).expressOrder.priceDiscussion;
     assert.equal(discussion.status, 'awaiting_prices');
