@@ -23,7 +23,7 @@ Upload and attach are separate. Attach repeats owner, purpose, policy, target ow
 
 The `node:http` multipart parser holds only boundary tail and signature bytes in memory, writes one file part to a private temporary path, and streams that path to MinIO. It accepts Expo `FormData` from a file URI. Extension, any specific declared MIME, and magic bytes must agree; empty/generic iOS MIME is tolerated only when extension and magic agree. HEIC/HEIF is rejected explicitly.
 
-Purpose limits are 200 MiB for artwork/proof and 20 MiB for delivery/service images. Artwork/proof accept JPEG, PNG, WebP, and PDF; the two photo/image purposes accept JPEG, PNG, and WebP.
+See [the storage contract](../../STORAGE_API.md) for current limits and format support by purpose.
 
 ## Authorization and proofs
 

@@ -1,6 +1,8 @@
-import { ensureExpressPreview, priceExpressPages } from './express-print.js';
+import { paidReplacementTotals, replacementHistory, replacementSummary } from './express-replacement-policy.js';
+import { supplementTotals } from './order-change-policy.js';
+import { normalizeExpressPrint, ensureExpressPreview, priceExpressPages, resolveExpressPrintRequest } from './express-print.js';
 import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
-import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint } from './express-shop-pricing.js';
+import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint, EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
 import { shopPaused } from './shop-availability.js';
@@ -9,11 +11,13 @@ import { pingPrinterDemand } from './printer-demand.js';
 import { isDeepStrictEqual } from 'node:util';
 import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
+import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, directoryOffersPaper } from './express-ask-price.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
 import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
+import { publicExpressLocation, appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
@@ -35,7 +39,7 @@ import { listingAcceptsArtwork } from "./file-formats.js";
 import { DOCX_CONTENT_TYPE } from "./docx.js";
 import { documentPagesFor } from "./document-pages.js";
 import { assertCheckoutPrintLayout, listingPrintLayouts, parseCartPrintLayout, printLayoutCheck } from "./print-layout.js";
-import { listingExpress } from "./express.js";
+import { expressPriceSettings, expressProductSettings, listingExpress } from "./express.js";
 import { assertCheckoutCoverSpine, assertCoverFileAttached, coverSpineApplies, coverSpineRequiredSetting, coverSpineSnapshot, parseCoverSpine, publicCartCoverSpine, publicOrderCoverSpine } from "./hardbound-cover.js";
 import { artworkColorsFor, colorTargetsFor, colorTargetsSnapshot, parseColorTargets } from "./color-targets.js";
 import { cartGroups, lineDeadline, lineDeliveryKey, sameDelivery, groupDeadline, earliestDate, sharedDeadline, groupSummary } from "./cart-groups.js";
@@ -473,7 +477,7 @@ function groupFileFor(store,user,cart,fileId) {
 function assertListingArtwork(store, item, line) {
   for (const fileId of artworkFileIdsFor(line)) {
     const file = (store.files || []).find(row => row.fileId === fileId);
-    if (!listingAcceptsArtwork(publicCatalogItem(store, item)?.acceptedFormats, file?.detectedContentType)) {
+    if (!listingAcceptsArtwork(publicCatalogItem(store, item, { express: Boolean(line.expressPrint) })?.acceptedFormats, file?.detectedContentType)) {
       fail(409, "artwork_file_format_not_accepted", "Choose an artwork file type accepted by this listing.",
         { lineId: line.id, fileId, field: "artwork" });
     }
@@ -836,7 +840,7 @@ export function clientCartQuote(store, cart, lines, at) {
     const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
     const profile = (store.supplierProfiles || []).find((row) => row.userId === line.supplierId);
     const unavailable = !item || item.supplierId !== line.supplierId || !profile?.shop || profile.isClosed || shopPaused(profile, at)
-      || catalogItemBlockers(store, item, { publicOnly: true }).length;
+      || catalogItemBlockers(store, item, { publicOnly: true, express: Boolean(line.expressPrint) }).length;
     const amount = unavailable ? null : cartLineSubtotal(store, line);
     if (amount == null) reasons.push({ lineId: line.id, code: unavailable ? "catalog_item_stale" : "line_unpriced" });
     return amount;
@@ -929,7 +933,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     const listing = item
       ? (compactListings
         ? publicCartListingStub(store, item, line.optionIds || [])
-        : publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [] }))
+        : publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [], express: Boolean(line.expressPrint) }))
       : null;
     if (listing) {
       const shop = (store.supplierProfiles || []).find((row) => row.userId === item.supplierId)?.shop;
@@ -1182,6 +1186,7 @@ function matchedOrderInternal(store, order) {
       scheduledFor: job.scheduledFor ?? null,
       deadline: job.deadline ?? order.deadline ?? null,
     }));
+  const awaitingAskPrice = order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed';
   return {
     id: order.id,
     ...(order.orderType === "express" ? {orderType:"express",expressOrder:publicExpress(order,{id:order.clientId,role:"client"})} : {}),
@@ -1190,13 +1195,13 @@ function matchedOrderInternal(store, order) {
     ...(order.shopDeliveryCount > 1 ? { deliveryNumber: order.deliveryNumber, shopDeliveryCount: order.shopDeliveryCount } : {}),
     state: order.state,
     ...publicOrganizationDiscount(order),
-    ...(order.orderType === "express" || order.basketId || order.organizationDiscountRateBps > 0 || groupLevelFee(order.serviceFeeSchedule) ? { clientItemSubtotalMinor: order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor) } : {
+    ...(order.orderType === "express" || order.basketId || order.organizationDiscountRateBps > 0 || groupLevelFee(order.serviceFeeSchedule) ? { clientItemSubtotalMinor: awaitingAskPrice ? null : order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor) } : {
       itemSubtotalMinor: order.supplierSubtotalMinor,
       serviceFeeRateBps: order.serviceFeeRateBps,
       serviceFeeMinor: order.serviceFeeMinor,
     }),
     deliveryFeeMinor: order.deliveryFeeMinor,
-    totalMinor: order.totalMinor,
+    totalMinor: awaitingAskPrice ? null : order.totalMinor,
     fulfillmentMode: order.fulfillmentMode,
     ...(order.requestFulfillment ? { requestFulfillment: structuredClone(order.requestFulfillment) } : {}),
     ...(order.hubPickup ? { hubPickup: structuredClone(order.hubPickup), pickupFeeMinor: order.pickupFeeMinor } : {}),
@@ -1212,7 +1217,7 @@ function matchedOrderInternal(store, order) {
     paymentPlan: {
       method: order.orderType === "express" ? order.payments.initial.method : "qr_manual",
       downpaymentPercent: orderDownpaymentPercent(order),
-      downpaymentMinor: order.payments.initial.amountMinor,
+      downpaymentMinor: awaitingAskPrice ? null : order.payments.initial.amountMinor,
       balanceMinor: order.payments.final_online.amountMinor,
       downpaymentStatus: order.payments.initial.status,
       downpaymentMethod: order.payments.initial.method,
@@ -1234,7 +1239,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1246,7 +1251,8 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   const group=(store.expressGroups||[]).find(g=>g.cartId===cart.id&&g.state==='checkout_open'&&g.hostId===user.id);
   const cash = body.payment?.method === 'cash';
   const acceptFirst=cart.orderType==='express'&&cartLines.some(line=>line.expressPrint?.routing);
-  const paymentAfterAcceptance=cart.orderType==='express'&&cartLines.some(line=>line.expressPrint?.paper==='a3'||line.expressPrint?.productType==='plans'||line.expressPrint?.routing);
+  const paymentAfterAcceptance=cart.orderType==='express'&&cartLines.some(({ expressPrint: print }) =>
+    print && (print.routing || expressProductSettings(print.productType,print.paper).requiresManualSelection));
   if(paymentAfterAcceptance&&!zeroCashBoundary&&body.payment!=null)fail(409,'express_payment_after_acceptance','Pay for this Express order after the shop accepts.');
   // Accept-first is paid in one step after acceptance, at the counter or by QR.
   const downpaymentPercent = cash || basketId || acceptFirst ? 100 : downpaymentPercentSetting(store.settings);
@@ -1314,12 +1320,13 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     updatedAt: at,
   };
   store.orders ||= [];
+  if (askPrice) order.expressOrder.askPrice = true;
   store.orders.push(order);
 
   const grouped = new Map();
   for (const line of cartLines) {
     const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
-    const listing = item && publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [] });
+    const listing = item && publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [], express: Boolean(line.expressPrint) });
     if (!listing || listing.supplierId !== line.supplierId) {
       fail(409, "catalog_item_stale", "A cart listing changed or is no longer public. Refresh the cart before checkout.", { lineId: line.id });
     }
@@ -1367,6 +1374,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     const jobSnapshots = entries.map(({ line, item, listing }) => {
       const snapshot = createOrderLineSnapshot(store, {
         orderId,
+        express: Boolean(line.expressPrint),
         lineItemId: line.id,
         catalogItemId: item.id,
         expectedVersion: item.version,
@@ -1384,6 +1392,14 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
         sortOrder: line.sortOrder,
       }, createId);
       snapshot.lineItem.jobId = jobId;
+      if (askPrice) {
+        snapshot.lineItem.sourceCatalogItemId = null;
+        snapshot.lineItem.sourceSupplierServiceId = null;
+        for (const option of snapshot.options) {
+          option.sourceOptionGroupId = null;
+          option.sourceOptionId = null;
+        }
+      }
       if(line.expressPrint) {
         snapshot.lineItem.expressPrint=structuredClone(line.expressPrint);
         snapshot.lineItem.effectiveUnitPriceMinor=expressLinePrice(line).unitRateMinor;
@@ -1672,7 +1688,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   if (!zeroCashBoundary && !acceptFirst) notifyOpsJobNeedsQa(store, order, { createId, at });
   if (!basketId) {
     if (!zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
-    notifyClientReceiptReady(store, order, { createId, at });
+    if (!askPrice) notifyClientReceiptReady(store, order, { createId, at });
   }
   queueOrderInvalidate(store, order, ["orders"]);
   return { order: publicMatchedOrder(store, order), invoice };
@@ -1968,7 +1984,8 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
 }
 
 export function isOrderMatchRoute(method, pathname) {
-  if (["/express/preview", "/express/drafts", "/express/shops", "/express/demand", "/me/express-guide"].includes(pathname)) return true;
+  if (method === "GET" && pathname === "/express/shops/locations") return true;
+  if (["/express/preview", "/express/drafts", "/express/ask-price", "/express/shops", "/express/demand", "/me/express-guide"].includes(pathname)) return true;
   if (["/me/preferences", "/me/addresses", "/me/matches", "/me/matches/next", "/me/carts", "/me/deadline-days", "/me/catalog-quotes", "/me/print-layout-check"].includes(pathname)) return true;
   if (method === "DELETE" && /^\/me\/addresses\/[^/]+$/.test(pathname)) return true;
   if (/^\/me\/carts\/[^/]+(?:\/.*)?$/.test(pathname)) return true;
@@ -2022,7 +2039,7 @@ export async function prepareArtworkCheckout({ req, pathname, store, user, check
   req[checkoutChecks] = new Map();
   for (const line of (store.cartLines || []).filter(row => row.cartId === cart.id)) {
     const item = (store.catalogItems || []).find(row => row.id === line.catalogItemId);
-    const listing = item && publicCatalogItem(store, item);
+    const listing = item && publicCatalogItem(store, item, { express: Boolean(line.expressPrint) });
     if (!listing) continue; // Locked checkout reports stale listings.
     const links = validateArtworkLinks(line.artworkLinks || [], listing.acceptedFormats);
     for (const link of links) {
@@ -2073,12 +2090,25 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     if (!order) fail(404, "order_not_found", "That order no longer exists.");
     const privileged = identityHasMembership(user, "ops_admin") || identityHasMembership(user, "super_admin");
     if (order.clientId !== user.id && !privileged) fail(403, "forbidden", "That invoice belongs to another client.");
+    if (!privileged && order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed') {
+      fail(409, 'express_ask_price_pending', 'The invoice is available after you agree to the price.');
+    }
     const receiptOrderId = basketForOrder(store, orderId)?.receiptOrderId || orderId;
     const invoice = (store.orderInvoices || []).find((row) => row.orderId === receiptOrderId);
     if (!invoice) fail(404, "invoice_not_found", "This order does not have an invoice.");
     const snapshot = clientInvoice(invoice.snapshot, { hideSupplierAmounts: Boolean(order.orderType === "express" || basketForOrder(store, orderId)
       || invoice.snapshot.basketId || invoice.snapshot.groups?.length > 1
       || invoice.snapshot.organizationDiscountRateBps > 0 || groupLevelFee(invoice.snapshot.serviceFeeSchedule)) && !privileged, exposeWorking: privileged });
+    const replacements = replacementHistory(order).filter(row => row.shopAnswer === 'accepted');
+    if (replacements.length) snapshot.expressFileReplacements = replacements.map(replacementSummary);
+    const topUps = paidReplacementTotals(order);
+    if (topUps.totalMinor) {
+      snapshot.totalIncludingSupplementsMinor = snapshot.totalMinor + supplementTotals(store, order).totalMinor;
+      snapshot.expressReplacementPayments = replacementHistory(order).filter(row => row.payment?.confirmedAt).map(row => ({
+        replacementId: row.id, amountMinor: row.payment.amountMinor, confirmedAt: row.payment.confirmedAt,
+        ...(privileged ? { principalMinor: row.payment.principalMinor, feeAdjustmentMinor: row.payment.feeMinor } : {}),
+      }));
+    }
     // Invoices issued before the snapshot carried the split were all 75/25.
     if (snapshot.paymentPlan && snapshot.paymentPlan.downpaymentPercent == null) {
       snapshot.paymentPlan.downpaymentPercent = orderDownpaymentPercent(order);
@@ -2101,7 +2131,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   if(pathname==='/express/preview'&&req.method==='POST') {
     const body=record(await readBody(req));
     if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
-    let mutated=false;
+    let mutated = false;
     const files=body.files.map(input=>{
       record(input,'file');
       const file=fileFor(store,user,input.fileId,'artwork','fileId');
@@ -2119,29 +2149,57 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     });
     return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};
   }
+  if (pathname === '/express/ask-price' && req.method === 'POST') {
+    return createAskPriceOrder(store, user, record(await readBody(req)), id, now(), req);
+  }
+  if (pathname === '/express/shops/locations' && req.method === 'GET') {
+    const productType = url.searchParams.get('productType') ?? 'documents';
+    const paper = url.searchParams.get('paper');
+    const fulfillmentMode = url.searchParams.get('fulfillmentMode') ?? 'pickup';
+    const config = expressPriceSettings(productType, paper);
+    if (!config) fail(400, 'invalid_express_product_type');
+    // Reuse the map's exact visibility and home-address projections. Nearest
+    // sorting needs a reference point internally, but this directory neither
+    // filters by distance nor returns distances or fares.
+    const options = { productType, paper, fulfillmentMode, acceptFirst: true, sort: 'nearest', location: gridgoOfficePoint() };
+    const at = now();
+    const candidates = expressShopList(store, user, { ...options, includeClosed: true, forMap: true }, at);
+    const approved = approvedCatalogView(store);
+    const open = candidates.filter(shop => shop.selectable && directoryOffersPaper(approved, shop.supplierId, config, paper, at));
+    const directory = appendUnavailableExpressShops(store, user, options, at, { shops: open }, candidates, open);
+    const listed = new Set(directory.shops.map(shop => shop.supplierId));
+    const inquiries = askPriceShops(store, user, options, at).filter(shop => !listed.has(shop.supplierId));
+    const shops = addAskPriceShops(directory, inquiries).shops.map(shop => {
+      const barangay = store.directoryPrivateLocations?.get(shop.supplierId);
+      return publicExpressLocation(barangay ? { ...shop, printerType: 'home', barangay } : shop);
+    }).sort((a, b) => a.supplierId.localeCompare(b.supplierId));
+    return { status: 200, body: { shops }, mutated: false };
+  }
   if (pathname === '/express/shops' && req.method === 'POST') {
-    return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now()),mutated:false};
+    return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now(),{forMap:true}),mutated:false};
   }
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
     const filters={};
-    for(const key of ['shopsOnly','verifiedOnly','acceptFirst'])if(url.searchParams.has(key)) {
+    const flags = ['shopsOnly','verifiedOnly','acceptFirst', ...(url.searchParams.has('files') ? ['includeUnavailable'] : [])];
+    for(const key of flags)if(url.searchParams.has(key)) {
       if(!['true','false'].includes(url.searchParams.get(key)))fail(400,'invalid_express_filter');
       filters[key]=url.searchParams.get(key)==='true';
     }
-    const options={location:{lat:Number(url.searchParams.get('lat')),lng:Number(url.searchParams.get('lng'))},sort:url.searchParams.get('sort')||'nearest',fulfillmentMode:url.searchParams.get('fulfillmentMode')||'pickup',...filters};
+    const options={productType:url.searchParams.get('productType')||'documents',paper:url.searchParams.get('paper')||undefined,location:{lat:Number(url.searchParams.get('lat')),lng:Number(url.searchParams.get('lng'))},sort:url.searchParams.get('sort')||'nearest',fulfillmentMode:url.searchParams.get('fulfillmentMode')||'pickup',...filters};
     if(url.searchParams.has('files')) {
       let files;try{files=JSON.parse(url.searchParams.get('files'));}catch{fail(400,'invalid_express_files');}
       const productType=url.searchParams.get('productType')||'documents';
       const dropoff=options.fulfillmentMode==='delivery'?{...options.location,label:'Delivery destination'}:undefined;
-      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now()),mutated:false};
+      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now(),{forMap:true}),mutated:false};
     }
     // Released clients do not understand disabled cards or automatic widening.
     // Keep their three legacy sorts open-only; the file-aware POST opts in.
+    const at=now();
     const body=['nearest','top_rated','fewest_jobs'].includes(options.sort)
-      ?{shops:expressShopList(store,user,options,now()).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
-      :expressPrinterChoices(store,user,options,now());
-    return {status:200,body:{...body,expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
+      ?{shops:expressShopList(store,user,{...options,forMap:true},at).filter(shop=>(!filters.shopsOnly||shop.printerType==='shop')&&(!filters.verifiedOnly||shop.verified))}
+      :expressPrinterChoices(store,user,options,at);
+    return {status:200,body:{...addAskPriceShops(body,askPriceShops(store,user,options,at)),expressDeliveryMinimumMinor:expressDeliveryMinimumMinor(store.settings),
       awayShopCount:body.awayShopCount??body.shops.filter(shop=>shop.selectable&&['B','C'].includes(shop.zone?.code)).length},mutated:false};
   }
   if(pathname==='/me/express-guide' && ['GET','PATCH'].includes(req.method)) {
@@ -2863,14 +2921,14 @@ export function expressConfirmation(cart,lines) {
    (_key,value)=>value && !Array.isArray(value) && typeof value==='object'
      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value)).digest('hex');
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false}={}) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null}={}) {
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
  if(!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400,'invalid_fulfillment_mode','Choose pickup or delivery.');
  const productType=body.productType||'documents';
  if(homeProfile(store,body.supplierId)&&(productType!=='documents'||body.files?.some(f=>!['short','a4','long'].includes(f.paper))))fail(409,'home_documents_only');
- if(!['documents','plans'].includes(productType))fail(400,'invalid_express_product_type');
+ if(!expressPriceSettings(productType))fail(400,'invalid_express_product_type');
  if(body.selection!=null&&body.selection!=='just_print_it')fail(400,'invalid_express_selection');
  if(body.acceptFirst!=null&&typeof body.acceptFirst!=='boolean')fail(400,'invalid_express_accept_first');
  // Group orders keep their own flow; accept-first is for one client's request.
@@ -2880,11 +2938,13 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  const routing=acceptFirst?expressRouting(body,productType):null;
  if(body.selection==='just_print_it') {
   if(body.supplierId!=null)fail(400,'invalid_express_selection');
-  if(productType==='plans'||body.files?.some(file=>file.paper==='a3'))fail(409,'express_manual_selection_required');
+  if (expressProductSettings(productType).requiresManualSelection
+    || body.files?.some(file => expressProductSettings(productType,file.paper).requiresManualSelection)) fail(409,'express_manual_selection_required');
   const choice=fastestPermittedPrinter(quotedExpressPrinters(store,user,{...body,sort:'all_davao'},at),body.fareLimit);
   return createExpressDraft(store,user,{...body,selection:undefined,supplierId:choice.supplierId},id,at,{mode:'just_print_it',fareLimit:body.fareLimit});
  }
- const shop=expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType},at).find(s=>s.supplierId===body.supplierId);
+ // A printer-list read passes this same list, built once for all its cards.
+ const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType},at)).find(s=>s.supplierId===body.supplierId);
  if(!shop)fail(409,'express_shop_unavailable','Choose an open Express shop.');
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
@@ -2894,18 +2954,18 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    if(isExpressPrintV2(input))expressPreviewState(store,source,input,productType);
    const item=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).find(i=>{
-     try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,store.files.find(f=>f.fileId===input.fileId),at);else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst});return true;}catch(error){if(error.status)return false;throw error;}
+     try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop)});else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});return true;}catch(error){if(error.status)return false;throw error;}
    });
    if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
    fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
    if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
    if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
-   const standard=isExpressPrintV2(input)?expressV2Selection(store,item,input,productType,store.files.find(f=>f.fileId===input.fileId),at):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst});
+   const standard=isExpressPrintV2(input)?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop)}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});
    const line={id:id('line'),cartId:cart.id,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
      optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
      specialInstructions:specialInstructions(input.note),
-     expressPrint:{deliveryMinimumMinor:minimum,...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
+     expressPrint:{deliveryMinimumMinor:minimum,...(askPriceShop?{askPrice:true}:{}),...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
      structuredSpec:{size:input.paper,colourMode:standard.print?.colour||input.colour,sides:input.sides}};
    line.documentPages=documentPagesFor(store,productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,input.pageRange??null,{required:true});line.measurement={pages:line.documentPages.printed};
    expressLinePrice(line);assertListingArtwork(store,item,line);
@@ -2913,7 +2973,8 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  });
  assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
  const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
- if(!quoteOnly&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+ if(!quoteOnly&&!askPriceShop&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+ if(askPriceShop)return {cart,lines};
  store.carts.push(cart);store.cartLines.push(...lines);
  lockCartFeeSchedules(store,cart,at);
  // The upload proves mission step one; no order or reward is manufactured.
@@ -2928,34 +2989,58 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  }
  delete quote.voucherGroups; delete quote.downpaymentPercent;
  shop.readyAt=projectListingGroup(store,lines,{now:at}).projection.promiseBy;
- return {status:201,body:{cartId:cart.id,confirmation:expressConfirmation(cart,lines),paymentTiming:acceptFirst||lines.some(l=>l.expressPrint.paper==='a3'||l.expressPrint.productType==='plans')?'after_acceptance':'checkout',
+ return {status:201,body:{cartId:cart.id,confirmation:expressConfirmation(cart,lines),paymentTiming:acceptFirst||lines.some(({ expressPrint: print })=>expressProductSettings(print.productType,print.paper).requiresManualSelection)?'after_acceptance':'checkout',
   ...(acceptFirst?{acceptFirst:true}:{}),quote,shop,printPreview:lines.map(l=>publicExpressPrint(l.expressPrint))},mutated:true};
 }
 const ROUTING_SORTS=['nearest','nearby','all_davao','fastest','top_rated','lowest_price','fewest_jobs','cheapest','ready_soonest'];
 /** The client's list order and filters, kept so a refused request moves the same way. */
-function expressRouting(body,productType) {
+export function expressRouting(body,productType) {
  const sort=body.sort??'nearest';
  if(!ROUTING_SORTS.includes(sort))fail(400,'invalid_express_sort');
  for(const key of ['shopsOnly','verifiedOnly'])if(body[key]!=null&&typeof body[key]!=='boolean')fail(400,'invalid_express_filter');
- return {sort,shopsOnly:body.shopsOnly===true,verifiedOnly:body.verifiedOnly===true,productType,roundAsked:1,round:1};
+ return {sort,...(sort==='nearest'?{nearestByDistance:true}:{}),shopsOnly:body.shopsOnly===true,verifiedOnly:body.verifiedOnly===true,productType,roundAsked:1,round:1};
 }
 
+/** Refusals that leave one shop off a printer read instead of failing it. */
+const EXPRESS_UNQUOTED_SHOP_ERRORS=['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit'];
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
-export function quotedExpressPrinters(store,user,body,at) {
+export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
+ for (const file of body.files) record(file, 'file');
+ if(Object.hasOwn(body,'includeUnavailable')&&typeof body.includeUnavailable!=='boolean')fail(400,'invalid_express_filter');
+ const includeUnavailable=forMap&&body.includeUnavailable;
+ if(forMap&&Object.hasOwn(body,'allowPendingPreviews')&&typeof body.allowPendingPreviews!=='boolean')fail(400,'invalid_express_filter');
+ // Opted-in map reads list the offering shops while a preparation is pending.
+ const pendingPreviews=forMap&&body.allowPendingPreviews===true?pendingExpressPreviews(store,user,body):[];
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
- const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType},at);
+ const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType,forMap},at);
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
+ // Each card is the draft builder's quote. Its shop lookup is the same list
+ // for every card, so it is built once here, not once per card (quadratic).
+ let draftShops=null;
  for(const shop of rows) {
-  // Closed cards remain visible but cannot manufacture a current checkout quote.
-  if(!shop.selectable){quoted.push(shop);continue;}
+  if(includeUnavailable && outsideNearbyDelivery(body,shop))continue;
+  // Legacy reads keep their closed cards. Opted-in reads append them after the quotes.
+  if(!shop.selectable) {
+   if(!includeUnavailable)quoted.push(shop);
+   continue;
+  }
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
-   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true}).body;
-   if(result.quote.status!=='priced')continue;
+   draftShops??=expressShopList(preview,user,{location:body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):expressPoint(body.location),
+    fulfillmentMode:body.fulfillmentMode,productType:body.productType||'documents'},at);
+   const shopRows=()=>draftShops.filter(row=>row.supplierId===shop.supplierId).map(row=>({...row}));
    const privatePoint=store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop;
+   if(pendingPreviews.length) {
+    const offered=pendingPreviewOffer(store,user,{...body,selection:undefined,supplierId:shop.supplierId},at,pendingPreviews,shopRows);
+    if(offered)quoted.push({...shop,pricePending:true,quote:null,price:null,paymentTiming:offered.paymentTiming,
+     deliveryMinimumMet:body.fulfillmentMode==='delivery'?null:true,deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)});
+    continue;
+   }
+   const result=createExpressDraft(preview,user,{...body,selection:undefined,supplierId:shop.supplierId},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true,shopRows:shopRows()}).body;
+   if(result.quote.status!=='priced')continue;
    // The card total is this checkout quote, never a sum of display prices.
    const deliveryMinimumMet=body.fulfillmentMode!=='delivery'||preview.cartLines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
    quoted.push({...shop,selectable:shop.selectable&&deliveryMinimumMet,deliveryMinimumMet,
@@ -2964,8 +3049,127 @@ export function quotedExpressPrinters(store,user,body,at) {
     paymentMethods:expressPaymentMethods(store,user,{home:shop.printerType==='home',verified:shop.verified,fulfillmentMode:body.fulfillmentMode,printAndFeeMinor:result.quote.clientItemSubtotalMinor}),
     deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)});
   } catch(error) {
-   if(!['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit'].includes(error.code))throw error;
+   if(!EXPRESS_UNQUOTED_SHOP_ERRORS.includes(error.code))throw error;
   }
  }
- return expressPrinterChoices(store,user,{...body,location},at,quoted);
+ const options={...body,location};
+ const read=expressPrinterChoices(store,user,options,at,quoted);
+ const map = includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted) : read;
+ const result = forMap ? addAskPriceShops(map, askPriceShops(store,user,options,at)) : map;
+ return pendingPreviews.length ? {...result,pricesPending:true,pendingPreviews:pendingPreviews.map(({index,...row})=>row)} : result;
+}
+
+/** The printer read's files whose print preparation is queued, converting or
+ * not yet requested. Any other preview problem stays with the priced path. */
+function pendingExpressPreviews(store,user,body) {
+ const productType=body.productType||'documents', pending=[];
+ body.files.forEach((input,index)=>{
+  if(!isExpressPrintV2(input))return;
+  try {
+   const source=fileFor(store,user,input.fileId,'artwork','fileId');
+   try { expressPreviewState(store,source,input,productType); }
+   catch(error) {
+    if(error.code!=='express_preview_pending')return;
+    const {key}=resolveExpressPrintRequest(store.settings,source,input,productType);
+    pending.push({index,fileId:input.fileId,analysisKey:key,status:source.colourAnalyses?.some(row=>row.key===key)?'pending':'not_requested'});
+   }
+  } catch {}
+ });
+ return pending;
+}
+
+/** Whether a shop offers the print before its pages are prepared: the draft
+ * quote with each pending file's original standing in for its prepared pages.
+ * A document whose colour depends on its pages (auto or chosen pages) may print
+ * in black and white or colour; each such file takes its own choice, because
+ * one shop can price the files of an order through different listings. */
+function pendingPreviewOffer(store,user,body,at,pendingPreviews,shopRows) {
+ const pending=new Set(pendingPreviews.map(row=>row.index));
+ const original=body.files.map((input,index)=>pending.has(index)?{...input,[EXPRESS_ACCEPTED_ORIGINAL]:true}:input);
+ const quote=files=>{
+  const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
+  try {
+   const result=createExpressDraft(preview,user,{...body,files},prefix=>`preview_${prefix}_${++sequence}`,at,null,null,{quoteOnly:true,shopRows:shopRows()}).body;
+   return result.quote.status==='priced'?result:null;
+  } catch(error) {
+   if(!EXPRESS_UNQUOTED_SHOP_ERRORS.includes(error.code))throw error;
+   return null;
+  }
+ };
+ // Colour for every such file, then black and white for every one: one or two
+ // quotes settle most shops.
+ const whole=quote(original);
+ const flexible=(body.productType||'documents')!=='documents'?[]:[...original.keys()].filter(index=>pending.has(index)&&(original[index].colourMode??'auto')!=='all_bw');
+ if(whole||!flexible.length)return whole;
+ const bw=input=>({...input,colourMode:'all_bw',colourPages:null});
+ const wholeBw=quote(original.map((input,index)=>flexible.includes(index)?bw(input):input));
+ if(wholeBw)return wholeBw;
+ // A shop that prints some files only in colour and others only in black and
+ // white: each file alone takes the cheaper colour the shop prints it in, then
+ // the whole order is quoted once more for its order-wide checks (night
+ // window, home-printer limit, readiness). Two quotes per file, never 2^n.
+ const files=[...original];
+ for(const index of flexible) {
+  const input=original[index];
+  const priced=[input,bw(input)].map(choice=>({choice,result:quote([choice])})).filter(row=>row.result);
+  if(!priced.length)return null;
+  priced.sort((a,b)=>a.result.quote.clientItemSubtotalMinor-b.result.quote.clientItemSubtotalMinor);
+  files[index]=priced[0].choice;
+ }
+ return quote(files);
+}
+
+/** Use the standard Express draft and checkout checks with transient product facts.
+ * An unpaid request has no listed price or catalogue reference to persist. */
+export function createAskPriceOrder(store, user, body, id, at, req) {
+  const key = req.headers?.['idempotency-key'];
+  if (key != null && (typeof key !== 'string' || !key.trim() || key.length > 200)) fail(400, 'invalid_idempotency_key');
+  const keyHash = key ? createHash('sha256').update(key).digest('hex') : null;
+  const fingerprint = keyHash ? createHash('sha256').update(JSON.stringify(body, (_key, value) =>
+    value && !Array.isArray(value) && typeof value === 'object'
+      ? Object.fromEntries(Object.keys(value).sort().map(field => [field, value[field]])) : value)).digest('hex') : null;
+  const previous = keyHash && store.orders.find(row => row.clientId === user.id && row.expressOrder?.askPriceSend?.keyHash === keyHash);
+  if (previous) {
+    if (previous.expressOrder.askPriceSend.fingerprint !== fingerprint) fail(409, 'idempotency_key_conflict');
+    if (previous.removedAt) fail(409, 'express_ask_price_closed');
+    return { status: 201, body: expressClientProjection({ order: publicMatchedOrder(store, previous) }), mutated: false };
+  }
+  if (body.acceptFirst !== true || body.looksRight !== true || body.selection != null || body.payment != null) {
+    fail(400, 'invalid_express_ask_price');
+  }
+  if (!Array.isArray(body.files) || !body.files.length || body.files.length > 20) fail(400, 'invalid_express_files');
+  const productType = body.productType || 'documents';
+  const settings = expressPriceSettings(productType);
+  if (!settings) fail(400, 'invalid_express_product_type');
+  if (!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400, 'invalid_fulfillment_mode');
+  const location = expressPoint(body.fulfillmentMode === 'delivery' ? body.dropoff : body.location);
+  const prints = body.files.map(input => {
+    record(input, 'file');
+    if (input.catalogItemId != null || settings.pricePath && !isExpressPrintV2(input)) fail(400, 'invalid_express_ask_price');
+    return { ...input, ...(isExpressPrintV2(input) ? normalizeExpressPrint(input, productType) : {}), productType };
+  });
+  const shop = askPriceShops(store, user, { ...body, files: prints, productType, location }, at).find(row => row.supplierId === body.supplierId);
+  if (!shop) fail(409, 'express_ask_price_unavailable');
+  const transientKeys = ['catalogItems','catalogOptionGroups','catalogOptions','supplierServices','supplierServiceFileFormats','cartLines'];
+  const original = Object.fromEntries(transientKeys.map(key => [key, store[key]]));
+  let placed;
+  try {
+    for (const key of transientKeys) store[key] = [...(store[key] || [])];
+    const selections = askPriceSelections(prints);
+    const catalogItemIds = [];
+    for (const [key, { config, print }] of selections) {
+      if (!config.pricePath && !config.papers.includes(print.paper)) fail(400, 'invalid_express_print');
+      if (config.pricePath && (!print.planType || !print.ink)) fail(400, 'invalid_express_print');
+      catalogItemIds.push(askPriceListing(store, shop.supplierId, config, key, print, { id, at }, true).id);
+    }
+    const { cart, lines } = createExpressDraft(store, user, body, id, at, null, null, { askPriceShop: { ...shop, catalogItemIds } });
+    store.cartLines.push(...lines);
+    placed = checkout(store, user, cart, body, id, at, req, { askPrice: true }).order;
+  } finally {
+    Object.assign(store, original);
+  }
+  const order = store.orders.find(row => row.id === placed.id);
+  if (keyHash) order.expressOrder.askPriceSend = { keyHash, fingerprint };
+  beginAcceptFirst(store, order, { at, createId: id });
+  return { status: 201, body: expressClientProjection({ order: publicMatchedOrder(store, order) }), mutated: true };
 }

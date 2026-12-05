@@ -101,7 +101,7 @@ export async function signArtworkAttachments(body, { findFile, authorizeRead, pr
     // Serialize copies of the same file: reuse a success, but let a later
     // occurrence retry a failed presign just as the original traversal did.
     const attempt = (pending.get(file.fileId) || Promise.resolve()).catch(() => {}).then(async () => {
-      if (!signed.has(file.fileId)) signed.set(file.fileId, await presignGet(file.objectKey));
+      if (!signed.has(file.fileId)) signed.set(file.fileId, await presignGet(file.objectKey, file));
       return signed.get(file.fileId);
     });
     pending.set(file.fileId, attempt);

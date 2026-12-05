@@ -1,3 +1,6 @@
+import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementCount,
+  replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
+import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { publicExpressPrint } from './express-shop-pricing.js';
@@ -11,6 +14,7 @@ import { assertDocumentRequest } from './document-capabilities.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
+import { expressOrderProduct, expressPriceSettings, expressProductForOrder, listingExpress } from './express.js';
 import { publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { publicShopRating, shopJobsAhead } from './shop-rating.js';
@@ -25,13 +29,14 @@ import { privilegedAdminMemberships, queueOrderInvalidate } from './notification
 import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
 import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
 
 export const EXPRESS_ACCEPT_MS = 5 * 60_000;
 /** Accept-first refusals are routed by express-accept-first.js, registered at load
  * to keep this module free of an import cycle with checkout. */
 let acceptFirstRefusal = null;
 export function onAcceptFirstRefusal(handler) { acceptFirstRefusal = handler; }
-export function expressFail(status, code) { throw Object.assign(new Error(code), {status, code}); }
+export function expressFail(status, code, message = code) { throw Object.assign(new Error(message), {status, code}); }
 export function expressRates(settings) { return settings?.expressRates ?? {bwMinor:300,colourMinor:500}; }
 export function validateExpressRates(rates) {
   if (!rates || typeof rates !== 'object' || Array.isArray(rates) || Object.keys(rates).some(k=>!['bwMinor','colourMinor'].includes(k))
@@ -49,7 +54,7 @@ export function expressLinePrice(line) {
     return {unit:'per_page',quantity,unitRateMinor:rates.size===1?pages[0].priceMinor:0,billableMilliUnits:Number(units),lineSubtotalMinor:Number(value)};
   }
   const rate=line.expressPrint?.rateMinor, pages=line.documentPages?.printed, quantity=line.quantity;
-  if (![rate,pages,quantity].every(n=>Number.isSafeInteger(n)&&n>0)) expressFail(400,'invalid_express_print');
+  if (!(Number.isSafeInteger(rate) && (rate > 0 || rate === 0 && line.expressPrint.askPrice === true)) || ![pages,quantity].every(n=>Number.isSafeInteger(n)&&n>0)) expressFail(400,'invalid_express_print');
   const value=BigInt(rate)*BigInt(pages)*BigInt(quantity), units=BigInt(pages)*BigInt(quantity)*1000n;
   if(value>BigInt(Number.MAX_SAFE_INTEGER)||units>BigInt(Number.MAX_SAFE_INTEGER)) expressFail(400,'invalid_money');
   return {unit:'per_page',quantity,unitRateMinor:rate,billableMilliUnits:Number(units),lineSubtotalMinor:Number(value)};
@@ -57,6 +62,11 @@ export function expressLinePrice(line) {
 export function expressPoint(point) {
   if(!point || !Number.isFinite(point.lat)||!Number.isFinite(point.lng)||Math.abs(point.lat)>90||Math.abs(point.lng)>180) expressFail(400,'invalid_express_location');
   return {lat:point.lat,lng:point.lng,...(typeof point.label==='string'?{label:point.label.slice(0,500)}:{})};
+}
+export function expressProductListing(item, productType) {
+  const config = expressPriceSettings(productType);
+  return config?.pricingUnits.includes(item.pricingUnit) && item.subcategoryCode === config.subcategoryCode
+    && (!config.pricePath || !item.pricedByColour);
 }
 /** Shop cards use the fastest listing; an actual job must fit its selected work. */
 export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode, at) {
@@ -67,13 +77,14 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   const {projection}=projectListingGroup(store,lines,{now:at});
   if(fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents'}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
+    if(forMap && !shopVisibleTo(profile,user))continue;
     const supplierId=profile.userId, supplier=store.users.find(u=>u.id===supplierId);
     if(profile.homePrinter&&(productType!=='documents'||homePrinterStatus(store,profile,at).newOrdersPaused
       ||fulfillmentMode==='pickup'&&!homePrinterStatus(store,profile,at).allowHomePickup))continue;
@@ -83,13 +94,12 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       || blockers(supplierId,profile).some(code=>!includeClosed||code!=='shop_closed') || profile.expressEnabled===false) continue;
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
-    const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && item.express===true
-      && (productType==='plans'?['per_page','per_unit'].includes(item.pricingUnit)&&item.subcategoryCode==='blueprint_cad_plotting'&&!item.pricedByColour
-        :item.pricingUnit==='per_page' && item.subcategoryCode==='document_printing') && publicCatalogItem(listingStore,item,{at}));
+    const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item)
+      && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true}));
     if(!listings.length) continue;
     if(productType==='plans'&&availability?.nightWindow)continue;
     const jobsAhead=shopJobsAhead(store,supplierId);
-    const hours=Math.min(...listings.map(item=>publicCatalogItem(listingStore,item,{at}).turnaroundHours||1));
+    const hours=Math.min(...listings.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
     let projection;
     try { projection=availability?(projectExpressNightFinish(store,supplierId,hours,at) || projectShopFinish(store,{supplierId,turnaroundHours:hours,units:1,now:at})).projection:{promiseBy:null}; }
     catch(error) { if(error.code==='express_night_capacity')continue;throw error; }
@@ -138,14 +148,58 @@ export function publicExpress(order,user) {
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
+  if (result.printSettings && replacementCount(order)) {
+    const withdrawn = e.fileReplacementRefund || replacementHistory(order).some(row => row.successorOrderId);
+    result.printSettings = shop && withdrawn ? [] : expressProductionPrints(order, { includePending: shop });
+  }
   if(own&&!staff&&!shop) {
     if(order.groupOrder)result.printSettings=result.printSettings.filter(p=>p.groupMemberId===user.id);
   }
   if(result.printSettings)result.printSettings=result.printSettings.map(print=>publicExpressPrint(print,user?.role));
+  if (e.acceptFlow === 2 && (own || staff || shop)) {
+    result.product = expressProductForOrder(order);
+    if (e.askPrice) result.askPrice = true;
+    if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+  }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
+  else if ((own || staff) && e.fileReplacementRefund) {
+    result.reroute = rerouteProjection(order);
+    result.request = { requestId: e.requestId || order.id, attempt: e.attempt || 1,
+      previousOrderId: e.previousOrderId || null, nextOrderId: e.reroute?.nextOrderId || null };
+  }
+  const visibleHistory = replacementHistory(order).filter(row => !shop || !['awaiting_payment', 'payment_cancelled', 'payment_expired'].includes(row.shopAnswer));
+  if ((own || staff || shop) && (visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
+    const pending = pendingReplacement(order);
+    const latest = visibleHistory.at(-1);
+    const earnings = pending && replacementPaidBasis(order).principalMinor;
+    result.fileReplacement = {
+      changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
+      ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null, payment: replacementPaymentView(latest),
+        ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId, status: e.fileReplacementRefund.status,
+          amountMinor: e.fileReplacementRefund.amountMinor } } : {}) } : {}),
+      pending: pending ? { ...replacementSummary(pending), printSettings: publicExpressPrint(pending.print,user.role),
+        ...(shop || staff ? { shopEarningsMinor: earnings, previousShopEarningsMinor: earnings - (pending.payment?.principalMinor || 0) } : {}) } : null,
+      latest: latest ? replacementSummary(latest) : null,
+    };
+  }
+  if ((own || staff || shop) && result.product && replacementHistory(order).some(row => row.shopAnswer === 'accepted')) {
+    const prints = expressProductionPrints(order);
+    result.product = expressOrderProduct(e.routing?.productType, prints);
+    if (result.money) result.money.printedPages = result.product.unitCount;
+  }
   return ['staff','manager'].includes(user?.shopRole) ? staffExpressProjection(result) : result;
 }
-const HELD_REROUTE=['price_check','exhausted','retrying'];
+const REROUTE_OPTIONS = { price_check: ['accept', 'pick', 'cancel'], exhausted: ['search_away', 'keep_trying', 'pick', 'cancel'],
+  retrying: ['pick', 'cancel'], discussion_choice: ['same_price', 'find_shop', 'cancel'], discussion_map: ['pick', 'cancel'] };
+function rerouteProjection(order) {
+  const e = order.expressOrder, r = e.reroute;
+  return r ? { status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
+    candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
+    ...(e.askPrice && r.status === 'discussion_choice' ? { samePriceAvailable: false } : {}),
+    options:order.state==='supplier_assigned' || (order.state==='cancelled' && e.fileReplacementRefund?.status==='paid')
+      ? REROUTE_OPTIONS[r.status] ?? [] : [],
+    ...(['discussion_choice', 'discussion_map'].includes(r.status) ? { excludedSupplierIds: [...(e.routing.triedSupplierIds || [order.supplierId])] } : {})} : null;
+}
 /** Accept-first facts. The client sees its own price breakdown (shop price, GRIDGO
  * fee, delivery, discounts) but never payout stages; shops see only their offer. */
 function acceptFirstProjection(order,{own,staff,shop}) {
@@ -156,16 +210,23 @@ function acceptFirstProjection(order,{own,staff,shop}) {
     ...(e.shopExtras?{shopExtras:publicShopExtras(order)}:{})}:out;
   Object.assign(out, e.answerTime || {averageAnswerSeconds:null,answerTimeSampleCount:0,answerTimeWindowDays:30});
   if(own&&homePrinterNameVisible(order,{id:order.clientId,role:'client'}))out.homePrinterFirstName=order.homePrinter.firstName||null;
-  const r=e.reroute;
-  out.reroute=r?{status:r.status,at:r.at,expiresAt:r.expiresAt||null,reason:r.reason||null,nextOrderId:r.nextOrderId||null,retryUntil:r.retryUntil||null,
-    candidate:r.candidate?structuredClone(r.candidate):null,searchAway:r.searchAway?structuredClone(r.searchAway):null,
-    options:HELD_REROUTE.includes(r.status)&&order.state==='supplier_assigned'?({price_check:['accept','pick','cancel'],exhausted:['search_away','keep_trying','pick','cancel'],retrying:['pick','cancel']})[r.status]:[]}:null;
+  out.reroute=rerouteProjection(order);
   out.shopExtras=publicShopExtras(order);
   const schedule=order.serviceFeeSchedule;
   out.money={printingMinor:order.expressOrder?.shopExtras?.printingMinor??order.supplierSubtotalMinor,extrasMinor:order.expressOrder?.shopExtras?.appliedAt?order.expressOrder.shopExtras.price.extrasMinor:0,gridgoFeeMinor:order.grossServiceFeeMinor??order.serviceFeeMinor,
     feeRule:schedule?.version===3?{minimumMinor:schedule.minimumMinor,rateBasisPoints:schedule.rateBps,applied:order.serviceFeeWorking?.[0]?.applied??null,roundTotalUpToMinor:schedule.roundTotalUpToMinor}:null,
     deliveryFeeMinor:order.deliveryFeeMinor,discountMinor:(order.organizationDiscountMinor||0)+(order.voucherDiscountMinor||0)+(order.memberPerkMinor||0),totalMinor:order.totalMinor,
     printedPages:(e.printSettings||[]).reduce((sum,p)=>sum+(p.pages?.printed||0)*(p.copies||1),0)};
+  const replacement = paidReplacementTotals(order);
+  if (replacement.totalMinor) {
+    out.money.printingMinor += replacement.principalMinor;
+    out.money.gridgoFeeMinor += replacement.grossFeeMinor;
+    out.money.discountMinor += replacement.grossFeeMinor - replacement.feeMinor;
+    out.money.totalMinor += replacement.totalMinor;
+  }
+  if (e.askPrice && e.priceDiscussion?.status !== 'agreed') {
+    Object.assign(out.money, { printingMinor: null, gridgoFeeMinor: null, discountMinor: null, totalMinor: null });
+  }
   out.payment={method:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease?structuredClone(e.paymentRelease):null,
     review:e.paymentReview?structuredClone(e.paymentReview):null,status:order.payments?.initial?.status||null,
     options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(e.paymentOptions||null):null};
@@ -180,17 +241,17 @@ function acceptFirstProjection(order,{own,staff,shop}) {
 }
 export function startExpressAcceptance(order,at,settings) {
   if(order.expressOrder?.acceptFlow===2) {
-    const seconds=shopMoneySettings(settings).acceptanceSeconds;
+    const seconds=order.expressOrder.askPrice ? EXPRESS_ACCEPT_FIRST_MS / 1000 : shopMoneySettings(settings).acceptanceSeconds;
     order.shopAcceptance={supplierId:order.supplierId,assignedAt:at,deadlineAt:new Date(Date.parse(at)+seconds*1000).toISOString(),windowSeconds:seconds,status:'pending'};
     return;
   }
   order.shopAcceptance={supplierId:order.supplierId,assignedAt:at,deadlineAt:new Date(Date.parse(order.groupOrder?.shopDecision?.status==='pending'?order.groupOrder.shopDecision.deadlineAt:at)+EXPRESS_ACCEPT_MS).toISOString(),workingMinutes:5,status:'pending'};
   order.expressOrder.events.push({state:'sending',supplierId:order.supplierId,at});
 }
-export function expressEvent(store,order,state,{at,id,actorId=null,reason=null}) {
+export function expressEvent(store,order,state,{at,id,actorId=null,actorRole=actorId?'supplier':'system',reason=null}) {
   order.updatedAt=at;
   (order.expressOrder.events||=[]).push({state,at,supplierId:order.supplierId});
-  (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole:actorId?'supplier':'system',action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
+  (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole,action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
   for(const recipient of [{userId:order.clientId,role:'client'},{userId:order.supplierId,role:'supplier'},...privilegedAdminMemberships(store)].filter(r=>!order.groupOrder||r.userId!==order.clientId)) {
     (store.notifications||=[]).push({id:id('ntf'),at,userId:recipient.userId,appRole:recipient.role,type:'express_order',orderId:order.id,title:'Express order update',body:`Your Express order is ${state.replaceAll('_',' ')}.`,read:false});
   }
@@ -204,7 +265,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   if(e.acceptFlow!==2)recordHomeOffer(store,previous,kind,at);
   e.declines++;e.declinedSupplierIds=[...new Set([...(e.declinedSupplierIds||[]),previous])];
   order.shopAcceptance.status=kind;
-  if(kind==='timed_out')recordMissedOffer(store,order,{at,id});
+  if(kind==='timed_out' && !e.askPrice)recordMissedOffer(store,order,{at,id});
   e.events.push({state:kind,at,supplierId:previous,reason:kind==='timed_out'?(e.acceptFlow===2?`No response within ${order.shopAcceptance.windowSeconds||60} seconds.`:'No response within five minutes.'):reason});
   // Declines affect acceptance only; missed offers also drive availability.
   if(e.acceptFlow===2&&['declined','timed_out'].includes(kind)) {
@@ -243,15 +304,17 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
 }
 export function createExpressSnapshot(cart,lines,at,{pickupPin=false}={}) {
  const routing=lines[0].expressPrint?.routing;
- return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
-  ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
-  ...(routing?{acceptFlow:2,routing:structuredClone(routing)}:{}),
-  // Version 2 has no counter code until the client taps "I'm on my way" (src/pickup-pin.js).
-  ...(pickupPin?{handoverVersion:PICKUP_PIN_VERSION}:{pickupCode:String(randomInt(1000000)).padStart(6,'0')}),events:[{state:'sending',at,supplierId:lines[0].supplierId}],
-  printSettings:lines.map(line=>({...((line.expressPrint.groupMemberId)?{groupMemberId:line.expressPrint.groupMemberId,groupMemberName:line.expressPrint.groupMemberName}:{}),...(line.expressPrint.printVersion===2?structuredClone(line.expressPrint):{}),fileId:line.expressPrint.outputFileId||line.artworkFileId,...(line.expressPrint.outputFileId?{sourceFileId:line.artworkFileId,outputAlreadyApplied:true,productionPrint:{layout:'actual_size_centered',orientation:'auto',colour:'as_prepared',pageRange:null}}:{}),pages:structuredClone(line.documentPages),copies:line.quantity,
+ const printSettings=lines.map(line=>({...((line.expressPrint.groupMemberId)?{groupMemberId:line.expressPrint.groupMemberId,groupMemberName:line.expressPrint.groupMemberName}:{}),...(line.expressPrint.printVersion===2?structuredClone(line.expressPrint):{}),fileId:line.expressPrint.outputFileId||line.artworkFileId,...(line.expressPrint.outputFileId?{sourceFileId:line.artworkFileId,outputAlreadyApplied:true,productionPrint:{layout:'actual_size_centered',orientation:'auto',colour:'as_prepared',pageRange:null}}:{}),pages:structuredClone(line.documentPages),copies:line.quantity,
     colour:line.expressPrint.colour,paper:line.expressPrint.paper,paperStock:line.expressPrint.paperStock,sides:line.expressPrint.sides,
     ...(line.expressPrint.productType?{productType:line.expressPrint.productType}:{}),
-    ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}))};
+    ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}));
+ return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
+  ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
+  ...(routing?{acceptFlow:2,routing:structuredClone(routing),
+    product:expressOrderProduct(routing.productType,printSettings,lines.reduce((total,line)=>total+expressLinePrice(line).billableMilliUnits/1000,0))}:{}),
+  // Version 2 has no counter code until the client taps "I'm on my way" (src/pickup-pin.js).
+  ...(pickupPin?{handoverVersion:PICKUP_PIN_VERSION}:{pickupCode:String(randomInt(1000000)).padStart(6,'0')}),events:[{state:'sending',at,supplierId:lines[0].supplierId}],
+  printSettings};
 }
 
 export function assertExpressPaymentSubmission(order,at) {
@@ -314,7 +377,7 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
  const lines=[];
  for(const print of settings) {
   const compatible=shop.catalogItemIds.flatMap(itemId=>{
-   const item=store.catalogItems.find(row=>row.id===itemId), listing=item&&publicCatalogItem(store,item);
+   const item=store.catalogItems.find(row=>row.id===itemId), listing=item&&publicCatalogItem(store,item,{express:true});
    const file=store.files.find(row=>row.fileId===print.fileId);
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
    try { const standard=expressCatalogOptions(store,item,print);if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];return [{item,listing}]; } catch(error) {if(error.status)return [];throw error;}
@@ -329,8 +392,15 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
  return true;
 }
 
+function expressPlanSizeMatches(label, paper) {
+ const dimensions = /^(\d+)\s*(?:["”″]|'{1,2}|in(?:ch(?:es)?)?)?\s*(?:x|×|by)\s*(\d+)\s*(?:["”″]|'{1,2}|in(?:ch(?:es)?)?)?$/.exec(label);
+ if (!dimensions) return label === paper;
+ const [, width, height] = dimensions;
+ return paper === `${width}x${height}` || paper === `${height}x${width}`;
+}
+
 /** Express offers only its standard print controls, never custom paid add-ons. */
-export function expressCatalogOptions(store,item,print,{ownPrice=false}={}) {
+export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false}={}) {
  assertDocumentRequest(store,item,{expressPrint:print});
  const normalize=value=>String(value||'').trim().toLowerCase().replace(/\s+/g,' ');
  const optionIds=[];let paperStock=null,hasA3=false;
@@ -348,7 +418,7 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false}={}) {
      const pattern={a4:/\ba4\b/,a3:/\ba3\b/,a2:/\ba2\b|20x30/,a1:/\ba1\b|24x36/,a0:/\ba0\b/,'30x40':/30x40/,short:/short|letter|8[.]5.*11/,long:/long|folio|legal|8[.]5.*13/}[print.paper];
      chosen=group.options.find(o=>{
        const label=normalize(o.specBinding?.value||o.label);
-       if(print.printVersion===2&&print.productType==='plans')return label.replace(/\s/g,'').replace(/[×]/g,'x').replace(/in(?:ches)?$/,'')===print.paper;
+       if(print.printVersion===2&&print.productType==='plans')return expressPlanSizeMatches(label,print.paper);
        return pattern?.test(label);
      });
      if(print.paper==='a3'&&chosen)hasA3=true;
@@ -364,7 +434,7 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false}={}) {
  if(print.paper==='a3'&&!hasA3)expressFail(409,'express_listing_configuration_required');
  const priced=selectedCatalogPrice(store,item,optionIds);
  const ownTier=item.expressPricing?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
- const rateMinor=ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
- if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
+ const rateMinor=unpriced?0:ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
+ if(!unpriced&&(!Number.isSafeInteger(rateMinor)||rateMinor<=0))expressFail(409,'express_listing_configuration_required');
  return {optionIds,paperStock,rateMinor};
 }

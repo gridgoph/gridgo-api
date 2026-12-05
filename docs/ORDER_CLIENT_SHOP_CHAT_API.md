@@ -70,6 +70,10 @@ Clients receive an `orders` invalidate, the current shop a `jobs` invalidate, an
 
 ## Express order chat and shared shop inbox
 
+Express conversations also carry system lines and price cards for the
+[price discussion flow](EXPRESS_API.md#price-discussion). The chat
+projection includes the server deadlines and result for that discussion.
+
 Report **2F969819**, API tracker gridgoph/gridgo-api#452. Apply forward migrations
 `1795809100000_express_order_chat`, `1795809101000_chat_message_positions` and
 `1795809102000_express_chat_extras` before deploying this API.

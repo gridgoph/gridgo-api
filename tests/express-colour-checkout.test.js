@@ -60,21 +60,61 @@ test('fresh shops without tiers use approved shop B&W/colour rates and Light def
  assert.deepEqual(line.expressPrint.pagePricing.pages.map(p=>p.priceMinor),[200,700,200]);
  assert.equal(line.expressPrint.pagePricing.subtotalMinor,2200);
 });
-test('Plans use explicit shop prices for the exact type and dimensions',async()=>{
+test('Plans carry the prepared orientation through shop quotes, draft and checkout at the exact listed rate',async()=>{
  const {store,file,call}=setup();
  for(const item of store.catalogItems)Object.assign(item,{subcategoryCode:'blueprint_cad_plotting',expressPricing:{plans:{whiteprint:{'20x30':{bw:3000,colour:6000},a2:{bw:2000,colour:4000}},blue_paper:{'20x30':{blue:3500}}}}});
+ const item = store.catalogItems.find(item => item.supplierId === 'shop_a');
+ store.catalogOptionGroups.push({ id: 'plan_sizes', catalogItemId: item.id, name: 'Size', kind: 'spec', required: true });
+ store.catalogOptions.push({ id: 'plan_20x30', optionGroupId: 'plan_sizes', label: '20" x 30"', active: true, priceModifierMinor: 0 });
  const plan={fileId:file.fileId,copies:2,paper:'20x30',planType:'whiteprint',colour:'bw',sides:'one',orientation:'auto',layout:'fit_to_paper',acceptedWarnings:[]};
  const variant=ensureExpressPreview(store,file,plan,'plans',AT);Object.assign(variant.analysis,{status:'failed',error:'colour_print_resolution_limit'});
- const draft=await call('POST','/express/drafts',{supplierId:'shop_a',location,fulfillmentMode:'pickup',productType:'plans',files:[plan]});
+ const request = { location, fulfillmentMode: 'pickup', productType: 'plans', acceptFirst:true, files: [plan] };
+ const map = await call('POST', '/express/shops', request);
+ const draft = await call('POST', '/express/drafts', { ...request, supplierId: 'shop_a' });
+ assert.equal(map.body.shops.find(shop => shop.supplierId === 'shop_a')?.price?.totalMinor, draft.body.quote.totalMinor);
  const line=store.cartLines.find(l=>l.cartId===draft.body.cartId);assert.equal(line.expressPrint.rateMinor,3000);assert.equal(line.expressPrint.planType,'whiteprint');
  assert.equal(line.expressPrint.renderStatus,'fallback');assert.equal(line.expressPrint.paper,'20x30');
- for(const change of [{orientation:'portrait'},{sides:'two'},{planType:'blue_paper',colour:'colour'},{paper:'a4'}])await assert.rejects(call('POST','/express/drafts',{supplierId:'shop_a',location,fulfillmentMode:'pickup',productType:'plans',files:[{...plan,...change}]}));
+ for(const change of [{sides:'two'},{planType:'blue_paper',colour:'colour'},{paper:'a4'}])await assert.rejects(call('POST','/express/drafts',{...request,supplierId:'shop_a',files:[{...plan,...change}]}));
+
+ const portrait={...plan,orientation:'portrait'};
+ const {analysis,key}=ensureExpressPreview(store,file,portrait,'plans',AT);
+ Object.assign(analysis,{status:'ready',outputFileId:'prepared_plan',pages:[{page:1,outputPage:1,strongColourBps:10,printColour:'bw'}]});
+ store.files.push({...structuredClone(file),fileId:'prepared_plan',colourAnalyses:[],expressRendering:{key,sourceFileId:file.fileId},references:[]});
+ const chosen={...request,files:[{...portrait,previewKey:key}]};
+ const portraitMap=await call('POST','/express/shops',chosen);
+ assert.deepEqual(portraitMap.body.shops.map(shop=>[shop.supplierId,shop.price?.totalMinor]),map.body.shops.map(shop=>[shop.supplierId,shop.price?.totalMinor]));
+ const updated=await call('POST','/express/drafts',{...chosen,supplierId:'shop_a'});
+ assert.equal(updated.body.quote.totalMinor,draft.body.quote.totalMinor);
+ assert.equal(updated.body.printPreview[0].orientation,'portrait');
+ await assert.rejects(call('POST','/express/drafts',{...chosen,supplierId:'shop_a',files:[{...chosen.files[0],orientation:'landscape'}]}),{code:'express_preview_required'});
+ const placed=await call('POST',`/me/carts/${updated.body.cartId}/checkout`,{looksRight:true,expressConfirmation:updated.body.confirmation});
+ const order=store.orders.find(o=>o.id===placed.body.order.id);
+ assert.equal(order.totalMinor,updated.body.quote.totalMinor);
+ assert.equal(order.expressOrder.printSettings[0].orientation,'portrait');
+ assert.equal(order.expressOrder.printSettings[0].fileId,'prepared_plan');
+ assert.equal(store.orderLineItems.find(l=>l.orderId===order.id).expressPrint.orientation,'portrait');
 });
 test('preview rejects another client file and unsupported sources expose fallback rather than waiting forever',async()=>{
  const {store,file,call}=setup();file.ownerId='someone_else';
  await assert.rejects(call('POST','/express/preview',{files:[input]}),e=>e.status===409 && e.code==='file_not_ready');
  file.ownerId='user_client';file.detectedContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document';
  const result=await call('POST','/express/preview',{files:[input]});assert.equal(result.status,200);assert.equal(result.body.files[0].status,'failed');assert.equal(result.body.files[0].fallback.originalFile,true);
+});
+
+test('Plans can prepare again after a cached failure at the former document raster limit',async()=>{
+ const {store,file,call}=setup();
+ const plan={...input,paper:'20x30',planType:'whiteprint',colour:'bw'};
+ const {analysis,key}=ensureExpressPreview(store,file,plan,'plans',AT);
+ Object.assign(analysis,{status:'failed',error:'colour_print_resolution_limit',completedAt:'2026-09-23T00:59:00.000Z'});
+ const request={productType:'plans',files:[plan]};
+ const retry=await call('POST','/express/preview',request);
+ assert.equal(retry.status,202);
+ assert.equal(retry.body.files[0].analysisKey,key);
+ assert.equal(file.colourAnalyses.length,1);
+ Object.assign(file.colourAnalyses[0],{status:'failed',error:'colour_plan_resolution_limit',completedAt:'2026-09-23T00:59:00.000Z'});
+ const oversized=await call('POST','/express/preview',request);
+ assert.equal(oversized.status,200);
+ assert.equal(oversized.body.files[0].fallback.reason,'colour_plan_resolution_limit');
 });
 
 test('pending preparation reports a preview state before shop selection',async()=>{

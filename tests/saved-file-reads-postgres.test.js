@@ -88,7 +88,7 @@ test('saved-file graph transfers only one page and a quota aggregate under unrel
   const database = createDatabase(process.env); t.after(() => database.close());
   await setup(database);
   assert.ok(isHotReadPath('/me/files'));
-  assert.equal(isHotReadPath('/files/file/preview-url'), false);
+  assert.equal(isHotReadPath('/files/file/preview-url'), true);
   const sample = async () => {
     const { db, queries } = instrument(database);
     const store = await loadHotReadStore(db, 'clerk_client', '/me/files');

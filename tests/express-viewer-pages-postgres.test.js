@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createDatabase} from '../src/database.js';
-import {loadStore,saveStore,loadHotReadStore} from '../src/postgres-store.js';
+import {loadStore,saveStore,loadHotReadStore,readFileRecord,saveArtworkPreviewPage} from '../src/postgres-store.js';
 import {resetDatabase} from './fixtures/reset-database.js';
 import {fixture,actors,AT} from './fixtures/reschedule.js';
 import {apiForTest} from './fixtures/reschedule-http.js';
@@ -64,7 +64,7 @@ test('Express preview page paths, scoped order shop identity, and private signed
  assert.equal(list.body.orders[0].shopName,detail.body.order.shopName);
  assert.match(list.body.orders[0].logo.downloadUrl,/X-Amz-Signature=/);
  for(const actor of ['client','supplier','ops','admin']) {
-  const result=await api(actor,'GET','/files/prepared/preview-url?page=2');
+  const result=await api(actor,'GET','/files/prepared/preview-url?page=2',undefined,{waitForStorage:true});
   assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(result.body.page,2);
   assert.match(result.body.url,/preview-v1.page-2.png/);
   assert.match(result.headers.get('cache-control'),/private, no-store/);
@@ -96,8 +96,9 @@ test('deletion during later-page conversion never recreates cached bytes, and ho
  await assert.rejects(retention.deleteEarly('prepared',actors.admin,'Test deletion'),{code:'file_retention_hold'});
  assert.equal(objects.size,3);
  await db.query("DELETE FROM claims WHERE id='hold'");
- const previews=createArtworkPreviews({database:db,load,save,storage,render:async()=>{started();await rendered;return Buffer.from('png');}});
- const resolving=previews.resolve('prepared',{page:2,sourcePath:'/unused-test-render-input',authorize:(store,file)=>authorizeFileRead(actors.client,store,file)});
+ const previews=createArtworkPreviews({database:db,readFile:(id,opts)=>readFileRecord(db,id,opts),savePage:(...args)=>saveArtworkPreviewPage(db,...args),storage,render:async()=>{started();await rendered;return Buffer.from('png');}});
+ const resolving=previews.resolve('prepared',{page:2,loadRead:()=>loadHotReadStore(db,'clerk_client','/files/prepared/preview-url'),
+  sourcePath:'/unused-test-render-input',authorize:(store,file)=>authorizeFileRead(actors.client,store,file)});
  const refused=assert.rejects(resolving,{code:'file_not_found'});
  await rendering;
  await retention.deleteEarly('prepared',actors.admin,'Test deletion');release();await refused;

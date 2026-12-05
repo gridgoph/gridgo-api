@@ -12,7 +12,8 @@ export function renderExpressPrintInWorker(source,file,request) {
   worker.once('message',result=>{
    if(result.error)return fail(/^colour_[a-z_]+$/.test(result.error)?result.error:'colour_print_worker_failed');
    if(!Array.isArray(result.pages)||!(result.bytes instanceof Uint8Array)||result.bytes.length>64*1024*1024)return fail('colour_print_worker_failed');
-   settled=true;resolve({pages:result.pages,bytes:Buffer.from(result.bytes)});
+   const {buffer,byteOffset,byteLength}=result.bytes;
+   settled=true;resolve({pages:result.pages,bytes:Buffer.from(buffer,byteOffset,byteLength)});
   });
   worker.once('error',()=>fail('colour_print_worker_failed'));
   worker.once('exit',()=>{if(!settled)fail('colour_print_worker_failed');});

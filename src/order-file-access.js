@@ -1,3 +1,4 @@
+import { replacementArtworkAllowed } from './express-replacement-policy.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { supplierArtworkReleased } from "./artwork-gates.js";
 
@@ -14,6 +15,10 @@ export function canReadOrderArtwork(user, store, order, fileId, purpose, file = 
   if (!["supplier", "rider"].includes(user.role)) return false;
 
   if (user.role === "supplier" && !supplierArtworkReleased(order)) return false;
+  if (purpose === 'artwork') {
+    const replacement = replacementArtworkAllowed(order, fileId);
+    if (replacement != null) return replacement && (user.role === 'supplier' ? order.supplierId === user.id : order.riderId === user.id);
+  }
   const partyField = user.role === "supplier" ? "supplierId" : "riderId";
   const jobs = (store?.orderJobs || []).filter((job) => job.orderId === order.id);
   const ownJobs = new Set(jobs.filter((job) => job[partyField] === user.id).map((job) => job.id));

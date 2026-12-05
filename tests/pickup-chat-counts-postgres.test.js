@@ -110,10 +110,14 @@ test('HTTP order/job lists batch unread work while details retain the single-ord
     const offset = output.length;
     const result = await api(caller,'GET',path);
     assert.equal(result.status, 200);
-    // The request log follows all query logs on the same stdout pipe.
-    for (let i = 0; !output.slice(offset).includes(`GET ${path} 200`) && i < 300; i++) await new Promise(resolve => setTimeout(resolve,10));
-    assert.ok(output.slice(offset).includes(`GET ${path} 200`));
-    assert.equal(output.slice(offset).split('__PICKUP_UNREAD__').length-1, expectedQueries, `${caller} ${path}`);
+    // The correlated request log follows all query logs on the same stdout pipe.
+    const requestId = result.headers.get('X-Request-Id');
+    assert.ok(requestId);
+    const marker = ` request_id=${requestId} `;
+    for (let i = 0; !output.includes(marker, offset) && i < 300; i++) await new Promise(resolve => setTimeout(resolve,10));
+    const completed = output.indexOf(marker, offset);
+    assert.ok(completed >= offset, `completion log for ${caller} ${path}`);
+    assert.equal(output.slice(offset, completed).split('__PICKUP_UNREAD__').length-1, expectedQueries, `${caller} ${path}`);
     return result.body;
   };
   for (const path of ['/orders','/jobs']) {

@@ -50,6 +50,13 @@ The database files live only on the explicitly named volume `gridgo_postgres_dat
 
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
 
+Caddy should stream `POST /files` to `gridgo-api:8787` without request buffering.
+If Caddy applies a body limit on that route, set it above the API's 100,000,000-byte
+multipart limit so Caddy can pass through the API's structured size refusals.
+The public Cloudflare path budgets 100,000,000 bytes for the entire request body.
+The API caps artwork and eligible proofs at 99,000,000 bytes to leave room for
+multipart framing. See [File upload intake](STORAGE_API.md#post-files--streamed-upload).
+
 The API image carries Alpine `fontconfig`, `font-urw-base35` and `font-dejavu`.
 The image installs `deploy/99-gridgo-pdf-fonts.conf` so Helvetica/Arial resolve
 to Nimbus Sans, Times to Nimbus Roman, Courier to Nimbus Mono PS, Symbol to
@@ -318,6 +325,24 @@ curl -si -H 'Origin: https://not-gridgo.example' https://gridgo-api.talasora.com
 
 The first response echoes the dashboard origin; the second is `403 origin_not_allowed`.
 
+### Request correlation
+
+The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.
+It generates a UUID for missing or invalid values. Send the same opaque ID
+through the client and proxy and use `request_id` to find the API log entry.
+Logs use fixed route names or templates and record timings, status and whether
+the response closed early. Compare the API entry to the caller's time to first
+byte and body completion to isolate time outside the API.
+
+`Server-Timing` reports milliseconds through the first response headers.
+`auth` covers verification and authorization preparation, `pool` and `lock`
+cover transaction connection checkout and advisory lock acquisition, `load`
+and `save` cover store work, and `commit` covers SQL commits. Load and save
+can include transaction phases. `work` is the remaining time, including
+body parsing, routing, projection and signing. The log's total measures
+through response finish or early close. Deferred operations after headers
+are outside the header timings. Allowed browser origins can use both headers.
+
 ## 8. PostgreSQL backup
 
 Back up PostgreSQL and MinIO together closely enough to meet the captain's recovery-point objective. A database file-metadata record without its matching object (or vice versa) requires reconciliation.
@@ -566,6 +591,12 @@ the domain lock and initializes the marker dirty, so existing compatibility
 duration corrections run through the next full audited request or the one-second
 upkeep sweep. Only a complete synchronized writer clears it. Apply this migration
 before the revised scoped-save code; it adds no index or new duration formula.
+Migration `1796188800000_shop_profile_duration_invalidation` keeps the profile
+trigger focused on changes that can affect duration, including the calendar.
+Migration `1796188900000_checkout_home_work_read` builds the Home Express order
+event index concurrently. It supports the checkout preflight's weekly acceptance
+count even when a job has since changed shops. Use the interrupted index-build
+procedure above if `orders_express_events_checkout_idx` is invalid.
 Migration `1794190500000_staff_list_pages` adds the opt-in staff list keyset/filter
 indexes with the same individual concurrent build procedure. See
 [staff pagination](STAFF_LIST_PAGINATION_API.md) for route coverage and legacy compatibility.
@@ -926,3 +957,39 @@ medians/p95 for four representative routes, and the new index's flags.
 `PERF_SAMPLES` defaults to seven measured samples after warm-up. Local HTTP uses
 locally signed session JWTs and isolated API processes; these measurements
 do not establish hosted-production request-log acceptance.
+
+### Order conversation and receipt reads
+
+Order client/shop, pickup and delivery conversation GETs now load only the
+requested order, its authorization facts and the message page's file metadata.
+The client/shop page selector is shared with the existing handler, including
+supplier-assignment filtering and cursor validation. Pickup and delivery retain
+their 200-message limit and current-rider scope. Legacy attachments without file
+references remain readable; hidden/deleted attachments and review-only visibility
+keep their existing policy. Nested legacy organization memberships keep the full
+read graph because their visibility loop depends on unsorted iteration. This
+fallback also rejects saves. Chat read markers retain their existing SQL writes
+and transaction boundaries; these graphs cannot be saved.
+
+Physical-invoice, acknowledgement-receipt (including PDF) and handover
+GETs also use targeted graphs. No credentials are added to ordinary order
+projections. Existing order, basket, conversation and file indexes support these
+reads; this slice requires no migration.
+
+The four positive-work save timers (dispatch, accept-first Express, save upkeep
+and calls) retain their complete writable graphs. Their shared save boundary also
+matches unrelated invitations, writes their audit/inbox/outbox effects, and runs
+verification, reward, money and other maintenance. Tests exercise each positive
+timer with unrelated invitation work to guard against narrowing that boundary.
+Team home/stats retain the first duplicate-acceptance behavior. Shared-team and
+worker access to the new order reads still uses the established full fallback.
+Invoice GETs retain the full graph: signed artwork attachments need the complete
+file-access graph, which this slice has not proven. Checkout and audited
+file/preview lifecycle work remain unchanged.
+
+Run `scripts/benchmark-order-conversation-reads.mjs` only against a private
+migrated test database. It resets synthetic fixtures and reports full-versus-scoped
+graph and local HTTP median/p95 timings at `PERF_HISTORY_COUNTS` and ten times
+those counts, asserting flat scoped query/row budgets. `PERF_SAMPLES` defaults to
+seven; optional `PERF_SOURCE_REF` selects an older Git revision for the full HTTP
+baseline. Hosted production request-log acceptance remains a release check.

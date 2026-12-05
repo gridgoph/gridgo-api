@@ -9,6 +9,8 @@ Private rider document uploads, consent, Operations review and per-document re-u
 
 First-delivery commission-free dates, completion snapshots, COD custody credits and read-only wallet/Admin state: [Rider commission-free period](docs/RIDER_COMMISSION_FREE_API.md). The production benefit defaults off pending release approval.
 
+Daily rider settlement, private QR and transfer proof, and wallet payout history: [Rider payouts](docs/RIDER_PAYOUTS_API.md).
+
 Local shop rankings, monthly Top Shop awards and Operations sticker delivery: [Shop leaderboards](docs/SHOP_LEADERBOARDS_API.md).
 
 Structured review tags, private comments and client shop summaries: [Shop ratings](docs/SHOP_RATINGS_API.md).
@@ -197,3 +199,28 @@ See the authoritative contract documents for exact methods, roles, bodies, state
 Account deletion requests and the manual Operations queue: [Account deletion API](docs/ACCOUNT_DELETION_API.md).
 
 Legal documents, versioned enrollment/order consent, acceptance CSV and the manual Privacy Requests queue: [Legal & Privacy API](docs/LEGAL_API.md).
+
+### File preview read scope
+
+Cached artwork preview URLs, preview retry preflight and client preview-failure
+reports use the existing indexed file authorization graph. The resolver repeats
+that bounded read inside its original per-file transaction. Image previews and
+cached PDF pages do not load notification, audit or location history. The graph
+rejects saves. Shared-team/worker callers, review-only Operations visibility and
+unsupported file purposes retain their complete read fallback.
+
+Uploads commit ready metadata and return before the PDF renderer runs.
+Preview publication locks the original file row, writes one page's metadata
+and sends a refetch event to the owning client. The existing upkeep timer
+continues to process unrelated lifecycle work with its audit and inbox writes.
+Audited artwork downloads, attachment, and deletion/retention retain their
+existing domain transactions. Checkout artwork preflight uses a read-only cart
+snapshot. See [Scoped saves](docs/SCOPED_SAVES.md).
+
+Run `scripts/benchmark-file-preview-reads.mjs` only against a private migrated
+test database. It replaces synthetic fixtures and compares complete and targeted
+preview graphs and local HTTP at `PERF_HISTORY_COUNTS` and ten times those
+notification/audit/location counts, asserting flat targeted query/row budgets.
+`PERF_SAMPLES` defaults to seven; `PERF_SOURCE_REF` optionally selects the original
+HTTP source revision. Local synthetic timings do not establish hosted-production
+request-log acceptance. Upload keys and queued previews use a forward migration.

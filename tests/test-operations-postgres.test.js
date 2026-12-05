@@ -196,6 +196,39 @@ test('test operations organization desk exposes only review officers and members
   assert.ok(!saved.notifications.some(row => row.type === 'organization_notice' && row.organizationUserId !== 'org'));
 });
 
+test('test operations can only read review rider commission-free dates', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, store => { store.settings.riderCommissionFreeEnabled = false; });
+  await db.transaction(() => db.query(`INSERT INTO rider_commission_periods(person_key,first_completed_at,start_date,end_at)
+    SELECT encode(sha256(convert_to(clerk_user_id,'UTF8')),'hex'),
+      '2026-11-27T01:00:00Z', '2026-11-27', '2026-12-04T15:59:59.999Z'
+    FROM users WHERE id IN ('rider', $1)`, [`${REAL}rider`]));
+  const before = await loadStore(db);
+  const periods = (await db.query('SELECT * FROM rider_commission_periods ORDER BY person_key')).rows;
+  for (const riderId of ['rider', 'rider2']) {
+    const path = `/ops/riders/${riderId}/commission-free`;
+    const ordinary = checked(await api(`${REAL}ops`, 'GET', path));
+    assert.deepEqual(checked(await api('ops', 'GET', path)), ordinary);
+    assert.deepEqual(checked(await api(`${REAL}admin`, 'GET', path)), ordinary);
+    assert.equal(ordinary.commissionFree.enabled, false);
+    assert.equal(ordinary.commissionFree.commissionFreeStartDate, riderId === 'rider' ? '2026-11-27' : null);
+    assert.equal(ordinary.commissionFree.commissionFreeEndDate, riderId === 'rider' ? '2026-12-04T15:59:59.999Z' : null);
+  }
+  for (const riderId of [`${REAL}rider`, 'missing']) {
+    assert.deepEqual(checked(await api('ops', 'GET', `/ops/riders/${riderId}/commission-free`), 403),
+      { error: 'test_operations_forbidden' });
+  }
+  checked(await api(`${REAL}ops`, 'GET', `/ops/riders/${REAL}rider/commission-free`));
+  checked(await api(`${REAL}admin`, 'GET', `/ops/riders/${REAL}rider/commission-free`));
+  for (const riderId of ['rider', `${REAL}rider`]) {
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      assert.deepEqual(checked(await api('ops', method, `/ops/riders/${riderId}/commission-free`,
+        { commissionFreeEndDate: '2030-01-01' }), 403), { error: 'test_operations_forbidden' });
+    }
+  }
+  assert.deepEqual((await loadStore(db)).settings, before.settings);
+  assert.deepEqual((await db.query('SELECT * FROM rider_commission_periods ORDER BY person_key')).rows, periods);
+});
+
 test('a test operations session carries a review order through the operations desk', { skip: !DATABASE_URL }, async t => {
   const { db, api } = await setup(t, store => {
     store.orders = store.orders.filter(order => order.id !== 'order');
@@ -331,20 +364,26 @@ const GET_ROUTES = [
   '/me/play-optin?app=client&platform=android&channel=sideload', '/me/tester-program?app=client', '/ops/testers?app=client',
   '/me', '/me/legal/pending', '/legal/documents', '/legal/versions/missing', '/featured-prints', '/season-windows',
   '/catalog', '/catalog/shops', '/catalog/shops?includeReviewData=1', '/catalog/shops/{shop}', '/catalog/items/{item}', '/catalog/media/{photo}',
+  '/express/shops/locations', '/express/shops?lat=7.06&lng=125.60',
   '/taxonomy', '/taxonomy/categories', '/taxonomy/subcategories', '/taxonomy/materials', '/taxonomy/finishes', '/zones',
   '/accepted-file-formats', '/listing-starters', '/supplier-payment-terms', '/settings', '/settings/payment-qr', '/settings/service-fee/preview', '/app-minimum-builds', '/announcements',
   '/web-push/public-key', '/devices', '/notifications', '/notifications?role=ops_admin', '/credits/balance?userId={user}',
   '/orders', '/orders?includeReviewData=1', '/orders/{order}', '/jobs', '/jobs?includeReviewData=1', '/baskets', '/baskets?includeReviewData=1',
   ...['artwork-downloads', 'eligible-suppliers', 'issues', 'invoice', 'qa-checks', 'cancellation-quote', 'refund-requests', 'dropoff-confirmation',
     'physical-invoice', 'handover', 'approval-proof', 'approval-proof/download', 'delivery-pin', 'reschedule-request', 'change-requests',
-    'client-shop-chat', 'pickup-chat', 'delivery-chat', 'calls', 'survey', 'audit'].map(path => `/orders/{order}/${path}`),
+    'client-shop-chat', 'pickup-chat', 'delivery-chat', 'calls', 'survey', 'audit',
+    'express/price-discussion', 'express/reroute/shops'].map(path => `/orders/{order}/${path}`),
   '/claims', '/claims?includeReviewData=1', '/claims/{claim}', '/issues', '/issues?includeReviewData=1', '/issues/{issue}',
   '/escalations', '/escalations?includeReviewData=1', '/refund-requests', '/refund-requests?includeReviewData=1', '/refund-requests/{refund}',
   '/refund-requests/{refund}/settlement-preview', '/dispatch/offers', '/dispatch/{order}/location',
-  '/ops/riders/locations', '/ops/riders/locations?includeReviewData=1', '/ops/orders/{order}/location-diagnostics',
+  '/ops/riders/{user}/commission-free', '/ops/riders/locations', '/ops/riders/locations?includeReviewData=1', '/ops/orders/{order}/location-diagnostics',
+  '/ops/rider-payouts', '/ops/rider-payouts?includeReviewData=1', '/me/rider-payouts',
   '/ops/hub', '/ops/hub/escalations', '/ops/hub/receipt-scans', '/ops/hub/unclaimed', '/ops/hub/handouts', '/ops/shop-failures',
   '/ops/colour-price-checks', '/ops/special-instructions', '/ops/reschedule-requests', '/ops/client-shop-chats',
+  '/ops/express/price-changes', '/ops/express/price-changes?includeReviewData=1',
+  '/ops/express/file-replacements', '/ops/express/file-replacements?includeReviewData=1',
   '/ops/shops/hours', '/ops/shops/{shop}/hours', '/ops/shops/performance', '/ops/shops/{shop}/performance', '/ops/push/stats',
+  '/ops/shops/map-visibility', '/ops/shops/{shop}/map-visibility',
   '/ops/finance/supplier-invoices', '/ops/organizations', '/ops/organizations/{user}', '/ops/organizations/{user}/statements',
   '/ops/organization-partners', '/ops/organization-partners/{user}', '/ops/member-perk',
   '/ops/account-deletion-requests', '/ops/issue-reports', '/ops/vouchers', '/ops/founding-testers', '/ops/catalog-items', '/ops/catalog-items/{item}',
@@ -376,6 +415,10 @@ test('every GET route as test operations exposes no unmarked id, email, phone or
   // An unmarked staff peer thread with the test operations account stays hidden too.
   const staffThread = checked(await api(`${REAL}ops`, 'POST', '/support-chat/threads', { userId: 'ops', role: 'ops_admin' })).thread.id;
   checked(await api(`${REAL}ops`, 'POST', `/support-chat/threads/${staffThread}/messages`, { body: `${REAL} staff note` }), 201);
+  checked(await api(`${REAL}ops`, 'PATCH', '/ops/shops/supplier/map-visibility', {
+    expectedVersion: 1, clients: false, reason: `${REAL} staff reason`,
+  }));
+  checked(await api('ops', 'PATCH', '/ops/shops/supplier/map-visibility', { expectedVersion: 2, clients: true }));
   const ids = {
     order: ['order', `${REAL}order`], shop: ['supplier', `${REAL}shop`], item: ['item_supplier', `item_${REAL}shop`],
     photo: ['photo_supplier', `photo_${REAL}shop`], user: ['client', 'supplier', 'rider', 'org', 'mixedorg', `${REAL}org`, `${REAL}client`, `${REAL}shop`, `${REAL}rider`, `${REAL}ops`, `${REAL}admin`],

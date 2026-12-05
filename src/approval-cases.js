@@ -1,3 +1,4 @@
+import { hasStartedRiding } from './rider-starter.js';
 import { notifyRiderReview } from './rider-onboarding.js';
 import { homeVerificationMissing } from './home-printers.js';
 import { currentApplication, decideClientApplication, sentBackNotificationBody } from "./client-applications.js";
@@ -357,7 +358,12 @@ export function decideApprovalCase({
       requiredRole,
     });
   }
-  const transition = DECISION_TRANSITIONS[action];
+  const starterSuspension = approvalCase.kind === 'rider' && hasStartedRiding(approvalCase)
+    && action === 'suspend' && approvalCase.status === 'pending';
+  const starterRestore = approvalCase.kind === 'rider' && approvalCase.riderReview?.starter?.suspendedFromPending === true
+    && action === 'restore';
+  const transition = starterSuspension ? { from: 'pending', to: 'suspended' }
+    : starterRestore ? { from: 'suspended', to: 'pending' } : DECISION_TRANSITIONS[action];
   if (approvalCase.status !== transition.from) {
     if (approvalCase.version !== input.expectedVersion) {
       fail(
@@ -391,7 +397,7 @@ export function decideApprovalCase({
       });
     }
   }
-  if ((action === "approve" || action === "restore") && approvalCase.kind === "rider") {
+  if ((action === "approve" || (action === "restore" && !starterRestore)) && approvalCase.kind === "rider") {
     assertRiderApprovalReady(store, approvalCase.userId, at);
   }
   const restoreServiceIds = action === "restore" ? input.restoreServiceIds || [] : [];
@@ -414,6 +420,8 @@ export function decideApprovalCase({
 
   decideClientApplication(store, approvalCase, action, at, createId);
   const fromStatus = approvalCase.status;
+  if (starterSuspension) approvalCase.riderReview.starter.suspendedFromPending = true;
+  if (starterRestore) delete approvalCase.riderReview.starter.suspendedFromPending;
   approvalCase.status = transition.to;
   approvalCase.version += 1;
   approvalCase.decidedAt = at;

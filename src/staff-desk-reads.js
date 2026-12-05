@@ -286,11 +286,11 @@ export async function readStaffDesk(database, graph, actorIds, path, params, hel
     const supplierDocuments=loaded.users.flatMap(r=>r.data?.verificationDocumentFileIds||[]);
     await read('files','WHERE file_id = ANY($1::text[])',[supplierDocuments]);
     await read('file_references','WHERE file_id = ANY($1::text[])',[supplierDocuments]);
+    const riders = loaded.approval_cases.filter(row => row.kind === 'rider' && owners.includes(row.user_id)).map(row => row.user_id);
+    await helpers.readRiderStarterContext(database, graph, riders);
     if (id) {
       await read('supplier_services', 'WHERE supplier_id = ANY($1::text[])', [owners]);
       for (const table of ['supplier_service_file_formats','supplier_service_price_tiers']) await read(table, 'WHERE supplier_service_id = ANY($1::text[])', [loaded.supplier_services.map(r => r.id)]);
-      await read('rider_documents', 'WHERE rider_id = ANY($1::text[])', [owners]);
-      await read('files', 'WHERE file_id = ANY($1::text[])', [[...supplierDocuments,...loaded.rider_documents.map(r => r.file_id)]]);
       for (const table of ['taxonomy_categories','taxonomy_category_aliases']) await read(table, '');
       await read('platform_settings', 'WHERE singleton');
     }

@@ -4,9 +4,10 @@ import { assertOnboardingCashShop } from './supplier-verification.js';
 import { randomUUID } from 'node:crypto';
 import { cashAmounts, cashSettings, cashFail as fail } from './cash-policy.js';
 import { readCommissionFree } from './rider-commission-free.js';
+import { riderPayoutWallet } from './rider-payouts.js';
 import { adjustedDeliverySplit, effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { cashFingerprint, cashWallet, postCash, reconcileCash, releaseCash } from './cash-ledger.js';
-import { privilegedAdminMemberships, approvedRole, queueOrderInvalidate } from './notifications.js';
+import { privilegedAdminMemberships, approvedRole, riderCanWork, queueOrderInvalidate } from './notifications.js';
 import { basketForOrder } from './baskets.js';
 import { activeAcknowledgementHandover, issueAcknowledgement } from './acknowledgement-receipts.js';
 import { deliverySplit, deliveryFeeForDistance, distanceMetersBetween } from './operational-model.js';
@@ -117,7 +118,8 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
   if (!walletPath && !topupPath && !decision && !riderAction && !opsAction && !clientAction && !detail && !topupList && !recon && !incidentList && !evidence) return null;
   if (!user) fail('unauthorized',401);
   if ((decision || opsAction || topupList || recon || incidentList || evidence) && !staff(user)) fail('forbidden',403);
-  if ((walletPath || topupPath) && (user.role !== 'rider' || !approvedRole(store,user.id,'rider'))) fail('forbidden',403);
+  if (walletPath && (user.role !== 'rider' || !riderCanWork(store, user.id))) fail('forbidden', 403);
+  if (topupPath && (user.role !== 'rider' || !approvedRole(store, user.id, 'rider'))) fail('forbidden', 403);
   const targetId = (riderAction || opsAction || clientAction || detail || evidence)?.[1];
   const order = targetId && store.orders.find(o => o.id===targetId && o.cash);
   if (targetId && !order) fail('order_not_found',404);
@@ -131,8 +133,9 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
       if (status && !['outstanding','resolved'].includes(status)) fail('cash_incident_status_invalid',400);
       return {status:200,body:{incidents:(await db.query('SELECT * FROM cash_incidents WHERE ($1::text IS NULL OR status=$1) ORDER BY created_at DESC,id DESC LIMIT 100',[status])).rows.map(r=>({...publicCashIncident(r),reason:r.reason,evidenceFileId:r.evidence_file_id}))}};
     }
-    if (walletPath) return {status:200,body:{wallet:{...await cashWallet(db,user.id),commissionFree:await readCommissionFree(db,user,store.settings,now())},
-      deliveries:store.orders.filter(o=>o.riderId===user.id && o.deliveryEvidence?.riderId===user.id && o.deliveryEvidence?.recordedAt)
+    if (walletPath) {
+      const at = now();
+      const trips = store.orders.filter(o=>o.riderId===user.id && o.deliveryEvidence?.riderId===user.id && o.deliveryEvidence?.recordedAt)
         .sort((a,b)=>b.deliveryEvidence.recordedAt.localeCompare(a.deliveryEvidence.recordedAt)).slice(0,100).map(o=>{
           const leg=o.cashProgress?.redelivery;
           if(leg?.deliveredAt) return {orderId:o.id,redeliveryId:leg.id,completedAt:leg.deliveredAt,deliveryFeeMinor:leg.feeMinor,
@@ -145,7 +148,10 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
             gridgoDeliveryShareMinor:split.platformDeliveryShareMinor,commissionFree:Boolean(o.riderCommissionFree),
             serviceFeeCustodyMinor:o.cash?o.serviceFeeMinor:0,
             shopDeductionCustodyMinor:o.cash?(cashAmounts(o).productionDeductionMinor||0):0};
-        }),incidents:(await db.query("SELECT * FROM cash_incidents WHERE rider_id=$1 AND status='outstanding' ORDER BY created_at DESC LIMIT 100",[user.id])).rows.map(publicCashIncident),activity:(await db.query(`SELECT j.*,
+        });
+      const { payouts, deliveries } = await riderPayoutWallet(db, user, store.settings, at, trips);
+      return {status:200,body:{wallet:{...await cashWallet(db,user.id),commissionFree:await readCommissionFree(db,user,store.settings,at),payouts},
+      deliveries,incidents:(await db.query("SELECT * FROM cash_incidents WHERE rider_id=$1 AND status='outstanding' ORDER BY created_at DESC LIMIT 100",[user.id])).rows.map(publicCashIncident),activity:(await db.query(`SELECT j.*,
       COALESCE(sum(-e.amount_minor) FILTER(WHERE a.wallet AND a.rider_id=j.rider_id),0)::bigint AS balance_delta,
       COALESCE(sum(-e.amount_minor) FILTER(WHERE a.id='wallet:'||j.rider_id),0)::bigint AS available_delta
       FROM cash_journals j LEFT JOIN cash_entries e ON e.journal_id=j.id LEFT JOIN cash_accounts a ON a.id=e.account_id WHERE j.rider_id=$1
@@ -153,6 +159,7 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
       GROUP BY j.id ORDER BY j.sequence DESC LIMIT 100`,[user.id])).rows.map(j=>({id:j.id,type:j.kind,orderId:j.order_id,at:j.created_at,
         balanceDeltaMinor:j.balance_delta,availableDeltaMinor:j.available_delta,reservedDeltaMinor:j.balance_delta-j.available_delta,
         amountMinor:j.evidence.amountMinor??Math.abs(j.balance_delta||j.available_delta),...(j.kind.startsWith('topup_')?{reference:j.evidence.reference}:{})}))}};
+    }
     if (topupList) return {status:200,body:{topups:(await db.query(`SELECT j.*,d.kind AS decision FROM cash_journals j LEFT JOIN cash_journals d ON d.event_key='topup-decision:'||j.id WHERE j.kind='topup_pending' ORDER BY j.created_at DESC LIMIT 100`)).rows}};
     if (recon) return {status:200,body:await reconcileCash(db,{orderId:url.searchParams.get('orderId'),riderId:url.searchParams.get('riderId')})};
     if (detail) {

@@ -135,8 +135,11 @@ test('the route allowlist denies by default', () => {
     ['OPTIONS', '/admin/staff'], ['HEAD', '/orders'], ['GET', '/settings'], ['GET', '/ops/hub'], ['GET', '/dispatch/offers'],
     ['POST', '/orders/o/artwork-downloads'], ['POST', '/approval-cases/c/needs-reupload'],
     ['GET', '/ops/organizations'], ['GET', '/ops/organizations/o'], ['POST', '/ops/organizations/o/notice'],
+    ['GET', '/ops/riders/r/commission-free'], ['HEAD', '/ops/riders/r/commission-free'],
     ['GET', '/ops/organization-partners'], ['GET', '/ops/organization-partners/o'], ['GET', '/ops/member-perk']]) assert.equal(testOperationsRouteAllowed(method, path), true, `${method} ${path}`);
-  for (const [method, path] of [['PATCH', '/settings'], ['POST', '/settings/service-fee/preview'], ['GET', '/settings/payment-qr'],
+  for (const [method, path] of [['POST', '/ops/riders/r/commission-free'], ['PUT', '/ops/riders/r/commission-free'],
+    ['PATCH', '/ops/riders/r/commission-free'], ['DELETE', '/ops/riders/r/commission-free'],
+    ['GET', '/ops/riders/r/commission-free/extra'], ['PATCH', '/settings'], ['POST', '/settings/service-fee/preview'], ['GET', '/settings/payment-qr'],
     ['GET', '/orders/o/artwork-downloads'], ['PATCH', '/users/u/review-data'], ['PATCH', '/users/u/role'], ['GET', '/audit'],
     ['GET', '/ops/finance/supplier-invoices'], ['POST', '/orders/o/milestones/delivered/release'], ['POST', '/refund-requests/r/settle'],
     ['GET', '/admin/staff'], ['GET', '/ops/issue-reports'], ['GET', '/orders/o/audit'], ['DELETE', '/files/f'], ['GET', '/api/support-chat/threads'],

@@ -24,7 +24,7 @@ export function normalizeExpressPrint(input,productType='documents') {
  if(!['one','two'].includes(input.sides))fail('invalid_express_print');
  const common={productType,paper:input.paper,sides:input.sides,orientation,layout,pageRange:selectDocumentPages(Number.MAX_SAFE_INTEGER,input.pageRange??null).range};
  if(productType==='plans') {
-  if(!EXPRESS_PLAN_SIZES.includes(input.paper)||orientation!=='auto'||input.sides!=='one')fail('invalid_express_plan');
+  if(!EXPRESS_PLAN_SIZES.includes(input.paper)||input.sides!=='one')fail('invalid_express_plan');
   if(!['whiteprint','blue_ink','blue_paper'].includes(input.planType))fail('invalid_express_plan');
   if(input.planType==='whiteprint'?!['bw','colour'].includes(input.colour):input.colour!=='blue')fail('invalid_express_plan_colour');
   return {...common,planType:input.planType,colour:input.colour,ink:input.planType==='whiteprint'?input.colour:'blue',paperColour:input.planType==='blue_paper'?'blue':'white'};
@@ -82,14 +82,16 @@ export function validateExpressPageSelection(file,print) {
 export function ensureExpressPreview(store,file,input,productType,at,{retry=false}={}) {
  const {request,key}=resolveExpressPrintRequest(store.settings,file,input,productType);
  validateExpressPageSelection(file,request.express);
- let queued=queueColourRequest(file,request,at,{retry});
+ // Previously cached plan failures at the document raster limit can now prepare in strips.
+ const oldPlanLimit=productType==='plans'&&file.colourAnalyses?.some(row=>row.key===key&&row.error==='colour_print_resolution_limit');
+ let queued=queueColourRequest(file,request,at,{retry:retry||oldPlanLimit});
  if(!COLOUR_TYPES.includes(file.detectedContentType)&&file.state==='ready'&&!file.colourAnalyses?.some(row=>row.key===key)&&(!file.colourAnalyses||file.colourAnalyses.length<32)) {
   (file.colourAnalyses||=[]).push({key,request,status:'failed',error:'colour_file_unsupported',requestedAt:at,completedAt:at});queued=true;
  }
  return {key,request,queued,analysis:file.colourAnalyses?.find(row=>row.key===key)};
 }
 
-export function parseExpressPricing(value) {
+export function parseExpressPricing(value, { allowPartialPlanRates = false } = {}) {
  if(value==null)return null;
  const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
  const rates=(row,keys)=>{
@@ -101,7 +103,12 @@ export function parseExpressPricing(value) {
  if(value.plans!=null){if(!object(value.plans)||Object.keys(value.plans).some(k=>!['whiteprint','blue_ink','blue_paper'].includes(k)))fail('invalid_express_pricing');
   result.plans={};for(const [type,sizes]of Object.entries(value.plans)){
    if(!object(sizes)||Object.keys(sizes).some(k=>!EXPRESS_PLAN_SIZES.includes(k)))fail('invalid_express_pricing');
-   result.plans[type]=Object.fromEntries(Object.entries(sizes).map(([size,row])=>[size,rates(row,type==='whiteprint'?['bw','colour']:['blue'])]));
+   result.plans[type]=Object.fromEntries(Object.entries(sizes).map(([size,row])=>{
+    const keys=type==='whiteprint'?['bw','colour']:['blue'];
+    const supplied=allowPartialPlanRates&&object(row)?keys.filter(key=>Object.hasOwn(row,key)):keys;
+    if(!supplied.length)fail('invalid_express_pricing');
+    return [size,rates(row,supplied)];
+   }));
   }}
  return result;
 }

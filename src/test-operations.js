@@ -13,7 +13,7 @@ export function isTestOperationsUser(store, userId) {
 const ID = '[^/]+';
 const route = (methods, pattern) => ({ methods: methods.split(' '), pattern: new RegExp(`^${pattern}$`) });
 // Default deny. Every other route answers 403 test_operations_forbidden before routing:
-// finance, payouts, refund money, settings writes, privacy, issue reports, tracker, admin, audit,
+// live finance, shop payouts, refund money, settings writes, privacy, issue reports, tracker, admin, audit,
 // exports, role and review-data changes, vouchers, credits and organization money writes.
 export const TEST_OPERATIONS_ROUTES = [
   // Identity, own devices, legal acceptance, reference data, public settings and the viewer-scoped catalogue.
@@ -70,13 +70,20 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', `/dispatch/${ID}/location`),
   // Operations queues, already filtered to the review view.
   route('GET', '/ops/riders/locations'),
+  route('GET', '/ops/rider-payouts'),
+  route('GET', '/ops/express/price-changes'),
+  route('GET', '/ops/express/file-replacements'),
+  route('POST', `/ops/rider-payouts/(?:run|${ID}/(?:mark-paid|mark-failed))`),
   route('GET', `/ops/orders/${ID}/location-diagnostics`),
   route('GET', '/ops/hub(?:/(?:escalations|receipt-scans|unclaimed|handouts))?'),
   route('GET', '/ops/(?:shop-failures|colour-price-checks|special-instructions|reschedule-requests|client-shop-chats)'),
   route('GET', `/ops/shops(?:/${ID})?/(?:hours|performance)`),
+  route('GET', `/ops/shops(?:/${ID})?/map-visibility`),
+  route('PATCH', `/ops/shops/${ID}/map-visibility`),
   // Shop and rider approval, service lines and listing review.
+  route('GET', `/ops/riders/${ID}/commission-free`),
   route('GET', `/approval-cases(?:/${ID})?`),
-  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload)`),
+  route('POST', `/approval-cases/${ID}/(?:approve|reject|suspend|restore|needs-reupload|remind)`),
   route('GET', `/users(?:/${ID}(?:/verification-documents|/production-lapses)?)?`),
   route('GET', `/supplier-services(?:/${ID})?`),
   route('POST', `/supplier-services/${ID}/(?:verify|suspend)`),
@@ -140,15 +147,24 @@ export function testOperationsView(store, viewer) {
   const keep = (key, row) => {
     if (key === 'users') return visible.users.has(row.id);
     if (key === 'orders') return visible.orders.has(row.id);
+    if (key === 'starterOrderFacts') return isReviewData(row);
     if (key === 'userRoleMemberships') return visible.users.has(row.userId) || PRIVILEGED.has(row.role);
     // Shared desk configuration is readable, but only Super Admin can write it.
     if (key === 'memberPerkSettings' && row.id === 'standard') return true;
     if (key === 'approvalCaseEvents' && row.actorUserId && !visible.users.has(row.actorUserId)) return false;
+    if (key === 'auditLog' && row.action === 'shop_map_visibility.update') {
+      return visible.users.has(row.entityId) && visible.users.has(row.actorId);
+    }
     if (key === 'baskets') return (row.orderIds || []).length > 0 && row.orderIds.every(id => visible.orders.has(id));
     if (key === 'notifications' && row.orderId) return visible.orders.has(row.orderId);
     // Staff inbox rows without a review order or case are about unmarked activity.
     if (key === 'notifications' && !row.approvalCaseId && PRIVILEGED.has(row.appRole)) return false;
     if (key === 'files') {
+      const riderPayouts = (row.references || []).filter(ref => ref.type === 'rider_payout');
+      if (riderPayouts.length) {
+        return riderPayouts.some(ref => ref.reviewData === true)
+          || (row.references || []).some(ref => ref.type === 'rider_payout_account' && visible.users.has(ref.id));
+      }
       return visible.users.has(row.ownerId) || (row.references || []).some(ref => visible[FILE_REFERENCES[ref.type]]?.has(ref.id));
     }
     const refs = [];

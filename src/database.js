@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
+import { timeRequestPhase } from "./request-timing.js";
 
 const { Pool, types } = pg;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -120,22 +121,22 @@ export function createDatabase(env = process.env) {
     const active = current();
     if (active?.readOnly) throw new Error("Cannot start a write transaction inside a read-only database snapshot");
     if (active) {
-      if (tryLock) await acquireLock(active.client, lockKey, true);
+      if (tryLock) await timeRequestPhase("lock", () => acquireLock(active.client, lockKey, true));
       return fn();
     }
 
-    const client = await pool.connect();
+    const client = await timeRequestPhase("pool", () => pool.connect());
     const state = { client, afterCommit: [], rollbackOnly: false, readOnly: false, finished: false };
     try {
       await client.query("BEGIN");
-      await acquireLock(client, lockKey, tryLock);
+      await timeRequestPhase("lock", () => acquireLock(client, lockKey, tryLock));
       const result = await context.run(state, fn);
       if (state.rollbackOnly) {
         await client.query("ROLLBACK");
         state.finished = true;
         return result;
       }
-      await client.query("COMMIT");
+      await timeRequestPhase("commit", () => client.query("COMMIT"));
       state.finished = true;
       for (const callback of state.afterCommit) {
         try {
@@ -161,12 +162,12 @@ export function createDatabase(env = process.env) {
 
   async function snapshot(fn) {
     if (current()) return fn();
-    const client = await pool.connect();
+    const client = await timeRequestPhase("pool", () => pool.connect());
     const state = { client, afterCommit: [], rollbackOnly: false, readOnly: true, finished: false };
     try {
       await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const result = await context.run(state, fn);
-      await client.query("COMMIT");
+      await timeRequestPhase("commit", () => client.query("COMMIT"));
       state.finished = true;
       return result;
     } catch (error) {
