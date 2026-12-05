@@ -1,3 +1,4 @@
+import { inheritShopMoneyDeadlines } from './shop-money-policy.js';
 import { identityHasMembership } from './authorization-context.js';
 import { appendAudit } from './audit.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
@@ -41,11 +42,11 @@ export function shopMapCatalogView(store, viewer) {
 function filterCatalog(store, allowed) {
   const items = (store.catalogItems || []).filter(row => allowed(row.supplierId));
   const itemIds = new Set(items.map(row => row.id));
-  return { ...store, catalogItems: items,
+  return inheritShopMoneyDeadlines(store, { ...store, catalogItems: items,
     supplierProfiles: (store.supplierProfiles || []).filter(row => allowed(row.userId)),
     supplierServices: (store.supplierServices || []).filter(row => allowed(row.supplierId)),
     supplierShopMedia: (store.supplierShopMedia || []).filter(row => allowed(row.supplierId)),
-    catalogItemPhotos: (store.catalogItemPhotos || []).filter(row => itemIds.has(row.catalogItemId)) };
+    catalogItemPhotos: (store.catalogItemPhotos || []).filter(row => itemIds.has(row.catalogItemId)) });
 }
 
 export function reviewReportView(store, include = false) {

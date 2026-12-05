@@ -159,7 +159,7 @@ import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceVi
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
 import { TEST_OPERATIONS_FORBIDDEN, isTestOperationsUser, mergeTestOperationsView, reviewSubject, testOperationsRouteAllowed, testOperationsView } from "./test-operations.js";
-import { hasRole, hasSupplierAppAccess, approvedRole, riderCanWork, riderCanReceiveOrder, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible } from "./notifications.js";
+import { hasRole, hasSupplierAppAccess, approvedRole, riderCanWork, riderCanReceiveOrder, canAccessOrder, notificationVisible, EVENT_ROLES, invalidateFrameVisible, shopFrameVisible } from "./notifications.js";
 import { availableDispatch, dispatchWorkHeld, riderOfferVisible } from "./dispatch-policy.js";
 import { requireShopDispatchHours } from './shop-dispatch-hours.js';
 import http from "node:http";
@@ -386,7 +386,7 @@ import {
   loadDeliveryStore,
   loadPushDeliveryStore,
   isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  loadHotReadStore, loadExpressReadStore,
+  readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -3525,6 +3525,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       url,
       store,
       user,
+      readRiderPickupPage: (rider, cursor, at) => readRiderPickupPage(database, rider, cursor, at),
       readBody,
       id,
       now,
@@ -4801,6 +4802,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const requiredRole = eventRole || (payload.resource === 'files' ? user.role : undefined);
         if (!invalidateFrameVisible(payload.resource, requiredRole)) return;
         if (testOperations && !reviewSubject(committedStore, payload)) return;
+        if (payload.shopId && !shopFrameVisible(committedStore, user.id, payload.shopId, { actorRole: user.role, eventRole, streamShopId })) return;
         if (streamShopId && payload.resource === 'identity') {
           const current = shopMembershipsFor(committedStore, user.id).find(m => m.shopId === streamShopId);
           if (!current || current.status !== 'active') {

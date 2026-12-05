@@ -3,6 +3,7 @@ import { riderPackingFlow, handoverRequirements, forcedStepError } from './shop-
 import { productionPhotoFiles } from './production-progress.js';
 import { packingPhotoFiles } from './packing-progress.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
+import { replacementAwaitingPayment } from './express-replacement-policy.js';
 
 export const PACKAGING_STATES = ['supplier_self_qc', 'ready_for_dispatch'];
 const requirement = (code, message) => ({ code, message });
@@ -32,6 +33,8 @@ export function productionTransitionReadiness(store, order, next, { operations =
     || (order.state === 'supplier_self_qc' && next === 'ready_for_dispatch');
   if (!fromAllowed) missing.push(requirement('transition_not_allowed',
     'This order cannot move to the requested state from its current step. Refresh the order and use an available action.'));
+  if (replacementAwaitingPayment(order)) missing.push(requirement('express_file_replacement_pending',
+    'Wait for the client’s file replacement top-up before printing.'));
   try { assertRefundWorkAllowed(store, order); }
   catch (error) {
     if (!error.code || error.status !== 409) throw error;

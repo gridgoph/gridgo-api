@@ -101,9 +101,14 @@ export function listingOffersPaper(store, item, config, paper) {
 }
 
 export function directoryOffersPaper(store, supplierId, config, paper, at) {
-  return store.catalogItems.some(item => item.supplierId === supplierId && listingExpress(item)
-    && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
-    && listingOffersPaper(store, item, config, paper));
+  return store.catalogItems.some(item => item.supplierId === supplierId
+    && directoryListingOffersPaper(store, item, config, paper, at));
+}
+
+export function directoryListingOffersPaper(store, item, config, paper, at) {
+  return listingExpress(item) && configListing(config, item)
+    && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
+    && listingOffersPaper(store, item, config, paper);
 }
 
 function productListings(store, supplierId, at) {
