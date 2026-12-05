@@ -42,12 +42,13 @@ export const SERVICE_STOP_BACKFILL_SQL = `
       CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(event.snapshot->'suspendedServiceIds') = 'array'
         THEN event.snapshot->'suspendedServiceIds' ELSE '[]'::jsonb END) line
     UNION ALL
-    -- A shop route that changed a line while it was still suspended (its audit
-    -- snapshot records the state and owner) confirms a staff stop, even when
-    -- the line is gone now: a legacy verification suspension writes no line
-    -- audit of its own. That staff suspension gives the time, actor and
-    -- reason when it is on record; otherwise the shop's change does.
-    SELECT change.shop, change.entity_id, COALESCE(verification.at, change.at), verification.actor_id, verification.reason, false
+    -- A legacy verification suspension writes no line audit of its own. A
+    -- shop route that later changed one of the shop's lines while it was still
+    -- suspended (its audit snapshot records the state and owner) confirms it,
+    -- even when the line is gone now. The stop is timed by that recorded
+    -- suspension, never by the shop's change; without one nothing is derived
+    -- here (other staff suspensions are read from their own entries above).
+    SELECT change.shop, change.entity_id, verification.at, verification.actor_id, verification.reason, false
       FROM (SELECT entry.entity_id, entry.at,
           COALESCE(entry.data->'before'->>'supplierId', service.supplier_id, deleted.shop) AS shop
         FROM audit_log entry
@@ -59,6 +60,7 @@ export const SERVICE_STOP_BACKFILL_SQL = `
         WHERE legacy.action = 'user.verification' AND legacy.entity_id = change.shop
           AND legacy.data->'detail'->>'to' IN ('suspended', 'rejected') AND legacy.at <= change.at
         ORDER BY legacy.at DESC LIMIT 1) verification ON true
+      WHERE verification.at IS NOT NULL
     UNION ALL
     -- Suspended right now: it stands until staff act, whatever came before.
     SELECT service.supplier_id, service.id,
@@ -70,11 +72,11 @@ export const SERVICE_STOP_BACKFILL_SQL = `
       FROM supplier_services service WHERE service.state = 'suspended'
     UNION ALL
     -- An account suspension never restored; resubmission keeps this tag. It is
-    -- timed by the case's staff suspension, never by a shop edit of the line,
-    -- and like any past stop it yields to a later staff clear.
-    SELECT service.supplier_id, service.id, COALESCE(event.at, service.created_at), event.by, event.reason, false
+    -- timed by the case's recorded staff suspension, never by a shop edit of
+    -- the line, and like any past stop it yields to a later staff clear.
+    SELECT service.supplier_id, service.id, event.at, event.by, event.reason, false
       FROM supplier_services service
-      LEFT JOIN LATERAL (SELECT tagged.created_at AS at, tagged.actor_user_id AS by, tagged.reason FROM approval_case_events tagged
+      JOIN LATERAL (SELECT tagged.created_at AS at, tagged.actor_user_id AS by, tagged.reason FROM approval_case_events tagged
         WHERE tagged.approval_case_id = service.data->>'approvalSuspensionCaseId' AND tagged.to_status IN ('suspended', 'rejected')
         ORDER BY tagged.created_at DESC LIMIT 1) event ON true
       WHERE service.state NOT IN ('live', 'suspended') AND service.data ? 'approvalSuspensionCaseId'
