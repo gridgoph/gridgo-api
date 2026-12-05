@@ -9,6 +9,8 @@ import { expressPrintRequest } from '../src/express-print.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { pushMessageFor } from '../src/push.js';
 import { analysisKey } from '../src/colour-analysis.js';
+import { askPriceListing } from '../src/express-ask-price.js';
+import { expressPriceSettings } from '../src/express.js';
 import { fixture, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
@@ -690,5 +692,80 @@ for (const [autoLive, shopMove] of [[true, null], [false, null], [true, 'draft']
     const discussion = after.orders.find(row => row.id === asked.id).expressOrder.priceDiscussion;
     assert.equal(discussion.status, 'awaiting_prices');
     assert.equal(discussion.offer ?? null, null);
+  });
+}
+
+// A shop that already sells Express Documents, priced per paper with separate
+// light and full colour rates (the way the 5 Dec 2026 production listings are
+// held). A3 stays unpriced, so an A3 ask still reaches the shop.
+const tieredPricing = {
+  a4: { bw: 300, light: 1000, full: 2000 },
+  short: { bw: 300, light: 1000, full: 2000 },
+  long: { bw: 400, light: 1200, full: 2400 },
+};
+const pricedDocuments = (autoLive, pricing = tieredPricing) => store => {
+  withoutListings(store);
+  store.settings.expressAskPriceAutoLive = autoLive;
+  const item = askPriceListing(store, 'supplier', expressPriceSettings('documents'), 'documents', document, { id, at: AT }, true);
+  Object.assign(item, { expressPricing: structuredClone(pricing), basePriceMinor: 300 });
+};
+const documentsListing = store => store.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'documents');
+const quoteFor = async (api, print) => check(await api('client', 'POST', '/express/shops', { files: [print], location,
+  acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier')?.quote?.printingMinor ?? null;
+// 3 pages x 2 copies, B&W, at the A4 and Long rates above.
+const livePrices = async api => [await quoteFor(api, document), await quoteFor(api, { ...document, paper: 'long' })];
+
+for (const autoLive of [true, false]) {
+  for (const [label, files, pricesMinor] of [
+    ['an A3 ask', [{ ...document, paper: 'a3' }], { a3: { bwMinor: 600, colourMinor: 900 } }],
+    ['an A4 and A3 ask', [document, { ...document, paper: 'a3' }], { documents: { bwMinor: 500, colourMinor: 700 }, a3: { bwMinor: 600, colourMinor: 900 } }],
+  ]) {
+    test(`Answering ${label} keeps the shop's per-paper and per-tier Documents prices (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+      const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive)(store); });
+      assert.deepEqual(await livePrices(api), [1800, 2400]);
+      const asked = check(await ask('supplier', files), 201).order;
+      const saved = check(await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor }), 200);
+      assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
+      const afterAnswer = await loadStore(db);
+      assert.deepEqual(documentsListing(afterAnswer).expressPricing, tieredPricing);
+      if (documentsListing(afterAnswer).approvedSnapshot) {
+        assert.deepEqual(documentsListing(afterAnswer).approvedSnapshot.item.expressPricing ?? tieredPricing, tieredPricing);
+      }
+      assert.deepEqual(await livePrices(api), [1800, 2400]);
+      const a3 = afterAnswer.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'a3');
+      assert.deepEqual(a3.expressPricing, { a3: { bw: 600, light: 900, full: 900 } });
+      if (!autoLive) {
+        for (const listing of saved.listings.filter(row => row.reviewStatus === 'pending')) {
+          const current = (await loadStore(db)).catalogItems.find(row => row.id === listing.id);
+          check(await api('ops', 'POST', `/ops/catalog-reviews/${listing.id}/decision`, { expectedVersion: current.version, status: 'approved' }), 200);
+        }
+        assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, tieredPricing);
+        assert.deepEqual(await livePrices(api), [1800, 2400]);
+      }
+    });
+  }
+
+  test(`An answer adds only the asked paper that had no price and keeps the priced ones (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    const { a4, short } = tieredPricing;
+    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive, { a4, short })(store); });
+    // Long has no rate of its own yet, so it sells at the listing's base price.
+    assert.deepEqual(await livePrices(api), [1800, 1800]);
+    const asked = check(await ask('supplier', [{ ...document, paper: 'long' }, { ...document, paper: 'a3' }]), 201).order;
+    const form = check(await api('supplier', 'GET', `/orders/${asked.id}/express/ask-price`), 200);
+    assert.deepEqual(form.priceGroups.map(row => row.key), ['documents', 'a3']);
+    const saved = check(await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`,
+      { pricesMinor: { documents: { bwMinor: 500, colourMinor: 1500 }, a3: { bwMinor: 600, colourMinor: 900 } } }), 200);
+    assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
+    const expected = { a4, short, long: { bw: 500, light: 1500, full: 1500 } };
+    assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, expected);
+    // Until Operations approves, the live rows stay exactly as they were.
+    assert.deepEqual(await livePrices(api), autoLive ? [1800, 3000] : [1800, 1800]);
+    if (!autoLive) {
+      for (const { id: listingId, version } of saved.listings) {
+        check(await api('ops', 'POST', `/ops/catalog-reviews/${listingId}/decision`, { expectedVersion: version, status: 'approved' }), 200);
+      }
+      assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, expected);
+      assert.deepEqual(await livePrices(api), [1800, 3000]);
+    }
   });
 }

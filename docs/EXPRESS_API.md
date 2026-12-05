@@ -1710,7 +1710,9 @@ from the immutable print settings and ignores client totals.
 
 For example, a Documents form submits
 `{ "pricesMinor": { "documents": { "bwMinor": 400, "colourMinor": 700 } } }`.
-The two rates apply to A4, Short and Long. A3 has its own two per-page rates.
+On a shop's first Documents answer the two rates apply to A4, Short and Long,
+and the colour rate fills both the light and full colour tiers. A3 has its own
+two per-page rates and its own listing.
 For a black-and-white whiteprint in 20×30, Plans submits
 `{ "pricesMinor": { "whiteprint:20x30:bw": { "sheetMinor": 3500 } } }`.
 Plans only asks for the chosen type, size and ink, and multiple selections
@@ -1721,8 +1723,17 @@ consistent with Express catalogue rates.
 
 A successful save creates or updates a product listing with Express on and
 returns its `id`, `version` and `reviewStatus`. The initial send creates no
-catalogue listing. The resulting rates are for Express; existing general
-catalogue prices and colour tiers stay intact. For a shop without a matching
+catalogue listing. An answer to a shop that already has the product's listing
+adds only what was asked: the requested papers (Documents) or the requested
+type, size and ink (Plans), with each tier that has no live rate yet. It never
+rewrites another paper, and it never replaces a live rate, so per-paper prices
+and separate light and full colour rates the shop already sells stay as they
+are. When every asked rate is already live the listing is left unchanged:
+no new version, review or audit row, and it is returned with its current
+`reviewStatus`. The committed subtotal still uses the entered rates. A save
+that goes to review keeps the approved rows live until staff decide. The
+resulting rates are for Express; existing general catalogue prices and colour
+tiers stay intact. For a shop without a matching
 service line, the saved listing has an Express-only service parent.
 Document offers, quotes and checkout use the shop's declared paper, colour
 and duplex capabilities, including for listings with an Express-only
