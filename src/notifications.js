@@ -255,9 +255,9 @@ export function orderFromNotification(store, notification) {
 export function invalidateAudienceIds(store, event) {
   if (STAFF_INVALIDATE_RESOURCES.includes(event?.resource)) return opsAdminRecipientIds(store);
   // Shop-scoped pings reach only current active members of that shop; streams re-check the selected shop.
-  if (event?.shopId) return activeShopMemberIds(store, event.shopId);
   const ids = new Set(event.userIds || []);
   const order = (store.orders || []).find(row => row.id === event.id);
+  if (event?.shopId) return order && !supplierArtworkReleased(order) ? [] : activeShopMemberIds(store, event.shopId);
   if (["notifications", "identity", "credits", "calls", "files"].includes(event.resource)) return [...ids];
   if (event.resource === "location") {
     const order = (store.orders || []).find(o => o.id === event.id);
@@ -300,10 +300,10 @@ export function activeShopMemberIds(store, shopId) {
   return [...new Set(ids)];
 }
 
-/** Whether a stream may carry a shop-scoped ping: supplier context, that shop selected, membership still active. */
-export function shopFrameVisible(store, userId, shopId, { eventRole, streamShopId } = {}) {
-  if (eventRole && !["supplier", "staff"].includes(eventRole)) return false;
-  if (streamShopId && streamShopId !== shopId) return false;
+/** Whether a stream may carry a shop-scoped ping: effective supplier actor, that shop selected, membership still active. */
+export function shopFrameVisible(store, userId, shopId, { actorRole, eventRole, streamShopId } = {}) {
+  if (actorRole !== "supplier" || (eventRole && eventRole !== "supplier")) return false;
+  if (!streamShopId || streamShopId !== shopId) return false;
   return activeShopMemberIds(store, shopId).includes(userId);
 }
 
@@ -347,9 +347,33 @@ export function queueOrderInvalidate(store, order, resources) {
   }
 }
 
+/**
+ * Order refresh whose shop audience travels only on the shop-scoped row:
+ * client, rider and Operations keep their ordinary ping, and no unscoped copy
+ * reaches the shop's primary account.
+ */
+export function queueShopOrderInvalidate(store, order, resources) {
+  if (!order) return;
+  for (const resource of resources) {
+    queueInvalidate(store, { resource, id: order.id, clientId: order.clientId || null, riderId: order.riderId || null });
+    if (order.supplierId && ["orders", "jobs", "payouts"].includes(resource)) {
+      queueInvalidate(store, { resource, id: order.id, shopId: order.supplierId });
+    }
+  }
+}
+
 export function takeQueuedInvalidates(store) {
   const list = pendingInvalidates.get(store) || [];
   pendingInvalidates.delete(store);
+  // When a shop-scoped ping covers an order resource, it alone carries the shop
+  // audience: generic order pings (for example derived domain events) drop the
+  // unscoped primary-account copy so it cannot reach another shop's stream.
+  const scoped = new Set(list.filter(row => row.shopId).map(row => `${row.resource}:${row.id || ""}:${row.shopId}`));
+  for (const row of list) {
+    if (row.shopId || !row.supplierId || !scoped.has(`${row.resource}:${row.id || ""}:${row.supplierId}`)) continue;
+    if (row.userIds && ![row.clientId, row.riderId].includes(row.supplierId)) row.userIds = row.userIds.filter(userId => userId !== row.supplierId);
+    delete row.supplierId;
+  }
   return list;
 }
 

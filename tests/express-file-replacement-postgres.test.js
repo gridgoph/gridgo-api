@@ -1005,46 +1005,70 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   assert.equal(store.refundRequests.length, 0);
 });
 
-async function openStream(t, api, user, shopId) {
+async function openStream(t, api, user, headers = {}) {
   const abort = new AbortController();
   t.after(() => abort.abort());
-  const res = await api(user, 'GET', '/notifications/stream', null, {
-    headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': shopId }, stream: true, signal: abort.signal });
+  const res = await api(user, 'GET', '/notifications/stream', null, { headers, stream: true, signal: abort.signal });
   assert.equal(res.status, 200);
   let text = '';
   const reader = res.body.getReader();
   (async () => { try { for (;;) { const r = await reader.read(); if (r.done) break; text += new TextDecoder().decode(r.value); } } catch {} })();
   return () => text;
 }
+const shopStream = shopId => ({ 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': shopId });
+const frameCount = (text, resource, orderId) => text.split(`{"resource":"${resource}","id":"${orderId}"}`).length - 1;
 
 test('top-up hold pings reach only active members of the assigned shop on that shop\'s stream', { skip }, async t => {
   const { api, db, path, lineId, post, orderId } = await setup(t, { configure: store => {
     addStaff(store);
-    store.shopMemberships.push({ shopId: 'replacement', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+    for (const userId of ['other', 'supplier']) {
+      store.shopMemberships.push({ shopId: 'replacement', userId, role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+    }
     store.shopMemberships.push({ shopId: 'supplier', userId: 'rider', role: 'staff', status: 'removed', createdAt: AT, updatedAt: AT });
   } });
   await payOrder(api, path);
+  const streams = {
+    ownerAssigned: await openStream(t, api, 'supplier', shopStream('supplier')),
+    ownerOtherShop: await openStream(t, api, 'supplier', shopStream('replacement')),
+    staffAssigned: await openStream(t, api, 'other', shopStream('supplier')),
+    staffOtherShop: await openStream(t, api, 'other', shopStream('replacement')),
+    staffNoShop: await openStream(t, api, 'other'),
+  };
+  const pinged = await realtimeFrames(t);
+  const input = { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 };
+  const first = await post('client', 'file-replacement', input);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assertShopTeamPinged(await pinged(orderId, p => p('orders').has('other') && p('jobs').has('other')), 'hold opened');
+  for (const resource of ['orders', 'jobs']) {
+    for (const name of ['ownerAssigned', 'staffAssigned']) {
+      for (let n = 0; n < 200 && !frameCount(streams[name](), resource, orderId); n++) await delay(50);
+    }
+  }
+  await delay(300);
+  for (const resource of ['orders', 'jobs']) {
+    // One hint per resource in the selected assigned shop: no unscoped duplicate for the primary owner.
+    assert.equal(frameCount(streams.ownerAssigned(), resource, orderId), 1, 'owner assigned shop ' + resource);
+    assert.equal(frameCount(streams.staffAssigned(), resource, orderId), 1, 'staff assigned shop ' + resource);
+  }
+  // No hold refresh on another shop's context; the owner's generic order-change payouts hint is unchanged.
+  for (const resource of ['orders', 'jobs']) assert.equal(frameCount(streams.ownerOtherShop(), resource, orderId), 0, 'owner other shop ' + resource);
+  for (const name of ['staffOtherShop', 'staffNoShop']) {
+    assert.equal(streams[name]().includes(orderId), false, name + ' gets no order ID: ' + streams[name]());
+  }
+  const cancelled = await post('client', 'file-replacement/cancel-payment', { id: first.body.expressOrder.fileReplacement.payment.id });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  await pinged(orderId, p => p('jobs').has('other'));
   // The shop's primary account is removed from its own shop; the order stays with the shop.
   await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at) VALUES('supplier','supplier','owner','removed',$1,$1)
     ON CONFLICT (shop_id,user_id) DO UPDATE SET status='removed'`, [AT]);
-  const assignedShop = await openStream(t, api, 'other', 'supplier');
-  const otherShop = await openStream(t, api, 'other', 'replacement');
-  const pinged = await realtimeFrames(t);
-  const opened = await post('client', 'file-replacement', { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 });
-  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const reopened = await post('client', 'file-replacement', input);
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
   const frames = await pinged(orderId, p => p('orders').has('other') && p('jobs').has('other'));
   for (const resource of ['orders', 'jobs']) {
     assert.ok(frames(resource).has('other'), 'active staff ' + resource);
     assert.ok(!frames(resource).has('rider'), 'removed staff ' + resource);
     assert.ok(!frames(resource).has('supplier'), 'removed primary owner ' + resource);
   }
-  for (const resource of ['orders', 'jobs']) {
-    const frame = `{"resource":"${resource}","id":"${orderId}"}`;
-    for (let n = 0; n < 200 && !assignedShop().includes(frame); n++) await delay(50);
-    assert.ok(assignedShop().includes(frame), 'assigned shop stream ' + resource);
-  }
-  await delay(300);
-  assert.equal(otherShop().includes(orderId), false, 'a stream for another selected shop gets no order ID');
 });
 
 async function settingsPatch(api, patch) {

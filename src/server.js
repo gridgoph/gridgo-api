@@ -4801,7 +4801,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const requiredRole = eventRole || (payload.resource === 'files' ? user.role : undefined);
         if (!invalidateFrameVisible(payload.resource, requiredRole)) return;
         if (testOperations && !reviewSubject(committedStore, payload)) return;
-        if (payload.shopId && !shopFrameVisible(committedStore, user.id, payload.shopId, { eventRole, streamShopId })) return;
+        if (payload.shopId && !shopFrameVisible(committedStore, user.id, payload.shopId, { actorRole: user.role, eventRole, streamShopId })) return;
         if (streamShopId && payload.resource === 'identity') {
           const current = shopMembershipsFor(committedStore, user.id).find(m => m.shopId === streamShopId);
           if (!current || current.status !== 'active') {
