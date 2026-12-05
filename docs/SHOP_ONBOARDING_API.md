@@ -57,8 +57,12 @@ Super Admin and Operations can read `GET /ops/supplier-onboarding/waiting-shops`
 | `no_map_pin` | No map pin |
 | `supplier_profile_incomplete`, `invalid_approval_transition` | Open Shop verification |
 | `listing_incomplete`, `manual_listing_review_required` | Open Listing reviews |
+| `service_not_live` | Open the owning service line to review or restore it |
+| `item_inactive` | Open the listing to review its visibility or take-down |
 
-The first missing setup column determines the reason in the order shown. The queue evaluates approved document listings and the standard listings selected for approval. It uses the Express directory’s paper and colour price check, including a positive per-page price with selected options on older listings. One priced listing with a supported layout is enough. Express omits individual variants that lack layouts. The normal shop and listing checks also run at decision time.
+The setup columns describe the shop’s saved Express document prices, supported layouts and map pin. Prices use the directory’s paper and colour check, including a positive per-page price with selected options on older listings. Pending nonstandard listings and private revisions can supply these facts. An approved legacy shop whose only configured listings still need review therefore shows both setup columns as true and `manual_listing_review_required`.
+
+The combined action requires at least one active, approved or to-be-approved document variant with both a price and a layout. Its owning service must already be live or be among the lines the existing case decision will publish. If every such variant belongs to a held service, the row and action return `service_not_live`. Staff can use the existing service review flow. One usable variant allows the action even when another variant’s service is suspended. The map continues to omit held variants.
 
 ### Approve shop and listings
 
@@ -68,7 +72,7 @@ Super Admin submits `POST /ops/supplier-onboarding/waiting-shops/:shopId/approve
 {"reviewVersion":"<version from GET>","photosUnbranded":true}
 ```
 
-Success returns `200 {"shopId":"usr_shop","outcome":"approved","approvedListingIds":["sci_1","sci_2"]}`. The decision uses the same service publication, audit, notifications, listing version increments and photo checks as Shop verification and Listing reviews. A3, custom products, finishing, and returned revisions remain in their own review flows. A retry with an approved case and no pending standard listings returns `already_approved` and an empty array. A new pending review requires a fresh row version. The next Express map read uses the committed reviews and the shop's existing audience, eligibility and availability settings.
+Success returns `200 {"shopId":"usr_shop","outcome":"approved","approvedListingIds":["sci_1","sci_2"]}`. The decision uses the same service publication, audit, notifications, listing version increments and photo checks as Shop verification and Listing reviews. A3, custom products, finishing, and returned revisions remain in their own review flows. A retry after successful publication returns `already_approved` and an empty array when the case is approved and no standard listing awaits review. A new pending review requires a fresh row version. The next Express map read uses the committed reviews and the shop's existing audience, eligibility and availability settings.
 
 For bulk approval send `POST /ops/supplier-onboarding/waiting-shops/approve` with `{"shops":[{"shopId":"usr_shop","reviewVersion":"<version from GET>","photosUnbranded":true}]}`. Send 1–50 rows. The response is `200 {"results":[...]}` in request order. Each element is a single success object or `{"shopId":"usr_shop","status":409,"error":"no_map_pin"}` with any manual review details. One shop's refusal contributes no case, listing, audit or inbox writes. The successful rows commit together.
 
@@ -77,7 +81,7 @@ For bulk approval send `POST /ops/supplier-onboarding/waiting-shops/approve` wit
 | 400 | `review_version_required`, `photo_review_required`, or `invalid_shop_selection` |
 | 401 / 403 | Caller lacks a session / required membership. Operations has read access only here. |
 | 404 | `waiting_shop_not_found` for an unknown or unfinished signup |
-| 409 | Missing setup reason above, `waiting_shop_stale` (reload the row), or the underlying manual decision error such as `supplier_profile_incomplete` with `missing` or `listing_incomplete` with `blockers` |
+| 409 | A setup or publication blocker above (including `manual_listing_review_required`, `service_not_live` or `item_inactive`), `waiting_shop_stale` (reload the row), or the underlying manual decision error such as `supplier_profile_incomplete` with `missing` or `listing_incomplete` with `blockers` |
 
 ### Last ten switch changes
 

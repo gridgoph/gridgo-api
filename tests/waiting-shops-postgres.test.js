@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
+import { startListingReview } from '../src/catalog-review-state.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { createSignupDocuments } from '../src/document-capabilities.js';
 import { fixture, AT, id } from './fixtures/reschedule.js';
@@ -95,30 +96,41 @@ test('waiting shop approval honors roles and manual attestation, persists both d
   assert.equal(saved.notifications.filter(n => n.type === 'catalog_review_decided' && n.userId === 'supplier').length, 4);
 });
 
-for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','listing_incomplete','supplier_profile_incomplete']) {
+for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','listing_incomplete','supplier_profile_incomplete','service_not_live','manual_listing_review_required','item_inactive']) {
   test('bulk approval isolates ' + reason + ' and preserves nonstandard review and map visibility', { skip }, async t => {
     const { db, api } = await setup(t, store => {
       const docs = store.catalogItems.filter(i => i.supplierId === 'supplier' && i.signupDocumentStandard);
       if (reason === 'no_document_prices') for (const item of docs) {
         Object.assign(item, { reviewStatus:'approved', expressPricing:null, basePriceMinor:0 });
       }
-      if (reason === 'no_print_layouts') {
+      if (reason === 'no_print_layouts' || reason === 'manual_listing_review_required') {
         for (const item of docs) item.printLayouts = [];
-        // A custom pending draft cannot supply a layout until separately reviewed.
+      }
+      if (reason === 'manual_listing_review_required') {
+        // This draft supplies a saved price and layout, but only Listing reviews can approve it.
         Object.assign(store.catalogItems.find(i => i.id === 'item_supplier'), {
           reviewStatus:'pending', supplierServiceId:docs[0].supplierServiceId, subcategoryCode:'document_printing',
           pricingUnit:'per_page', express:true, printLayouts:['fit_to_paper'],
         });
       }
+      if (reason === 'item_inactive') for (const item of docs) item.active = false;
+      if (reason === 'service_not_live') {
+        Object.assign(store.supplierServices.find(service => service.id === docs[0].supplierServiceId),
+          {state:'suspended', suspendedAt:AT, suspendedBy:'ops', suspendReason:'Document service on hold'});
+      }
       if (reason === 'no_map_pin') store.supplierProfiles = store.supplierProfiles.filter(p => p.userId !== 'supplier');
       if (reason === 'listing_incomplete') store.catalogOptionGroups.filter(g => g.catalogItemId === docs.at(-1).id).forEach(g => { g.required = false; });
-      if (reason === 'supplier_profile_incomplete') store.supplierServices.filter(s => s.supplierId === 'supplier').forEach(s => { s.state = 'draft'; });
+      if (reason === 'supplier_profile_incomplete') store.supplierProfiles.find(p => p.userId === 'supplier').shopName = 'Temporary';
       store.catalogItems.find(i => i.id === 'item_replacement').reviewStatus = 'pending';
       store.supplierProfiles.find(p => p.userId === 'replacement').mapVisibility = {clients:false, shops:true, riders:true, version:1};
     });
     const shops = ok(await api('ops','GET',base)).shops;
     const blocked = shops.find(s => s.shopId === 'supplier'), ready = shops.find(s => s.shopId === 'replacement');
     assert.equal(blocked.blockingReason,reason);
+    if (['service_not_live', 'manual_listing_review_required', 'item_inactive'].includes(reason)) {
+      assert.equal(blocked.documentPricesSet,true);
+      assert.equal(blocked.printLayoutsSet,true);
+    }
     assert.equal(ready.listingsWaiting,5);
     assert.equal(ready.standardListingsWaiting,4);
     const refusal = await api('admin','POST',base+'/supplier/approve',inputFor(blocked));
@@ -133,6 +145,12 @@ for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','list
     assert.equal(ok(await api('client','GET',map)).shops.some(s => s.supplierId === 'replacement'),false);
     const saved = await loadStore(db);
     assert.equal(saved.approvalCases.find(c => c.userId === 'supplier').status,'pending');
+    if (reason === 'service_not_live') {
+      const service = saved.supplierServices.find(s => s.supplierId === 'supplier' && s.categoryCode === 'document_publication');
+      assert.equal(service.state,'suspended');
+      assert.equal(service.suspendReason,'Document service on hold');
+      assert.equal(ok(await api('client','GET',map)).shops.some(s => s.supplierId === 'supplier'),false);
+    }
     const originalStatus = reason === 'no_document_prices' ? 'approved' : 'pending';
     assert.ok(saved.catalogItems.filter(i => i.supplierId === 'supplier' && i.signupDocumentStandard).every(i => i.reviewStatus === originalStatus));
     assert.equal(saved.catalogItems.find(i => i.id === 'item_replacement').reviewStatus,'pending');
@@ -142,22 +160,26 @@ for (const reason of ['no_document_prices','no_print_layouts','no_map_pin','list
   });
 }
 
+function completeLegacySignup(store) {
+  const shopId = 'supplier';
+  const signup = store.supplierSignups.find(s => s.supplierId === shopId);
+  delete signup.steps.finish;
+  store.shopTeamSettings.push({shopId, jobsHandledBy:'just_me', showRankingToStaff:false, updatedAt:AT});
+  const photo = store.files.find(f => f.fileId === 'photo_supplier');
+  store.files.push({...photo, fileId:'legacy_payout', objectKey:'private/legacy_payout', purpose:'supplier_payout_qr'});
+  store.supplierPayoutAccounts.push({ supplierId:shopId, provider:'other', accountName:'Shop', qrFileId:'legacy_payout', updatedAt:AT });
+  store.supplierPayoutPolicies.push({ supplierId:shopId, holder:'business', consent:{accepted:true,wording:'Saved consent',at:AT}, updatedAt:AT });
+  for (const item of store.catalogItems.filter(i => i.supplierId === shopId && i.express)) {
+    const fileId = 'photo_' + item.id;
+    store.files.push({ ...photo, fileId, objectKey:'private/' + fileId });
+    store.catalogItemPhotos.push({ catalogItemId:item.id, fileId, sortOrder:0, createdAt:AT });
+  }
+}
+
 test('a completed legacy shop with a reviewed per-page document price can be approved and seen on the map', { skip }, async t => {
   const { api } = await setup(t, store => {
-    const shopId = 'supplier';
-    const signup = store.supplierSignups.find(s => s.supplierId === shopId);
-    delete signup.steps.finish;
-    store.shopTeamSettings.push({shopId, jobsHandledBy:'just_me', showRankingToStaff:false, updatedAt:AT});
-    const photo = store.files.find(f => f.fileId === 'photo_supplier');
-    store.files.push({...photo, fileId:'legacy_payout', objectKey:'private/legacy_payout', purpose:'supplier_payout_qr'});
-    store.supplierPayoutAccounts.push({ supplierId:shopId, provider:'other', accountName:'Shop', qrFileId:'legacy_payout', updatedAt:AT });
-    store.supplierPayoutPolicies.push({ supplierId:shopId, holder:'business', consent:{accepted:true,wording:'Saved consent',at:AT}, updatedAt:AT });
-    for (const item of store.catalogItems.filter(i => i.supplierId === shopId && i.express)) {
-      item.reviewStatus = 'approved';
-      const fileId = 'photo_' + item.id;
-      store.files.push({ ...photo, fileId, objectKey:'private/' + fileId });
-      store.catalogItemPhotos.push({ catalogItemId:item.id, fileId, sortOrder:0, createdAt:AT });
-    }
+    completeLegacySignup(store);
+    for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) item.reviewStatus = 'approved';
   }, 'supplier');
   const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
   assert.equal(row.finishedAt,null);
@@ -167,6 +189,60 @@ test('a completed legacy shop with a reviewed per-page document price can be app
   assert.equal(row.blockingReason,null);
   assert.equal(ok(await api('admin','POST',base+'/supplier/approve',inputFor(row))).outcome,'approved');
   assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+});
+
+for (const review of ['initial review', 'revision review']) {
+  test('saved legacy prices and layouts awaiting '+review+' are reported on an approved shop', { skip }, async t => {
+    const { db, api } = await setup(t, store => {
+      completeLegacySignup(store);
+      if (review === 'revision review') {
+        for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) {
+          const {basePriceMinor, printLayouts} = item;
+          Object.assign(item, {reviewStatus:'approved', basePriceMinor:0, printLayouts:[]});
+          startListingReview(store,item);
+          Object.assign(item, {basePriceMinor, printLayouts});
+        }
+      }
+      Object.assign(store.approvalCases.find(c => c.userId === 'supplier'), {status:'approved', decidedAt:AT});
+      store.users.find(u => u.id === 'supplier').verificationStatus = 'approved';
+      store.supplierServices.find(s => s.supplierId === 'supplier' && s.categoryCode === 'document_publication').state = 'live';
+    }, 'supplier');
+    const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+    assert.equal(row.finishedAt,null);
+    assert.equal(row.listingsWaiting,4);
+    assert.equal(row.standardListingsWaiting,0);
+    assert.equal(row.documentPricesSet,true);
+    assert.equal(row.printLayoutsSet,true);
+    assert.equal(row.blockingReason,'manual_listing_review_required');
+    const refusal = await api('admin','POST',base+'/supplier/approve',inputFor(row));
+    assert.equal(refusal.status,409);
+    assert.equal(refusal.body.error,row.blockingReason);
+    const state = await loadStore(db);
+    const documents = state.catalogItems.filter(i => i.supplierId === 'supplier' && i.express);
+    assert.ok(documents.every(i => i.reviewStatus === 'pending'));
+    assert.ok(!state.auditLog.some(e => ['approval_case.approve','catalog_item.review'].includes(e.action)));
+    assert.ok(!ok(await api('client','GET',locations)).shops.some(s => s.supplierId === 'supplier' && s.availability === 'open'));
+    const item = documents.find(i => i.name === 'A4 B&W documents');
+    ok(await api('ops','POST','/ops/catalog-reviews/'+item.id+'/decision',{expectedVersion:item.version,status:'approved',photosUnbranded:true}));
+    assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+  });
+}
+
+test('a suspended service leaves other publishable document variants available on the map', { skip }, async t => {
+  let heldId;
+  const { api } = await setup(t, store => {
+    const item = store.catalogItems.find(i => i.supplierId === 'supplier' && i.signupDocumentStandard);
+    const service = store.supplierServices.find(s => s.id === item.supplierServiceId);
+    store.supplierServices.push({...service,id:'held-documents',state:'suspended',suspendedAt:AT,suspendedBy:'ops',suspendReason:'Manual hold'});
+    store.supplierServiceFileFormats.push({supplierServiceId:'held-documents',formatCode:'pdf'});
+    item.supplierServiceId = 'held-documents';
+    heldId = item.id;
+  });
+  const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.equal(row.blockingReason,null);
+  const approved = ok(await api('admin','POST',base+'/supplier/approve',inputFor(row)));
+  const visible = ok(await api('client','GET',map)).shops.find(s => s.supplierId === 'supplier');
+  assert.deepEqual(visible.catalogItemIds.sort(), approved.approvedListingIds.filter(id => id !== heldId));
 });
 
 test('one pending variant missing layouts does not hide other approved variants from Express', { skip }, async t => {
