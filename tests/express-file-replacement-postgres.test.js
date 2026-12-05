@@ -23,11 +23,11 @@ test.after(async () => {
 });
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
-  const store = fixture();
+  const store = fixture({ additionalSuppliers });
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   const plans = productType === 'plans';
   for (const service of store.supplierServices) service.categoryCode = plans ? 'specialized_prototyping' : 'document_publication';
@@ -446,14 +446,32 @@ for (const example of [
   });
 }
 
-test('review Plans replacement waits for simulated confirmation and refusal reconciliation', { skip }, async t => {
+async function markAccount(api, userId, reviewData) {
+  const { user } = (await api('admin', 'GET', '/users/' + userId)).body;
+  const result = await api('admin', 'PATCH', '/users/' + userId + '/review-data', {
+    expectedVersion: user.version, reason: 'Exercise historical review scope', reviewData,
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+}
+
+async function sweepAtDeadline(db, deadline) {
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    assert.equal(sweepAcceptFirst(store, { at: deadline, id }), true);
+    await saveStore(db, store);
+  });
+}
+
+async function reviewReplacementJourney(t, shopAnswer) {
   const { api, path, db, lineId, orderId, post } = await setup(t, {
-    productType: 'plans', paper: 'a1', configure: store => {
+    productType: 'plans', paper: 'a1', additionalSuppliers: ['live_shop'], configure: store => {
       for (const user of store.users) {
         if (['client', 'supplier', 'replacement', 'ops'].includes(user.id)) user.reviewData = true;
       }
       store.files.push({ ...structuredClone(store.files.find(f => f.fileId === 'review_payment')),
         fileId: 'review_difference', objectKey: 'client/review-difference.jpg' });
+      store.files.push({ ...structuredClone(store.files.find(f => f.fileId === 'review_payment')),
+        fileId: 'first_sample', objectKey: 'client/first-sample.jpg' });
     },
   });
   await payOrder(api, path);
@@ -465,8 +483,19 @@ test('review Plans replacement waits for simulated confirmation and refusal reco
   assert.equal(payment.simulated, true);
   assert.equal(payment.amountMinor, 4300);
   const payPath = path + '/change-requests/' + payment.changeId + '/payment';
+  const firstSample = await api('client', 'POST', payPath, {
+    expectedVersion: payment.version, reference: 'FIRST-SAMPLE', proofFileId: 'first_sample',
+  });
+  assert.equal(firstSample.status, 200);
+  const rejected = await api('ops', 'POST', payPath + '/reject', {
+    expectedVersion: firstSample.body.changeRequest.version, reason: 'Sample receipt unreadable',
+  });
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  assert.equal(rejected.body.changeRequest.status, 'pending_payment');
+  assert.equal(rejected.body.changeRequest.paymentHistory[0].simulated, true);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
   const submitted = await api('client', 'POST', payPath, {
-    expectedVersion: payment.version, reference: 'SAMPLE-DIFFERENCE', proofFileId: 'review_difference',
+    expectedVersion: rejected.body.changeRequest.version, reference: 'SAMPLE-DIFFERENCE', proofFileId: 'review_difference',
   });
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
@@ -494,10 +523,19 @@ test('review Plans replacement waits for simulated confirmation and refusal reco
   assert.equal(invoice.totalIncludingSupplementsMinor, 8650);
   assert.equal(invoice.expressReplacementPayments[0].simulated, true);
 
-  const decline = await post('supplier', 'file-replacement/respond', { id: view.pending.id, decision: 'decline' });
-  assert.equal(decline.status, 200, JSON.stringify(decline.body));
+  if (shopAnswer === 'declined') {
+    const decline = await post('supplier', 'file-replacement/respond', { id: view.pending.id, decision: 'decline' });
+    assert.equal(decline.status, 200, JSON.stringify(decline.body));
+  } else {
+    await sweepAtDeadline(db, view.pending.answerBy);
+  }
   assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
-  const { refund } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+  const { refund, latest } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+  assert.equal(latest.shopAnswer, shopAnswer);
+  const realRefund = await api('admin', 'POST', path + '/refund-requests', { kind: 'cancellation', reason: 'Check money fence' });
+  assert.equal(realRefund.body.error, 'refund_payment_not_verified');
+  const realPayout = await api('admin', 'POST', path + '/milestones/delivered/release', {});
+  assert.equal(realPayout.body.error, 'review_data_money_forbidden');
   assert.deepEqual(refund, { id: view.pending.id, simulated: true, status: 'owed', amountMinor: 8650 });
   assert.equal((await post('client', 'reroute', { action: 'find_shop' })).body.error, 'express_file_replacement_refund_pending');
   const action = 'file-replacement/reconcile';
@@ -509,30 +547,103 @@ test('review Plans replacement waits for simulated confirmation and refusal reco
   assert.equal(reconciled.body.expressOrder.fileReplacement.refund.status, 'paid');
   assert.equal(reconciled.body.expressOrder.reroute.status, 'discussion_map');
   assert.equal((await post('ops', action, terms)).status, 200);
-  const setClientMark = async reviewData => {
-    const { user } = (await api('admin', 'GET', '/users/client')).body;
-    assert.equal((await api('admin', 'PATCH', '/users/client/review-data', {
-      expectedVersion: user.version, reason: 'Exercise historical review order', reviewData,
-    })).status, 200);
-  };
-  await setClientMark(false);
+  await markAccount(api, 'client', false);
   assert.deepEqual((await api('client', 'GET', path + '/express/reroute/shops')).body.shops, []);
   assert.equal((await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 8650 })).status, 409);
-  await setClientMark(true);
+  await markAccount(api, 'client', true);
   const moved = await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 8650 });
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
   assert.equal(moved.body.expressOrder.payment.status, 'not_submitted');
 
+  await markAccount(api, 'client', false);
+  const liveMarket = await api('client', 'POST', '/express/shops', { productType: 'plans', acceptFirst: true,
+    location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup', files: [file('new_art', '1-12', 'a1', 2)] });
+  assert.equal(liveMarket.status, 200, JSON.stringify(liveMarket.body));
+  assert.ok(liveMarket.body.shops.some(shop => shop.supplierId === 'live_shop' && shop.selectable && shop.quote.totalMinor === 8650));
+  const successorPath = '/orders/' + moved.body.orderId;
+  if (shopAnswer === 'declined') {
+    const refused = await api('replacement', 'POST', successorPath + '/express/decline', { reason: 'Cannot take job' });
+    assert.equal(refused.status, 200, JSON.stringify(refused.body));
+  } else {
+    const successor = (await loadStore(db)).orders.find(row => row.id === moved.body.orderId);
+    await sweepAtDeadline(db, successor.shopAcceptance.deadlineAt);
+  }
+  const pickLive = await api('client', 'POST', successorPath + '/express/reroute', {
+    action: 'pick', supplierId: 'live_shop', expectedTotalMinor: 8650,
+  });
+  assert.equal(pickLive.body.error, 'express_shop_unavailable');
   const store = await loadStore(db);
+  assert.deepEqual(store.orders.map(row => row.id).sort(), [orderId, moved.body.orderId].sort());
+  assert.ok(store.orders.every(row => row.reviewData && row.expressOrder.requestId === orderId));
+  assert.equal(store.orders.find(row => row.id === moved.body.orderId).shopAcceptance.status, shopAnswer);
   const order = store.orders.find(row => row.id === orderId);
   assert.equal(store.auditLog.filter(row => row.orderId === orderId && row.action === 'express.file_replacement_refund_reconciled').length, 1);
   assert.equal(order.payments.initial.confirmationSource, 'review_data');
   assert.equal(order.state, 'cancelled');
   assert.ok(order.payoutMilestones.every(stage => stage.status !== 'released'));
-  assert.ok(store.shopMoneyEvents.every(event => event.orderId !== orderId));
-  assert.equal(store.orders.find(row => row.id === moved.body.orderId).reviewData, true);
+  for (const table of ['shopMoneyLedger', 'supplierVerificationLedger']) {
+    assert.ok(store[table].every(entry => ![orderId, moved.body.orderId].includes(entry.orderId)), table);
+  }
   for (const table of ['orderChanges', 'orderChangePayments', 'orderChangePayouts', 'refundRequests', 'refundSettlements',
     'refundAttempts', 'refundPayments', 'refundSupplierPayouts']) assert.equal(store[table].length, 0, table);
+}
+
+for (const answer of ['declined', 'timed_out']) {
+  test('review Plans replacement and its successor stay simulated when ' + answer, { skip }, t => reviewReplacementJourney(t, answer));
+}
+
+test('switching to Test Operations preserves private live command keys', { skip }, async t => {
+  const { api, path, db, lineId, post } = await setup(t, { configure: store => {
+    for (const user of store.users) if (['client', 'supplier'].includes(user.id)) user.reviewData = true;
+    store.orders.push({ ...fixture().orders[0], clientId: 'other', supplierId: 'replacement' });
+    const receipt = store.files.find(f => f.fileId === 'review_payment');
+    for (const [fileId, ownerId] of [['live_sample', 'other'], ['review_sample', 'client']]) {
+      store.files.push({ ...structuredClone(receipt), fileId, ownerId, objectKey: ownerId + '/' + fileId });
+    }
+  } });
+  const proposed = await api('replacement', 'POST', '/orders/order/change-requests', {
+    proposedSpec: 'Add staples', extraPrincipalMinor: 1000, reason: 'Live change',
+  });
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+  const liveChange = '/orders/order/change-requests/' + proposed.body.changeRequest.id;
+  assert.equal((await api('other', 'POST', liveChange + '/answer', { expectedVersion: 1, answer: 'accept' })).status, 200);
+  assert.equal((await api('other', 'POST', liveChange + '/payment', {
+    expectedVersion: 2, reference: 'LIVE-REFERENCE', proofFileId: 'live_sample',
+  })).status, 200);
+  const key = 'operations-proof-decision';
+  const liveDecision = await api('ops', 'POST', liveChange + '/payment/reject', {
+    expectedVersion: 3, reason: 'Live proof unreadable',
+  }, { key });
+  assert.equal(liveDecision.status, 200, JSON.stringify(liveDecision.body));
+
+  await markAccount(api, 'ops', true);
+  assert.equal((await api('ops', 'POST', liveChange + '/payment/confirm', {})).body.error, 'order_not_found');
+  await payOrder(api, path);
+  const ordinary = await api('supplier', 'POST', path + '/change-requests', {
+    lineItemId: lineId, proposedSpec: 'Add a staple', reason: 'Ordinary change on a marked order',
+  });
+  assert.equal(ordinary.status, 201, JSON.stringify(ordinary.body));
+  const ordinaryPath = path + '/change-requests/' + ordinary.body.changeRequest.id;
+  assert.equal((await api('ops', 'POST', ordinaryPath + '/payment/reject', {})).body.error, 'test_operations_forbidden');
+  assert.equal((await api('client', 'POST', ordinaryPath + '/answer', { expectedVersion: 1, answer: 'decline' })).status, 200);
+  const opening = await post('client', 'file-replacement', {
+    ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650,
+  });
+  assert.equal(opening.status, 200, JSON.stringify(opening.body));
+  const { changeId, version, amountMinor } = opening.body.expressOrder.fileReplacement.payment;
+  const reviewPay = path + '/change-requests/' + changeId + '/payment';
+  const proof = await api('client', 'POST', reviewPay, { expectedVersion: version, reference: 'REVIEW-SAMPLE', proofFileId: 'review_sample' });
+  assert.equal(proof.status, 200);
+  const confirmation = { expectedVersion: proof.body.changeRequest.version, amountMinor, reason: 'Checked sample' };
+  const conflict = await api('ops', 'POST', reviewPay + '/confirm', confirmation, { key });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.body.error, 'change_request_idempotency_conflict');
+  assert.equal(conflict.body.changeRequest, undefined);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  assert.equal((await api('ops', 'POST', reviewPay + '/confirm', confirmation, { key: 'review-only-decision' })).status, 200);
+  const store = await loadStore(db);
+  assert.deepEqual(store.refundCommands.filter(row => row.actorId === 'ops' && row.requestKey === key)
+    .map(row => row.response.body), [liveDecision.body]);
 });
 
 test('a refused paid Plans replacement refunds both collections before opening the shop map', { skip }, async t => {

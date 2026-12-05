@@ -66,7 +66,7 @@ function completeShopMoveTopUp(store, order, row, at, id) {
   startShopAcceptance(store, order, at);
   notifyRecovery(store, order, 'accepted', at, id);
 }
-export async function routeOrderChanges({ req, url, store, user, readBody, now, id, audit, testOperations }) {
+export async function routeOrderChanges({ req, url, store, user, readBody, now, id, audit, testOperations, database }) {
   const queue = url.pathname === '/ops/special-instructions';
   const match = url.pathname.match(/^\/orders\/([^/]+)\/change-requests(?:\/([^/]+)(?:\/(answer|payment|payment\/confirm|payment\/reject))?)?$/);
   if (!match && !queue) return null;
@@ -109,6 +109,10 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
     if (replay.route !== route || replay.bodyHash !== bodyHash) fail(409, 'change_request_idempotency_conflict');
     return structuredClone(replay.response);
   }
+  // A visible command can replay. A key used outside this desk's scope can only conflict.
+  if (testOperations && (await database.query(
+    'SELECT 1 FROM refund_commands WHERE actor_id = $1 AND request_key = $2', [user.id, key],
+  )).rowCount) fail(409, 'change_request_idempotency_conflict');
   const at = now();
   // Rejecting a submitted proof remains possible during independent holds.
   if (action !== 'payment/reject' && !(action === 'answer' && body.answer === 'decline')) available(store, order, row);

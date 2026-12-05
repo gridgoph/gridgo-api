@@ -75,9 +75,14 @@ export function assertAcceptFirstPayable(store, order, client, at) {
 
 const clientOf = (store, order) => {
   const user = (store.users || []).find(row => row.id === order.clientId);
-  // A successor snapshots the client's current mark. Never move a simulated refund into a live checkout.
-  if (order.expressOrder?.fileReplacementRefund?.simulated && !isReviewData(user)) return null;
-  return user ? { ...user, role: 'client' } : null;
+  // Every successor snapshots its client at checkout. A review request may only create review attempts.
+  if (!user) return null;
+  if (!isReviewData(user)) {
+    const requestId = order.expressOrder?.requestId;
+    const origin = requestId && requestId !== order.id ? store.orders.find(attempt => attempt.id === requestId) : order;
+    if (isReviewData(order) || isReviewData(origin)) return null;
+  }
+  return { ...user, role: 'client' };
 };
 const agreed = order => ({
   printingFeeMinor: order.expressOrder.fileReplacementRefund?.printingFeeMinor

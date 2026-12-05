@@ -127,6 +127,12 @@ collections, statements, exports and pricing totals exclude review orders even
 with `includeReviewData=1`. Party order history and order invoices still show the
 sample prices needed to inspect the normal app flow.
 
+For Express file replacements, the order snapshot holds the simulated top-up,
+proof decision, and refusal reconciliation. Clients skip the platform QR and
+submit sample proof. Staff confirmation releases the file to the shop, and
+reconciliation after a paid refusal opens rerouting. See the
+[Express replacement payment and refusal workflow](EXPRESS_API.md#pay-the-difference).
+
 Review orders still cannot release supplier milestones, close as payout-released,
 reserve or record refund transfers, settle refund money, or record supplemental/
 delivery payments or supplemental payouts. These writes return

@@ -2020,10 +2020,18 @@ work-only view.
 
 ### Pay the difference
 
-An eligible higher quote opens the existing five-minute QR payment window
-using the platform QR from `GET /settings`. Use
-`expressOrder.fileReplacement.payment` on the opening response or order
-read. It contains `id` (replacement), `changeId`, `status`, `amountMinor`,
+An eligible higher quote opens a five-minute payment window. Read
+`expressOrder.fileReplacement.payment` on the opening response or order.
+
+- If `payment.simulated === true`, skip the platform QR. Upload a sample
+  receipt and submit a sample reference. Test Operations can reject the proof
+  for resubmission or confirm the exact difference. Confirmation sets
+  `confirmationSource: "review_data"` and starts the shop clock. The order
+  snapshot and invoice show the simulated difference. No money moves.
+- For a live payment, use the platform QR from `GET /settings` and upload
+  the transfer receipt.
+
+The payment contains `id` (replacement), `changeId`, `status`, `amountMinor`,
 `payBy`, `version`, `confirmedAt`, and `paymentOptions`. The options use the
 same QR policy and shape as initial Express payment. Shop release always
 requires verification. The cash option is omitted. The home printer cap
@@ -2035,22 +2043,15 @@ still applies to the resulting full order total.
    response contains `changeRequest`; its version advances. Use
    `GET /orders/:id/change-requests/:changeId` to refresh. Both this write
    and the staff writes take the usual supplement `Idempotency-Key`.
-2. Operations verifies the incoming transfer and calls the same endpoint
+2. Operations verifies the live transfer or the sample proof and calls the same endpoint
    with `/confirm` appended and `{expectedVersion, amountMinor, reason}`.
    `amountMinor` must equal the difference exactly. The transfer reference
    and proof must be unique across collections. `/reject` takes
    `{expectedVersion, reason}` and returns to the same window while time
    remains. An already submitted receipt can be verified after `payBy`.
-3. Confirmation writes the supplement and starts the one-minute shop
+3. Confirmation records the verified difference and starts the one-minute shop
    clock in the same transaction. The shop sees the original file until
    then. Work waits while the payment window or shop review is open.
-
-On a marked review order, use those same endpoints with a sample receipt and
-reference. The payment carries `simulated: true`. Test Operations can inspect
-the change, reject the sample proof, or confirm the exact difference. Confirmation
-sets `confirmationSource: "review_data"` and starts the shop clock. The sample
-top-up appears on the order and invoice. It creates no collection or supplier
-payout. The immutable order mark selects this flow.
 
 The client can close an unsubmitted window with
 `POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.
@@ -2125,7 +2126,7 @@ and opens the same reroute choices. Repeating it is idempotent. A mismatched
 ID or amount on a review order returns
 `409 express_file_replacement_reconciliation_mismatch`. This flow needs no
 destination QR and creates no refund request, settlement, transfer or payout.
-A successor review checkout requires the client to still be marked.
+Every successor in the review request requires the client to still be marked, including after later shop refusals or timeouts.
 
 Once reconciled, use the Disagree actions on the same request. The proposed
 file and any earlier accepted replacements follow into the new unpaid order.
