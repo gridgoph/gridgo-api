@@ -532,3 +532,70 @@ test('An agreed Ask price delivery matches normal Express fees, client total and
       { supplier_principal: money.printingMinor, service_fee: money.gridgoFeeMinor, delivery_pass_through: money.deliveryFeeMinor });
   }
 });
+
+const lineStates = (store, supplierId, states) => {
+  const base = store.supplierServices.find(row => row.id === `service_${supplierId}`);
+  store.supplierServices = store.supplierServices.filter(row => row.supplierId !== supplierId);
+  store.supplierServiceFileFormats = store.supplierServiceFileFormats.filter(row => !row.supplierServiceId.startsWith(`service_${supplierId}`));
+  store.catalogItems = store.catalogItems.filter(row => row.supplierId !== supplierId);
+  store.catalogItemPhotos = store.catalogItemPhotos.filter(row => row.catalogItemId !== `item_${supplierId}`);
+  states.forEach((state, index) => {
+    const serviceId = `service_${supplierId}_${index}`;
+    store.supplierServices.push({ ...base, id: serviceId, state,
+      ...(state === 'suspended' ? { suspendedAt: AT, suspendReason: 'Temporary fixture suspension' } : {}) });
+    store.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: 'pdf' });
+  });
+};
+
+for (const [label, states, askable] of [
+  ['every line suspended', ['suspended', 'suspended'], false],
+  ['every line suspended or withdrawn', ['suspended', 'withdrawn'], false],
+  ['one live and one suspended line', ['live', 'suspended'], true],
+  ['no service lines at all', [], true],
+]) {
+  test(`Ask price pin and send for a shop with ${label}`, { skip }, async t => {
+    const { shops, ask } = await setup(t, store => {
+      store.settings.expressAskPriceVisible = true;
+      lineStates(store, 'supplier', states);
+    });
+    const pins = check(await shops(), 200).shops.filter(row => row.askPrice).map(row => row.supplierId);
+    assert.equal(pins.includes('supplier'), askable);
+    assert.ok(pins.includes('replacement'));
+    const sent = await ask();
+    if (askable) check(sent, 201);
+    else assert.equal(sent.body.error, 'express_ask_price_unavailable');
+  });
+}
+
+for (const autoLive of [true, false]) {
+  test(`An open ask fails closed when the shop's lines are all suspended before it answers (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    const { api, ask, db } = await setup(t, store => {
+      store.settings.expressAskPriceVisible = true;
+      store.settings.expressAskPriceAutoLive = autoLive;
+    });
+    const asked = check(await ask(), 201).order;
+    await db.transaction(async () => {
+      const current = await loadStore(db);
+      for (const service of current.supplierServices.filter(row => row.supplierId === 'supplier')) {
+        Object.assign(service, { state: 'suspended', suspendedAt: AT, suspendReason: 'Temporary fixture suspension' });
+      }
+      await saveStore(db, current);
+    });
+    const saves = async () => Number((await db.query(`SELECT count(*) FROM audit_log WHERE action = 'catalog_item.express_ask_price_saved'`)).rows[0].count);
+    const before = await loadStore(db);
+    const refused = await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'express_shop_unavailable');
+    const after = await loadStore(db);
+    const mine = store => ({
+      services: store.supplierServices.filter(row => row.supplierId === 'supplier').map(row => [row.id, row.state]),
+      listings: store.catalogItems.filter(row => row.supplierId === 'supplier').map(row => [row.id, row.reviewStatus ?? null]),
+    });
+    assert.deepEqual(mine(after), mine(before));
+    assert.deepEqual(mine(after).services, [['service_supplier', 'suspended']]);
+    assert.equal(await saves(), 0);
+    const discussion = after.orders.find(row => row.id === asked.id).expressOrder.priceDiscussion;
+    assert.equal(discussion.status, 'awaiting_prices');
+    assert.equal(discussion.offer ?? null, null);
+  });
+}

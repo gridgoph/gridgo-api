@@ -125,11 +125,20 @@ export function askPriceStatus(store, supplierId, at) {
     && row.product.code === row.product.type), products };
 }
 
+// Staff stopped every line this shop had. A shop that never had a line stays
+// askable: Ask price is how it gets its first one.
+function everyLineStopped(store, supplierId) {
+  const lines = (store.supplierServices || []).filter(row => row.supplierId === supplierId);
+  return lines.length > 0 && lines.every(row => row.state === 'suspended' || row.state === 'withdrawn');
+}
+
+// One gate for the pin list, the client's send and the shop's answer.
 function eligibleProfile(store, profile, client, config, files, mode, at, blockers) {
   if (!profile || profile.homePrinter || profile.supplierType === 'home' || profile.expressEnabled === false
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
     || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
-    || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)) return false;
+    || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
+    || everyLineStopped(store, profile.userId)) return false;
   const owner = store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;

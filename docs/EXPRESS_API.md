@@ -1660,7 +1660,13 @@ An Ask price pin has `askPrice: true`, `expressAvailable: false` and
 show **Ask this shop**. The pin has the public shop name, location, open state
 and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
-an Express offer. A shop uses the priced flow when its live listings cover
+an Express offer. A shop whose service lines are all `suspended` or
+`withdrawn` is not eligible: it is not a pin, a send to it returns
+`409 express_ask_price_unavailable`, and its answer to an ask that is already
+open returns `409 express_shop_unavailable` and creates no service line or
+listing, whether automatic publication is on or off. One `live` line keeps the
+shop eligible. A shop with no service lines at all stays eligible, because its
+first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
 every requested file. Different listings can cover different files. A mixed
 selection with a missing rate stays on the map as Ask price, with existing
 rates available as prefill. Review-data clients and shops match only each
