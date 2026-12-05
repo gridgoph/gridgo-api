@@ -1660,17 +1660,25 @@ An Ask price pin has `askPrice: true`, `expressAvailable: false` and
 show **Ask this shop**. The pin has the public shop name, location, open state
 and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
-an Express offer. Only a `live` service line is usable. A shop is not
-eligible when it has service lines but none of them is `live`, or when it has
-lines in the requested product's category but none of those is `live` (for
-example, a suspended or unverified document line beside a live merch line).
-`draft`, `pending_verification`, `suspended` and `withdrawn` lines do not
-count, because a shop can add a draft or resubmit a suspended line by itself.
-Such a shop is not a pin, a send to it returns
+an Express offer, and staff must not have stopped its work. A staff stop is
+the durable record (`supplier_service_stops`) that a staff suspension of a
+service line writes: an Operations or Super Admin line suspension, an account
+suspension, or a legacy verification suspension or rejection. It keeps the
+line's category and product-family scope from the moment of the stop: the
+subcategories of the line's listings, plus Documents for a declared document
+line, or the whole category for a line with neither. The shop deleting,
+resubmitting or moving the line does not remove it. Staff making that line
+live again (verify, approval publish or restore) clears it. A line suspended
+right now also counts as a stop in its current category. A shop is refused
+when it has lines and each is `suspended` or `withdrawn`; when a stop holds and
+it has no `live` line at all; or when a stop covers the requested product
+family and it has no `live` line in that product's category. A `draft` or
+`pending_verification` line is never a stop: it does not remove a shop that
+otherwise qualifies. A refused shop is not a pin, a send to it returns
 `409 express_ask_price_unavailable`, and its answer to an ask that is already
 open returns `409 express_shop_unavailable` and creates no service line or
-listing, whether automatic publication is on or off. A shop with no service
-lines at all, or none in the product's category, stays eligible, because its
+listing, whether automatic publication is on or off. A shop with no lines and
+no stop stays eligible, because its
 first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
 every requested file. Different listings can cover different files. A mixed
 selection with a missing rate stays on the map as Ask price, with existing

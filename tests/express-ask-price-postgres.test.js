@@ -533,6 +533,10 @@ test('An agreed Ask price delivery matches normal Express fees, client total and
   }
 });
 
+const suspension = { suspendedAt: AT, suspendedBy: 'ops', suspendReason: 'Temporary fixture suspension' };
+
+// Replace the shop's fixture line with the given lines. A line may carry
+// listings (subcategory codes) to give it a product-family scope.
 const lineStates = (store, supplierId, states) => {
   const base = store.supplierServices.find(row => row.id === `service_${supplierId}`);
   const lines = states.map(entry => typeof entry === 'string' ? { state: entry } : entry);
@@ -540,68 +544,132 @@ const lineStates = (store, supplierId, states) => {
   store.supplierServiceFileFormats = store.supplierServiceFileFormats.filter(row => !row.supplierServiceId.startsWith(`service_${supplierId}`));
   store.catalogItems = store.catalogItems.filter(row => row.supplierId !== supplierId);
   store.catalogItemPhotos = store.catalogItemPhotos.filter(row => row.catalogItemId !== `item_${supplierId}`);
-  lines.forEach(({ state, categoryCode = base.categoryCode }, index) => {
+  lines.forEach(({ state, categoryCode = base.categoryCode, listings = [] }, index) => {
     const serviceId = `service_${supplierId}_${index}`;
-    store.supplierServices.push({ ...base, id: serviceId, state, categoryCode,
-      ...(state === 'suspended' ? { suspendedAt: AT, suspendReason: 'Temporary fixture suspension' } : {}) });
+    store.supplierServices.push({ ...base, id: serviceId, state, categoryCode, ...(state === 'suspended' ? suspension : {}) });
     store.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: 'pdf' });
+    listings.forEach((subcategoryCode, position) => store.catalogItems.push({ id: `item_${serviceId}_${position}`, supplierId,
+      supplierServiceId: serviceId, subcategoryCode, name: 'Fixture listing', description: '', basePriceMinor: 1000, pricingUnit: 'per_unit',
+      turnaroundMode: 'inherit', fileFormatMode: 'inherit', active: true, reviewStatus: 'pending', sortOrder: position, version: 1, createdAt: AT, updatedAt: AT }));
   });
 };
 
-for (const [label, states, askable] of [
-  ['every line suspended', ['suspended', 'suspended'], false],
-  ['every line suspended or withdrawn', ['suspended', 'withdrawn'], false],
-  ['one live and one suspended line', ['live', 'suspended'], true],
-  ['no service lines at all', [], true],
-  // The shop can add a draft or resubmit a suspended line itself; neither is usable.
-  ['suspended lines plus a draft it added itself', ['suspended', 'draft'], false],
-  ['only a resubmitted line awaiting verification', ['pending_verification'], false],
+// Discovery and a direct send are observed independently, so a failing pin
+// never hides the send. A refused send is a 409 that creates nothing.
+async function askOutcome({ db, shops, ask }, product = 'documents') {
+  const before = await loadStore(db);
+  const pinned = product === 'documents' ? check(await shops(), 200).shops.some(row => row.askPrice && row.supplierId === 'supplier') : null;
+  const sent = await ask('supplier', product === 'plans' ? plan : document, 'client', product);
+  const after = await loadStore(db);
+  const offers = store => store.notifications.filter(row => row.type === 'shop_express_offer').length;
+  return { pinned, status: sent.status, error: sent.body.error ?? null,
+    created: { orders: after.orders.length - before.orders.length, offers: offers(after) - offers(before) } };
+}
+const askable = (product = 'documents') => ({ pinned: product === 'documents' ? true : null, status: 201, error: null, created: { orders: 1, offers: 1 } });
+const refused = (product = 'documents') => ({ pinned: product === 'documents' ? false : null, status: 409, error: 'express_ask_price_unavailable', created: { orders: 0, offers: 0 } });
+const visible = store => { store.settings.expressAskPriceVisible = true; };
+
+for (const [label, states, expected, product = 'documents'] of [
+  ['every line suspended', ['suspended', 'suspended'], refused],
+  ['every line suspended or withdrawn', ['suspended', 'withdrawn'], refused],
+  ['suspended lines plus a draft it added itself', ['suspended', 'draft'], refused],
+  ['one live and one suspended line', ['live', 'suspended'], askable],
+  ['no service lines at all', [], askable],
+  ['only a line awaiting verification and no staff stop', ['pending_verification'], askable],
   // Staff stopped the document line; another live line must not unlock Documents.
-  ['a live line and a suspended document line', ['live', { state: 'suspended', categoryCode: 'document_publication' }], false],
-  ['a live line and a draft document line', ['live', { state: 'draft', categoryCode: 'document_publication' }], false],
-  ['a live document line and a suspended one', [{ state: 'live', categoryCode: 'document_publication' }, { state: 'suspended', categoryCode: 'document_publication' }], true],
+  ['a live line and a suspended document line', ['live', { state: 'suspended', categoryCode: 'document_publication' }], refused],
+  ['a live document line and a suspended one', [{ state: 'live', categoryCode: 'document_publication' }, { state: 'suspended', categoryCode: 'document_publication' }], askable],
+  // A draft or pending line is not a staff stop, so it never removes a first-use shop.
+  ['a live line and a draft scoped to Booklets', ['live', { state: 'draft', categoryCode: 'document_publication', listings: ['booklets'] }], askable],
+  ['a live line and a broad draft document line', ['live', { state: 'draft', categoryCode: 'document_publication' }], askable],
+  ['a live line and a pending 3D line', ['live', { state: 'pending_verification', categoryCode: 'specialized_prototyping', listings: ['three_d_printing_scale_models'] }], askable, 'plans'],
 ]) {
-  test(`Ask price pin and send for a shop with ${label}`, { skip }, async t => {
-    const { shops, ask } = await setup(t, store => {
-      store.settings.expressAskPriceVisible = true;
+  test(`Ask price pin and send for a shop with ${label}${product === 'documents' ? '' : ` (${product})`}`, { skip }, async t => {
+    const context = await setup(t, store => {
+      visible(store);
       lineStates(store, 'supplier', states);
     });
-    const pins = check(await shops(), 200).shops.filter(row => row.askPrice).map(row => row.supplierId);
-    assert.equal(pins.includes('supplier'), askable);
-    assert.ok(pins.includes('replacement'));
-    const sent = await ask();
-    if (askable) check(sent, 201);
-    else assert.equal(sent.body.error, 'express_ask_price_unavailable');
+    assert.deepEqual(await askOutcome(context, product), expected(product));
   });
 }
 
-for (const [autoLive, addsDraft] of [[true, false], [false, false], [true, true]]) {
-  test(`An open ask fails closed when the shop's lines are all suspended before it answers (auto-live ${autoLive ? 'on' : 'off'}${addsDraft ? ', shop then adds a draft line' : ''})`, { skip }, async t => {
+// The shop's own line routes cannot erase a staff stop.
+const staffStop = (api, serviceId) => api('ops', 'POST', `/supplier-services/${serviceId}/suspend`, { reason: 'Temporary fixture suspension' });
+const ownLine = async (db, serviceId) => (await loadStore(db)).supplierServices.find(row => row.id === serviceId);
+const deleteLine = async (api, db, serviceId) => check(await api('supplier', 'DELETE', `/me/supplier-services/${serviceId}`,
+  { expectedVersion: (await ownLine(db, serviceId)).version || 1 }), 200);
+const withoutListings = store => {
+  visible(store);
+  store.catalogItems = store.catalogItems.filter(row => row.id !== 'item_supplier');
+  store.catalogItemPhotos = store.catalogItemPhotos.filter(row => row.catalogItemId !== 'item_supplier');
+};
+
+test('A staff stop survives the shop deleting the stopped line', { skip }, async t => {
+  const context = await setup(t, withoutListings);
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier'), 200);
+  await deleteLine(api, db, 'service_supplier');
+  assert.equal((await loadStore(db)).supplierServices.some(row => row.supplierId === 'supplier'), false);
+  assert.deepEqual(await askOutcome(context), refused());
+});
+
+test('A staff stop survives the shop resubmitting the line and then deleting it', { skip }, async t => {
+  const context = await setup(t, withoutListings);
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier'), 200);
+  check(await api('supplier', 'POST', '/supplier-services/service_supplier/submit', {}), 200);
+  assert.equal((await ownLine(db, 'service_supplier')).state, 'pending_verification');
+  assert.deepEqual(await askOutcome(context), refused());
+  await deleteLine(api, db, 'service_supplier');
+  assert.deepEqual(await askOutcome(context), refused());
+});
+
+test('A staff stop keeps its category when the shop moves the stopped line to another category', { skip }, async t => {
+  const context = await setup(t, store => {
+    visible(store);
+    lineStates(store, 'supplier', ['live', { state: 'live', categoryCode: 'document_publication' }]);
+  });
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier_1'), 200);
+  check(await api('supplier', 'PATCH', '/supplier-services/service_supplier_1', { categoryCode: 'marketing_collateral' }), 200);
+  assert.equal((await ownLine(db, 'service_supplier_1')).categoryCode, 'marketing_collateral');
+  assert.deepEqual(await askOutcome(context), refused());
+});
+
+test('Staff making the stopped line live again clears the stop', { skip }, async t => {
+  const context = await setup(t, withoutListings);
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier'), 200);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM supplier_service_stops WHERE cleared_at IS NULL')).rows[0].n, 1);
+  check(await api('ops', 'POST', '/supplier-services/service_supplier/verify', {}), 200);
+  assert.deepEqual((await db.query('SELECT supplier_service_id, cleared_by FROM supplier_service_stops')).rows,
+    [{ supplier_service_id: 'service_supplier', cleared_by: 'ops' }]);
+  assert.deepEqual(await askOutcome(context), askable());
+});
+
+for (const [autoLive, shopMove] of [[true, null], [false, null], [true, 'draft'], [true, 'delete'], [false, 'delete']]) {
+  test(`An open ask fails closed after a staff stop (auto-live ${autoLive ? 'on' : 'off'}${shopMove ? `, shop then ${shopMove === 'draft' ? 'adds a draft line' : 'deletes the line'}` : ''})`, { skip }, async t => {
     const { api, ask, db } = await setup(t, store => {
-      store.settings.expressAskPriceVisible = true;
+      withoutListings(store);
       store.settings.expressAskPriceAutoLive = autoLive;
     });
     const asked = check(await ask(), 201).order;
-    await db.transaction(async () => {
-      const current = await loadStore(db);
-      for (const service of current.supplierServices.filter(row => row.supplierId === 'supplier')) {
-        Object.assign(service, { state: 'suspended', suspendedAt: AT, suspendReason: 'Temporary fixture suspension' });
-      }
-      await saveStore(db, current);
-    });
-    if (addsDraft) check(await api('supplier', 'POST', '/me/supplier-services', { categoryCode: 'marketing_collateral', turnaroundHours: 2 }), 201);
+    check(await staffStop(api, 'service_supplier'), 200);
+    if (shopMove === 'draft') check(await api('supplier', 'POST', '/me/supplier-services', { categoryCode: 'marketing_collateral', turnaroundHours: 2 }), 201);
+    if (shopMove === 'delete') await deleteLine(api, db, 'service_supplier');
     const saves = async () => Number((await db.query(`SELECT count(*) FROM audit_log WHERE action = 'catalog_item.express_ask_price_saved'`)).rows[0].count);
-    const before = await loadStore(db);
-    const refused = await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices });
-    assert.equal(refused.status, 409, JSON.stringify(refused.body));
-    assert.equal(refused.body.error, 'express_shop_unavailable');
-    const after = await loadStore(db);
     const mine = store => ({
       services: store.supplierServices.filter(row => row.supplierId === 'supplier').map(row => [row.id, row.state]),
       listings: store.catalogItems.filter(row => row.supplierId === 'supplier').map(row => [row.id, row.reviewStatus ?? null]),
     });
+    const before = await loadStore(db);
+    const answer = await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices });
+    assert.equal(answer.status, 409, JSON.stringify(answer.body));
+    assert.equal(answer.body.error, 'express_shop_unavailable');
+    const after = await loadStore(db);
     assert.deepEqual(mine(after), mine(before));
-    assert.deepEqual(mine(after).services.filter(([, state]) => state !== 'draft'), [['service_supplier', 'suspended']]);
+    assert.equal(mine(after).services.some(([, state]) => state === 'live'), false);
+    assert.equal(mine(after).listings.length, 0);
     assert.equal(await saves(), 0);
     const discussion = after.orders.find(row => row.id === asked.id).expressOrder.priceDiscussion;
     assert.equal(discussion.status, 'awaiting_prices');

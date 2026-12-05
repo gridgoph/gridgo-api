@@ -1,3 +1,4 @@
+import { clearServiceStop, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
   expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
@@ -5675,6 +5676,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
               svc.suspendedBy = user.id;
               svc.suspendReason = body.reason || LEGACY_ACCOUNT_SUSPEND_REASON;
               svc.updatedAt = now();
+              recordServiceStop(store, svc, { at: svc.updatedAt, actorId: user.id, reason: svc.suspendReason });
             }
           }
         }
@@ -6156,6 +6158,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       delete service.approvalSuspensionPreviousState;
       delete service.approvalSuspensionCaseId;
       service.updatedAt = now();
+      clearServiceStop(store, service, { at: service.updatedAt, actorId: user.id });
       audit(store, {
         actor: user,
         action: "supplier_service.verify",
@@ -6182,6 +6185,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       service.suspendedBy = user.id;
       service.suspendReason = body.reason;
       service.updatedAt = now();
+      recordServiceStop(store, service, { at: service.updatedAt, actorId: user.id, reason: body.reason });
       audit(store, {
         actor: user,
         action: "supplier_service.suspend",

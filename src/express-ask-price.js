@@ -15,6 +15,7 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { bumpVersion, catalogItemBlockers, effectiveAcceptedFormats } from './supplier-catalog.js';
+import { activeServiceStops, stopCovers } from './service-stops.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { resolveCategoryCode } from './taxonomy.js';
@@ -125,14 +126,25 @@ export function askPriceStatus(store, supplierId, at) {
     && row.product.code === row.product.type), products };
 }
 
-// Only a live line is usable. A shop can add a draft or resubmit a suspended
-// line by itself, so no other state may unlock Ask price, whose answer would
-// otherwise publish a parallel live line. A shop, or a product category, with
-// no lines at all stays askable: Ask price is how it gets its first one.
-function noUsableLine(store, supplierId, config) {
-  const unusable = lines => lines.length > 0 && !lines.some(row => row.state === 'live');
-  return unusable((store.supplierServices || []).filter(row => row.supplierId === supplierId))
-    || unusable(categoryServices(store, supplierId, config));
+// Ask price creates a shop's first live line for a product, so it must never
+// do that where staff stopped the shop's work. Only a staff stop counts: a
+// draft or pending line never removes a first-use shop, and a shop with no
+// lines and no stop stays askable. The shop can delete, resubmit or move its
+// own lines, so stops come from their durable record (src/service-stops.js).
+// The shop is refused when
+// - it has lines and each is suspended or withdrawn;
+// - a stop holds and it has no live line at all; or
+// - a stop holds for the requested product family and it has no live line in
+//   that product's category.
+function staffStopped(store, supplierId, config) {
+  const lines = (store.supplierServices || []).filter(row => row.supplierId === supplierId);
+  if (lines.length && lines.every(row => row.state === 'suspended' || row.state === 'withdrawn')) return true;
+  const stops = activeServiceStops(store, supplierId);
+  if (!stops.length) return false;
+  if (!lines.some(row => row.state === 'live')) return true;
+  const family = store.taxonomy.subcategories.find(row => row.code === config.subcategoryCode);
+  return Boolean(family) && stops.some(stop => stopCovers(store.taxonomy, stop, family))
+    && !categoryServices(store, supplierId, config).some(row => row.state === 'live');
 }
 
 // One gate for the pin list, the client's send and the shop's answer.
@@ -141,7 +153,7 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
     || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
     || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
-    || noUsableLine(store, profile.userId, config)) return false;
+    || staffStopped(store, profile.userId, config)) return false;
   const owner = store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;
