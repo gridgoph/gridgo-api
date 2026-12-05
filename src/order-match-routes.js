@@ -453,6 +453,7 @@ function ownCart(store, user, cartId, { draft = false } = {}) {
   const cart = (store.carts || []).find((row) => row.id === cartId);
   if (!cart) fail(404, "cart_not_found", "That cart no longer exists.");
   if (cart.clientId !== user.id) fail(403, "forbidden", "That cart belongs to another client.");
+  if (draft && cart.state === "discarded") fail(409, "cart_discarded", "That Express draft has been discarded.");
   if (draft && cart.state !== "draft") fail(409, "cart_checked_out", "That cart has already been checked out.");
   // The owner's accepted quote listings price in their own carts only.
   grantQuoteListings(store, user.id);
@@ -1983,7 +1984,10 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
   return { order: results[0].order, basket: publicBasket(store, basket, user), invoice };
 }
 
+const expressDraftPath = /^\/express\/drafts\/([^/]+)$/;
+
 export function isOrderMatchRoute(method, pathname) {
+  if (method === "DELETE" && expressDraftPath.test(pathname)) return true;
   if (method === "GET" && pathname === "/express/shops/locations") return true;
   if (["/express/preview", "/express/drafts", "/express/ask-price", "/express/shops", "/express/demand", "/me/express-guide"].includes(pathname)) return true;
   if (["/me/preferences", "/me/addresses", "/me/matches", "/me/matches/next", "/me/carts", "/me/deadline-days", "/me/catalog-quotes", "/me/print-layout-check"].includes(pathname)) return true;
@@ -2117,6 +2121,26 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
   }
 
   requireClient(user);
+  const discard = req.method === "DELETE" && expressDraftPath.exec(pathname);
+  if (discard) {
+    let cartId;
+    try { cartId = decodeURIComponent(discard[1]); }
+    catch { fail(400, "invalid_cart_id", "Send a valid cart ID."); }
+    const cart = ownCart(store, user, cartId);
+    if (cart.orderType !== "express") fail(409, "express_draft_required", "Choose an Express draft.");
+    const body = { cartId: cart.id, state: "discarded" };
+    if (cart.state === "discarded") return { status: 200, body, mutated: false };
+    if (cart.state !== "draft") fail(409, "cart_checked_out", "That cart has already been checked out.");
+    if (store.expressGroups?.some(group => group.cartId === cart.id)) {
+      fail(409, "group_checkout_required", "Manage this shared draft through its Express group.");
+    }
+    const at = now();
+    store.cartLines = store.cartLines.filter(line => line.cartId !== cart.id);
+    releaseVoucherReservations(store, { id, at }, reservation => reservation.cartId === cart.id);
+    cart.state = "discarded";
+    updateCart(cart, at);
+    return { status: 200, body, mutated: true };
+  }
   const expressCartPath = /^\/me\/carts\/([^/]+)(?:\/(.*))?$/.exec(pathname);
   if (expressCartPath && req.method !== 'GET') {
     const cart = (store.carts || []).find(row => row.id === decodeURIComponent(expressCartPath[1]) && row.clientId === user.id);

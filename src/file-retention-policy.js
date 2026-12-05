@@ -1,3 +1,5 @@
+import { isOpenGroup } from './express-groups.js';
+
 // Retention operates on domain relationships, never object-key naming conventions.
 const DAY = 86_400_000;
 const ARTWORK = new Set(['artwork', 'mockup']);
@@ -59,6 +61,10 @@ export function fileRelationships(store, file) {
   if (orders.some((order) => !order)) unresolved = true;
   const activeCart = (store.cartLines || []).some((line) => contains(line, file.fileId)
     && (store.carts || []).some((cart) => cart.id === line.cartId && !['checked_out', 'cancelled', 'expired'].includes(cart.state)));
+  // A member can select a file before the host prepares the shared cart.
+  const activeGroup = (store.expressGroupMembers || []).some(member => member.active
+    && member.files?.some(input => input.fileId === file.fileId)
+    && store.expressGroups?.some(group => group.id === member.groupId && isOpenGroup(group)));
   const held = unresolved || orders.some((order) => order?.payoutHold || order?.disputeStatus === 'open')
     || orders.some(order=>order?.cashProgress?.incident?.status==='outstanding')
     || orders.some(order => order?.cashProgress && (['reserved','unknown'].includes(order.cashProgress.remedy?.status)
@@ -70,7 +76,7 @@ export function fileRelationships(store, file) {
     || Object.entries(CASE_TERMINALS).some(([collection, terminal]) =>
       (store[collection] || []).some((row) => !terminal.includes(row.status) && (store.orders || []).some((order) =>
         order.id === row.orderId && [order.clientId, order.supplierId, order.riderId].includes(file.ownerId)))));
-  return { orders: orders.filter(Boolean), unresolved, held: held || ownerHold, activeCart };
+  return { orders: orders.filter(Boolean), unresolved, held: held || ownerHold, activeCart, activeGroup };
 }
 
 function closedAt(order, artwork) {
@@ -92,6 +98,7 @@ export function retentionDecision(store, file, at) {
     return { eligible: true, reason: 'retry' };
   }
   if (links.activeCart) return keep('active_cart');
+  if (links.activeGroup) return keep('active_express_group');
   if (file.purpose === 'announcement_image' && (store.notifications || []).some((row) => {
     try { return new URL(row.imageUrl).pathname === `/public/announcement-images/${file.fileId}`; }
     catch { return false; }
@@ -143,6 +150,6 @@ export function assertEarlyFileDeletion(store, file, user, reason) {
   if (isSavedArtwork(file) && user.role !== 'client') fail(409, 'file_retention_hold');
   const links = fileRelationships(store, file);
   if (links.held) fail(409, 'file_retention_hold');
-  if (user.role === 'client' && ((!links.orders.length && !isSavedArtwork(file)) || links.activeCart
+  if (user.role === 'client' && ((!links.orders.length && !isSavedArtwork(file)) || links.activeCart || links.activeGroup
     || links.orders.some((order) => order.clientId !== user.id || !['completed', 'payout_released'].includes(order.state)))) fail(409, 'file_in_use');
 }

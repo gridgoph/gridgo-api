@@ -413,6 +413,31 @@ The result is the normal `{order, invoice}`, with `orderType: "express"` and
 `expressOrder`. Stored line snapshots include the rate and print settings; client
 projections omit internal pricing and pickup credentials before readiness.
 
+### Discard an unsubmitted Express draft
+
+The client who created a draft with `POST /express/drafts` can call
+`DELETE /express/drafts/:cartId` with an empty body. Success returns
+`200 { "cartId": "...", "state": "discarded" }`. The server removes all lines
+of that cart and releases its voucher reservation in the same transaction.
+An owner retry returns the same response. The cart reads back with zero lines,
+and checkout returns `409 cart_discarded`.
+
+Creating a replacement still creates an independent draft. Once the client has
+the new cart ID, it can explicitly discard the old ID. A file shared with
+another active draft stays in use. An active member's file selection also
+protects the file while an Express group is open or awaiting checkout, even
+before the host prepares its cart. After its last live reference is gone,
+unused originals and prepared PDFs follow normal retention. Owners can delete
+saved artwork through the existing library endpoint, subject to any remaining
+holds. [File deletion and retention](STORAGE_API.md#delete-mefilesfileid)
+
+Malformed URL encoding returns `400 invalid_cart_id`. Another client receives
+`403 forbidden`, and an unknown ID returns
+`404 cart_not_found`. A checked-out Express cart returns `409 cart_checked_out`
+even while its order awaits payment or shop acceptance. A regular cart returns
+`409 express_draft_required`. Shared drafts prepared by an Express group use the
+group's cancellation flow and return `409 group_checkout_required`.
+
 ## States, shop actions and five-minute timer
 
 The existing `order.state` remains authoritative. `expressOrder.status` maps it
