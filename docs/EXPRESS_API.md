@@ -2001,6 +2001,11 @@ change the product code and its manual selection policy.
   window after the shop accepts. If it declines or times out, the unpaid request
   uses the price discussion's Disagree choices. Products with
   `requiresManualSelection: true` go directly to the map.
+  Shop owners, managers and staff see `expressOrder.fileReplacementResend: true`
+  on that successor offer and `false` on every other accept-first Express
+  order, including a successor at another shop after a paid replacement
+  refund. Use it to show the current-file preview and the unpaid re-send
+  outcome; it carries no money, proof or client contact.
 - When the client confirms `no_shop_price` during the initial Pay window, the
   same `orderId` returns to `supplier_assigned`. The shop acceptance is
   withdrawn, `expressOrder.payBy` and `expressOrder.payment.options` become
@@ -2066,13 +2071,31 @@ still applies to the resulting full order total.
    `{expectedVersion, reason}` and returns to the same window while time
    remains. An already submitted receipt can be verified after `payBy`.
 3. Confirmation records the verified difference and starts the one-minute shop
-   clock in the same transaction. The shop sees the original file until
-   then. Work waits while the payment window or shop review is open.
+   clock in the same transaction. The shop can then review the proposed file.
+   Production waits for the shop to accept it.
+
+Shop owners, managers, and staff see `expressOrder.fileReplacement.workHold`
+on the order and job list while the client’s top-up is outstanding. Its only
+fields are `reason: "awaiting_client_top_up"` and `deadlineAt`. The deadline is
+the ISO timestamp for submitting a receipt, or null while Operations checks a
+submitted receipt. Keep Print and Ready unavailable while the hold is present,
+including after the displayed deadline, until a fresh read shows the outcome.
+Shop print settings, production items, and artwork reads are empty during the
+hold. The shop cannot download either file through this order. The hold omits
+the amount, proof, and proposed file. Confirmation replaces the hold with the
+usual `fileReplacement.pending` shop offer.
+
+Opening the window, submitting or rejecting a receipt, cancellation, expiry,
+and confirmation each send identifier-only `orders` and `jobs` invalidations
+to every active member of the assigned shop. A stream receives them only in
+supplier context with that shop selected and while the membership is still
+active. Removed members, including a removed primary shop account, receive
+none. Refetch the order or job list on that event.
 
 The client can close an unsubmitted window with
 `POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.
-Expiry at `payBy` closes an unsubmitted window automatically. Both leave
-the original paid order and artwork available to the shop. A submitted
+Expiry at `payBy` closes an unsubmitted window automatically. Both clear the
+hold and restore the shop's access to the current production file. A submitted
 proof must receive an Operations decision before the window can close.
 
 The original invoice and payment allocation remain the records of the

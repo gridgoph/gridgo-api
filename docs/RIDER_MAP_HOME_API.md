@@ -228,3 +228,19 @@ New rule coverage: `tests/rider-map-home.test.js` and
 `tests/rider-map-home-postgres.test.js`; existing six-check/shop-handover and
 receipt suites continue to cover the reused flow. Ship the rider app after this
 API and verify the complete map journey on a real phone.
+
+## Pickup shop pins
+
+`GET /catalog/shops?view=rider-map` requires the rider role. Each page returns
+`{view: "rider-map", shops: [{supplierId, shopName, shop: {lat, lng, label}}], nextCursor}`.
+Pass the opaque `nextCursor` as `cursor` until it is null. Each request checks up to 20 candidate storefronts in stable key order. A page can contain zero pins and still have a continuation.
+
+A pin requires approved supplier standing and a published, eligible listing.
+Express-only storefronts need an orderable paper and price. At night the current
+queue must leave time to finish the print within shop and rider operating hours.
+Onboarding switches and price inquiries alone do not qualify a shop. The read
+respects rider visibility, review-data isolation, closure and money holds. Home
+printers have no browse pin. The assigned order supplies its own pickup point.
+
+Supplier membership changes, approval, suspension, removal and restoration send riders an ID-free
+`catalog` hint. Refresh on focus, relevant live events and stream reconnect.

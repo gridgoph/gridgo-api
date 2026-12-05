@@ -98,6 +98,8 @@ test('client and selected-shop profile patches stay scoped and preserve audit an
   t.after(() => db.close());
   const compare = async legacyRouteScope => {
     await setupSaveParity(db);
+    // Both fixture resets need the same starting keys to compare the complete profile rows.
+    await db.query('UPDATE supplier_profiles SET rider_map_key = md5(user_id)::uuid');
     await db.query(`INSERT INTO shop_memberships (shop_id,user_id,role,status,created_at,updated_at,last_used_at)
       VALUES ('supplier','dual','owner','active',$1,$1,$1)`, [AT]);
     const old = (await db.query("SELECT pickup_lat,pickup_lng,pickup_label FROM orders WHERE id='a_active'")).rows[0];

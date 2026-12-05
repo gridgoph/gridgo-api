@@ -1,4 +1,4 @@
-import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementCount,
+import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
@@ -77,6 +77,19 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   const {projection}=projectListingGroup(store,lines,{now:at});
   if(fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
+/** Called inside an open night window. A delivery must finish while riders can work. */
+export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at) {
+  if (!expressPriceSettings(productType)?.nightAllowed) return null;
+  try {
+    const { projection } = projectExpressNightFinish(store, supplierId, hours, at);
+    if (fulfillmentMode === 'delivery' && !isOpenAt(operatingHours(store.settings).schedule, projection.promiseBy)) return null;
+    return projection;
+  } catch (error) {
+    if (error.code === 'express_night_capacity') return null;
+    throw error;
+  }
+}
+
 export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
@@ -97,13 +110,15 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listings=(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item)
       && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true}));
     if(!listings.length) continue;
-    if(productType==='plans'&&availability?.nightWindow)continue;
     const jobsAhead=shopJobsAhead(store,supplierId);
     const hours=Math.min(...listings.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
-    let projection;
-    try { projection=availability?(projectExpressNightFinish(store,supplierId,hours,at) || projectShopFinish(store,{supplierId,turnaroundHours:hours,units:1,now:at})).projection:{promiseBy:null}; }
-    catch(error) { if(error.code==='express_night_capacity')continue;throw error; }
-    if(availability?.nightWindow && fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))continue;
+    let projection = { promiseBy: null };
+    if (availability?.nightWindow) {
+      projection = expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at);
+      if (!projection) continue;
+    } else if (availability) {
+      projection = projectShopFinish(store, { supplierId, turnaroundHours: hours, units: 1, now: at }).projection;
+    }
     const createdAt=(store.approvalCases||[]).find(c=>c.userId===supplierId&&c.kind==='supplier'&&c.status==='approved')?.decidedAt||supplier.createdAt, age=Date.parse(at)-Date.parse(createdAt);
     const home=profile.supplierType==='home',barangay=home?(profile.barangay||'Barangay unavailable'):null;
     const distance=distanceMetersBetween(location,profile.shop),distanceZone=distanceZoneForDistance(distance,store.settings);
@@ -148,7 +163,9 @@ export function publicExpress(order,user) {
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
-  if (result.printSettings && replacementCount(order)) {
+  const shopTopUp = shop && replacementAwaitingPayment(order);
+  if (shopTopUp) result.printSettings = [];
+  else if (result.printSettings && replacementCount(order)) {
     const withdrawn = e.fileReplacementRefund || replacementHistory(order).some(row => row.successorOrderId);
     result.printSettings = shop && withdrawn ? [] : expressProductionPrints(order, { includePending: shop });
   }
@@ -160,6 +177,8 @@ export function publicExpress(order,user) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+    // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
+    if (shop) result.fileReplacementResend = e.fileReplacementResend === true;
   }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
   else if ((own || staff) && e.fileReplacementRefund) {
@@ -168,12 +187,13 @@ export function publicExpress(order,user) {
       previousOrderId: e.previousOrderId || null, nextOrderId: e.reroute?.nextOrderId || null };
   }
   const visibleHistory = replacementHistory(order).filter(row => !shop || !['awaiting_payment', 'payment_cancelled', 'payment_expired'].includes(row.shopAnswer));
-  if ((own || staff || shop) && (visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
+  if ((own || staff || shop) && (shopTopUp || visibleHistory.length || replacementCount(order) || e.fileReplacementAcknowledgedAt)) {
     const pending = pendingReplacement(order);
     const latest = visibleHistory.at(-1);
     const earnings = pending && replacementPaidBasis(order).principalMinor;
     result.fileReplacement = {
       changesLeft: Math.max(0, EXPRESS_REPLACEMENT_LIMIT - replacementCount(order)), locked: replacementLocked(order),
+      ...(shopTopUp ? { workHold: { reason: 'awaiting_client_top_up', deadlineAt: e.fileReplacementAnswerBy ?? null } } : {}),
       ...((own || staff) ? { acknowledgedAt: e.fileReplacementAcknowledgedAt ?? null, payment: replacementPaymentView(latest),
         ...(e.fileReplacementRefund ? { refund: { id: e.fileReplacementRefund.requestId ?? e.fileReplacementRefund.replacementId,
           ...(e.fileReplacementRefund.simulated ? { simulated: true } : {}), status: e.fileReplacementRefund.status,
