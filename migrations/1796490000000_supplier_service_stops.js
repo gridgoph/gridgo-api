@@ -46,9 +46,10 @@ export const SERVICE_STOP_BACKFILL_SQL = `
     -- shop route that later changed one of the shop's lines while it was still
     -- suspended (its audit snapshot records the state and owner) confirms it,
     -- even when the line is gone now. The stop is timed by that recorded
-    -- suspension, never by the shop's change; without one nothing is derived
-    -- here (other staff suspensions are read from their own entries above).
-    SELECT change.shop, change.entity_id, verification.at, verification.actor_id, verification.reason, false
+    -- suspension, never by the shop's change. Without one, the time is
+    -- unknown: the epoch marker, earliest of all, so it blocks a shop with no
+    -- staff clearance on record and never outlasts or reopens a clear.
+    SELECT change.shop, change.entity_id, COALESCE(verification.at, 'epoch'::timestamptz), verification.actor_id, verification.reason, false
       FROM (SELECT entry.entity_id, entry.at,
           COALESCE(entry.data->'before'->>'supplierId', service.supplier_id, deleted.shop) AS shop
         FROM audit_log entry
@@ -60,7 +61,6 @@ export const SERVICE_STOP_BACKFILL_SQL = `
         WHERE legacy.action = 'user.verification' AND legacy.entity_id = change.shop
           AND legacy.data->'detail'->>'to' IN ('suspended', 'rejected') AND legacy.at <= change.at
         ORDER BY legacy.at DESC LIMIT 1) verification ON true
-      WHERE verification.at IS NOT NULL
     UNION ALL
     -- Suspended right now: it stands until staff act, whatever came before.
     SELECT service.supplier_id, service.id,
@@ -73,10 +73,11 @@ export const SERVICE_STOP_BACKFILL_SQL = `
     UNION ALL
     -- An account suspension never restored; resubmission keeps this tag. It is
     -- timed by the case's recorded staff suspension, never by a shop edit of
-    -- the line, and like any past stop it yields to a later staff clear.
-    SELECT service.supplier_id, service.id, event.at, event.by, event.reason, false
+    -- the line (the epoch marker when none is recorded), and like any past
+    -- stop it yields to a later staff clear.
+    SELECT service.supplier_id, service.id, COALESCE(event.at, 'epoch'::timestamptz), event.by, event.reason, false
       FROM supplier_services service
-      JOIN LATERAL (SELECT tagged.created_at AS at, tagged.actor_user_id AS by, tagged.reason FROM approval_case_events tagged
+      LEFT JOIN LATERAL (SELECT tagged.created_at AS at, tagged.actor_user_id AS by, tagged.reason FROM approval_case_events tagged
         WHERE tagged.approval_case_id = service.data->>'approvalSuspensionCaseId' AND tagged.to_status IN ('suspended', 'rejected')
         ORDER BY tagged.created_at DESC LIMIT 1) event ON true
       WHERE service.state NOT IN ('live', 'suspended') AND service.data ? 'approvalSuspensionCaseId'
@@ -94,15 +95,16 @@ export const SERVICE_STOP_BACKFILL_SQL = `
     SELECT shop, max(at) AS at FROM clear_events WHERE shop IS NOT NULL GROUP BY shop
   ), chosen AS (
     -- A stop holds when it stands now or no staff clear came after it. The
-    -- earliest such stop is kept, as the API keeps the first stop while it
-    -- holds; on a rerun a stop after the row's own clear comes first.
+    -- earliest such stop with a known time is kept, as the API keeps the first
+    -- stop while it holds; an unknown-time stop only when none is known. On a
+    -- rerun a stop after the row's own clear comes first.
     SELECT DISTINCT ON (stop.shop) stop.shop, stop.line, stop.at, stop.by, stop.reason
       FROM stop_events stop
       LEFT JOIN last_clear clear ON clear.shop = stop.shop
       LEFT JOIN supplier_service_stops existing ON existing.supplier_id = stop.shop
       WHERE stop.shop IS NOT NULL AND EXISTS (SELECT 1 FROM users WHERE users.id = stop.shop)
         AND (stop.standing OR clear.at IS NULL OR stop.at > clear.at)
-      ORDER BY stop.shop, (existing.cleared_at IS NOT NULL AND stop.at <= existing.cleared_at), stop.at, stop.line
+      ORDER BY stop.shop, (existing.cleared_at IS NOT NULL AND stop.at <= existing.cleared_at), stop.at = 'epoch'::timestamptz, stop.at, stop.line
   )
   INSERT INTO supplier_service_stops AS existing (supplier_id, supplier_service_id, stopped_at, stopped_by, reason)
   SELECT shop, line, at, by, reason FROM chosen

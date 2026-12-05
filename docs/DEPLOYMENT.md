@@ -316,8 +316,9 @@ docker compose run --rm --no-deps api npm run backfill:service-stops
 It prints `{"stopsWritten":n}`. It is idempotent: it adds a stop for a shop
 without one and reopens a cleared stop only on a staff suspension after that
 clear, never on a shop's own edit, move or deletion (a derived stop is always
-timed by the recorded staff suspension); it never clears or rewrites a held
-stop. Keep both Ask price switches
+timed by the recorded staff suspension; evidence with no recorded time gets
+the epoch as an unknown, earliest time, so it blocks only a shop with no staff
+clearance on record); it never clears or rewrites a held stop. Keep both Ask price switches
 off until this rerun is done.
 
 ## 6. Durability and transaction model

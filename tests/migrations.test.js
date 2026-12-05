@@ -1640,7 +1640,7 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
   await withMigrationSchema(t, async ({ schema, client }) => {
     await runner({ ...migrationOptions(schema, 'up', 1796447400000, client), timestamp: true });
     const shops = ['suspended', 'badday', 'resubmitted', 'restored', 'account', 'deleted_known', 'deleted_case', 'published', 'restopped', 'other_line', 'ambiguous', 'clean',
-      'tagged_sibling', 'legacy_deleted', 'sibling_deleted'];
+      'tagged_sibling', 'legacy_deleted', 'sibling_deleted', 'unknown_tag', 'unknown_change', 'unknown_cleared'];
     await client.query(`
       INSERT INTO users (id, clerk_user_id, email, name, role, account_type, verification_status, created_at, position)
         SELECT shop, 'clerk_' || shop, shop || '@test.invalid', 'Shop', 'supplier', NULL, 'approved', now(), ordinality
@@ -1657,7 +1657,8 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
         VALUES ('case_account','account','supplier','approved',2,1,now(),now()), ('case_deleted','deleted_case','supplier','approved',2,1,now(),now()),
                ('case_published','published','supplier','approved',2,1,now(),now()),
                ('case_sibling','tagged_sibling','supplier','approved',2,1,now(),now()), ('case_legacy','legacy_deleted','supplier','approved',3,1,now(),now()),
-               ('case_sib_del','sibling_deleted','supplier','approved',2,1,now(),now());
+               ('case_sib_del','sibling_deleted','supplier','approved',2,1,now(),now()),
+               ('case_unknown','unknown_tag','supplier','approved',2,1,now(),now()), ('case_unknown_cleared','unknown_cleared','supplier','approved',2,1,now(),now());
       INSERT INTO supplier_services (id, supplier_id, category_code, state, reference_rate_minor, turnaround_hours, created_at, updated_at, position, data) VALUES
         ('s_suspended','suspended','marketing_collateral','suspended',0,1,now(),'2026-10-02T00:00:00Z',0,
           '{"suspendedAt":"2026-10-01T03:00:00.000Z","suspendedBy":"ops","suspendReason":"Temporary"}'),
@@ -1682,7 +1683,14 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
         ('s_sib_p','sibling_deleted','marketing_collateral','suspended',0,1,'2026-09-01T00:00:00Z','2026-10-01T00:00:00Z',13,
           '{"approvalSuspensionCaseId":"case_sib_del","approvalSuspensionPreviousState":"live","suspendedAt":"2026-10-01T00:00:00.000Z","suspendedBy":"ops","suspendReason":"Pair hold"}'),
         ('s_sib_q','sibling_deleted','marketing_collateral','suspended',0,1,'2026-09-01T00:00:00Z','2026-10-01T00:00:00Z',14,
-          '{"approvalSuspensionCaseId":"case_sib_del","approvalSuspensionPreviousState":"live","suspendedAt":"2026-10-01T00:00:00.000Z","suspendedBy":"ops","suspendReason":"Pair hold"}');
+          '{"approvalSuspensionCaseId":"case_sib_del","approvalSuspensionPreviousState":"live","suspendedAt":"2026-10-01T00:00:00.000Z","suspendedBy":"ops","suspendReason":"Pair hold"}'),
+        -- Suspension evidence with no recorded staff suspension time: a tag
+        -- whose case has no suspension event.
+        ('s_unknown_tag','unknown_tag','marketing_collateral','pending_verification',0,1,'2026-09-01T00:00:00Z','2026-10-09T00:00:00Z',15,
+          '{"approvalSuspensionCaseId":"case_unknown","approvalSuspensionPreviousState":"live"}'),
+        ('s_unknown_cleared','unknown_cleared','marketing_collateral','pending_verification',0,1,'2026-09-01T00:00:00Z','2026-10-09T00:00:00Z',16,
+          '{"approvalSuspensionCaseId":"case_unknown_cleared","approvalSuspensionPreviousState":"live"}'),
+        ('s_unknown_cleared_live','unknown_cleared','document_publication','live',0,1,'2026-09-01T00:00:00Z','2026-10-09T00:00:00Z',17,'{}');
       INSERT INTO audit_log (id, at, actor_id, actor_role, action, entity_type, entity_id, position, data) VALUES
         ('a1','2026-10-10T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','s_resubmitted',0,'{"reason":"Quality"}'),
         ('a2','2026-10-11T00:00:00Z','resubmitted','supplier','supplier_service.submit','supplier_service','s_resubmitted',1,'{}'),
@@ -1709,7 +1717,13 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
         ('a15','2026-10-21T00:00:00Z','legacy_deleted','supplier','supplier_service.delete','supplier_service','s_legacy',14,
           '{"before":{"id":"s_legacy","supplierId":"legacy_deleted","categoryCode":"marketing_collateral","state":"suspended"}}'),
         ('a16','2026-10-22T00:00:00Z','ops','ops_admin','user.verification','user','legacy_deleted',15,
-          '{"detail":{"from":"suspended","to":"approved"},"reason":"Back"}');
+          '{"detail":{"from":"suspended","to":"approved"},"reason":"Back"}'),
+        -- A shop change to a line recorded as suspended, with no staff
+        -- suspension on record anywhere.
+        ('a17','2026-10-21T00:00:00Z','unknown_change','supplier','supplier_service.delete','supplier_service','s_unknown_change',16,
+          '{"before":{"id":"s_unknown_change","supplierId":"unknown_change","state":"suspended"}}'),
+        -- The same unknown-time evidence, but staff made a line of the shop live since.
+        ('a18','2026-10-23T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','s_unknown_cleared_live',17,'{}');
       INSERT INTO approval_case_events (id, approval_case_id, application_revision, from_status, to_status, actor_user_id, actor_kind, reason, request_id, snapshot, created_at) VALUES
         ('e1','case_deleted',1,'approved','suspended','ops','approver','Account hold','r1','{"action":"suspend","suspendedServiceIds":["s_gone_by_case"]}','2026-10-16T00:00:00Z'),
         ('e2','case_published',1,'approved','suspended','ops','approver','Hold','r2','{"action":"suspend","suspendedServiceIds":["s_published"]}','2026-10-01T00:00:00Z'),
@@ -1743,6 +1757,10 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
       stop('sibling_deleted', 's_sib_p', '2026-10-01T00:00:00', 'ops', 'Pair hold'),
       stop('suspended', 's_suspended', '2026-10-01T03:00:00', 'ops', 'Temporary'),
       stop('tagged_sibling', 's_sibling_x', '2026-10-20T00:00:00', 'ops', 'Sibling hold'),
+      // Unknown-time evidence and no staff clearance on record: blocked, with
+      // the earliest-time marker. unknown_cleared has a clearance: no stop.
+      stop('unknown_change', 's_unknown_change', '1970-01-01T00:00:00', null, null),
+      stop('unknown_tag', 's_unknown_tag', '1970-01-01T00:00:00', null, null),
     ];
     assert.deepEqual(await stops(), first);
     // The stop outlives its line and cannot claim a clearing actor without a time.
@@ -1758,7 +1776,7 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
     // the old server suspends a clean shop and a cleared shop during cutover,
     // whose lines the shops then resubmit before the new server serves.
     await client.query(`
-      UPDATE supplier_service_stops SET cleared_at = '2026-11-01T00:00:00Z', cleared_by = 'ops' WHERE supplier_id IN ('resubmitted', 'restopped', 'tagged_sibling', 'sibling_deleted');
+      UPDATE supplier_service_stops SET cleared_at = '2026-11-01T00:00:00Z', cleared_by = 'ops' WHERE supplier_id IN ('resubmitted', 'restopped', 'tagged_sibling', 'sibling_deleted', 'unknown_change');
       -- Staff restore one of a pair; the shop then deletes the other, still suspended.
       UPDATE supplier_services SET state = 'live', data = '{}', updated_at = '2026-11-01T00:00:00Z' WHERE id = 's_sib_p';
       DELETE FROM supplier_services WHERE id = 's_sib_q';
@@ -1771,6 +1789,12 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
         ('b1','2026-11-01T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','s_resubmitted',20,'{}'),
         ('b2','2026-11-01T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','s_restopped',21,'{}'),
         ('b5','2026-11-01T00:00:00Z','ops','ops_admin','service.restore','supplier_service','s_sibling_x',24,'{}'),
+        -- Staff clear the unknown-time shop, then the shop deletes a line still
+        -- recorded as suspended: an unknown-time stop never reopens a clear.
+        ('b7','2026-11-01T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','s_unknown_change_x',26,
+          '{"after":{"supplierId":"unknown_change","state":"live"}}'),
+        ('b8','2026-11-03T00:00:00Z','unknown_change','supplier','supplier_service.delete','supplier_service','s_unknown_change_y',27,
+          '{"before":{"id":"s_unknown_change_y","supplierId":"unknown_change","state":"suspended"}}'),
         ('b6','2026-11-03T00:00:00Z','sibling_deleted','supplier','supplier_service.delete','supplier_service','s_sib_q',25,
           '{"before":{"id":"s_sib_q","supplierId":"sibling_deleted","state":"suspended"}}'),
         ('b3','2026-11-02T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','s_clean',22,'{"reason":"Cutover"}'),
@@ -1778,7 +1802,7 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
       UPDATE supplier_services SET state = 'pending_verification' WHERE id IN ('s_clean', 's_restopped');
     `);
     assert.equal((await client.query(SERVICE_STOP_BACKFILL_SQL)).rowCount, 2);
-    const [account, badday, deletedCase, deletedKnown, legacyDeleted, , , siblingDeleted, suspended, sibling] = first;
+    const [account, badday, deletedCase, deletedKnown, legacyDeleted, , , siblingDeleted, suspended, sibling, unknownChange, unknownTag] = first;
     assert.deepEqual(await stops(), [
       account, badday,
       stop('clean', 's_clean', '2026-11-02T00:00:00', 'ops', 'Cutover'),
@@ -1792,6 +1816,8 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
       suspended,
       // Staff cleared it; a shop edit of the tagged sibling is no new stop.
       { ...sibling, cleared: true },
+      { ...unknownChange, cleared: true },
+      unknownTag,
     ]);
     // Rerun twice more: nothing written, nothing changed.
     const settled = await stops();

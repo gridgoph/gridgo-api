@@ -578,6 +578,9 @@ for (const [label, states, stops, expected, product = 'documents'] of [
   ['a stop that staff have not cleared and only live lines', ['live'], [stopRecord('supplier')], refused],
   ['a stop that staff have not cleared and only live lines', ['live'], [stopRecord('supplier')], refused, 'plans'],
   ['a stop that staff have not cleared and no lines', [], [stopRecord('supplier')], refused],
+  // The backfill's unknown-time marker loads and blocks like any other stop.
+  ['an unknown-time stop that staff have not cleared', ['live'],
+    [{ ...stopRecord('supplier'), stoppedAt: '1970-01-01T00:00:00.000Z', stoppedBy: null, reason: null }], refused],
   ['a stop that staff have cleared', ['live'], [stopRecord('supplier', true)], askable],
   ['a live line while another shop is stopped', ['live'], [stopRecord('replacement')], askable],
   ['no service lines at all', [], [], askable],
