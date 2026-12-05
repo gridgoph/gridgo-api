@@ -39,7 +39,7 @@ test('matching read graphs have fixed query budgets without unrelated history', 
     for (const path of ['/me/deadline-days?subcategoryCode=flyers','/me/print-layout-check?catalogItemId=item_supplier&fileIds=art_a_active']) {
       const url = new URL(path,'http://localhost');
       const {db,queries} = instrument(database);
-      await loadHotReadStore(db,'clerk_client',url.pathname,{ searchParams:url.searchParams });
+      await loadHotReadStore(db,'clerk_client',url.pathname,{ searchParams:url.searchParams, at: AT });
       assert.ok(queries.length <= (url.pathname === '/me/deadline-days' ? 37 : 34),`queries=${queries.length}`);
       assert.ok(!queries.some(q => /FROM (audit_log|notifications|location_pings|notification_push_outbox|order_payments)\b/.test(q.sql)));
       // These array parameters are ANY id sets. A different PostgreSQL plan
@@ -53,5 +53,12 @@ test('matching read graphs have fixed query budgets without unrelated history', 
   t.diagnostic('matching helper queries: ' + before.map(queries => queries.length).join(', '));
   await database.query(`INSERT INTO orders(id,client_id,state,created_at,updated_at,position)
     SELECT 'growth_'||i,'other','draft',$1,$1,1000+i FROM generate_series(1,1000) i`,[AT]);
+  // Closed work at a matching shop does not reserve a calendar slot. Even a
+  // stale job still in production must follow the terminal parent.
+  await database.query(`INSERT INTO orders(id,client_id,supplier_id,state,created_at,updated_at,position)
+    VALUES ('closed_at_candidate','other','supplier','completed',$1,$1,5000)`, [AT]);
+  await database.query(`INSERT INTO order_jobs(id,order_id,supplier_id,state,fulfillment_mode,pickup_lat,pickup_lng,
+      pickup_label,supplier_subtotal_minor,delivery_fee_minor,estimated_hours,created_at,updated_at)
+    VALUES ('stale_at_candidate','closed_at_candidate','supplier','production','pickup',7,125,'Shop',0,0,2,$1,$1)`, [AT]);
   assert.deepEqual(await sample(),before);
 });
