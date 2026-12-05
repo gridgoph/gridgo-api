@@ -191,6 +191,54 @@ test('a completed legacy shop with a reviewed per-page document price can be app
   assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
 });
 
+test('clearing inherited formats blocks a reviewed legacy shop until its document service accepts files again', { skip }, async t => {
+  let serviceId;
+  const { db, api } = await setup(t, store => {
+    completeLegacySignup(store);
+    const documents = store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express);
+    serviceId = documents[0].supplierServiceId;
+    for (const item of documents) item.reviewStatus = 'approved';
+  }, 'supplier');
+  const formats = '/me/supplier-services/' + serviceId + '/file-formats';
+  const cleared = ok(await api('supplier','PUT',formats,{expectedVersion:1,formatCodes:[]}));
+  const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.equal(row.listingsWaiting,0);
+  assert.equal(row.blockingReason,'listing_incomplete');
+  const refusal = await api('admin','POST',base+'/supplier/approve',inputFor(row));
+  assert.equal(refusal.status,409);
+  assert.equal(refusal.body.error,row.blockingReason);
+  assert.deepEqual(refusal.body.blockers,['accepted_file_formats']);
+  const [result] = ok(await api('admin','POST',base+'/approve',{shops:[inputFor(row)]})).results;
+  assert.deepEqual(result,{shopId:'supplier',status:409,error:row.blockingReason,blockers:['accepted_file_formats']});
+  const state = await loadStore(db);
+  assert.equal(state.approvalCases.find(c => c.userId === 'supplier').status,'pending');
+  assert.ok(!state.auditLog.some(e => ['approval_case.approve','catalog_item.review'].includes(e.action)));
+  ok(await api('supplier','PUT',formats,{expectedVersion:cleared.service.version,formatCodes:['pdf']}));
+  assert.equal(ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier').blockingReason,null);
+  assert.equal(ok(await api('admin','POST',base+'/supplier/approve',inputFor(row))).outcome,'approved');
+  assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+});
+
+test('a reviewed shop with prices and layouts on different variants needs a layout on a priced variant', { skip }, async t => {
+  const { db, api } = await setup(t, store => {
+    completeLegacySignup(store);
+    for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) {
+      item.reviewStatus = 'approved';
+      if (item.name.startsWith('A4')) item.printLayouts = [];
+      else item.basePriceMinor = 0;
+    }
+  }, 'supplier');
+  const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.equal(row.listingsWaiting,0);
+  assert.equal(row.documentPricesSet,true);
+  assert.equal(row.printLayoutsSet,true);
+  assert.equal(row.blockingReason,'no_print_layouts');
+  const refusal = await api('admin','POST',base+'/supplier/approve',inputFor(row));
+  assert.equal(refusal.status,409);
+  assert.equal(refusal.body.error,row.blockingReason);
+  assert.equal((await loadStore(db)).approvalCases.find(c => c.userId === 'supplier').status,'pending');
+});
+
 for (const review of ['initial review', 'revision review']) {
   test('saved legacy prices and layouts awaiting '+review+' are reported on an approved shop', { skip }, async t => {
     const { db, api } = await setup(t, store => {

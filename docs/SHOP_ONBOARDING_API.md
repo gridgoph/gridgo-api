@@ -62,7 +62,9 @@ Super Admin and Operations can read `GET /ops/supplier-onboarding/waiting-shops`
 
 The setup columns describe the shop’s saved Express document prices, supported layouts and map pin. Prices use the directory’s paper and colour check, including a positive per-page price with selected options on older listings. Pending nonstandard listings and private revisions can supply these facts. An approved legacy shop whose only configured listings still need review therefore shows both setup columns as true and `manual_listing_review_required`.
 
-The combined action requires at least one active, approved or to-be-approved document variant with both a price and a layout. Its owning service must already be live or be among the lines the existing case decision will publish. If every such variant belongs to a held service, the row and action return `service_not_live`. Staff can use the existing service review flow. One usable variant allows the action even when another variant’s service is suspended. The map continues to omit held variants.
+When prices and layouts are saved on different variants, both setup columns are true and the row returns `no_print_layouts`. Add a supported layout to a priced variant.
+
+The combined action checks the same public catalogue requirements as Express against the shop, service lines and listings as they would stand after approval. At least one priced variant with a layout must pass. For example, if all otherwise eligible variants lack accepted file formats, the row returns `listing_incomplete`. Both approval endpoints include `blockers: ["accepted_file_formats"]` on the refusal. Restore an accepted format on the listing or the service it inherits from. The owning service must already be live or be among the lines the existing case decision will publish. If every such variant belongs to a held service, the row and action return `service_not_live`. Staff can use the existing service review flow. One usable variant allows the action even when another variant’s service is suspended. The map continues to omit held variants.
 
 ### Approve shop and listings
 

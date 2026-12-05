@@ -7,12 +7,13 @@ import { expressProductListing } from './express-orders.js';
 import { expressPriceSettings, listingExpress } from './express.js';
 import { queueInvalidate } from './notifications.js';
 import { isQuoteListing } from './quote-listings.js';
+import { catalogItemBlockers } from './supplier-catalog.js';
 import { standardSignupDocument, tierSignup } from './supplier-onboarding.js';
 import { signupProjection } from './supplier-signup.js';
 
 const base = '/ops/supplier-onboarding/waiting-shops';
 const singleApproval = /^\/ops\/supplier-onboarding\/waiting-shops\/([^/]+)\/approve$/;
-const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
+const fail = (status, code, details) => { throw Object.assign(new Error(code), { status, code, details }); };
 
 const documentConfig = expressPriceSettings('documents');
 
@@ -21,20 +22,32 @@ function documentFacts(view) {
     .map(item => ({ item, priced: listingOffersPaper(view, item, documentConfig), layout: listingExpress(item) }));
 }
 
-function documentSetup(store, shopId, items, pending, readiness) {
+function publicationReadiness(view, facts) {
+  const candidates = facts.filter(fact => fact.priced && fact.layout)
+    .map(({ item }) => catalogItemBlockers(view, item, { publicOnly: true, express: true }));
+  if (candidates.some(blockers => !blockers.length)) return {};
+  const approved = candidates.filter(blockers => !blockers.includes('listing_not_approved'));
+  if (!approved.length) return { publicationBlocker: 'manual_listing_review_required' };
+  const active = approved.filter(blockers => !blockers.includes('item_inactive'));
+  if (!active.length) return { publicationBlocker: 'item_inactive' };
+  const live = active.filter(blockers => !blockers.includes('service_not_live'));
+  if (!live.length) return { publicationBlocker: 'service_not_live' };
+  return { publicationBlocker: 'listing_incomplete', blockers: [...new Set(live.flat())].sort() };
+}
+
+function documentSetup(store, approval, items, pending, readiness) {
   const publishing = new Set(pending.map(item => item.id));
   const publishableServices = new Set(readiness?.publishableServiceIds);
-  const services = store.supplierServices.filter(service => service.supplierId === shopId)
+  const services = store.supplierServices.filter(service => service.supplierId === approval.userId)
     .map(service => publishableServices.has(service.id) ? { ...service, state: 'live' } : service);
-  const liveServices = new Set(services.filter(service => service.state === 'live').map(service => service.id));
 
   // Use current drafts for the listings this action reviews and the approved
   // snapshot for any other private revision, just as the directory will.
-  const view = approvedCatalogView({ ...store, supplierServices: services, catalogItems: items.map(item => publishing.has(item.id)
-    ? { ...item, reviewStatus: 'approved', approvedSnapshot: null } : item) });
+  const view = approvedCatalogView({
+    ...store, approvalCases: [{ ...approval, status: 'approved' }], supplierServices: services,
+    catalogItems: items.map(item => publishing.has(item.id) ? { ...item, reviewStatus: 'approved', approvedSnapshot: null } : item),
+  });
   const facts = documentFacts(view);
-  const approved = facts.filter(({ item, priced, layout }) => priced && layout && (item.reviewStatus || 'approved') === 'approved');
-  const active = approved.filter(({ item }) => item.active !== false && !item.suspendedAt && !item.suspendReason);
 
   // The setup columns also describe saved work still waiting for review.
   // Most drafts are already in facts; read the private version separately
@@ -45,11 +58,8 @@ function documentSetup(store, shopId, items, pending, readiness) {
   const documentPricesSet = saved.some(fact => fact.priced);
   const printLayoutsSet = saved.some(fact => fact.layout);
 
-  let publicationBlocker = null;
-  if (!approved.length) publicationBlocker = 'manual_listing_review_required';
-  else if (!active.length) publicationBlocker = 'item_inactive';
-  else if (!active.some(({ item }) => liveServices.has(item.supplierServiceId))) publicationBlocker = 'service_not_live';
-  return { documentPricesSet, printLayoutsSet, publicationBlocker };
+  const hasPricedLayout = saved.some(fact => fact.priced && fact.layout);
+  return { documentPricesSet, printLayoutsSet, hasPricedLayout, ...publicationReadiness(view, facts) };
 }
 
 function reviewFor(store, signup) {
@@ -66,14 +76,14 @@ function reviewFor(store, signup) {
   const listingsNeedingRevision = items.filter(item => item.reviewStatus === 'needs_revision').length;
   const pending = waiting.filter(item => standardSignupDocument(store, item)).sort((a, b) => a.id.localeCompare(b.id));
   const readiness = approval.status === 'pending' ? supplierApprovalReadiness(store, shopId) : null;
-  const { documentPricesSet, printLayoutsSet, publicationBlocker } = documentSetup(store, shopId, items, pending, readiness);
+  const { documentPricesSet, printLayoutsSet, hasPricedLayout, publicationBlocker, blockers } = documentSetup(store, approval, items, pending, readiness);
   const mapPinSet = Number.isFinite(profile?.shop?.lat) && Number.isFinite(profile?.shop?.lng);
   const reviewVersion = createHash('sha256').update(JSON.stringify([
     approval.id, approval.version, pending.map(item => [item.id, item.version]),
   ])).digest('hex');
-  let actionBlocker = publicationBlocker;
+  let actionBlocker = publicationBlocker ?? null;
   if (!documentPricesSet) actionBlocker = 'no_document_prices';
-  else if (!printLayoutsSet) actionBlocker = 'no_print_layouts';
+  else if (!hasPricedLayout) actionBlocker = 'no_print_layouts';
   else if (!mapPinSet) actionBlocker = 'no_map_pin';
   else if (!['pending', 'approved'].includes(approval.status)) actionBlocker = 'invalid_approval_transition';
 
@@ -88,7 +98,7 @@ function reviewFor(store, signup) {
     }
   }
 
-  return { approval, pending, actionBlocker, row: {
+  return { approval, pending, actionBlocker, blockers, row: {
     shopId, shopName: profile?.shopName ?? signup.steps.shop?.shopName ?? null, signupAt: approval.createdAt, finishedAt: signup.steps.finish?.at ?? null,
     area: profile?.barangay || (profile?.homePrinter ? profile.homePrinter.barangay : profile?.shop?.label) || null,
     approvalStatus: approval.status, listingsWaiting: waiting.length, standardListingsWaiting: pending.length, listingsNeedingRevision,
@@ -101,7 +111,8 @@ async function approveCaseAndPrepareListings(store, input, context) {
   if (!review) fail(404, 'waiting_shop_not_found');
   const { approval, pending, row } = review;
   if (typeof input.reviewVersion !== 'string' || !/^[0-9a-f]{64}$/.test(input.reviewVersion)) fail(400, 'review_version_required');
-  if (review.actionBlocker) fail(409, review.actionBlocker);
+  if (review.actionBlocker) fail(409, review.actionBlocker,
+    review.actionBlocker === 'listing_incomplete' ? { blockers: review.blockers } : undefined);
   if (approval.status === 'approved' && !pending.length) {
     return () => ({ shopId: input.shopId, outcome: 'already_approved', approvedListingIds: [] });
   }
