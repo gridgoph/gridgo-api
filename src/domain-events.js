@@ -628,6 +628,7 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
   for (const key of new Set([...oldRoles, ...newRoles]))
     if (oldRoles.has(key) !== newRoles.has(key)) {
       const [userId, role] = key.split(":");
+      if (role === "supplier") refreshRiderDirectory();
       hint("identity", null, [userId]);
       for (const resource of [
         "orders",

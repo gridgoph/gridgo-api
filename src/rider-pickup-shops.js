@@ -1,9 +1,10 @@
 import { approvedCatalogView } from './catalog-review-state.js';
 import { supplierVerified } from './supplier-verification.js';
-import { expressProductListing } from './express-orders.js';
-import { expressPriceProducts, listingExpress } from './express.js';
+import { directoryListingOffersPaper } from './express-ask-price.js';
+import { expressNightShopProjection, expressProductListing } from './express-orders.js';
+import { expressPriceProducts } from './express.js';
 import { expressAvailability } from './shop-availability.js';
-import { catalogItemBlockers } from './supplier-catalog.js';
+import { catalogItemBlockers, itemTurnaroundHours } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 
 // The catalog route already scoped this graph to the rider's visibility and review pool.
@@ -23,9 +24,15 @@ export function riderPickupShops(source, at) {
       || !Number.isFinite(shop.lat) || !Number.isFinite(shop.lng) || blockers(supplierId, profile).length) continue;
     const delivery = expressAvailability(profile, store.settings, at, 'delivery');
     const listed = itemsBySupplier.get(supplierId)?.some(item => {
-      const express = Boolean(delivery) && listingExpress(item)
-        && products.some(product => expressProductListing(item, product.type) && (!delivery.nightWindow || product.nightAllowed));
-      return !catalogItemBlockers(store, item, { publicOnly: true, at, express }).length;
+      if (!catalogItemBlockers(store, item, { publicOnly: true, at }).length) return true;
+      if (!delivery) return false;
+      return products.some(product => {
+        if (!expressProductListing(item, product.type)
+          || !directoryListingOffersPaper(store, item, product, undefined, at)) return false;
+        if (!delivery.nightWindow) return true;
+        const service = store.supplierServices.find(row => row.id === item.supplierServiceId);
+        return Boolean(expressNightShopProjection(store, supplierId, product.type, 'delivery', itemTurnaroundHours(item, service) || 1, at));
+      });
     });
     if (listed) {
       shops.push({ supplierId, shopName: shopName?.trim() || 'Shop', shop: { lat: shop.lat, lng: shop.lng, label: shop.label } });

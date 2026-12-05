@@ -82,14 +82,14 @@ test('rider map reads live regular and Express storefronts under rider visibilit
   await change(s => { s.supplierProfiles.find(p => p.userId === 'replacement').isClosed = true; });
   assert.deepEqual(await ids(), ['supplier']);
   // A different signed-in rider receives an ID-free hint and re-reads the pins.
-  for (const status of ['suspended', 'active', 'removed', 'active']) {
+  async function patchAndObserve(resource, change, expected) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       const stream = await api('rider', 'GET', '/notifications/stream?role=rider', null, { stream: true, signal: controller.signal });
       assert.equal(stream.status, 200);
       const reader = stream.body.getReader();
-      const update = await api('admin', 'PATCH', '/users/supplier/account', { status, reason: 'Shop standing changed' });
+      const update = await api('admin', 'PATCH', '/users/supplier/' + resource, change);
       assert.equal(update.status, 200, JSON.stringify(update.body));
       let frames = '';
       while (!frames.includes('event: invalidate\ndata: {"resource":"catalog"}\n\n')) {
@@ -97,8 +97,11 @@ test('rider map reads live regular and Express storefronts under rider visibilit
         assert.equal(done, false, frames);
         frames += new TextDecoder().decode(value);
       }
-      assert.deepEqual(await ids(), status === 'active' ? ['supplier'] : []);
+      assert.deepEqual(await ids(), expected);
     } finally { clearTimeout(timeout); controller.abort(); }
+  }
+  for (const status of ['suspended', 'active', 'removed', 'active']) {
+    await patchAndObserve('account', { status, reason: 'Shop standing changed' }, status === 'active' ? ['supplier'] : []);
   }
   await change(s => { s.shopMoneyEvents.push({ id: 'map_debt', key: 'map-debt', kind: 'pay_request', supplierId: 'supplier',
     at: AT, data: { amountMinor: 200, deadlineAt: AT } }); });
@@ -115,11 +118,47 @@ test('rider map reads live regular and Express storefronts under rider visibilit
     profile.homePrinter = { startedAt: AT, barangay: 'Private district' };
   });
   assert.deepEqual(await read(), []);
+  await change(s => { s.supplierProfiles.find(p => p.userId === 'supplier').mapVisibility.riders = true; });
+  assert.deepEqual(await ids(), ['supplier']);
+  await patchAndObserve('role', { role: 'client' }, []);
   // A stale legacy primary role selects "rider" implicitly even after membership removal.
   await db.query("DELETE FROM user_role_memberships WHERE user_id='rider' AND role='rider'");
   for (const headers of [{}, { 'X-GRIDGO-Role': 'rider' }]) {
     assert.equal((await api('rider', 'GET', path, null, { headers })).status, 403);
   }
+});
+
+test('Express-only rider pins require an orderable paper price and time to finish and dispatch', { skip: !process.env.DATABASE_URL }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupVerification(db, s => {
+    s.taxonomy = defaultTaxonomy();
+    s.settings.operatingHours.schedule.week = [{ weekday: 1, opensMinute: 480, closesMinute: 22 * 60 }];
+    const profile = s.supplierProfiles.find(p => p.userId === 'replacement');
+    profile.availability = { nightJobs: 'until_23' };
+    const service = s.supplierServices.find(row => row.supplierId === 'replacement');
+    Object.assign(service, { categoryCode: 'document_publication', expressAskPriceOnly: true });
+    const item = s.catalogItems.find(row => row.supplierId === 'replacement');
+    Object.assign(item, { subcategoryCode: 'document_printing', pricingUnit: 'per_page', express: true,
+      basePriceMinor: 0, printLayouts: ['fit_to_paper'], templateData: { expressAskPrice: 'documents' } });
+  });
+  const pins = async time => {
+    const measured = instrument(db);
+    const result = await readRiderPickupPage(measured.db, { id: 'rider', role: 'rider' }, null, '2026-10-05T' + time + ':00+08:00');
+    assert.ok(measured.queries.length <= 35, 'Queue facts stay inside the per-page query budget');
+    return result.shops.map(shop => shop.supplierId);
+  };
+  assert.deepEqual(await pins('19:00'), [], 'Published, but no standard paper has an orderable price');
+  await db.query("UPDATE supplier_catalog_items SET base_price_minor=100 WHERE id='item_replacement'");
+  assert.deepEqual(await pins('19:00'), ['replacement'], 'Two hours of work finish at 21:00 before both cutoffs');
+  assert.deepEqual(await pins('20:15'), [], 'The shop can finish by 23:00, but riders stop at 22:00');
+  await db.query("UPDATE supplier_profiles SET availability=jsonb_build_object('nightJobs','until_21') WHERE user_id='replacement'");
+  assert.deepEqual(await pins('19:15'), [], 'Riders are available, but the job would finish after the shop closes');
+  await db.query("UPDATE supplier_profiles SET availability=jsonb_build_object('nightJobs','until_23') WHERE user_id='replacement'");
+  await db.query("UPDATE order_jobs SET supplier_id='replacement' WHERE id='job'");
+  assert.deepEqual(await pins('19:00'), [], 'Work assigned to this shop through a job consumes the remaining rider window');
+  await db.query("UPDATE order_jobs SET supplier_id='supplier' WHERE id='job'");
+  assert.deepEqual(await pins('19:00'), ['replacement'], 'Moving the queued work restores this pin');
 });
 
 test('sparse rider map pages keep excluded IDs private and use one fixed query budget', { skip: !process.env.DATABASE_URL }, async t => {

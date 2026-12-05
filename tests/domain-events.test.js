@@ -573,3 +573,14 @@ test("a shop approval tells riders to refresh without sending the case id", () =
   assert.ok(hint && !hint.id && hint.userIds.includes("r1") && hint.userIds.includes("r2"));
   assert.ok(!events.some(event => event.id === approval.id && event.userIds?.includes("r1")));
 });
+
+test("adding a supplier membership refreshes other riders' directories", () => {
+  const before = fixture();
+  const store = structuredClone(before);
+  store.userRoleMemberships.push({ userId: "c", role: "supplier" });
+  deriveDomainEvents(store, before, options);
+  const hint = takeQueuedInvalidates(store).find(event => event.resource === "catalog");
+  assert.ok(hint);
+  assert.equal(hint.id, undefined);
+  assert.deepEqual(hint.userIds.sort(), ["r1", "r2"]);
+});
