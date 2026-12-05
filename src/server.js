@@ -33,6 +33,7 @@ import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRou
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
+import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
@@ -384,7 +385,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -1122,6 +1123,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     pricingPaymentFeeBps: _pricingPaymentFeeBps,
     ...rest
   } = settings || {};
+  if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) delete rest.supplierOnboarding;
   if (!['ops_admin', 'super_admin'].includes(user?.role)) {
     delete rest.expressRates;
     delete rest.expressCheckout;
@@ -1903,6 +1905,11 @@ function fixedAuthProjection(store, auth, role) {
 
 function isOps(user) {
   return identityHasMembership(user, "ops_admin") || identityHasMembership(user, "super_admin");
+}
+
+async function lockApprovalCase(caseId) {
+  const result = await database.query("SELECT id FROM approval_cases WHERE id = $1 FOR UPDATE", [caseId]);
+  return result.rowCount > 0;
 }
 
 function isSuper(user) {
@@ -2697,7 +2704,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     const appUpdate = req.gridgoAppUpdateRequired || await custodyAppUpdateRequired(req, pathname);
     if (appUpdate) return send(res, 426, appUpdate);
-    if (await testOperationsSession(req) && !testOperationsRouteAllowed(req.method, pathname)) {
+    if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
     }
     if (pathname.startsWith('/legal/') && await legalResponse(req, res, url)) return;
@@ -2906,9 +2913,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
     const printerDirectory = req.method === 'GET' && pathname === '/express/shops/locations';
-    // Lock-free Express reads never wait for this upkeep's domain lock; the
-    // lifecycle sweep and the next locked request expire elapsed windows.
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    // These reads do not consume issue-window transitions. The lifecycle
+    // sweep and the next relevant request still expire elapsed windows.
+    const ownerOrShopRead = req.method === 'GET' && isOwnerOrShopRead(pathname);
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     const inboxRead = req.method === 'GET' && pathname === '/notifications';
     let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
@@ -2965,7 +2973,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3847,7 +3855,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (pathname.endsWith('/transition') && ['rider_assigned','cancelled','delivered'].includes((await readBody(req)).state)) cashFail('cash_governed_handover_required');
     }
     if (cashOrder && pathname.endsWith('/cancellation-quote')) cashFail('cash_change_of_mind_refund_unavailable');
-    const changeResponse = await routeOrderChanges({ req, url, store, user, readBody, now, id, audit });
+    const changeResponse = await routeOrderChanges({ req, url, store, user, readBody, now, id, audit, testOperations, database });
     if (changeResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (changeResponse.mutated) await save(store);
@@ -4067,6 +4075,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res,200,{suppliers:queue.approvalCases.map(row=>project(store.approvalCases.find(c=>c.id===row.id))),nextCursor:queue.nextCursor});
     }
 
+    if (pathname.startsWith('/ops/supplier-onboarding/')) {
+      const result = await routeWaitingShops({ req, url, store, user, canRead: isOps(user), canApprove: isSuper(user),
+        readBody, id, now, audit, lockApprovalCase });
+      if (result) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (result.mutated) await save(store);
+        return send(res, result.status, result.body);
+      }
+    }
+
     // ---- Super Admin approval queue ----
     if (req.method === "GET" && pathname === "/approval-cases") {
       if (!isSuper(user) && !(isOps(user) && url.searchParams.get('kind') === 'rider')) return send(res, 403, { error: "forbidden" });
@@ -4102,11 +4120,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // Every decision request has already entered the global domain
       // transaction. The row lock makes the optimistic case boundary explicit
       // and remains necessary if the compatibility adapter is later narrowed.
-      const locked = await database.query(
-        "SELECT id FROM approval_cases WHERE id = $1 FOR UPDATE",
-        [caseId],
-      );
-      if (locked.rowCount === 0) return send(res, 404, { error: "approval_case_not_found" });
+      if (!await lockApprovalCase(caseId)) return send(res, 404, { error: "approval_case_not_found" });
       const actorRole = contextHasMembership(authorizationContextFor(user), "super_admin")
         ? "super_admin"
         : "ops_admin";
@@ -5145,7 +5159,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         action: "settings.operational_update",
         entityType: "settings",
         entityId: "operational",
-        detail: { previous, current: store.settings, reviewDelayedOrderIds },
+        detail: {
+          previous: { ...previous, supplierOnboarding: supplierOnboardingSettings(previous) },
+          current: { ...store.settings, supplierOnboarding: supplierOnboardingSettings(store.settings) },
+          reviewDelayedOrderIds,
+        },
         reason,
       });
       await save(store);

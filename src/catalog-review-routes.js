@@ -1,6 +1,7 @@
 import { templateNotice } from './product-template-common.js';
 import { retainApprovedPhotos } from "./catalog-review-state.js";
 import { isQuoteListing } from "./quote-listings.js";
+import { standardSignupDocument } from "./supplier-onboarding.js";
 import { identityHasMembership } from "./authorization-context.js";
 import { CatalogError, assertExpectedVersion, bumpVersion, catalogItemBlockers, catalogGroupsForItem, privateCatalogItem, publicCatalogItem, listingStartersFor } from "./supplier-catalog.js";
 import { privilegedAdminMemberships, queueInvalidate } from "./notifications.js";
@@ -39,16 +40,66 @@ export function catalogReviewNotice(store, item, { id, now }, type) {
   queueInvalidate(store, { resource: "catalog", id: item.id, supplierId: item.supplierId, userIds: recipients.map(row => row.userId) });
 }
 
+function auditChange(store, user, audit, action, entityType, record, details = {}) {
+  audit?.(store, { actor: user, action, entityType, entityId: record.id,
+    detail: { status: record.reviewStatus || record.status, reason: record.reviewReason || record.reason || null, ...details },
+  });
+}
+
+function finishListingReview(store, item, body, context, staff) {
+  const { user, id, now, audit } = context;
+  bumpVersion(item, now());
+  auditChange(store, user, audit, staff ? "catalog_item.review" : "catalog_item.submit", "supplier_catalog_item", item, {
+    reviewedVersion: body.expectedVersion, photosUnbranded: body.photosUnbranded === true,
+    photoFileIds: (store.catalogItemPhotos || []).filter(row => row.catalogItemId === item.id).map(row => row.fileId),
+  });
+  if (staff && body.status === "approved" && item.templateData?.managed) {
+    const live = Boolean(publicCatalogItem(store, item));
+    templateNotice(store, item, { id, now }, live ? "template_product_live" : "template_product_price_checked", live ? "Your product passed the price check and is live." : "Your product passed the price check. Open Products to check its availability.");
+  }
+  catalogReviewNotice(store, item, { id, now }, staff ? "catalog_review_decided" : "catalog_review_pending");
+}
+
+// Validate before returning the mutation so a combined shop review can check
+// every listing before the first case, listing, audit or inbox write.
+export function prepareCatalogDecision(store, item, body, context) {
+  assertExpectedVersion(context.req, body, "catalog_item_stale", item.version);
+  if (item.reviewStatus !== "pending") fail(409, "listing_not_pending", "Refresh the review queue.");
+  if (!["approved", "needs_revision"].includes(body.status)) fail(400, "invalid_review_status", "Choose approved or needs_revision.");
+  let reason = null;
+  if (body.status === "approved") {
+    if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");
+    complete(store, item);
+    if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
+    const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);
+    const standard = standardSignupDocument(store, item);
+    const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id)
+      || (standard && item.templateData?.stockPhotos?.length > 0);
+    if ((hasPhotos || (!priceOnly && !standard)) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
+  } else reason = text(body.reason, "reason", 2000);
+
+  return () => {
+    if (body.status === "approved") {
+      if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: context.now() };
+      item.approvedSnapshot = null;
+      retainApprovedPhotos(store, item);
+    }
+    item.reviewReason = reason;
+    item.reviewStatus = body.status;
+    item.reviewedAt = context.now();
+    item.reviewedBy = context.user.id;
+    finishListingReview(store, item, body, context, true);
+  };
+}
+
 export async function routeCatalogReview({ req, url, store, user, readBody, id, now, audit }) {
   const path = url.pathname;
   const staff = path.startsWith("/ops/catalog-reviews") || path.startsWith("/ops/product-type-requests");
   const own = path === "/me/product-types" || path.startsWith("/me/product-type-requests") || /^\/me\/catalog-items\/[^/]+\/submit$/.test(path);
   if (!staff && !own) return null;
   role(user, staff ? ["ops_admin", "super_admin"] : ["supplier"]);
-  const context = { id, now };
-  const changed = (action, entityType, record, details = {}) => audit?.(store, { actor: user, action, entityType, entityId: record.id,
-    detail: { status: record.reviewStatus || record.status, reason: record.reviewReason || record.reason || null, ...details },
-  });
+  const context = { req, id, now, user, audit };
+  const changed = (...args) => auditChange(store, user, audit, ...args);
   if (path === "/me/product-types" && req.method === "GET") {
     const q = String(url.searchParams.get("q") || "").trim().toLowerCase();
     if (q.length > 120) fail(400, "invalid_query", "Search is limited to 120 characters.");
@@ -78,39 +129,16 @@ export async function routeCatalogReview({ req, url, store, user, readBody, id, 
     const item = (store.catalogItems || []).find(row => row.id === decodeURIComponent(match[2]) && (staff || row.supplierId === user.id));
     if (!item) fail(404, "catalog_item_not_found", "Listing not found.");
     const body = bodyObject(await readBody(req));
-    assertExpectedVersion(req, body, "catalog_item_stale", item.version);
-    if (!staff) {
+    if (staff) {
+      const applyDecision = prepareCatalogDecision(store, item, body, context);
+      applyDecision();
+    } else {
+      assertExpectedVersion(req, body, "catalog_item_stale", item.version);
       complete(store, item);
       if ((item.reviewStatus || "approved") === "approved") fail(409, "listing_already_approved", "Edit the listing to submit a revision.");
       item.reviewStatus = "pending"; item.reviewReason = null; item.reviewedAt = null; item.reviewedBy = null;
-    } else {
-      if (item.reviewStatus !== "pending") fail(409, "listing_not_pending", "Refresh the review queue.");
-      if (!["approved", "needs_revision"].includes(body.status)) fail(400, "invalid_review_status", "Choose approved or needs_revision.");
-      if (body.status === "approved") {
-        if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");
-        complete(store, item);
-        if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
-        const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);
-        const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id);
-        if ((!priceOnly || hasPhotos) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
-        if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: now() };
-        item.approvedSnapshot = null;
-        retainApprovedPhotos(store, item);
-        item.reviewReason = null;
-      } else item.reviewReason = text(body.reason, "reason", 2000);
-      item.reviewStatus = body.status;
-      item.reviewedAt = now(); item.reviewedBy = user.id;
+      finishListingReview(store, item, body, context, false);
     }
-    bumpVersion(item, now());
-    changed(staff ? "catalog_item.review" : "catalog_item.submit", "supplier_catalog_item", item, {
-      reviewedVersion: body.expectedVersion, photosUnbranded: body.photosUnbranded === true,
-      photoFileIds: (store.catalogItemPhotos || []).filter(row => row.catalogItemId === item.id).map(row => row.fileId),
-    });
-    if (staff && body.status === "approved" && item.templateData?.managed) {
-      const live = Boolean(publicCatalogItem(store, item));
-      templateNotice(store, item, context, live ? "template_product_live" : "template_product_price_checked", live ? "Your product passed the price check and is live." : "Your product passed the price check. Open Products to check its availability.");
-    }
-    catalogReviewNotice(store, item, context, staff ? "catalog_review_decided" : "catalog_review_pending");
     return { status: 200, body: { item: privateCatalogItem(store, item, { staff }) }, mutated: true };
   }
   if (/^\/(me|ops)\/product-type-requests(?:\/[^/]+\/decision)?$/.test(path)) {

@@ -32,6 +32,77 @@ Existing pending shops keep the released verification policy.
 Verification stays separate: a finish never approves an identity, creates a
 verification document, marks a home printer as staff-reviewed, or removes holds.
 
+## Shops waiting for approval
+
+Super Admin and Operations can read `GET /ops/supplier-onboarding/waiting-shops`. It returns `200 {shops:[...]}`, oldest signup first. A finished tier-price signup has a finish timestamp. A legacy signup qualifies when its existing setup checklist reports complete. The queue includes finished shops whose application still needs a decision or whose catalogue still has a pending or returned listing. It also includes active, approved shops that lack a live Express document listing or have turned off Express, including shops from the older application flow that have no signup record. Each shop appears once. Catalogue setup rows are informational and carry a non-null blocker.
+
+```json
+{
+  "shops": [{
+    "shopId": "usr_shop", "shopName": "Example Print", "area": "Buhangin",
+    "signupAt": "2026-12-02T01:00:00.000Z", "finishedAt": "2026-12-02T02:00:00.000Z",
+    "approvalStatus": "pending", "listingCount": 6, "listingsWaiting": 4, "standardListingsWaiting": 3, "listingsNeedingRevision": 0,
+    "pendingStandardListings": [{"id":"sci_a","version":1},{"id":"sci_b","version":3},{"id":"sci_c","version":1}],
+    "documentPricesSet": true, "printLayoutsSet": true, "mapPinSet": true,
+    "blockingReason": null, "reviewVersion": "<opaque version>"
+  }]
+}
+```
+
+`signupAt` is the supplier application's creation time, including for existing client identities. Legacy signups can have a null `finishedAt`. Area uses the shop's location label or the home printer's barangay. Missing area or shop name is null. `listingCount` counts all of the shop’s catalogue listings except client-specific quotes, regardless of review status or Express support. `listingsWaiting` counts pending catalogue reviews. `standardListingsWaiting` counts the subset eligible for this action, using the signup's standard Short/A4/Long document policy. `listingsNeedingRevision` counts returned listings.
+
+| Blocking reason | Dashboard text or action |
+| --- | --- |
+| `no_listings` | Create the shop’s first Express document listing |
+| `no_document_listing` | Add a per-page document listing to the existing catalogue |
+| `express_off` | Enable Express on the shop or its document listing |
+| `no_document_prices` | No document prices yet |
+| `no_print_layouts` | No print layouts |
+| `no_map_pin` | No map pin |
+| `supplier_profile_incomplete`, `invalid_approval_transition` | Open Shop verification |
+| `listing_incomplete`, `manual_listing_review_required` | Open Listing reviews |
+| `service_not_live` | Open the owning service line to review or restore it |
+| `item_inactive` | Open the listing to review its visibility or take-down |
+
+On catalogue setup rows, saved document prices and supported layouts are reported independently of the shop and listing Express switches. Fix the blocker through the existing shop or catalogue setup. A pending or returned nonstandard listing contributes to the review counts even when the row shows an Express setup blocker. Once an eligible variant is live with Express enabled, only shops with outstanding reviews remain in the queue. A shop missing a completed signup gets `404 waiting_shop_not_found` if submitted to an approval endpoint.
+
+The setup columns describe the shop’s saved Express document prices, supported layouts and map pin. Prices use the directory’s paper and colour check, including a positive per-page price with selected options on older listings. Pending nonstandard listings and private revisions can supply these facts. An approved legacy shop whose only configured listings still need review therefore shows both setup columns as true and `manual_listing_review_required`.
+
+When prices and layouts are saved on different variants, both setup columns are true and the row returns `no_print_layouts`. Add a supported layout to a priced variant.
+
+The combined action checks the same public catalogue requirements as Express against the shop, service lines and listings as they would stand after approval. At least one priced variant with a layout must pass. For example, if all otherwise eligible variants lack accepted file formats, the row returns `listing_incomplete`. Both approval endpoints include `blockers: ["accepted_file_formats"]` on the refusal. Restore an accepted format on the listing or the service it inherits from. The owning service must already be live or be among the lines the existing case decision will publish. If every such variant belongs to a held service, the row and action return `service_not_live`. Staff can use the existing service review flow. One usable variant allows the action even when another variant’s service is suspended. The map continues to omit held variants.
+
+### Approve shop and listings
+
+Use `pendingStandardListings` to load and show exactly the listed ID/version pairs for photo review. The API orders them by ID. The selection includes only standard signup papers with their own saved rates. Adding an active A3 or unpriced paper option sends that listing to ordinary Listing reviews. If a listing’s current version differs from the row, reload before confirming.
+
+Super Admin submits `POST /ops/supplier-onboarding/waiting-shops/:shopId/approve` with the row's `reviewVersion`. When any selected standard listing has photos, review them and send `photosUnbranded: true`. If every selected listing is photo-free, the field may be omitted or false. A mixed set with any photos still requires attestation.
+
+```json
+{"reviewVersion":"<version from GET>","expectedStandardListings":[{"id":"sci_a","version":1},{"id":"sci_b","version":3},{"id":"sci_c","version":1}],"photosUnbranded":true}
+```
+
+Send `expectedStandardListings` in the single request or each bulk selection to bind the photo attestation to the exact reviewed set. The API compares IDs and versions under the mutation lock. A changed shop review version or missing, extra, duplicate or changed pairs return `409 waiting_shop_stale` for that shop before any writes, including a replay of an empty selection after another administrator approved the shop. Pair order is immaterial. Clients that omit this optional field keep the existing version check and retry behavior.
+
+Success returns `200 {"shopId":"usr_shop","outcome":"approved","approvedListingIds":["sci_1","sci_2"]}`. The decision uses the same service publication, audit, notifications, listing version increments and photo checks as Shop verification and Listing reviews. A3, custom products, finishing, and returned revisions remain in their own review flows. For clients that omit the explicit selection, a retry after successful publication returns `already_approved` and an empty array when the case is approved and no standard listing awaits review. A new pending review requires a fresh row version. The next Express map read uses the committed reviews and the shop's existing audience, eligibility and availability settings.
+
+For bulk approval send `POST /ops/supplier-onboarding/waiting-shops/approve` with `{"shops":[{"shopId":"usr_shop","reviewVersion":"<version from GET>","photosUnbranded":true}]}`. Send 1–50 rows. The response is `200 {"results":[...]}` in request order. Each element is a single success object or `{"shopId":"usr_shop","status":409,"error":"no_map_pin"}` with any manual review details. One shop's refusal contributes no case, listing, audit or inbox writes. The successful rows commit together.
+
+| HTTP status | Error |
+| --- | --- |
+| 400 | `review_version_required`, `photo_review_required`, or `invalid_shop_selection` |
+| 401 / 403 | Caller lacks a session / required membership. Operations has read access only here. |
+| 404 | `waiting_shop_not_found` for an unknown or unfinished signup |
+| 409 | A setup or publication blocker above (including `manual_listing_review_required`, `service_not_live` or `item_inactive`), `waiting_shop_stale` (reload the row), or the underlying manual decision error such as `supplier_profile_incomplete` with `missing` or `listing_incomplete` with `blockers` |
+
+### Last ten switch changes
+
+`GET /settings` includes `settings.supplierOnboarding` when the effective request role is Super Admin and the account currently holds that membership. A dual-role administrator reading as Operations gets the Operations projection.
+
+Super Admin reads `GET /audit?settingsSection=supplierOnboarding&limit=10`. The existing `{audit,limit,offset,nextOffset}` response carries `actorId`, `actorName`, `at`, `reason`, and `before.supplierOnboarding` / `after.supplierOnboarding`. The filter applies before paging and compares the two switch values. Saving the same values or editing an unrelated setting contributes no entry.
+
+Older immutable audit rows redacted `autoApproveDocuments`. Their recorded changes to `unverifiedShopsEnabled` are available. A missing historical value means unknown, and changes solely to the redacted switch cannot be reconstructed. New writes capture both effective booleans. Settings snapshots also retain the `handoverOtpEnabled` boolean and the DPI and colour guidance in `artworkGuidance.subcategories.document_printing`.
+
 ## One account, save and resume
 
 Use a verified Clerk session with `GET`/`PATCH /auth/clerk/supplier-signup` and

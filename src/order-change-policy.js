@@ -1,6 +1,15 @@
+import { isReviewData } from './review-data.js';
 import { publicColourChange } from './colour-projection.js';
 // Pure policy shared by projections, refunds and the change-request route.
-export const changesFor = (store, order) => (store?.orderChanges || []).filter(row => row.orderId === order.id);
+export function changesFor(store, order) {
+  const changes = (store?.orderChanges || []).filter(row => row.orderId === order.id);
+  if (isReviewData(order)) {
+    for (const replacement of order.expressOrder?.fileReplacements || []) {
+      if (replacement.reviewChange) changes.push(replacement.reviewChange);
+    }
+  }
+  return changes;
+}
 export const changePaymentsFor = (store, order) => (store?.orderChangePayments || []).filter(row => row.orderId === order.id);
 export const changePayoutsFor = (store, order) => (store?.orderChangePayouts || []).filter(row => row.orderId === order.id);
 export const changePaymentPending = (store, order) => changesFor(store, order).some(row => row.status === 'pending_confirmation');
@@ -23,7 +32,7 @@ export function publicChange(store, row, role) {
   if (row.data.colourCorrection) result.colourCorrection = publicColourChange(store,(store.orders || []).find(order => order.id === row.orderId),row,role);
   if (role === 'client') { delete result.extraPrincipalMinor; delete result.supplierId; delete result.proposedReadyBy; }
   if (role === 'supplier') { delete result.payment; delete result.paymentHistory; delete result.totalMinor; }
-  if (['supplier', 'ops_admin', 'super_admin'].includes(role) && row.status === 'applied' && row.extraPrincipalMinor > 0) {
+  if (!row.data.payment?.simulated && ['supplier', 'ops_admin', 'super_admin'].includes(role) && row.status === 'applied' && row.extraPrincipalMinor > 0) {
     const payout = (store.orderChangePayouts || []).find(p => p.changeId === row.id);
     const settled = (store.refundSettlements || []).some(s => s.orderId === row.orderId && !['delivery_adjustment', 'price_adjustment'].includes(s.disposition));
     result.payout = payout ? { ...payout, status: 'released' } : { status: settled ? 'superseded' : 'pending', amountMinor: row.extraPrincipalMinor, releaseRequires: 'final_payout_stage' };

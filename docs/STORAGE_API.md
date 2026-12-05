@@ -490,6 +490,12 @@ curl -fsS -X DELETE "$API/files/$FILE_ID" -H "Authorization: Bearer $SUPER_ADMIN
 
 ## Retention and daily cleanup
 
+An active member's file selection in an `open` or `checkout_open` Express group
+protects their artwork from owner deletion (`409 file_in_use`) and unused-file
+cleanup, including before the host prepares a group cart. Removing the selection
+or ending the group releases that reference. Any other cart, group, order or case
+continues to apply its own protection.
+
 The policy decided on 4 October 2026 is implemented in `src/file-retention-policy.js`. All deadlines use UTC instants. A year means a calendar year (29 February rolls to 1 March in a non-leap year).
 
 | File type | Retention |

@@ -1,3 +1,4 @@
+import { validArtworkGuidanceEntry } from './artwork-guidance.js';
 import { identityHasMembership } from './authorization-context.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +11,16 @@ export function setAuditActor(actor) { if (context.getStore()) context.getStore(
 
 // Audit evidence is a business projection, never a copy of request bodies or files.
 // Defense in depth also applies to the legacy detail objects supplied by writers.
-const PRIVATE_KEY = /token|secret|password|^pin$|pinHash|authorization|cookie|clerkUserId|sessionId|objectKey|downloadUrl|uploadUrl|signedUrl|otp|credential|qrPayload|qrToken|inviteCode|codeHash|email|phone|address|documents?|permit|license|licence|birth|guardian|signature|artworkLinks|artworkAttachments|bankAccount|accountNumber|^text$|^resolution$|^details$|^bytes$|^base64$/i;
+const PRIVATE_KEY = /token|secret|password|^pin$|pinHash|authorization|cookie|clerkUserId|sessionId|objectKey|downloadUrl|uploadUrl|signedUrl|^otp$|credential|qrPayload|qrToken|inviteCode|codeHash|email|phone|address|^documents?$|permit|license|licence|birth|guardian|signature|artworkLinks|artworkAttachments|bankAccount|accountNumber|^text$|^resolution$|^details$|^bytes$|^base64$/i;
+// Composite evidence keys include verificationDocumentFileIds and handoverOtp.
+// Only these exact, typed settings may carry those words through the audit.
+function publicAuditField([key, value]) {
+  if (PRIVATE_KEY.test(key)) return false;
+  if (!/document|otp/i.test(key)) return true;
+  if (key === 'autoApproveDocuments' || key === 'handoverOtpEnabled') return typeof value === 'boolean';
+  if (key === 'document_printing') return validArtworkGuidanceEntry(value);
+  return false;
+}
 export function safeAuditValue(value, depth = 0) {
   if (depth > 12) return '[omitted]';
   if (value == null) return null;
@@ -18,7 +28,7 @@ export function safeAuditValue(value, depth = 0) {
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) return value.slice(0, 200).map(item => safeAuditValue(item, depth + 1));
   if (typeof value !== 'object') return null;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !PRIVATE_KEY.test(key))
+  return Object.fromEntries(Object.entries(value).filter(publicAuditField)
     .map(([key, item]) => [key, safeAuditValue(item, depth + 1)]));
 }
 const pick = (record, fields) => record == null ? null : safeAuditValue(Object.fromEntries(fields.filter(key => Object.hasOwn(record, key)).map(key => [key, record[key]])));
@@ -170,6 +180,15 @@ export async function readAudit(database, user, params, scopedOrderId = null) {
     WHERE review_order.review_data AND (review_order.id = audit_log.order_id
       OR audit_log.data->'orderIds' @> jsonb_build_array(review_order.id)))`);
   const add = (sql, value) => { values.push(value); clauses.push(sql.replaceAll('?', `$${values.length}`)); };
+  if (params.has('settingsSection')) {
+    if (!superAdmin) return { status: 403, body: { error: 'forbidden' } };
+    if (params.get('settingsSection') !== 'supplierOnboarding') fail('invalid_settings_section');
+    clauses.push(`action = 'settings.operational_update' AND (
+      data #> '{before,supplierOnboarding,autoApproveDocuments}' IS DISTINCT FROM data #> '{after,supplierOnboarding,autoApproveDocuments}' OR
+      COALESCE(data #> '{before,supplierOnboarding,unverifiedShopsEnabled}', 'false'::jsonb)
+        <> COALESCE(data #> '{after,supplierOnboarding,unverifiedShopsEnabled}', 'false'::jsonb)
+    )`);
+  }
   for (const [key, column, value] of [['action', 'action', action], ['entityType', 'entity_type', entityType], ['entityId', 'entity_id', entityId],
     ['orderId', 'order_id', scopedOrderId || params.get('orderId')], ['actorId', 'actor_id', params.get('actorId')]]) {
     if (value) { if (value.length > 200) fail(`invalid_${key}`); add(key === 'orderId' ? "(order_id = ? OR data->'orderIds' @> jsonb_build_array(?::text))" : `${column} = ?`, value); }

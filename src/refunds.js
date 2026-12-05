@@ -127,6 +127,7 @@ function earlierAmounts(store, order) {
 }
 
 export function requestExpressReplacementRefund(store, order, refund, ctx) {
+  assertReviewMoneyAllowed(order);
   const { at, id, actor } = ctx;
   const reason = 'The assigned shop could not take the replacement file. Return the verified collection before asking another shop.';
   const request = { id: id('refund'), orderId: order.id, clientId: order.clientId, policyVersion: 'available_funds_v1',

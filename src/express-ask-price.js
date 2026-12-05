@@ -77,12 +77,10 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
 
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
-export function directoryOffersPaper(store, supplierId, config, paper, at) {
+export function listingOffersPaper(store, item, config, paper) {
   const supported = config.type === 'plans' ? EXPRESS_PLAN_SIZES : [...config.papers, ...Object.keys(config.paperVariants || {})];
   const sizes = paper ? supported.filter(size => size === paper) : supported;
-  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
-    && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
-  return listings.some(item => sizes.some(size => {
+  return sizes.some(size => {
     const choices = config.type === 'plans'
       ? Object.entries(item.expressPricing?.plans || {}).flatMap(([planType, rates]) =>
         Object.entries(rates[size] || {}).filter(([, rate]) => positive(rate)).map(([colour]) => ({ planType, colour })))
@@ -99,7 +97,13 @@ export function directoryOffersPaper(store, supplierId, config, paper, at) {
         throw error;
       }
     });
-  }));
+  });
+}
+
+export function directoryOffersPaper(store, supplierId, config, paper, at) {
+  return store.catalogItems.some(item => item.supplierId === supplierId && listingExpress(item)
+    && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
+    && listingOffersPaper(store, item, config, paper));
 }
 
 function productListings(store, supplierId, at) {

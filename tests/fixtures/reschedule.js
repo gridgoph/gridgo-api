@@ -10,7 +10,7 @@ export const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 export const actors = { client: { id: 'client', role: 'client' }, supplier: { id: 'supplier', role: 'supplier' },
   replacement: { id: 'replacement', role: 'supplier' }, other: { id: 'other', role: 'client' },
   ops: { id: 'ops', role: 'ops_admin' }, admin: { id: 'admin', role: 'super_admin' }, rider: { id: 'rider', role: 'rider' } };
-export function fixture() {
+export function fixture({ additionalSuppliers = [] } = {}) {
   const store = emptyStore();
   store.settings = { ...defaultOperationalSettings(), promiseAllowanceMinutes: 60 };
   store.settings.operatingHours.sameDayPromiseAllowanceMinutes = 60;
@@ -18,14 +18,14 @@ export function fixture() {
   store.taxonomy.subcategories = [{ id: 'family', code: 'flyers', categoryCode: 'marketing_collateral', name: 'Flyers', active: true }];
   store.acceptedFileFormats = [{ code: 'pdf', displayName: 'PDF', inputKind: 'file', extensions: ['pdf'], mimeTypes: ['application/pdf'], active: true }];
   store.acceptedFileFormats.push({ code: 'canva_link', displayName: 'Design link', inputKind: 'url', extensions: [], mimeTypes: [], active: true });
-  for (const actor of Object.values(actors)) {
+  for (const actor of [...Object.values(actors), ...additionalSuppliers.map(id => ({ id, role: 'supplier' }))]) {
     store.users.push({ ...actor, email: [actor.id, 'example.invalid'].join('@'), name: actor.id,
       clerkUserId: `clerk_${actor.id}`, createdAt: AT, ...(actor.role === 'client' ? { accountType: 'individual' } : {}),
       ...(['supplier', 'rider'].includes(actor.role) ? { verificationStatus: 'approved' } : {}) });
     store.userRoleMemberships.push({ userId: actor.id, role: actor.role, createdAt: AT });
     if (actor.role === 'client') store.clientProfiles.push({ userId: actor.id, clientKind: 'personal', updatedAt: AT });
   }
-  for (const supplierId of ['supplier', 'replacement']) {
+  for (const supplierId of ['supplier', 'replacement', ...additionalSuppliers]) {
     store.approvalCases.push({ id: `case_${supplierId}`, userId: supplierId, kind: 'supplier', status: 'approved', version: 1,
       applicationRevision: 1, submittedAt: AT, decidedAt: AT, createdAt: AT, updatedAt: AT });
     store.supplierProfiles.push({ userId: supplierId, shopName: 'Fixture shop', contactName: 'Printer',

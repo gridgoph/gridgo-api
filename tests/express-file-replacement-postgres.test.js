@@ -5,6 +5,8 @@ import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from '../src/express-accept-first.js';
+import { shopMoneyBalances } from '../src/shop-money.js';
+import { verificationSummary } from '../src/supplier-verification.js';
 import { analysisKey } from '../src/colour-analysis.js';
 import { expressPrintRequest } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
@@ -23,19 +25,20 @@ test.after(async () => {
 });
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', paperBySupplier = {}, basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
-  const store = fixture();
+  const store = fixture({ additionalSuppliers });
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   const plans = productType === 'plans';
   for (const service of store.supplierServices) service.categoryCode = plans ? 'specialized_prototyping' : 'document_publication';
   for (const item of store.catalogItems) {
     Object.assign(item, { subcategoryCode: plans ? 'blueprint_cad_plotting' : 'document_printing', express: true,
       pricingUnit: plans ? 'per_unit' : 'per_page', printLayouts: ['fit_to_paper'], basePriceMinor });
-    if (plans || paper === 'a3') {
-      const size = paper.toUpperCase();
+    const listedPaper = paperBySupplier[item.supplierId] ?? (plans || paper === 'a3' ? paper : null);
+    if (listedPaper) {
+      const size = listedPaper.toUpperCase();
       store.catalogOptionGroups.push({ id: `size_${item.id}`, catalogItemId: item.id, name: 'Size', kind: 'spec',
         required: true, sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
       store.catalogOptions.push({ id: `paper_${item.id}`, optionGroupId: `size_${item.id}`, label: size,
@@ -260,6 +263,61 @@ test('confirming an unpriced unpaid replacement opens the map without creating a
   assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
 });
 
+for (const { productType, paper, newPaper, review } of [
+  { productType: 'plans', paper: 'a1', newPaper: 'a0' },
+  { productType: 'documents', paper: 'a4', newPaper: 'long' },
+  { productType: 'plans', paper: 'a1', newPaper: 'a0', review: true },
+]) {
+  test(`unpriced ${review ? 'review ' : ''}${productType} replacement during Pay reroutes the proposed file`, { skip }, async t => {
+    const { post, api, lineId, path } = await setup(t, {
+      productType, paper, paperBySupplier: { supplier: paper, replacement: newPaper },
+      configure: store => {
+        if (review) {
+          for (const user of store.users) {
+            if (['client', 'supplier', 'replacement'].includes(user.id)) user.reviewData = true;
+          }
+        }
+      },
+    });
+    const accepted = await post('supplier', 'accept');
+    assert.equal(accepted.body.state, 'awaiting_initial_payment');
+    assert.equal(accepted.body.expressOrder.payBy, at(300));
+    const input = replace(lineId, file('new_art', '1-2', newPaper));
+    const preview = await post('client', 'file-replacement/preview', input);
+    assert.equal(preview.body.preview.quoteStatus, 'no_shop_price');
+    const confirmed = await post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.state, 'supplier_assigned');
+    const held = (await api('client', 'GET', path)).body.order;
+    assert.equal(held.expressOrder.payBy, null);
+    assert.equal(held.expressOrder.payment.options, null);
+    assert.equal(held.payments.initial.status, 'not_submitted');
+    assert.equal(held.payments.initial.simulated, review);
+    assert.equal((await post('client', 'pay', { method: 'qr_ph' })).body.error, 'express_payment_not_due');
+    if (productType === 'documents') {
+      assert.equal(held.expressOrder.reroute.status, 'discussion_choice');
+      assert.deepEqual(held.expressOrder.reroute.options, ['same_price', 'find_shop', 'cancel']);
+      const choice = await post('client', 'reroute', { action: 'find_shop' });
+      assert.equal(choice.body.expressOrder.reroute.status, 'discussion_map');
+    } else {
+      assert.equal(held.expressOrder.reroute.status, 'discussion_map');
+    }
+    const map = await api('client', 'GET', path + '/express/reroute/shops');
+    assert.equal(map.status, 200, JSON.stringify(map.body));
+    assert.deepEqual(map.body.shops.map(shop => shop.supplierId), ['replacement']);
+    const [shop] = map.body.shops;
+    const moved = await post('client', 'reroute', { action: 'pick', supplierId: shop.supplierId, expectedTotalMinor: shop.quote.totalMinor });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    const nextPath = '/orders/' + moved.body.orderId;
+    assert.equal((await api('replacement', 'POST', nextPath + '/express/accept', {})).body.state, 'awaiting_initial_payment');
+    const next = (await api('client', 'GET', nextPath)).body.order;
+    const [print] = next.expressOrder.printSettings;
+    assert.deepEqual([print.fileId, print.paper, print.pages.printed], ['new_art', newPaper, 2]);
+    assert.equal(next.payments.initial.status, 'not_submitted');
+    assert.equal(next.payments.initial.simulated, review);
+  });
+}
+
 test('an accepted Express request can be replaced before the original QR payment is submitted', { skip }, async t => {
   const { post, api, lineId, path } = await setup(t);
   assert.equal((await post('supplier', 'accept')).body.state, 'awaiting_initial_payment');
@@ -395,6 +453,7 @@ for (const example of [
     assert.equal(opening.body.expressOrder.fileReplacement.acknowledgedAt, AT);
     assert.equal(payment.payBy, at(300));
     assert.equal(payment.amountMinor, difference);
+    assert.equal(payment.simulated, undefined);
     const payPath = path + '/change-requests/' + payment.changeId + '/payment';
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
     assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 200);
@@ -405,7 +464,8 @@ for (const example of [
     });
     assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
-    const confirmation = { expectedVersion: submitted.body.changeRequest.version, amountMinor: difference, reason: 'Verified settled QR transfer' };
+    const confirmation = { expectedVersion: submitted.body.changeRequest.version, amountMinor: difference, reason: 'Verified settled QR transfer',
+      simulated: true, confirmationSource: 'review_data' }; // Client-supplied labels cannot change collection scope.
     assert.equal((await api('ops', 'POST', payPath + '/confirm', { ...confirmation, amountMinor: difference + 1 })).body.error,
       'change_payment_mismatch');
     const verified = await api('ops', 'POST', payPath + '/confirm', confirmation);
@@ -444,6 +504,273 @@ for (const example of [
   });
 }
 
+async function markAccount(api, userId, reviewData) {
+  const { user } = (await api('admin', 'GET', '/users/' + userId)).body;
+  const result = await api('admin', 'PATCH', '/users/' + userId + '/review-data', {
+    expectedVersion: user.version, reason: 'Exercise historical review scope', reviewData,
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+}
+
+async function sweepAtDeadline(db, deadline) {
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    assert.equal(sweepAcceptFirst(store, { at: deadline, id }), true);
+    await saveStore(db, store);
+  });
+}
+
+async function reviewReplacementJourney(t, shopAnswer) {
+  const { api, path, db, lineId, orderId, post } = await setup(t, {
+    productType: 'plans', paper: 'a1', additionalSuppliers: ['live_shop'], configure: store => {
+      for (const user of store.users) {
+        if (['client', 'supplier', 'replacement', 'ops'].includes(user.id)) user.reviewData = true;
+      }
+      store.files.push({ ...structuredClone(store.files.find(f => f.fileId === 'review_payment')),
+        fileId: 'review_difference', objectKey: 'client/review-difference.jpg' });
+      store.files.push({ ...structuredClone(store.files.find(f => f.fileId === 'review_payment')),
+        fileId: 'first_sample', objectKey: 'client/first-sample.jpg' });
+    },
+  });
+  await payOrder(api, path);
+  const opening = await post('client', 'file-replacement', {
+    ...replace(lineId, file('new_art', '1-12', 'a1', 2)), expectedTotalMinor: 8650,
+  });
+  assert.equal(opening.status, 200, JSON.stringify(opening.body));
+  const { payment } = opening.body.expressOrder.fileReplacement;
+  assert.equal(payment.simulated, true);
+  assert.equal(payment.amountMinor, 4300);
+  const payPath = path + '/change-requests/' + payment.changeId + '/payment';
+  const firstSample = await api('client', 'POST', payPath, {
+    expectedVersion: payment.version, reference: 'FIRST-SAMPLE', proofFileId: 'first_sample',
+  });
+  assert.equal(firstSample.status, 200);
+  const rejected = await api('ops', 'POST', payPath + '/reject', {
+    expectedVersion: firstSample.body.changeRequest.version, reason: 'Sample receipt unreadable',
+  });
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  assert.equal(rejected.body.changeRequest.status, 'pending_payment');
+  assert.equal(rejected.body.changeRequest.paymentHistory[0].simulated, true);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  const submitted = await api('client', 'POST', payPath, {
+    expectedVersion: rejected.body.changeRequest.version, reference: 'SAMPLE-DIFFERENCE', proofFileId: 'review_difference',
+  });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  const changePath = path + '/change-requests/' + payment.changeId;
+  assert.equal((await api('supplier', 'GET', changePath)).status, 404);
+  const awaiting = await api('ops', 'GET', changePath);
+  assert.equal(awaiting.body.changeRequest.payment.simulated, true);
+  assert.equal(awaiting.body.changeRequest.status, 'pending_confirmation');
+  const confirm = { expectedVersion: submitted.body.changeRequest.version, amountMinor: 4300, reason: 'Verified sample proof' };
+  assert.equal((await api('client', 'POST', payPath + '/confirm', confirm)).status, 403);
+  assert.equal((await api('ops', 'POST', payPath + '/confirm', { ...confirm, amountMinor: 4299 })).body.error, 'change_payment_mismatch');
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  const verified = await api('ops', 'POST', payPath + '/confirm', confirm, { key: 'confirm-review-topup' });
+  assert.equal(verified.status, 200, JSON.stringify(verified.body));
+  assert.deepEqual((await api('ops', 'POST', payPath + '/confirm', confirm, { key: 'confirm-review-topup' })).body, verified.body);
+  const view = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+  assert.equal(view.payment.confirmationSource, 'review_data');
+  assert.equal(view.pending.differencePaidMinor, 4300);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 200);
+  assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
+  const staffOrder = (await api('ops', 'GET', path)).body.order;
+  assert.equal(staffOrder.supplierSettlement.totalSupplierEarningsMinor, 0);
+  assert.equal(staffOrder.platformRevenue.collectedMinor, 0);
+  const invoice = (await api('client', 'GET', path + '/invoice')).body.invoice;
+  assert.equal(invoice.totalIncludingSupplementsMinor, 8650);
+  assert.equal(invoice.expressReplacementPayments[0].simulated, true);
+
+  if (shopAnswer === 'declined') {
+    const decline = await post('supplier', 'file-replacement/respond', { id: view.pending.id, decision: 'decline' });
+    assert.equal(decline.status, 200, JSON.stringify(decline.body));
+  } else {
+    await sweepAtDeadline(db, view.pending.answerBy);
+  }
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  const { refund, latest } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
+  assert.equal(latest.shopAnswer, shopAnswer);
+  const realRefund = await api('admin', 'POST', path + '/refund-requests', { kind: 'cancellation', reason: 'Check money fence' });
+  assert.equal(realRefund.body.error, 'refund_payment_not_verified');
+  const realPayout = await api('admin', 'POST', path + '/milestones/delivered/release', {});
+  assert.equal(realPayout.body.error, 'review_data_money_forbidden');
+  assert.deepEqual(refund, { id: view.pending.id, simulated: true, status: 'owed', amountMinor: 8650 });
+  assert.equal((await post('client', 'reroute', { action: 'find_shop' })).body.error, 'express_file_replacement_refund_pending');
+  const action = 'file-replacement/reconcile';
+  const terms = { id: refund.id, amountMinor: 8650 };
+  assert.equal((await post('client', action, terms)).status, 403);
+  assert.equal((await post('ops', action, { ...terms, amountMinor: 4300 })).status, 409);
+  const reconciled = await post('ops', action, terms);
+  assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+  assert.equal(reconciled.body.expressOrder.fileReplacement.refund.status, 'paid');
+  assert.equal(reconciled.body.expressOrder.reroute.status, 'discussion_map');
+  assert.equal((await post('ops', action, terms)).status, 200);
+  await markAccount(api, 'client', false);
+  assert.deepEqual((await api('client', 'GET', path + '/express/reroute/shops')).body.shops, []);
+  assert.equal((await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 8650 })).status, 409);
+  await markAccount(api, 'client', true);
+  const moved = await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 8650 });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal(moved.body.expressOrder.payment.status, 'not_submitted');
+
+  await markAccount(api, 'client', false);
+  const liveMarket = await api('client', 'POST', '/express/shops', { productType: 'plans', acceptFirst: true,
+    location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup', files: [file('new_art', '1-12', 'a1', 2)] });
+  assert.equal(liveMarket.status, 200, JSON.stringify(liveMarket.body));
+  assert.ok(liveMarket.body.shops.some(shop => shop.supplierId === 'live_shop' && shop.selectable && shop.quote.totalMinor === 8650));
+  const successorPath = '/orders/' + moved.body.orderId;
+  if (shopAnswer === 'declined') {
+    const refused = await api('replacement', 'POST', successorPath + '/express/decline', { reason: 'Cannot take job' });
+    assert.equal(refused.status, 200, JSON.stringify(refused.body));
+  } else {
+    const successor = (await loadStore(db)).orders.find(row => row.id === moved.body.orderId);
+    await sweepAtDeadline(db, successor.shopAcceptance.deadlineAt);
+  }
+  const pickLive = await api('client', 'POST', successorPath + '/express/reroute', {
+    action: 'pick', supplierId: 'live_shop', expectedTotalMinor: 8650,
+  });
+  assert.equal(pickLive.body.error, 'express_shop_unavailable');
+  const store = await loadStore(db);
+  assert.deepEqual(store.orders.map(row => row.id).sort(), [orderId, moved.body.orderId].sort());
+  assert.ok(store.orders.every(row => row.reviewData && row.expressOrder.requestId === orderId));
+  assert.equal(store.orders.find(row => row.id === moved.body.orderId).shopAcceptance.status, shopAnswer);
+  const order = store.orders.find(row => row.id === orderId);
+  assert.equal(store.auditLog.filter(row => row.orderId === orderId && row.action === 'express.file_replacement_refund_reconciled').length, 1);
+  assert.equal(order.payments.initial.confirmationSource, 'review_data');
+  assert.equal(order.state, 'cancelled');
+  assert.ok(order.payoutMilestones.every(stage => stage.status !== 'released'));
+  for (const table of ['shopMoneyLedger', 'supplierVerificationLedger']) {
+    assert.ok(store[table].every(entry => ![orderId, moved.body.orderId].includes(entry.orderId)), table);
+  }
+  for (const table of ['orderChanges', 'orderChangePayments', 'orderChangePayouts', 'refundRequests', 'refundSettlements',
+    'refundAttempts', 'refundPayments', 'refundSupplierPayouts']) assert.equal(store[table].length, 0, table);
+}
+
+for (const answer of ['declined', 'timed_out']) {
+  test('review Plans replacement and its successor stay simulated when ' + answer, { skip }, t => reviewReplacementJourney(t, answer));
+}
+
+test('cash-enabled review successor refuses counter cash and legacy cash pickup without booking a receivable', { skip }, async t => {
+  const { api, db, path, lineId, post } = await setup(t, { productType: 'plans', paper: 'a1', configure: store => {
+    for (const user of store.users) if (['client', 'supplier', 'replacement'].includes(user.id)) user.reviewData = true;
+    store.settings.cash = { ...store.settings.cash, enabled: true };
+    store.settings.shopMoney = { ...store.settings.shopMoney, weeklyNettingEnabled: false };
+    store.shopMoneyEvents.push({ id: 'replacement-cash-policy', key: 'policy:replacement:1', kind: 'policy',
+      supplierId: 'replacement', at: AT, data: { counterCashEnabled: true, version: 1 } });
+  } });
+  await payOrder(api, path);
+  const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-12', 'a1')));
+  const { pending } = sent.body.expressOrder.fileReplacement;
+  assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'decline' })).status, 200);
+  assert.equal((await post('ops', 'file-replacement/reconcile', { id: pending.id, amountMinor: 4350 })).status, 200);
+  const moved = await post('client', 'reroute', { action: 'pick', supplierId: 'replacement', expectedTotalMinor: 4350 });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const successorId = moved.body.orderId, successorPath = '/orders/' + successorId;
+  assert.equal((await api('replacement', 'POST', successorPath + '/express/accept', {})).status, 200);
+
+  const options = async () => (await api('client', 'GET', successorPath)).body.order.expressOrder.payment.options;
+  const offered = await options();
+  assert.equal(offered.defaultMethod, 'qr_ph');
+  assert.deepEqual(offered.methods.find(method => method.method === 'cash_at_pickup'), {
+    method: 'cash_at_pickup', available: false, reason: 'review_data_money_forbidden',
+  });
+  // Previously saved options and a later account mark change must not authorize cash.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const savedOptions = store.orders.find(order => order.id === successorId).expressOrder.paymentOptions;
+    savedOptions.defaultMethod = 'cash_at_pickup';
+    Object.assign(savedOptions.methods.find(method => method.method === 'cash_at_pickup'), { available: true, reason: null });
+    await saveStore(db, store);
+  });
+  await markAccount(api, 'client', false);
+  assert.deepEqual(await options(), offered);
+  const selection = await api('client', 'POST', successorPath + '/express/pay', { method: 'cash_at_pickup' });
+  assert.equal(selection.status, 409, JSON.stringify(selection.body));
+  assert.equal(selection.body.error, 'review_data_money_forbidden');
+
+  // An older build may already have released the job after the client selected counter cash.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const order = store.orders.find(row => row.id === successorId);
+    assert.equal(order.state, 'awaiting_initial_payment');
+    order.state = 'ready_for_dispatch';
+    order.paymentMethod = 'counter_cash';
+    order.paymentStatus = 'cash_due';
+    order.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: AT };
+    Object.assign(order.payments.initial, { method: 'cash', submittedAt: AT });
+    await saveStore(db, store);
+  });
+  const before = await loadStore(db);
+  const code = before.orders.find(order => order.id === successorId).expressOrder.pickupCode;
+  for (const body of [{ code }, { code, cashReceived: true }, { code, cashReceived: true }]) {
+    const result = await api('replacement', 'POST', successorPath + '/express/pickup', body);
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.error, 'review_data_money_forbidden');
+  }
+  const after = await loadStore(db);
+  const order = after.orders.find(row => row.id === successorId);
+  assert.equal(order.state, 'ready_for_dispatch');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  assert.equal(order.expressOrder.pickedUpAt, undefined);
+  assert.ok(!after.shopMoneyEvents.some(event => event.kind === 'counter_cash' && event.data.orderId === successorId));
+  assert.equal(shopMoneyBalances(after, 'replacement', AT).owingMinor, shopMoneyBalances(before, 'replacement', AT).owingMinor);
+  assert.equal(verificationSummary(after, 'replacement', AT).recoveryDueMinor, verificationSummary(before, 'replacement', AT).recoveryDueMinor);
+});
+
+test('switching to Test Operations preserves private live command keys', { skip }, async t => {
+  const { api, path, db, lineId, post } = await setup(t, { configure: store => {
+    for (const user of store.users) if (['client', 'supplier'].includes(user.id)) user.reviewData = true;
+    store.orders.push({ ...fixture().orders[0], clientId: 'other', supplierId: 'replacement' });
+    const receipt = store.files.find(f => f.fileId === 'review_payment');
+    for (const [fileId, ownerId] of [['live_sample', 'other'], ['review_sample', 'client']]) {
+      store.files.push({ ...structuredClone(receipt), fileId, ownerId, objectKey: ownerId + '/' + fileId });
+    }
+  } });
+  const proposed = await api('replacement', 'POST', '/orders/order/change-requests', {
+    proposedSpec: 'Add staples', extraPrincipalMinor: 1000, reason: 'Live change',
+  });
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+  const liveChange = '/orders/order/change-requests/' + proposed.body.changeRequest.id;
+  assert.equal((await api('other', 'POST', liveChange + '/answer', { expectedVersion: 1, answer: 'accept' })).status, 200);
+  assert.equal((await api('other', 'POST', liveChange + '/payment', {
+    expectedVersion: 2, reference: 'LIVE-REFERENCE', proofFileId: 'live_sample',
+  })).status, 200);
+  const key = 'operations-proof-decision';
+  const liveDecision = await api('ops', 'POST', liveChange + '/payment/reject', {
+    expectedVersion: 3, reason: 'Live proof unreadable',
+  }, { key });
+  assert.equal(liveDecision.status, 200, JSON.stringify(liveDecision.body));
+
+  await markAccount(api, 'ops', true);
+  assert.equal((await api('ops', 'POST', liveChange + '/payment/confirm', {})).body.error, 'order_not_found');
+  await payOrder(api, path);
+  const ordinary = await api('supplier', 'POST', path + '/change-requests', {
+    lineItemId: lineId, proposedSpec: 'Add a staple', reason: 'Ordinary change on a marked order',
+  });
+  assert.equal(ordinary.status, 201, JSON.stringify(ordinary.body));
+  const ordinaryPath = path + '/change-requests/' + ordinary.body.changeRequest.id;
+  assert.equal((await api('ops', 'POST', ordinaryPath + '/payment/reject', {})).body.error, 'test_operations_forbidden');
+  assert.equal((await api('client', 'POST', ordinaryPath + '/answer', { expectedVersion: 1, answer: 'decline' })).status, 200);
+  const opening = await post('client', 'file-replacement', {
+    ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650,
+  });
+  assert.equal(opening.status, 200, JSON.stringify(opening.body));
+  const { changeId, version, amountMinor } = opening.body.expressOrder.fileReplacement.payment;
+  const reviewPay = path + '/change-requests/' + changeId + '/payment';
+  const proof = await api('client', 'POST', reviewPay, { expectedVersion: version, reference: 'REVIEW-SAMPLE', proofFileId: 'review_sample' });
+  assert.equal(proof.status, 200);
+  const confirmation = { expectedVersion: proof.body.changeRequest.version, amountMinor, reason: 'Checked sample' };
+  const conflict = await api('ops', 'POST', reviewPay + '/confirm', confirmation, { key });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.body.error, 'change_request_idempotency_conflict');
+  assert.equal(conflict.body.changeRequest, undefined);
+  assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  assert.equal((await api('ops', 'POST', reviewPay + '/confirm', confirmation, { key: 'review-only-decision' })).status, 200);
+  const store = await loadStore(db);
+  assert.deepEqual(store.refundCommands.filter(row => row.actorId === 'ops' && row.requestKey === key)
+    .map(row => row.response.body), [liveDecision.body]);
+});
+
 test('a refused paid Plans replacement refunds both collections before opening the shop map', { skip }, async t => {
   const { api, path, lineId, post } = await setup(t, {
     productType: 'plans', paper: 'a1',
@@ -475,6 +802,9 @@ test('a refused paid Plans replacement refunds both collections before opening t
   assert.equal(declined.status, 200, JSON.stringify(declined.body));
   assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
   assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  assert.equal((await post('client', 'reroute', { action: 'find_shop' })).body.error, 'express_file_replacement_refund_pending');
+  const bypass = await post('ops', 'file-replacement/reconcile', { id: pending.id, amountMinor: 8650, simulated: true });
+  assert.equal(bypass.status, 409);
   assert.equal((await post('client', 'reroute', { action: 'find_shop' })).body.error, 'express_file_replacement_refund_pending');
   const requests = await api('ops', 'GET', path + '/refund-requests');
   const [request] = requests.body.refunds;
@@ -575,7 +905,7 @@ async function settingsPatch(api, patch) {
 }
 
 test('rollout requires the legacy URLs to drain and switch-off keeps an outstanding offer reviewable', { skip }, async t => {
-  const { api, path, lineId, post } = await setup(t, { configure: store => {
+  const { api, path, lineId } = await setup(t, { configure: store => {
     store.settings.expressFileReplacementEnabled = false;
     store.settings.expressFileReplacementScopedReadsEnabled = false;
     delete store.settings.expressFileReplacementDirectUrlsDrainUntil;
@@ -589,13 +919,15 @@ test('rollout requires the legacy URLs to drain and switch-off keeps an outstand
   await payOrder(api, path);
   const later = await apiForTest(t, domainClockEnv(at(900)));
   assert.equal((await settingsPatch(later, { expressFileReplacementEnabled: true })).status, 200);
+  // Keep the offer and the lifecycle sweep on the same clock after the drain.
+  const post = (actor, action, data) => later(actor, 'POST', path + '/express/' + action, data);
   const { body, status } = await post('client', 'file-replacement', replace(lineId, file('new_art', '1')));
   assert.equal(status, 200, JSON.stringify(body));
-  assert.equal((await settingsPatch(api, { expressFileReplacementEnabled: false })).status, 200);
+  assert.equal((await settingsPatch(later, { expressFileReplacementEnabled: false })).status, 200);
   const pending = body.expressOrder.fileReplacement.pending;
   assert.equal((await post('supplier', 'file-replacement/respond', { id: pending.id, decision: 'accept' })).status, 200);
   assert.equal((await post('client', 'file-replacement', replace(lineId, file('third_art', '1')))).body.error, 'express_file_replacement_disabled');
-  assert.equal((await api('supplier', 'GET', path)).body.order.expressOrder.printSettings[0].fileId, 'new_art');
+  assert.equal((await later('supplier', 'GET', path)).body.order.expressOrder.printSettings[0].fileId, 'new_art');
 });
 
 async function overlapWrites(db, callbacks) {

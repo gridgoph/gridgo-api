@@ -372,7 +372,7 @@ const GET_ROUTES = [
   ...['artwork-downloads', 'eligible-suppliers', 'issues', 'invoice', 'qa-checks', 'cancellation-quote', 'refund-requests', 'dropoff-confirmation',
     'physical-invoice', 'handover', 'approval-proof', 'approval-proof/download', 'delivery-pin', 'reschedule-request', 'change-requests',
     'client-shop-chat', 'pickup-chat', 'delivery-chat', 'calls', 'survey', 'audit',
-    'express/price-discussion', 'express/reroute/shops'].map(path => `/orders/{order}/${path}`),
+    'change-requests/missing', 'express/price-discussion', 'express/reroute/shops'].map(path => `/orders/{order}/${path}`),
   '/claims', '/claims?includeReviewData=1', '/claims/{claim}', '/issues', '/issues?includeReviewData=1', '/issues/{issue}',
   '/escalations', '/escalations?includeReviewData=1', '/refund-requests', '/refund-requests?includeReviewData=1', '/refund-requests/{refund}',
   '/refund-requests/{refund}/settlement-preview', '/dispatch/offers', '/dispatch/{order}/location',

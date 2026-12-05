@@ -25,5 +25,18 @@ export function standardSignupDocument(store,item) {
   if(!item?.signupDocumentStandard || item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true)return false;
   const papers=Object.keys(item.expressPricing||{});
   if(!papers.length||papers.some(p=>!['a4','short','long'].includes(p)))return false;
-  return !(store.catalogOptionGroups||[]).some(g=>g.catalogItemId===item.id&&g.kind==='addon');
+  const groups = (store.catalogOptionGroups || []).filter(group => group.catalogItemId === item.id);
+  if (groups.some(group => group.kind === 'addon')) return false;
+  let hasPaper = false;
+  for (const group of groups) {
+    const options = (store.catalogOptions || []).filter(option => option.optionGroupId === group.id && option.active !== false);
+    if (!/size/i.test(group.name) && !options.some(option => option.specBinding?.fieldCode === 'size')) continue;
+    // Only the signup paper choices with their own standard rate may bypass
+    // manual review. A catalogue edit can extend the group without changing
+    // its original provenance flag or Express price map.
+    if (!options.length || options.some(option => !papers.includes(String(option.label).trim().toLowerCase())
+      || !papers.includes(String(option.specBinding?.value || option.label).trim().toLowerCase()))) return false;
+    hasPaper = true;
+  }
+  return hasPaper;
 }

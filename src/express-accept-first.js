@@ -18,6 +18,7 @@ import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { homeProfile, homePrinterStatus } from './home-printers.js';
+import { assertReviewMoneyAllowed, isReviewData } from './review-data.js';
 import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
@@ -74,7 +75,14 @@ export function assertAcceptFirstPayable(store, order, client, at) {
 
 const clientOf = (store, order) => {
   const user = (store.users || []).find(row => row.id === order.clientId);
-  return user ? { ...user, role: 'client' } : null;
+  // Every successor snapshots its client at checkout. A review request may only create review attempts.
+  if (!user) return null;
+  if (!isReviewData(user)) {
+    const requestId = order.expressOrder?.requestId;
+    const origin = requestId && requestId !== order.id ? store.orders.find(attempt => attempt.id === requestId) : order;
+    if (isReviewData(order) || isReviewData(origin)) return null;
+  }
+  return { ...user, role: 'client' };
 };
 const agreed = order => ({
   printingFeeMinor: order.expressOrder.fileReplacementRefund?.printingFeeMinor
@@ -170,8 +178,8 @@ function hold(store, order, status, ctx, extra = {}) {
   else queueOrderInvalidate(store, order, ['orders']);
 }
 
-/** Cancel an unpaid attempt or request; nothing was charged. */
-function closeAttempt(store, order, { at, id }, { reason, by = null, reroute }) {
+/** Close this attempt and its jobs while retaining confirmed payment history. */
+export function closeAttempt(store, order, { at, id }, { reason, by = null, reroute }) {
   const e = order.expressOrder;
   // The voucher returns to the client without forfeit; the member perk returns on save.
   releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
@@ -336,6 +344,13 @@ export function openRefundedReplacementChoices(store, order, ctx) {
 export function openUnpricedReplacementChoices(store, order, row, ctx) {
   if (discussionActive(order)) resolvePriceDiscussion(store, order, 'cancelled', ctx);
   order.shopAcceptance.status = 'withdrawn';
+  if (order.state === 'awaiting_initial_payment') {
+    order.state = 'supplier_assigned';
+    delete order.expressOrder.payBy;
+    delete order.expressOrder.paymentOptions;
+    order.timeline.push({ at: ctx.at, state: order.state, by: ctx.actor.id,
+      note: 'Payment window closed because the shop has no price for the replacement file.' });
+  }
   order.expressOrder.fileReplacementChoiceId = row.id;
   return openDisagreeChoices(store, order, ctx, row.product.requiresManualSelection || order.expressOrder.product?.requiresManualSelection, ctx.at);
 }
@@ -476,6 +491,7 @@ function pay(store, user, order, body, ctx) {
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
+    assertReviewMoneyAllowed(order);
     if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     order.paymentMethod = 'counter_cash';
     Object.assign(installment, { method: 'cash', status: 'not_submitted', submittedAt: at });
@@ -555,6 +571,7 @@ export function acceptFirstPickupPayment(order, body) {
   // After a rejected receipt, only a confirmed payment hands the print over.
   if (release.receiptRejected) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
+    assertReviewMoneyAllowed(order);
     if (body.cashReceived !== true) fail(409, 'express_cash_confirmation_required');
     return 'cash';
   }

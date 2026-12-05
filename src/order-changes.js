@@ -12,6 +12,8 @@ import { awaitedTopUp } from './shop-move-pricing.js';
 import { startShopAcceptance, notifyRecovery } from './shop-recovery.js';
 import { sweepExpressReplacement, updateReplacementPayment } from './express-file-replacement.js';
 import { replacementWorkHold } from './express-replacement-policy.js';
+import { assertReviewMoneyAllowed, isReviewData, markReviewPayment } from './review-data.js';
+import { TEST_OPERATIONS_FORBIDDEN } from './test-operations.js';
 const staff = user => ['ops_admin', 'super_admin'].includes(user?.role);
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 function text(value, max) {
@@ -64,7 +66,7 @@ function completeShopMoveTopUp(store, order, row, at, id) {
   startShopAcceptance(store, order, at);
   notifyRecovery(store, order, 'accepted', at, id);
 }
-export async function routeOrderChanges({ req, url, store, user, readBody, now, id, audit }) {
+export async function routeOrderChanges({ req, url, store, user, readBody, now, id, audit, testOperations, database }) {
   const queue = url.pathname === '/ops/special-instructions';
   const match = url.pathname.match(/^\/orders\/([^/]+)\/change-requests(?:\/([^/]+)(?:\/(answer|payment|payment\/confirm|payment\/reject))?)?$/);
   if (!match && !queue) return null;
@@ -90,6 +92,8 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
   if (!staff(user) && !supplier && !client) fail(403, 'forbidden');
   const rows = changesFor(store, order).filter(row => !supplier || !row.data.expressReplacement || row.status === 'applied');
   const row = match[2] ? rows.find(r => r.id === match[2]) : null;
+  const reviewReplacement = isReviewData(order) && row?.data.expressReplacement;
+  if (testOperations && match[2] && row && !reviewReplacement) fail(403, TEST_OPERATIONS_FORBIDDEN.error);
   const action = match[3] || (match[2] ? null : 'create');
   if (match[2] && !row) fail(404, 'change_request_not_found');
   if (req.method === 'GET' && !match[3]) return { status: 200, body: row
@@ -105,6 +109,10 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
     if (replay.route !== route || replay.bodyHash !== bodyHash) fail(409, 'change_request_idempotency_conflict');
     return structuredClone(replay.response);
   }
+  // A visible command can replay. A key used outside this desk's scope can only conflict.
+  if (testOperations && (await database.query(
+    'SELECT 1 FROM refund_commands WHERE actor_id = $1 AND request_key = $2', [user.id, key],
+  )).rowCount) fail(409, 'change_request_idempotency_conflict');
   const at = now();
   // Rejecting a submitted proof remains possible during independent holds.
   if (action !== 'payment/reject' && !(action === 'answer' && body.answer === 'decline')) available(store, order, row);
@@ -162,6 +170,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
         && f.state === 'ready' && f.objectKey && !f.deleteRequestedAt && !f.deletedAt && !f.references?.length);
       if (!file) fail(400, 'payment_proof_invalid');
       row.data.payment = { proofFileId: file.fileId, reference: text(body.reference, 120).toUpperCase(), submittedAt: at };
+      if (reviewReplacement) markReviewPayment(order, row.data.payment);
       (file.references ||= []).push({ type: 'order', id: order.id, field: `change:${row.id}:payment` });
       row.status = 'pending_confirmation'; kind = 'payment_submitted';
     } else {
@@ -175,9 +184,15 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
           || (store.deliveryPinPayments || []).some(p => p.reference === row.data.payment.reference)
           || store.orders.some(o => Object.values(o.payments || {}).some(p => p.status === 'confirmed' && p.reference?.toUpperCase() === row.data.payment.reference))) fail(409, 'change_payment_reference_used');
         if (body.amountMinor !== row.totalMinor) fail(409, 'change_payment_mismatch');
-        (store.orderChangePayments ||= []).push({ id: id('chgpay'), orderId: order.id, changeId: row.id,
-          principalMinor: row.extraPrincipalMinor, feeMinor: row.feeMinor, amountMinor: row.totalMinor,
-          reference: row.data.payment.reference, proofFileId: row.data.payment.proofFileId, confirmedBy: user.id, createdAt: at });
+        if (reviewReplacement) {
+          row.data.payment.status = 'confirmed';
+          markReviewPayment(order, row.data.payment);
+        } else {
+          assertReviewMoneyAllowed(order);
+          (store.orderChangePayments ||= []).push({ id: id('chgpay'), orderId: order.id, changeId: row.id,
+            principalMinor: row.extraPrincipalMinor, feeMinor: row.feeMinor, amountMinor: row.totalMinor,
+            reference: row.data.payment.reference, proofFileId: row.data.payment.proofFileId, confirmedBy: user.id, createdAt: at });
+        }
         row.data.payment.confirmedAt = at; row.data.payment.confirmedBy = user.id;
         apply(store, order, row, at, id); kind = 'payment_confirmed';
       }

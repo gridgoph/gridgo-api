@@ -1071,8 +1071,12 @@ function readGraph(database) {
   return Object.assign(graph, { loaded, read, finish });
 }
 
-async function readIdentity(graph, userIds, { recoveryOnly = false } = {}) {
+async function readIdentity(graph, userIds, options = {}) {
   await graph.read('users', 'WHERE id = ANY($1::text[])', [userIds]);
+  await readIdentityPolicy(graph, userIds, options);
+}
+
+async function readIdentityPolicy(graph, userIds, { recoveryOnly = false } = {}) {
   await graph.read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [userIds]);
   await graph.read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
   const pendingSuppliers=graph.loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending').map(row=>row.user_id);
@@ -1419,7 +1423,8 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  */
 async function readCatalogueGraph(graph, actorIds, {
   supplierIds = null, listingSupplierIds = supplierIds, itemIds = null, fileId = null, subcategoryCode = null,
-  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false,
+  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false,
+  includeShopMedia = !listingOnly,
 } = {}) {
   const { loaded, read } = graph;
   if (fileId) {
@@ -1430,13 +1435,17 @@ async function readCatalogueGraph(graph, actorIds, {
       OR approved_snapshot @> $2::jsonb
       OR supplier_id = ANY($3::text[])`, [loaded.supplier_catalog_item_photos.map(row => row.catalog_item_id),
       JSON.stringify({ catalogItemPhotos: [{ fileId }] }), [...(supplierIds || []), ...loaded.supplier_shop_media.map(row => row.supplier_id)]]);
-  } else if (subcategoryCode) await read('supplier_catalog_items', "WHERE subcategory_code = $1 OR approved_snapshot #>> '{item,subcategoryCode}' = $1", [subcategoryCode]);
-  else if (itemIds) await read('supplier_catalog_items', `WHERE id = ANY($1::text[])
-    ${pendingDocumentItems ? `OR ((subcategory_code = 'document_printing' OR approved_snapshot #>> '{item,subcategoryCode}' = 'document_printing')
-      AND supplier_id IN (SELECT item.supplier_id FROM supplier_catalog_items item WHERE item.id = ANY($1::text[])
-        AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id = item.supplier_id
-          AND approval.kind = 'supplier' AND approval.status = 'approved')))` : ''}`, [itemIds]);
-  else if (listingSupplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [listingSupplierIds]);
+  } else if (subcategoryCode || itemIds) {
+    const matches = alias => subcategoryCode
+      ? `(${alias}subcategory_code=$1 OR ${alias}approved_snapshot #>> '{item,subcategoryCode}'=$1)`
+      : `${alias}id = ANY($1::text[])`;
+    const pendingDocuments = pendingDocumentItems ? `OR (
+      (subcategory_code='document_printing' OR approved_snapshot #>> '{item,subcategoryCode}'='document_printing')
+      AND supplier_id IN (SELECT item.supplier_id FROM supplier_catalog_items item WHERE ${matches('item.')}
+        AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id=item.supplier_id
+          AND approval.kind='supplier' AND approval.status='approved')))` : '';
+    await read('supplier_catalog_items', `WHERE ${matches('')} ${pendingDocuments}`, [subcategoryCode || itemIds]);
+  } else if (listingSupplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [listingSupplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
     ...loaded.supplier_shop_media.map(row => row.supplier_id)])];
@@ -1449,19 +1458,29 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('supplier_service_file_formats', 'WHERE supplier_service_id = ANY($1::text[])', [loaded.supplier_services.map(row => row.id)]);
   const items = loaded.supplier_catalog_items.map(row => row.id);
   for (const name of ['supplier_catalog_option_groups', 'supplier_catalog_item_photos', 'supplier_catalog_price_tiers',
-    'supplier_catalog_speed_tiers', 'supplier_catalog_item_file_formats', 'supplier_catalog_prep_steps',
+    'supplier_catalog_speed_tiers', 'supplier_catalog_item_file_formats', ...(summaryOnly ? [] : ['supplier_catalog_prep_steps']),
     'supplier_catalog_colour_sizes', 'supplier_catalog_colour_prices']) {
     await read(name, 'WHERE catalog_item_id = ANY($1::text[])', [items]);
   }
   await read('supplier_catalog_options', 'WHERE option_group_id = ANY($1::text[])', [loaded.supplier_catalog_option_groups.map(row => row.id)]);
-  if (!listingOnly) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+  if (includeShopMedia) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   const photos = loaded.supplier_catalog_items.flatMap(row => row.approved_snapshot?.catalogItemPhotos || []).map(row => row.fileId);
   if (ratings) {
     await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
     // Ratings exclude marked orders even if the supplier itself is unmarked.
     await read('orders', 'WHERE id = ANY($1::text[])', [loaded.shop_reviews.map(row => row.order_id)]);
   }
-  await readIdentity(graph, [...new Set([...owners, ...loaded.shop_reviews.map(row => row.client_id)])], { recoveryOnly });
+  const people = [...new Set([...owners, ...loaded.shop_reviews.map(row => row.client_id)])];
+  if (callerUsers) {
+    // The caller was mapped by Clerk subject in this snapshot. Fetch the other
+    // people once, then resolve the membership and approval facts as one set.
+    const others = people.filter(id => !actorIds.includes(id));
+    if (others.length) {
+      await read('users', 'WHERE id = ANY($1::text[])', [others]);
+      loaded.users = [...callerUsers, ...loaded.users];
+    }
+    await readIdentityPolicy(graph, people, { recoveryOnly });
+  } else await readIdentity(graph, people, { recoveryOnly });
   const pendingSuppliers=loaded.approval_cases.filter(row=>row.kind==='supplier'&&row.status==='pending'&&suppliers.includes(row.user_id)).map(row=>row.user_id);
   if(pendingSuppliers.length)await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
   await read('files', 'WHERE file_id = ANY($1::text[])', [[...photos, ...loaded.supplier_catalog_item_photos.map(row => row.file_id),
@@ -1473,15 +1492,21 @@ async function readCatalogueGraph(graph, actorIds, {
 }
 
 async function readCatalogueRoute(database, graph, ids, pathname, searchParams) {
+  const callerUsers = graph.loaded.users;
+  const identityOnly = async () => {
+    await readIdentityPolicy(graph, ids);
+    return graph.finish();
+  };
   if (pathname === '/accepted-file-formats') {
     await graph.read('accepted_file_formats', '');
-    return graph.finish();
+    return identityOnly();
   }
   const path = pathname.replace(/^\/ops/, '');
   const parts = path.split('/');
   let id = null;
-  try { id = parts[3] ? decodeURIComponent(parts[3]) : null; } catch { return graph.finish(); }
-  if (id?.includes('\0')) return graph.finish();
+  try { id = parts[3] ? decodeURIComponent(parts[3]) : null; } catch { return identityOnly(); }
+  if (id?.includes('\0')) return identityOnly();
+  const summaryOnly = path === '/catalog/shops' && searchParams.get('includeBoards') !== 'true';
   const category = pathname === '/catalog/shops' && searchParams.get('categoryCode')?.trim();
   if (category && !category.includes('\0')) {
     // Keep every shop's identity and home-privacy facts. Only hydrate listing
@@ -1494,11 +1519,12 @@ async function readCatalogueRoute(database, graph, ids, pathname, searchParams) 
         SELECT code FROM requested UNION SELECT a.code FROM taxonomy_category_aliases a JOIN requested r ON r.code=a.category_code)
     ) SELECT owners.supplier_id, m.supplier_id IS NOT NULL AS candidate
       FROM (SELECT DISTINCT supplier_id FROM supplier_catalog_items) owners LEFT JOIN matching m USING(supplier_id)`, [category]);
-    await readCatalogueGraph(graph, ids, { supplierIds: rows.map(row => row.supplier_id),
+    await readCatalogueGraph(graph, ids, { callerUsers, summaryOnly, supplierIds: rows.map(row => row.supplier_id),
       listingSupplierIds: rows.filter(row => row.candidate).map(row => row.supplier_id) });
     return graph.finish();
   }
   await readCatalogueGraph(graph, ids, {
+    callerUsers, summaryOnly,
     supplierIds: pathname === '/me/catalog-preview' ? ids : parts[2] === 'shops' && id ? [id] : null,
     itemIds: parts[2] === 'items' ? [id] : null,
     fileId: parts[2] === 'media' ? id : null,
@@ -1511,28 +1537,72 @@ function isCartReadPath(pathname) {
   return CART_READ.test(pathname) || ['/me/preferences', '/me/addresses'].includes(pathname);
 }
 
-/** Parent orders are necessary even for cancelled jobs: queue de-duplication
- * and recovery/marked-data policy must see the same facts as the full store.
+const unfinishedOrder = "state NOT IN ('picked_up','out_for_delivery','delivered','issue_window_open','completed','cancelled','payout_released')";
+
+/** Keep cancelled assignments on current parents for queue de-duplication.
+ * Calendars use historical lines only to classify their quality incidents.
+ * Other cart/checkout consumers retain their complete supplier work context.
  */
-async function readShopWork(graph, supplierIds) {
+async function readShopWork(graph, supplierIds, { calendarAt } = {}) {
   const { loaded, read } = graph;
   const ratingOrders = loaded.orders.map(row => row.id);
-  // Candidate sorting still computes lapse quality, even on anonymous group
-  // cards and calendars. Include incident parents and line-based exemptions.
-  await read('production_lapses', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
-  await read('supplier_performance_events', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
-  await read('order_jobs', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
-  await read('orders', 'WHERE supplier_id = ANY($1::text[]) OR id = ANY($2::text[])',
-    [supplierIds, [...ratingOrders, ...loaded.order_jobs.map(row => row.order_id), ...loaded.production_lapses.map(row => row.order_id),
-      ...loaded.supplier_performance_events.map(row => row.order_id)]]);
-  await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+  if (calendarAt) {
+    // The handler evaluates the rolling window after this snapshot. Keep its
+    // lower boundary inclusive and let the original policy check the end.
+    const since = new Date(Date.parse(calendarAt) - 30 * 86400000).toISOString();
+    await read('production_lapses', 'WHERE supplier_id=ANY($1::text[]) AND deadline_at >= $2', [supplierIds, since]);
+    // A finish supersedes a legacy lapse, and a no-fault decision exempts
+    // either one regardless of the decision's own date.
+    await read('supplier_performance_events', `WHERE supplier_id=ANY($1::text[])
+      AND kind IN ('late_finish','on_time_finish','no_fault') AND (order_id=ANY($2::text[])
+        OR order_id IN (SELECT order_id FROM supplier_performance_events
+          WHERE supplier_id=ANY($1::text[]) AND kind='late_finish' AND occurred_at >= $3))`,
+    [supplierIds, loaded.production_lapses.map(row => row.order_id), since]);
+  } else {
+    await read('production_lapses', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
+    await read('supplier_performance_events', 'WHERE supplier_id = ANY($1::text[])', [supplierIds]);
+  }
+  const incidents = [...new Set([...loaded.production_lapses, ...loaded.supplier_performance_events].map(row => row.order_id))];
+  const currentJobs = calendarAt ? ` AND order_id IN (SELECT id FROM orders WHERE ${unfinishedOrder})` : '';
+  await read('order_jobs', 'WHERE supplier_id = ANY($1::text[])' + currentJobs, [supplierIds]);
+  await read('orders', `WHERE (supplier_id = ANY($1::text[]) ${calendarAt ? 'AND ' + unfinishedOrder : ''}) OR id = ANY($2::text[])`,
+    [supplierIds, [...ratingOrders, ...loaded.order_jobs.map(row => row.order_id), ...incidents]]);
+  await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [calendarAt ? incidents : loaded.orders.map(row => row.id)]);
 }
 
-async function readCartGraph(graph, actorIds, pathname) {
+// The former full-store response masked a saved point coinciding with a
+// current or historical residential pickup. Bring only matching pins into
+// the existing HTTP privacy projection, including legacy unsnapshotted jobs.
+async function readAddressHomePins({ read, loaded }) {
+  const addresses = loaded.client_saved_addresses;
+  const lat = addresses.map(row => row.lat), lng = addresses.map(row => row.lng);
+  const pins = addresses.map(row => JSON.stringify([{ pin: { lat: row.lat, lng: row.lng } }]));
+  // Probe the pickup and snapshot indexes separately, then fetch just the
+  // matched IDs through the active-orders view. Combining these predicates
+  // with OR makes the planner scan even unrelated, completed orders.
+  await read('orders', `WHERE id=ANY(ARRAY(
+    SELECT o.id FROM unnest($1::float8[], $2::float8[]) AS p(lat,lng)
+      JOIN orders o ON o.pickup_lat=p.lat AND o.pickup_lng=p.lng
+      JOIN supplier_profiles h ON h.user_id=o.supplier_id AND h.home_printer IS NOT NULL
+    UNION
+    SELECT o.id FROM unnest($3::jsonb[]) AS p(pin)
+      JOIN orders o ON o.data ?| ARRAY['homePrinter','homePrinterHistory'] AND
+        (COALESCE(o.data->'homePrinterHistory','[]'::jsonb) || COALESCE(o.data->'homePrinter','[]'::jsonb)) @> p.pin
+  ))`,
+  [lat, lng, pins], { select: ['id', 'supplier_id', 'position', 'pickup_lat', 'pickup_lng', 'pickup_label',
+    "jsonb_strip_nulls(jsonb_build_object('homePrinter', data->'homePrinter', 'homePrinterHistory', data->'homePrinterHistory')) AS data"] });
+  await read('supplier_profiles', `WHERE home_printer IS NOT NULL AND (
+    (shop_lat, shop_lng) IN (SELECT * FROM unnest($1::float8[], $2::float8[])) OR user_id=ANY($3::text[]))`,
+  [lat, lng, loaded.orders.map(row => row.supplier_id)]);
+}
+
+async function readCartGraph(graph, actorIds, pathname, { linkedOwner = false } = {}) {
   const { loaded, read } = graph;
   if (pathname === '/me/preferences') await read('client_match_preferences', 'WHERE client_id = ANY($1::text[])', [actorIds]);
-  else if (pathname === '/me/addresses') await read('client_saved_addresses', 'WHERE client_id = ANY($1::text[])', [actorIds]);
-  else {
+  else if (pathname === '/me/addresses') {
+    await read('client_saved_addresses', 'WHERE client_id = ANY($1::text[]) AND deleted_at IS NULL', [actorIds]);
+    if (linkedOwner && loaded.client_saved_addresses.length) await readAddressHomePins(graph);
+  } else {
     let cartId;
     try { cartId = pathname.endsWith('/voucher') ? pathname.split('/')[3] : decodeURIComponent(pathname.split('/')[3]); }
     catch { return graph.finish(); }
@@ -1572,11 +1642,19 @@ async function readCartGraph(graph, actorIds, pathname) {
 
 const sqlReadText = value => value && !value.includes('\0') ? value : null;
 const MATCH_READ_PATHS = new Set(['/me/deadline-days', '/me/print-layout-check']);
-async function readMatchGraph(graph, actorIds, pathname, params) {
+async function readMatchGraph(graph, actorIds, pathname, params, { linkedOwner, at }) {
   const { loaded, read } = graph;
   if (pathname === '/me/deadline-days') {
-    await readCatalogueGraph(graph, actorIds, { subcategoryCode: sqlReadText(params.get('subcategoryCode')?.trim()) });
-    await readShopWork(graph, loaded.supplier_profiles.map(row => row.user_id));
+    const code = sqlReadText(params.get('subcategoryCode')?.trim());
+    if (!code) {
+      // Validation owns missing/empty input. A NUL cannot match a PostgreSQL
+      // category but still returns the calendar with its configured closures.
+      await read('platform_settings', 'WHERE singleton');
+      return graph.finish();
+    }
+    // A pending shop can qualify through a separate document-printing listing.
+    await readCatalogueGraph(graph, actorIds, { subcategoryCode: code, pendingDocumentItems: linkedOwner });
+    await readShopWork(graph, loaded.supplier_profiles.map(row => row.user_id), { calendarAt: at });
   } else {
     await readCatalogueGraph(graph, actorIds, { itemIds: [sqlReadText(params.get('catalogItemId')?.trim())] });
     const fileIds = [...new Set([...loaded.files.map(row => row.file_id), ...params.getAll('fileIds')
@@ -1659,15 +1737,18 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
 const STAFF_ITEM_READ = /^\/ops\/catalog-items\/[^/]+$/;
+const OWNER_READS = new Set(['/me/addresses', '/me/deadline-days', '/me/legal/pending', '/support-chat/me', '/api/support-chat/me']);
+export const isOwnerOrShopRead = pathname => OWNER_READS.has(pathname) || /^\/catalog\/shops(?:\/[^/]+)?$/.test(pathname);
 const ORDER_DETAIL_READ = /^\/orders\/[^/]+$/;
 // These routes consume the personal client context even if that person also
 // belongs to a shop. Other roles and bound devices still resolve their shop.
 export const isPersonalClientReadPath = pathname => ORDER_DETAIL_READ.test(pathname)
+  || OWNER_READS.has(pathname)
   || ['/orders', '/taxonomy', '/catalog', '/me/files'].includes(pathname)
   || /^\/catalog\/(?:shops(?:\/[^/]+)?|items\/[^/]+)$/.test(pathname)
   || /^\/files\/[^/]+(?:\/preview-url)?$/.test(pathname)
@@ -2275,7 +2356,7 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
   const ratingOrderIds = loaded.orders.map(row => row.id);
   // Correlate the job lookup to one active parent. An uncorrelated supplier
   // subquery builds a hash containing every historical job at that supplier.
-  await read('orders', `WHERE state NOT IN ('picked_up','out_for_delivery','delivered','issue_window_open','completed','cancelled','payout_released')
+  await read('orders', `WHERE ${unfinishedOrder}
     AND (supplier_id=ANY($1::text[]) OR (SELECT true FROM order_jobs j
       WHERE j.order_id=orders.id AND j.supplier_id=ANY($1::text[]) LIMIT 1))`, [suppliers]);
   const active = loaded.orders.map(row => row.id);
@@ -2834,20 +2915,25 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     const graph = readGraph(database), { loaded, read } = graph;
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const ids = loaded.users.map(row => row.id);
-    await readIdentity(graph, ids);
+    let linkedOwner = false;
     if (clientTeamContext && ids.length) {
       const { shopId, hasWorkerToken } = clientTeamContext;
       const asClient = role === 'client' || (!role && !shopId && loaded.users[0].role === 'client');
-      // Client requests do not select a shop, even when the identity owns or
-      // works at one. Check binding in the same snapshot as the order graph.
+      // A personal read may ignore an independent shop membership, never a
+      // bound device. Recheck both in the same snapshot as the scoped data.
       const { rows: [team] } = await database.query(`SELECT
         EXISTS (SELECT 1 FROM shop_worker_sessions
           WHERE user_id=$1 AND session_hash=$2 AND expires_at IS NOT NULL) AS bound,
         ($3::boolean AND EXISTS (SELECT 1 FROM shop_memberships WHERE user_id=$1
-          AND (shop_id<>user_id OR status<>'active' OR role<>'owner'))) AS needs_team`,
-      [ids[0], sessionHash, !asClient]);
-      if (team.bound || team.needs_team || hasWorkerToken) return loadStore(database);
+          AND (shop_id<>user_id OR status<>'active' OR role<>'owner'))) AS linked`,
+      [ids[0], sessionHash, !asClient || OWNER_READS.has(pathname)]);
+      if (team.bound || hasWorkerToken || (team.linked && !asClient)) return loadStore(database);
+      linkedOwner = team.linked && OWNER_READS.has(pathname);
+      if (linkedOwner && (shopId || loaded.users[0].role !== 'client')) return loadStore(database);
     }
+    if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
+    await readIdentityPolicy(graph, ids);
+    if (linkedOwner && loaded.user_role_memberships.some(row => row.role !== 'client')) return loadStore(database);
     if (preview) {
       await read('files', 'WHERE file_id = $1', [pathname.split('/')[2]]);
       // Review-only filtering can follow nested, historical organization
@@ -2864,6 +2950,48 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (pathname === '/ops/supplier-onboarding/waiting-shops') {
+      if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
+      // Legacy approved shops may have no signup or listings at all.
+      const { rows } = await database.query(`SELECT c.user_id, catalogue.*,
+        CASE WHEN s.supplier_id IS NOT NULL AND s.steps->>'finish' IS NULL AND s.steps #>> '{prints,documents,pricesMinor}' IS NULL
+          THEN EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=c.user_id
+            AND NOT EXISTS (SELECT 1 FROM supplier_catalog_item_photos p WHERE p.catalog_item_id=i.id))
+          ELSE false END AS missing_photo
+        FROM approval_cases c JOIN users u ON u.id=c.user_id
+        LEFT JOIN supplier_signups s ON s.supplier_id=c.user_id
+        CROSS JOIN LATERAL (SELECT count(*) AS listing_count,
+          count(*) FILTER (WHERE i.review_status='pending') AS waiting,
+          count(*) FILTER (WHERE i.review_status='needs_revision') AS revisions,
+          array_agg(i.id) FILTER (WHERE i.subcategory_code='document_printing'
+            OR i.approved_snapshot #>> '{item,subcategoryCode}'='document_printing') AS documents
+          FROM supplier_catalog_items i WHERE i.supplier_id=c.user_id AND i.quote_request_id IS NULL) catalogue
+        WHERE c.kind = 'supplier' AND (
+          (c.status = 'approved' AND u.account_status = 'active')
+          OR s.supplier_id IS NOT NULL
+        )`);
+      const shops = rows.map(row => row.user_id);
+      if (!shops.length) return graph.finish();
+      await read('supplier_signups', 'WHERE supplier_id = ANY($1::text[])', [shops]);
+      await readCatalogueGraph(graph, ids, { supplierIds: shops, itemIds: rows.flatMap(row => row.documents || []),
+        ratings: false, recoveryOnly: true, summaryOnly: true, includeShopMedia: false });
+      // Legacy signup completion derives from owner, team and payout facts.
+      await read('shop_team_settings', 'WHERE shop_id = ANY($1::text[])', [shops]);
+      await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [shops]);
+      // The manual home verification checklist reads ready documents and their user references.
+      const homes = loaded.supplier_profiles.filter(row => row.home_printer).map(row => row.user_id);
+      if (homes.length) {
+        await read('files', "WHERE file_id = ANY($1::text[]) OR (owner_id = ANY($2::text[]) AND purpose = 'verification_document')",
+          [loaded.files.map(row => row.file_id), homes]);
+        await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+      }
+      const store = graph.finish();
+      store.waitingShopCounts = new Map(rows.map(row => [row.user_id, {
+        listingCount: row.listing_count, listingsWaiting: row.waiting, listingsNeedingRevision: row.revisions,
+        listingMissingPhoto: row.missing_photo,
+      }]));
+      return store;
+    }
     if (isShopMapVisibilityPath(pathname)) {
       const staff = loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role));
       if (!staff) return graph.finish();
@@ -2937,9 +3065,8 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     const scopedArtwork = EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
     if (scopedArtwork) return readFileGraph(graph, ids, `/files/${scopedArtwork[2]}/download-url`);
     if (FILE_READ.test(pathname)) return readFileGraph(graph, ids, pathname);
-    if (MATCH_READ_PATHS.has(pathname)) return readMatchGraph(graph, ids, pathname, searchParams);
-    if (isCartReadPath(pathname)) return readCartGraph(graph, ids, pathname);
-    if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
+    if (MATCH_READ_PATHS.has(pathname)) return readMatchGraph(graph, ids, pathname, searchParams, { linkedOwner, at });
+    if (isCartReadPath(pathname)) return readCartGraph(graph, ids, pathname, { linkedOwner });
     if (QUOTE_READ.test(pathname)) return readQuoteGraph(graph, ids, pathname, status);
     if (pathname === '/dispatch/offers' || pathname === '/orders' || pathname === '/jobs' || ORDER_DETAIL_READ.test(pathname)) {
       return readOrderGraph(database, graph, pathname, { role, includeReviewData, searchParams });
