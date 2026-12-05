@@ -264,7 +264,8 @@ function restoreSupplierServices(store, approvalCase, serviceIds, context) {
     delete service.approvalSuspensionPreviousState;
     delete service.approvalSuspensionCaseId;
     service.updatedAt = at;
-    if (restoredState === "live") clearServiceStop(store, service, { at, actorId });
+    // Reinstatement by staff lifts the shop's Ask price stop, whatever state the line returns to.
+    clearServiceStop(store, service, { at, actorId });
     store.auditLog.push({
       id: createId("aud"),
       at,

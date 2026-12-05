@@ -1660,45 +1660,28 @@ An Ask price pin has `askPrice: true`, `expressAvailable: false` and
 show **Ask this shop**. The pin has the public shop name, location, open state
 and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
-an Express offer, and staff must not have stopped its work. A staff stop is
-the durable record (`supplier_service_stops`) that a staff suspension of a
-service line writes in the same transaction: an Operations or Super Admin line
-suspension, an account suspension, or a legacy verification suspension or
-rejection. It is kept per line and category with the line's scope at the
-moment of the stop. The shop deleting, resubmitting, withdrawing or moving the
-line does not remove it; those shop routes also record the stop first, for
-the whole category, for a suspended line that has none. A later stop of a line the shop moved adds a
-record for the new category, and a repeated stop in the same category only
-widens the scope. Staff making that line live again (verify, approval publish
-or restore) clears every record of the line. A line suspended right now with
-no record in its current category also counts as a stop, for that whole
-category, because the shop may have changed its listings since. Lines stopped before the record existed
-are backfilled from their current suspension, an unrestored account
-suspension, or a staff suspension in the audit log with no later restore; a
-stopped line the shop had already deleted keeps a record with no category,
-which covers every product, when its deletion points to exactly one shop.
-
-A stop's scope is the line's category and the product families
-(subcategories of that category) its listings named when staff stopped it,
-plus Documents for a declared document line; a line with neither is a legacy
-broad line and its stop covers the whole category. A live line overrides a
-stop only for the families of its published listings (approved or
-grandfathered, active and not taken down) in its current category; a live line
-with no published listing overrides nothing, so an unreviewed listing or a
-deleted one never widens it. One coverage check (`coversProduct` in
-`src/service-stops.js`) decides both whether a stop applies to the requested
-product and whether a live line overrides it. Documents and A3 are the
-`document_printing` family and Plans is `blueprint_cad_plotting`; a live
-Booklets-only line does not override a Documents stop, and a Booklets-only stop
-does not remove a Documents pin. A shop is refused when it has lines and each
-is `suspended` or `withdrawn`; when a stop holds and it has no `live` line at
-all; or when a stop covers the requested product and no `live` line covers it.
-A `draft` or `pending_verification` line is never a stop: it does not remove a
-shop that otherwise qualifies. A refused shop is not a pin, a send to it
-returns `409 express_ask_price_unavailable`, and its answer to an ask that is
-already open returns `409 express_shop_unavailable` and creates no service
-line or listing, whether automatic publication is on or off. A shop with no
-lines and no stop stays eligible, because its
+an Express offer, and staff must not have stopped the shop. The stop is
+shop-level, deliberately conservative: while a shop holds a staff stop that
+staff have not cleared, or any of its service lines is `suspended`, it gets no
+Ask price pin, send or answer, whatever the product, category, listings or
+line moves. Its live lines keep working in the priced flow and regular
+matching; only the first-use shortcut is withheld. A staff stop is the durable
+record (`supplier_service_stops`, one row per shop) that any staff suspension
+of one of its lines writes in the same transaction: an Operations or Super
+Admin line suspension, an account suspension, or a legacy verification
+suspension or rejection. A held stop keeps its first time, actor and reason.
+The shop deleting, resubmitting, withdrawing or moving a line does not remove
+it; those shop routes also record the stop first for a suspended line when
+none is held, which catches a suspension an older server wrote without a
+record. Staff making one of the shop's lines live again (verify, approval
+publish) or reinstating its lines (approval restore) clears the stop; a later
+staff suspension starts a new one. Shops stopped before the record existed are
+backfilled; see [Deployment](DEPLOYMENT.md). A `draft`, `pending_verification`
+or `withdrawn` line is the shop's own and never a stop. A refused shop is not a
+pin, a send to it returns `409 express_ask_price_unavailable`, and its answer
+to an ask that is already open returns `409 express_shop_unavailable` and
+creates no service line or listing, whether automatic publication is on or
+off. A shop with no lines and no stop stays eligible, because its
 first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
 every requested file. Different listings can cover different files. A mixed
 selection with a missing rate stays on the map as Ask price, with existing

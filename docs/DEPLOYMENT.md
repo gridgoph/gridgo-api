@@ -292,14 +292,28 @@ The API never executes DDL at boot. It checks database connectivity and the migr
 
 Every deployment runs `migrate` and `seed` before API start through compose dependencies. Forward migrations must be compatible with the image being deployed. Roll back application code by pinning `GRIDGO_API_TAG` to a prior immutable `sha-...` tag only when that image understands the already-forward database schema; database rollback requires a tested backup restore, not a down migration guess.
 
-Migration `1796490000000_supplier_service_stops` needs no special sequence. It
-creates and backfills `supplier_service_stops` with plain reads, adds its only
-lock on `users` (the foreign key) last, just before commit, and bounds every
-lock wait with a 5 s `lock_timeout`; if it times out, rerun `migrate`. The old
-API may keep serving: a line it suspends during the rollout stays `suspended`,
-which Ask price already treats as a stop, and the new API records the stop
-before any shop route resubmits, withdraws, deletes or moves that line. Keep
-both Ask price switches off until this release is serving.
+Migration `1796490000000_supplier_service_stops` creates and backfills
+`supplier_service_stops`, one Ask price stop per shop that has a suspended line
+now, an account-suspension tag never restored, or a staff suspension in the
+audit log with no later staff reinstatement of that shop. It reads plainly, adds
+its only lock on `users` (the foreign key) last, just before commit, and bounds
+every lock wait with a 5 s `lock_timeout`; if it times out, rerun `migrate`.
+
+The old server keeps serving while the migration runs, and the suspensions it
+writes have no stop record. One that is still in place is covered at once,
+because Ask price treats any suspended line as a stop. One the shop undoes
+through the old server before the new one serves is caught by a second
+backfill run. After `/health.commit` shows the new release and no old API
+container remains, run from the production compose directory:
+
+```bash
+docker compose run --rm --no-deps api npm run backfill:service-stops
+```
+
+It prints `{"stopsWritten":n}`. It is idempotent: it adds a stop for a shop
+without one and reopens a cleared stop only on a staff suspension after that
+clear; it never clears or rewrites a held stop. Keep both Ask price switches
+off until this rerun is done.
 
 ## 6. Durability and transaction model
 

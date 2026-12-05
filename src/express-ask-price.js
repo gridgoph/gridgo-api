@@ -15,7 +15,7 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { bumpVersion, catalogItemBlockers, effectiveAcceptedFormats } from './supplier-catalog.js';
-import { activeServiceStops, coversProduct, liveLineScope } from './service-stops.js';
+import { shopStopped } from './service-stops.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { resolveCategoryCode } from './taxonomy.js';
@@ -127,29 +127,11 @@ export function askPriceStatus(store, supplierId, at) {
 }
 
 // Ask price creates a shop's first live line for a product, so it must never
-// do that where staff stopped the shop's work. Only a staff stop counts: a
-// draft or pending line never removes a first-use shop, and a shop with no
-// lines and no stop stays askable. The shop can delete, resubmit or move its
-// own lines, so stops come from their durable record (src/service-stops.js).
-// A stop and a live line that could override it are judged by the same
-// coverage answer. A stop keeps the broad fallback; a live line overrides only
-// for the families of its published listings. The shop is refused when
-// - it has lines and each is suspended or withdrawn;
-// - a stop holds and it has no live line at all; or
-// - a stop covers the requested product family and no live line covers it.
-function staffStopped(source, supplierId, config) {
-  const store = approvedCatalogView(source);
-  const lines = (store.supplierServices || []).filter(row => row.supplierId === supplierId);
-  if (lines.length && lines.every(row => row.state === 'suspended' || row.state === 'withdrawn')) return true;
-  const stops = activeServiceStops(store, supplierId);
-  if (!stops.length) return false;
-  const live = lines.filter(row => row.state === 'live');
-  if (!live.length) return true;
-  const family = store.taxonomy.subcategories.find(row => row.code === config.subcategoryCode);
-  if (!family) return true;
-  return stops.some(stop => coversProduct(store.taxonomy, stop, family))
-    && !live.some(line => coversProduct(store.taxonomy, liveLineScope(store, line), family));
-}
+// do that for a shop staff stopped. The stop is shop-level (src/service-stops.js):
+// while the shop holds a stop staff have not cleared, or any of its lines is
+// suspended, it gets no pin, send or answer, whatever the product. A draft,
+// pending or withdrawn line is the shop's own and never a stop; a shop with no
+// lines and no stop stays askable.
 
 // One gate for the pin list, the client's send and the shop's answer.
 function eligibleProfile(store, profile, client, config, files, mode, at, blockers) {
@@ -157,7 +139,7 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
     || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
     || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
-    || staffStopped(store, profile.userId, config)) return false;
+    || shopStopped(store, profile.userId)) return false;
   const owner = store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
   if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;

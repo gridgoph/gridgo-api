@@ -1,93 +1,57 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { expressPriceSettings } from '../src/express.js';
-import { activeServiceStops, coversProduct, keepStopBeforeShopChange, lineScope, liveLineScope, recordServiceStop } from '../src/service-stops.js';
-import { defaultTaxonomy } from '../src/taxonomy.js';
+import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop, shopStopped } from '../src/service-stops.js';
 
-const taxonomy = defaultTaxonomy();
-const family = code => taxonomy.subcategories.find(row => row.code === code);
-// The product family each Ask price request needs, from the real configs.
-const requests = {
-  Documents: family(expressPriceSettings('documents').subcategoryCode),
-  A3: family(expressPriceSettings('documents', 'a3').subcategoryCode),
-  Booklets: family('booklets'),
-  Plans: family(expressPriceSettings('plans').subcategoryCode),
-};
+const AT = '2026-10-01T00:00:00.000Z';
+const later = minutes => new Date(Date.parse(AT) + minutes * 60_000).toISOString();
+const line = (id, state, supplierId = 'shop') => ({ id, supplierId, state, categoryCode: 'document_publication' });
+const record = (supplierId, cleared) => ({ supplierId, supplierServiceId: 'old', stoppedAt: AT, stoppedBy: 'ops', reason: 'Fixture',
+  clearedAt: cleared ? later(1) : null, clearedBy: cleared ? 'ops' : null });
 
-// One answer for stops and live lines alike: a holder is { categoryCode, subcategoryCodes }.
-const holders = {
-  'Documents line': { categoryCode: 'document_publication', subcategoryCodes: ['document_printing'] },
-  'Booklets-only line': { categoryCode: 'document_publication', subcategoryCodes: ['booklets'] },
-  'Documents and Booklets line': { categoryCode: 'document_publication', subcategoryCodes: ['booklets', 'document_printing'] },
-  'legacy broad document line': { categoryCode: 'document_publication', subcategoryCodes: null },
-  'Plans line': { categoryCode: 'specialized_prototyping', subcategoryCodes: ['blueprint_cad_plotting'] },
-  '3D-only line': { categoryCode: 'specialized_prototyping', subcategoryCodes: ['three_d_printing_scale_models'] },
-  'legacy broad prototyping line': { categoryCode: 'specialized_prototyping', subcategoryCodes: null },
-  'legacy alias line': { categoryCode: 'large_format', subcategoryCodes: null },
-  'deleted line of unknown category': { categoryCode: null, subcategoryCodes: null },
-  'live line with no published listing': { categoryCode: 'document_publication', subcategoryCodes: [] },
-};
-
-const expected = {
-  'Documents line': { Documents: true, A3: true, Booklets: false, Plans: false },
-  'Booklets-only line': { Documents: false, A3: false, Booklets: true, Plans: false },
-  'Documents and Booklets line': { Documents: true, A3: true, Booklets: true, Plans: false },
-  'legacy broad document line': { Documents: true, A3: true, Booklets: true, Plans: false },
-  'Plans line': { Documents: false, A3: false, Booklets: false, Plans: true },
-  '3D-only line': { Documents: false, A3: false, Booklets: false, Plans: false },
-  'legacy broad prototyping line': { Documents: false, A3: false, Booklets: false, Plans: true },
-  'legacy alias line': { Documents: false, A3: false, Booklets: false, Plans: false },
-  'deleted line of unknown category': { Documents: true, A3: true, Booklets: true, Plans: true },
-  'live line with no published listing': { Documents: false, A3: false, Booklets: false, Plans: false },
-};
-
-test('One coverage answer for stops and live lines across Documents, A3, Booklets and Plans', () => {
-  const actual = Object.fromEntries(Object.entries(holders).map(([name, holder]) => [name,
-    Object.fromEntries(Object.entries(requests).map(([request, subcategory]) => [request, coversProduct(taxonomy, holder, subcategory)]))]));
-  assert.deepEqual(actual, expected);
+// The Ask price stop is shop-level: product, category and listings play no part.
+test('A shop is stopped by any suspended line or uncleared stop record, and by nothing else', () => {
+  const cases = [
+    ['no lines and no record', [], [], false],
+    ['only live lines', [line('a', 'live'), line('b', 'live')], [], false],
+    ['drafts and pending lines', [line('a', 'draft'), line('b', 'pending_verification')], [], false],
+    ['every line withdrawn by the shop', [line('a', 'withdrawn')], [], false],
+    ['one live and one suspended line', [line('a', 'live'), line('b', 'suspended')], [], true],
+    ['every line suspended', [line('a', 'suspended')], [], true],
+    ['an uncleared record and only live lines', [line('a', 'live')], [record('shop', false)], true],
+    ['an uncleared record and no lines', [], [record('shop', false)], true],
+    ['a cleared record', [line('a', 'live')], [record('shop', true)], false],
+    ['a suspended line of another shop', [line('a', 'live'), line('b', 'suspended', 'other')], [], false],
+    ['an uncleared record of another shop', [line('a', 'live')], [record('other', false)], false],
+  ];
+  const actual = Object.fromEntries(cases.map(([name, supplierServices, supplierServiceStops]) =>
+    [name, shopStopped({ supplierServices, supplierServiceStops }, 'shop')]));
+  assert.deepEqual(actual, Object.fromEntries(cases.map(([name, , , expected]) => [name, expected])));
 });
 
-test('A line scope keeps only product families of its own category and falls back to the whole category', () => {
-  const store = { taxonomy, catalogItems: [
-    { supplierServiceId: 'docs', subcategoryCode: 'booklets' },
-    { supplierServiceId: 'moved', subcategoryCode: 'booklets' },
-  ] };
-  const scope = line => lineScope(store, line).subcategoryCodes;
-  assert.deepEqual(scope({ id: 'docs', categoryCode: 'document_publication' }), ['booklets']);
-  assert.deepEqual(scope({ id: 'declared', categoryCode: 'document_publication', documentCapabilities: {} }), ['document_printing']);
-  assert.equal(scope({ id: 'plain', categoryCode: 'document_publication' }), null);
-  // A line moved to another category keeps no stale family: it is broad there.
-  assert.equal(scope({ id: 'moved', categoryCode: 'marketing_collateral' }), null);
+test('One record per shop: a held stop keeps its first time, actor and reason; staff clearing lifts it; a later stop starts fresh', () => {
+  const store = { supplierServiceStops: [] };
+  const shape = () => store.supplierServiceStops.map(row => [row.supplierId, row.supplierServiceId, row.stoppedAt, row.stoppedBy, row.reason, row.clearedAt, row.clearedBy]);
+  recordServiceStop(store, line('a', 'suspended'), { at: AT, actorId: 'ops', reason: 'First' });
+  recordServiceStop(store, line('b', 'suspended'), { at: later(1), actorId: 'super', reason: 'Second' });
+  assert.deepEqual(shape(), [['shop', 'a', AT, 'ops', 'First', null, null]]);
+  clearServiceStop(store, line('b', 'live'), { at: later(2), actorId: 'ops' });
+  assert.deepEqual(shape(), [['shop', 'a', AT, 'ops', 'First', later(2), 'ops']]);
+  recordServiceStop(store, line('b', 'suspended'), { at: later(3), actorId: 'super', reason: 'Third' });
+  assert.deepEqual(shape(), [['shop', 'b', later(3), 'super', 'Third', null, null]]);
 });
 
-test('A live line covers only the families of its published listings', () => {
-  const store = { taxonomy, catalogItems: [
-    { supplierServiceId: 'live', subcategoryCode: 'booklets', reviewStatus: 'approved', active: true },
-    { supplierServiceId: 'live', subcategoryCode: 'document_printing', reviewStatus: 'pending', active: true },
-    { supplierServiceId: 'live', subcategoryCode: 'document_printing', reviewStatus: 'approved', active: false },
-    { supplierServiceId: 'live', subcategoryCode: 'document_printing', reviewStatus: 'approved', active: true, suspendReason: 'Taken down' },
-    { supplierServiceId: 'grandfathered', subcategoryCode: 'document_printing', active: true },
-  ] };
-  const live = id => liveLineScope(store, { id, categoryCode: 'document_publication', documentCapabilities: {} }).subcategoryCodes;
-  // Unreviewed, archived or taken-down listings and a declaration widen nothing.
-  assert.deepEqual(live('live'), ['booklets']);
-  assert.deepEqual(live('grandfathered'), ['document_printing']);
-  assert.deepEqual(live('empty'), []);
-});
-
-test('A suspension with no record covers its whole category, and capturing it never narrows a record', () => {
-  const line = { id: 'line', supplierId: 'shop', categoryCode: 'document_publication', state: 'suspended', suspendedAt: '2026-10-01T00:00:00.000Z', suspendedBy: 'ops' };
-  const store = { taxonomy, supplierServices: [line], supplierServiceStops: [],
-    catalogItems: [{ supplierServiceId: 'line', subcategoryCode: 'booklets' }] };
-  // The shop added a Booklets listing after an unrecorded suspension: still the whole category.
-  assert.deepEqual(activeServiceStops(store, 'shop'), [{ categoryCode: 'document_publication', subcategoryCodes: null }]);
-  keepStopBeforeShopChange(store, line, '2026-10-02T00:00:00.000Z');
-  assert.deepEqual(store.supplierServiceStops.map(row => [row.id, row.subcategoryCodes, row.stoppedAt, row.stoppedBy]),
-    [['line:document_publication', null, '2026-10-01T00:00:00.000Z', 'ops']]);
-  // A record staff wrote is the scope that holds, and the capture leaves it alone.
-  const recorded = { ...store, supplierServiceStops: [] };
-  recordServiceStop(recorded, line, { at: '2026-10-01T00:00:00.000Z', actorId: 'ops', reason: 'Booklets only' });
-  keepStopBeforeShopChange(recorded, line, '2026-10-02T00:00:00.000Z');
-  assert.deepEqual(activeServiceStops(recorded, 'shop'), [{ categoryCode: 'document_publication', subcategoryCodes: ['booklets'] }]);
-  assert.equal(recorded.supplierServiceStops[0].reason, 'Booklets only');
+test('Before a shop route changes a suspended line, its suspension is recorded once and never overwrites a held stop', () => {
+  const store = { supplierServiceStops: [] };
+  keepStopBeforeShopChange(store, line('a', 'live'), later(5));
+  keepStopBeforeShopChange(store, line('b', 'draft'), later(5));
+  assert.deepEqual(store.supplierServiceStops, []);
+  const suspended = { ...line('a', 'suspended'), suspendedAt: AT, suspendedBy: 'ops', suspendReason: 'Old server' };
+  keepStopBeforeShopChange(store, suspended, later(5));
+  keepStopBeforeShopChange(store, { ...suspended, id: 'b', suspendedAt: later(4), suspendReason: 'Later' }, later(5));
+  assert.deepEqual(store.supplierServiceStops.map(row => [row.supplierServiceId, row.stoppedAt, row.stoppedBy, row.reason, row.clearedAt]),
+    [['a', AT, 'ops', 'Old server', null]]);
+  // Without a suspension time, the time of the shop's change stands in.
+  const bare = { supplierServiceStops: [] };
+  keepStopBeforeShopChange(bare, line('c', 'suspended'), later(5));
+  assert.deepEqual(bare.supplierServiceStops.map(row => [row.stoppedAt, row.stoppedBy]), [[later(5), null]]);
 });
