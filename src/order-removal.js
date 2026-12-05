@@ -37,6 +37,15 @@ export function orderReadQuery({ name, columns }, where = '', { select = columns
   }
   // Nonrecursive same-name CTEs bind the active table for the entire scoped
   // query (including nested references); PostgreSQL inlines these predicates.
+  // Team metrics keep the first duplicate acceptance in heap order. Without an
+  // ORDER BY that depends on the plan: once order_actions is analysed small,
+  // PostgreSQL hashes it for a right anti join and returns duplicates reversed.
+  // The table is append-only, so heap order is the sequential-scan order the
+  // legacy loop always read.
+  if (name === 'order_actions') {
+    return `WITH ${name} AS NOT MATERIALIZED (SELECT *, ctid AS heap_position FROM ${name} WHERE ${predicate}) `
+      + `SELECT ${select.join(', ')} FROM ${name} ${where} ORDER BY heap_position`;
+  }
   const source = predicate ? `WITH ${name} AS NOT MATERIALIZED (SELECT * FROM ${name} WHERE ${predicate}) ` : '';
   return `${source}SELECT ${select.join(', ')} FROM ${name} ${where}`;
 }

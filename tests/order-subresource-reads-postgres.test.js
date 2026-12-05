@@ -189,6 +189,10 @@ test('team metrics preserve week boundaries, legacy actions and the first duplic
     ['future', 'multi', 'supplier', 1, '2026-10-05T00:00:00.001Z'],
   ]) await database.query(`INSERT INTO order_actions(id,order_id,actor_user_id,actor_name,actor_role,action,at,shop_id,acceptance_milliseconds)
     VALUES($1,$2,'supplier','Fixture','owner','order.accepted',$3,$4,$5)`, [id, orderId, at, shopId, seconds * 1000]);
+  // Autovacuum may analyse the five-row table at any moment; the small estimate
+  // flips the read to a hash right anti join that reverses the duplicates. Take
+  // that plan every time so heap order must come from the query, not the plan.
+  await database.query('ANALYZE order_actions');
   const before = teamStats(await loadStore(database), 'supplier', 'owner', AT);
   assert.equal(before.members.find(row => row.userId === 'supplier').averageAcceptSeconds, 3);
   assert.equal(isHotReadPath('/me/shop-team/stats'), false);
