@@ -1576,10 +1576,18 @@ async function readAddressHomePins({ read, loaded }) {
   const addresses = loaded.client_saved_addresses;
   const lat = addresses.map(row => row.lat), lng = addresses.map(row => row.lng);
   const pins = addresses.map(row => JSON.stringify([{ pin: { lat: row.lat, lng: row.lng } }]));
-  await read('orders', `WHERE ((pickup_lat, pickup_lng) IN (SELECT * FROM unnest($1::float8[], $2::float8[]))
-      AND supplier_id IN (SELECT user_id FROM supplier_profiles WHERE home_printer IS NOT NULL))
-    OR (data ?| ARRAY['homePrinter','homePrinterHistory'] AND
-      (COALESCE(data->'homePrinterHistory','[]'::jsonb) || COALESCE(data->'homePrinter','[]'::jsonb)) @> ANY($3::jsonb[]))`,
+  // Probe the pickup and snapshot indexes separately, then fetch just the
+  // matched IDs through the active-orders view. Combining these predicates
+  // with OR makes the planner scan even unrelated, completed orders.
+  await read('orders', `WHERE id=ANY(ARRAY(
+    SELECT o.id FROM unnest($1::float8[], $2::float8[]) AS p(lat,lng)
+      JOIN orders o ON o.pickup_lat=p.lat AND o.pickup_lng=p.lng
+      JOIN supplier_profiles h ON h.user_id=o.supplier_id AND h.home_printer IS NOT NULL
+    UNION
+    SELECT o.id FROM unnest($3::jsonb[]) AS p(pin)
+      JOIN orders o ON o.data ?| ARRAY['homePrinter','homePrinterHistory'] AND
+        (COALESCE(o.data->'homePrinterHistory','[]'::jsonb) || COALESCE(o.data->'homePrinter','[]'::jsonb)) @> p.pin
+  ))`,
   [lat, lng, pins], { select: ['id', 'supplier_id', 'position', 'pickup_lat', 'pickup_lng', 'pickup_label',
     "jsonb_strip_nulls(jsonb_build_object('homePrinter', data->'homePrinter', 'homePrinterHistory', data->'homePrinterHistory')) AS data"] });
   await read('supplier_profiles', `WHERE home_printer IS NOT NULL AND (
