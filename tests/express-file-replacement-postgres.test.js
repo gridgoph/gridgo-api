@@ -25,7 +25,7 @@ test.after(async () => {
 });
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', paperBySupplier = {}, basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -36,8 +36,9 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
   for (const item of store.catalogItems) {
     Object.assign(item, { subcategoryCode: plans ? 'blueprint_cad_plotting' : 'document_printing', express: true,
       pricingUnit: plans ? 'per_unit' : 'per_page', printLayouts: ['fit_to_paper'], basePriceMinor });
-    if (plans || paper === 'a3') {
-      const size = paper.toUpperCase();
+    const listedPaper = paperBySupplier[item.supplierId] ?? (plans || paper === 'a3' ? paper : null);
+    if (listedPaper) {
+      const size = listedPaper.toUpperCase();
       store.catalogOptionGroups.push({ id: `size_${item.id}`, catalogItemId: item.id, name: 'Size', kind: 'spec',
         required: true, sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
       store.catalogOptions.push({ id: `paper_${item.id}`, optionGroupId: `size_${item.id}`, label: size,
@@ -261,6 +262,61 @@ test('confirming an unpriced unpaid replacement opens the map without creating a
   assert.equal((await api('ops', 'GET', path + '/refund-requests')).body.refunds.length, 0);
   assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
 });
+
+for (const { productType, paper, newPaper, review } of [
+  { productType: 'plans', paper: 'a1', newPaper: 'a0' },
+  { productType: 'documents', paper: 'a4', newPaper: 'long' },
+  { productType: 'plans', paper: 'a1', newPaper: 'a0', review: true },
+]) {
+  test(`unpriced ${review ? 'review ' : ''}${productType} replacement during Pay reroutes the proposed file`, { skip }, async t => {
+    const { post, api, lineId, path } = await setup(t, {
+      productType, paper, paperBySupplier: { supplier: paper, replacement: newPaper },
+      configure: store => {
+        if (review) {
+          for (const user of store.users) {
+            if (['client', 'supplier', 'replacement'].includes(user.id)) user.reviewData = true;
+          }
+        }
+      },
+    });
+    const accepted = await post('supplier', 'accept');
+    assert.equal(accepted.body.state, 'awaiting_initial_payment');
+    assert.equal(accepted.body.expressOrder.payBy, at(300));
+    const input = replace(lineId, file('new_art', '1-2', newPaper));
+    const preview = await post('client', 'file-replacement/preview', input);
+    assert.equal(preview.body.preview.quoteStatus, 'no_shop_price');
+    const confirmed = await post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.state, 'supplier_assigned');
+    const held = (await api('client', 'GET', path)).body.order;
+    assert.equal(held.expressOrder.payBy, null);
+    assert.equal(held.expressOrder.payment.options, null);
+    assert.equal(held.payments.initial.status, 'not_submitted');
+    assert.equal(held.payments.initial.simulated, review);
+    assert.equal((await post('client', 'pay', { method: 'qr_ph' })).body.error, 'express_payment_not_due');
+    if (productType === 'documents') {
+      assert.equal(held.expressOrder.reroute.status, 'discussion_choice');
+      assert.deepEqual(held.expressOrder.reroute.options, ['same_price', 'find_shop', 'cancel']);
+      const choice = await post('client', 'reroute', { action: 'find_shop' });
+      assert.equal(choice.body.expressOrder.reroute.status, 'discussion_map');
+    } else {
+      assert.equal(held.expressOrder.reroute.status, 'discussion_map');
+    }
+    const map = await api('client', 'GET', path + '/express/reroute/shops');
+    assert.equal(map.status, 200, JSON.stringify(map.body));
+    assert.deepEqual(map.body.shops.map(shop => shop.supplierId), ['replacement']);
+    const [shop] = map.body.shops;
+    const moved = await post('client', 'reroute', { action: 'pick', supplierId: shop.supplierId, expectedTotalMinor: shop.quote.totalMinor });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    const nextPath = '/orders/' + moved.body.orderId;
+    assert.equal((await api('replacement', 'POST', nextPath + '/express/accept', {})).body.state, 'awaiting_initial_payment');
+    const next = (await api('client', 'GET', nextPath)).body.order;
+    const [print] = next.expressOrder.printSettings;
+    assert.deepEqual([print.fileId, print.paper, print.pages.printed], ['new_art', newPaper, 2]);
+    assert.equal(next.payments.initial.status, 'not_submitted');
+    assert.equal(next.payments.initial.simulated, review);
+  });
+}
 
 test('an accepted Express request can be replaced before the original QR payment is submitted', { skip }, async t => {
   const { post, api, lineId, path } = await setup(t);
