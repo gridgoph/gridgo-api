@@ -1,3 +1,4 @@
+import { keepStopBeforeShopChange } from './service-stops.js';
 import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
@@ -909,6 +910,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
       if ((store.catalogItems || []).some((item) => item.supplierServiceId === service.id)) {
         fail(409, "supplier_service_in_use", "Archive or move listings before deleting this service line.");
       }
+      keepStopBeforeShopChange(store, service, now());
       store.supplierServices = store.supplierServices.filter((candidate) => candidate.id !== service.id);
       store.supplierServiceFileFormats = (store.supplierServiceFileFormats || []).filter((record) => record.supplierServiceId !== service.id);
       store.supplierServicePriceTiers = (store.supplierServicePriceTiers || []).filter((tier) => tier.supplierServiceId !== service.id);

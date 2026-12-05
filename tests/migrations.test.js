@@ -1636,37 +1636,65 @@ test('Express Ask price upgrades populated settings and preserves open price car
   });
 });
 
-test('Supplier service stops backfill one stop per currently suspended line with its listing scope', { skip: !DATABASE_URL }, async t => {
+test('Supplier service stops backfill every line staff stopped and did not make live again', { skip: !DATABASE_URL }, async t => {
   await withMigrationSchema(t, async ({ schema, client }) => {
     await runner({ ...migrationOptions(schema, 'up', 1796447400000, client), timestamp: true });
     await client.query(`
       INSERT INTO users (id, clerk_user_id, email, name, role, account_type, verification_status, created_at, position)
-        VALUES ('shop','clerk_shop','shop@test.invalid','Shop','supplier',NULL,'approved',now(),0);
+        VALUES ('shop','clerk_shop','shop@test.invalid','Shop','supplier',NULL,'approved',now(),0),
+               ('ops','clerk_ops','ops@test.invalid','Ops','ops_admin',NULL,NULL,now(),1);
+      INSERT INTO user_role_memberships (user_id, role, created_at) VALUES ('shop','supplier',now()), ('ops','ops_admin',now());
       INSERT INTO taxonomy_categories (id, code, name, active, sort_order, position)
         VALUES ('docs','document_publication','Documents',true,0,0), ('marketing','marketing_collateral','Marketing',true,1,1);
       INSERT INTO taxonomy_subcategories (id, code, category_code, name, active, sort_order, position)
         VALUES ('booklets','booklets','document_publication','Booklets',true,0,0);
+      INSERT INTO approval_cases (id, user_id, kind, status, version, application_revision, created_at, updated_at)
+        VALUES ('case_shop','shop','supplier','approved',2,1,now(),now());
       INSERT INTO supplier_services (id, supplier_id, category_code, state, reference_rate_minor, turnaround_hours, created_at, updated_at, position, data)
         VALUES ('live','shop','marketing_collateral','live',0,1,now(),'2026-10-01T00:00:00Z',0,'{}'),
                ('broad','shop','marketing_collateral','suspended',0,1,now(),'2026-10-02T00:00:00Z',1,
                  '{"suspendedAt":"2026-10-17T03:00:00.000Z","suspendedBy":"ops","suspendReason":"Temporary"}'),
                ('scoped','shop','document_publication','suspended',0,1,now(),'2026-10-03T00:00:00Z',2,
                  '{"suspendedAt":"not a time","documentCapabilities":{"papers":["a4"]}}'),
-               ('pending','shop','document_publication','pending_verification',0,1,now(),now(),3,'{}'),
-               ('withdrawn','shop','document_publication','withdrawn',0,1,now(),now(),4,'{}');
+               ('resubmitted','shop','document_publication','pending_verification',0,1,now(),'2026-10-04T00:00:00Z',3,'{}'),
+               ('account','shop','marketing_collateral','pending_verification',0,1,now(),'2026-10-05T00:00:00Z',4,
+                 '{"approvalSuspensionCaseId":"case_shop","approvalSuspensionPreviousState":"live"}'),
+               ('verified','shop','marketing_collateral','pending_verification',0,1,now(),now(),5,'{}'),
+               ('pending','shop','document_publication','pending_verification',0,1,now(),now(),6,'{}'),
+               ('withdrawn','shop','document_publication','withdrawn',0,1,now(),now(),7,'{}'),
+               ('badday','shop','marketing_collateral','suspended',0,1,now(),'2026-10-06T00:00:00Z',8,'{"suspendedAt":"2026-02-30T12:00:00Z"}');
       INSERT INTO supplier_catalog_items (id, supplier_id, supplier_service_id, subcategory_code, name, base_price_minor, pricing_unit, sort_order, created_at, updated_at)
         VALUES ('booklet','shop','scoped','booklets','Booklet',100,'per_unit',0,now(),now()),
                ('second','shop','scoped','booklets','Booklet two',100,'per_unit',1,now(),now());
+      INSERT INTO audit_log (id, at, actor_id, actor_role, action, entity_type, entity_id, position, data) VALUES
+        ('a1','2026-10-10T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','resubmitted',0,'{"reason":"Quality"}'),
+        ('a2','2026-10-11T00:00:00Z','shop','supplier','supplier_service.submit','supplier_service','resubmitted',1,'{}'),
+        ('a3','2026-10-10T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','verified',2,'{"reason":"Old"}'),
+        ('a4','2026-10-12T00:00:00Z','ops','ops_admin','supplier_service.verify','supplier_service','verified',3,'{}'),
+        ('a5','2026-10-13T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','gone',4,'{"reason":"Deleted later"}'),
+        ('a6','2026-10-14T00:00:00Z','shop','supplier','supplier_service.delete','supplier_service','gone',5,'{}'),
+        ('a7','2026-10-15T00:00:00Z','ops','ops_admin','supplier_service.suspend','supplier_service','orphan',6,'{"reason":"No shop known"}');
+      INSERT INTO approval_case_events (id, approval_case_id, application_revision, from_status, to_status, actor_user_id, actor_kind, reason, request_id, snapshot, created_at)
+        VALUES ('e1','case_shop',1,'approved','suspended','ops','approver','Account hold','r1','{"action":"suspend","suspendedServiceIds":["gone_by_case"]}','2026-10-16T00:00:00Z');
     `);
     await runner({ ...migrationOptions(schema, 'up', 1796490000000, client), timestamp: true });
-    const { rows } = await client.query(`SELECT supplier_service_id, supplier_id, category_code, subcategory_codes,
-      to_char(stopped_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS') AS stopped_at, stopped_by, reason, cleared_at, cleared_by
+    const { rows } = await client.query(`SELECT id, supplier_service_id, supplier_id, category_code, subcategory_codes,
+      to_char(stopped_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS') AS stopped_at, stopped_by, reason, cleared_at
       FROM supplier_service_stops ORDER BY supplier_service_id`);
+    const stop = (line, category, scope, at, by, reason) => ({ id: `${line}:${category ?? '*'}`, supplier_service_id: line, supplier_id: 'shop',
+      category_code: category, subcategory_codes: scope, stopped_at: at, stopped_by: by, reason, cleared_at: null });
     assert.deepEqual(rows, [
-      { supplier_service_id: 'broad', supplier_id: 'shop', category_code: 'marketing_collateral', subcategory_codes: null,
-        stopped_at: '2026-10-17T03:00:00', stopped_by: 'ops', reason: 'Temporary', cleared_at: null, cleared_by: null },
-      { supplier_service_id: 'scoped', supplier_id: 'shop', category_code: 'document_publication', subcategory_codes: ['booklets', 'document_printing'],
-        stopped_at: '2026-10-03T00:00:00', stopped_by: null, reason: null, cleared_at: null, cleared_by: null },
+      // Account suspension never restored, then resubmitted by the shop.
+      stop('account', 'marketing_collateral', null, '2026-10-05T00:00:00', null, null),
+      // A shaped but impossible date falls back to updated_at.
+      stop('badday', 'marketing_collateral', null, '2026-10-06T00:00:00', null, null),
+      stop('broad', 'marketing_collateral', null, '2026-10-17T03:00:00', 'ops', 'Temporary'),
+      // Deleted lines keep a stop with no known category: it covers every product.
+      stop('gone', null, null, '2026-10-13T00:00:00', 'ops', 'Deleted later'),
+      stop('gone_by_case', null, null, '2026-10-16T00:00:00', 'ops', 'Account hold'),
+      // Suspended, then resubmitted to pending by the shop.
+      stop('resubmitted', 'document_publication', null, '2026-10-10T00:00:00', 'ops', 'Quality'),
+      stop('scoped', 'document_publication', ['booklets', 'document_printing'], '2026-10-03T00:00:00', null, null),
     ]);
     // The stop outlives its line and cannot claim a clearing actor without a time.
     await client.query("DELETE FROM supplier_catalog_items WHERE supplier_service_id = 'broad'; DELETE FROM supplier_services WHERE id = 'broad'");

@@ -292,6 +292,15 @@ The API never executes DDL at boot. It checks database connectivity and the migr
 
 Every deployment runs `migrate` and `seed` before API start through compose dependencies. Forward migrations must be compatible with the image being deployed. Roll back application code by pinning `GRIDGO_API_TAG` to a prior immutable `sha-...` tag only when that image understands the already-forward database schema; database rollback requires a tested backup restore, not a down migration guess.
 
+Migration `1796490000000_supplier_service_stops` needs no special sequence. It
+creates and backfills `supplier_service_stops` with plain reads, adds its only
+lock on `users` (the foreign key) last, just before commit, and bounds every
+lock wait with a 5 s `lock_timeout`; if it times out, rerun `migrate`. The old
+API may keep serving: a line it suspends during the rollout stays `suspended`,
+which Ask price already treats as a stop, and the new API records the stop
+before any shop route resubmits, withdraws, deletes or moves that line. Keep
+both Ask price switches off until this release is serving.
+
 ## 6. Durability and transaction model
 
 All HTTP mutations run in PostgreSQL transactions. A transaction-scoped advisory lock serializes route-compatible object-graph mutations across API processes. Order transitions, payment confirmation/rejection, payout milestone movement, final payout release, credits, claims, and issue-created holds commit with their audit/notification rows or roll back together.

@@ -1,4 +1,4 @@
-import { clearServiceStop, recordServiceStop } from './service-stops.js';
+import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
   expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
@@ -6057,6 +6057,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const prevMaterials = [...(service.materialCodes || [])];
 
       if (user.role === "supplier") {
+        if (body.categoryCode != null && body.categoryCode !== service.categoryCode) keepStopBeforeShopChange(store, service, now());
         if (body.categoryCode != null) service.categoryCode = body.categoryCode;
         if (body.materialCodes != null) service.materialCodes = body.materialCodes;
         if (body.finishCodes != null) service.finishCodes = body.finishCodes;
@@ -6121,6 +6122,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       if (service.state === "suspended") {
         // re-activation after suspension requires verification (blueprint)
+        keepStopBeforeShopChange(store, service, now());
         service.suspendedAt = null;
         service.suspendedBy = null;
         service.suspendReason = null;
@@ -6204,6 +6206,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (!service) return send(res, 404, { error: "service_not_found" });
       if (service.supplierId !== user.id) return send(res, 403, { error: "forbidden" });
       // Withdrawal never cancels in-flight orders — only removes from new matching
+      keepStopBeforeShopChange(store, service, now());
       service.state = "withdrawn";
       service.withdrawnAt = now();
       service.updatedAt = now();

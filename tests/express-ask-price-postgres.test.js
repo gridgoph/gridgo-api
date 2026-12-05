@@ -9,6 +9,7 @@ import { expressPrintRequest } from '../src/express-print.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { pushMessageFor } from '../src/push.js';
 import { analysisKey } from '../src/colour-analysis.js';
+import { clearServiceStop, recordServiceStop } from '../src/service-stops.js';
 import { fixture, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
@@ -583,6 +584,12 @@ for (const [label, states, expected, product = 'documents'] of [
   ['a live line and a draft scoped to Booklets', ['live', { state: 'draft', categoryCode: 'document_publication', listings: ['booklets'] }], askable],
   ['a live line and a broad draft document line', ['live', { state: 'draft', categoryCode: 'document_publication' }], askable],
   ['a live line and a pending 3D line', ['live', { state: 'pending_verification', categoryCode: 'specialized_prototyping', listings: ['three_d_printing_scale_models'] }], askable, 'plans'],
+  // A stop and the live line that may override it are judged on the same product family.
+  ['a live Booklets-only line and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication', listings: ['booklets'] },
+    { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], refused],
+  ['a live line and a suspended Booklets-only line', ['live', { state: 'suspended', categoryCode: 'document_publication', listings: ['booklets'] }], askable],
+  ['a live broad document line and a suspended Documents line', [{ state: 'live', categoryCode: 'document_publication' },
+    { state: 'suspended', categoryCode: 'document_publication', listings: ['document_printing'] }], askable],
 ]) {
   test(`Ask price pin and send for a shop with ${label}${product === 'documents' ? '' : ` (${product})`}`, { skip }, async t => {
     const context = await setup(t, store => {
@@ -636,14 +643,81 @@ test('A staff stop keeps its category when the shop moves the stopped line to an
   assert.deepEqual(await askOutcome(context), refused());
 });
 
+test('A second staff stop after the shop moves the line keeps the first stop', { skip }, async t => {
+  const context = await setup(t, store => {
+    visible(store);
+    lineStates(store, 'supplier', ['live', { state: 'live', categoryCode: 'document_publication' }]);
+  });
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier_1'), 200);
+  check(await api('supplier', 'POST', '/supplier-services/service_supplier_1/submit', {}), 200);
+  check(await api('supplier', 'PATCH', '/supplier-services/service_supplier_1', { categoryCode: 'marketing_collateral' }), 200);
+  check(await staffStop(api, 'service_supplier_1'), 200);
+  assert.deepEqual((await db.query('SELECT id FROM supplier_service_stops WHERE cleared_at IS NULL ORDER BY id')).rows.map(row => row.id),
+    ['service_supplier_1:document_publication', 'service_supplier_1:marketing_collateral']);
+  assert.deepEqual(await askOutcome(context), refused());
+});
+
+test('A new staff stop after staff made the line live again holds again', { skip }, async t => {
+  const context = await setup(t, withoutListings);
+  const { api, db } = context;
+  check(await staffStop(api, 'service_supplier'), 200);
+  check(await api('ops', 'POST', '/supplier-services/service_supplier/verify', {}), 200);
+  check(await staffStop(api, 'service_supplier'), 200);
+  check(await api('supplier', 'POST', '/supplier-services/service_supplier/submit', {}), 200);
+  assert.deepEqual((await db.query('SELECT id, cleared_at FROM supplier_service_stops')).rows,
+    [{ id: 'service_supplier:marketing_collateral', cleared_at: null }]);
+  assert.deepEqual(await askOutcome(context), refused());
+});
+
+// A line an older API suspended without a stop record (during a rollout) is
+// captured before the shop's own routes take it out of suspension.
+for (const shopMove of ['resubmits', 'withdraws', 'deletes', 'moves']) {
+  test(`A suspension without a stop record is kept when the shop ${shopMove} the line`, { skip }, async t => {
+    const context = await setup(t, store => {
+      visible(store);
+      lineStates(store, 'supplier', shopMove === 'moves' ? ['live', { state: 'suspended', categoryCode: 'document_publication' }] : ['suspended']);
+    });
+    const { api, db } = context;
+    const line = shopMove === 'moves' ? 'service_supplier_1' : 'service_supplier_0';
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM supplier_service_stops')).rows[0].n, 0);
+    if (shopMove === 'resubmits') check(await api('supplier', 'POST', `/supplier-services/${line}/submit`, {}), 200);
+    if (shopMove === 'withdraws') check(await api('supplier', 'POST', `/supplier-services/${line}/withdraw`, {}), 200);
+    if (shopMove === 'deletes') await deleteLine(api, db, line);
+    if (shopMove === 'moves') check(await api('supplier', 'PATCH', `/supplier-services/${line}`, { categoryCode: 'marketing_collateral' }), 200);
+    const category = shopMove === 'moves' ? 'document_publication' : 'marketing_collateral';
+    assert.deepEqual((await db.query('SELECT id, stopped_by FROM supplier_service_stops')).rows, [{ id: `${line}:${category}`, stopped_by: 'ops' }]);
+    if (shopMove === 'withdraws') check(await api('supplier', 'POST', `/supplier-services/${line}/submit`, {}), 200);
+    assert.deepEqual(await askOutcome(context), refused());
+  });
+}
+
+test('Renewing a stop that still holds widens its scope and never narrows it', () => {
+  const store = { taxonomy: defaultTaxonomy(), catalogItems: [], supplierServiceStops: [] };
+  const line = { id: 'line', supplierId: 'shop', categoryCode: 'document_publication' };
+  store.catalogItems.push({ supplierServiceId: 'line', subcategoryCode: 'document_printing' });
+  recordServiceStop(store, line, { at: AT, actorId: 'ops', reason: 'First' });
+  store.catalogItems = [{ supplierServiceId: 'line', subcategoryCode: 'booklets' }];
+  recordServiceStop(store, line, { at: at(60), actorId: 'ops', reason: 'Second' });
+  assert.deepEqual(store.supplierServiceStops.map(row => [row.id, row.subcategoryCodes, row.stoppedAt, row.reason]),
+    [['line:document_publication', ['booklets', 'document_printing'], AT, 'First']]);
+  store.catalogItems = [];
+  recordServiceStop(store, line, { at: at(120), actorId: 'ops', reason: 'Third' });
+  assert.equal(store.supplierServiceStops[0].subcategoryCodes, null);
+  clearServiceStop(store, line, { at: at(180), actorId: 'ops' });
+  recordServiceStop(store, line, { at: at(240), actorId: 'ops', reason: 'After restore' });
+  assert.deepEqual(store.supplierServiceStops.map(row => [row.subcategoryCodes, row.stoppedAt, row.reason, row.clearedAt]),
+    [[null, at(240), 'After restore', null]]);
+});
+
 test('Staff making the stopped line live again clears the stop', { skip }, async t => {
   const context = await setup(t, withoutListings);
   const { api, db } = context;
   check(await staffStop(api, 'service_supplier'), 200);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM supplier_service_stops WHERE cleared_at IS NULL')).rows[0].n, 1);
   check(await api('ops', 'POST', '/supplier-services/service_supplier/verify', {}), 200);
-  assert.deepEqual((await db.query('SELECT supplier_service_id, cleared_by FROM supplier_service_stops')).rows,
-    [{ supplier_service_id: 'service_supplier', cleared_by: 'ops' }]);
+  assert.deepEqual((await db.query('SELECT id, cleared_by FROM supplier_service_stops')).rows,
+    [{ id: 'service_supplier:marketing_collateral', cleared_by: 'ops' }]);
   assert.deepEqual(await askOutcome(context), askable());
 });
 

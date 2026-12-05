@@ -15,7 +15,7 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { expressAvailability } from './shop-availability.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { bumpVersion, catalogItemBlockers, effectiveAcceptedFormats } from './supplier-catalog.js';
-import { activeServiceStops, stopCovers } from './service-stops.js';
+import { activeServiceStops, coversProduct, lineScope } from './service-stops.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { resolveCategoryCode } from './taxonomy.js';
@@ -131,20 +131,23 @@ export function askPriceStatus(store, supplierId, at) {
 // draft or pending line never removes a first-use shop, and a shop with no
 // lines and no stop stays askable. The shop can delete, resubmit or move its
 // own lines, so stops come from their durable record (src/service-stops.js).
-// The shop is refused when
+// A stop and a live line that could override it are judged by the same
+// coverage answer on the published catalogue. The shop is refused when
 // - it has lines and each is suspended or withdrawn;
 // - a stop holds and it has no live line at all; or
-// - a stop holds for the requested product family and it has no live line in
-//   that product's category.
-function staffStopped(store, supplierId, config) {
+// - a stop covers the requested product family and no live line covers it.
+function staffStopped(source, supplierId, config) {
+  const store = approvedCatalogView(source);
   const lines = (store.supplierServices || []).filter(row => row.supplierId === supplierId);
   if (lines.length && lines.every(row => row.state === 'suspended' || row.state === 'withdrawn')) return true;
   const stops = activeServiceStops(store, supplierId);
   if (!stops.length) return false;
-  if (!lines.some(row => row.state === 'live')) return true;
+  const live = lines.filter(row => row.state === 'live');
+  if (!live.length) return true;
   const family = store.taxonomy.subcategories.find(row => row.code === config.subcategoryCode);
-  return Boolean(family) && stops.some(stop => stopCovers(store.taxonomy, stop, family))
-    && !categoryServices(store, supplierId, config).some(row => row.state === 'live');
+  if (!family) return true;
+  return stops.some(stop => coversProduct(store.taxonomy, stop, family))
+    && !live.some(line => coversProduct(store.taxonomy, lineScope(store, line), family));
 }
 
 // One gate for the pin list, the client's send and the shop's answer.

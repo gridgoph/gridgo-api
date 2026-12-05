@@ -1662,23 +1662,38 @@ and distance, with no `quote` or catalogue item IDs. A shop must be approved,
 visible to Clients, open for the selected fulfillment mode, and eligible for
 an Express offer, and staff must not have stopped its work. A staff stop is
 the durable record (`supplier_service_stops`) that a staff suspension of a
-service line writes: an Operations or Super Admin line suspension, an account
-suspension, or a legacy verification suspension or rejection. It keeps the
-line's category and product-family scope from the moment of the stop: the
-subcategories of the line's listings, plus Documents for a declared document
-line, or the whole category for a line with neither. The shop deleting,
-resubmitting or moving the line does not remove it. Staff making that line
-live again (verify, approval publish or restore) clears it. A line suspended
-right now also counts as a stop in its current category. A shop is refused
-when it has lines and each is `suspended` or `withdrawn`; when a stop holds and
-it has no `live` line at all; or when a stop covers the requested product
-family and it has no `live` line in that product's category. A `draft` or
-`pending_verification` line is never a stop: it does not remove a shop that
-otherwise qualifies. A refused shop is not a pin, a send to it returns
-`409 express_ask_price_unavailable`, and its answer to an ask that is already
-open returns `409 express_shop_unavailable` and creates no service line or
-listing, whether automatic publication is on or off. A shop with no lines and
-no stop stays eligible, because its
+service line writes in the same transaction: an Operations or Super Admin line
+suspension, an account suspension, or a legacy verification suspension or
+rejection. It is kept per line and category with the line's scope at the
+moment of the stop. The shop deleting, resubmitting, withdrawing or moving the
+line does not remove it; those shop routes also record the stop first for a
+suspended line that has none. A later stop of a line the shop moved adds a
+record for the new category, and a repeated stop in the same category only
+widens the scope. Staff making that line live again (verify, approval publish
+or restore) clears every record of the line. A line suspended right now also
+counts as a stop at its current scope. Lines stopped before the record existed
+are backfilled from their current suspension, an unrestored account
+suspension, or a staff suspension in the audit log with no later restore; a
+stopped line the shop had already deleted keeps a record with no category,
+which covers every product.
+
+A line's scope is its category and the product families (subcategories of
+that category) its published listings name, plus Documents for a declared
+document line; a line with neither is a legacy broad line that covers its
+whole category. One coverage check (`coversProduct` in
+`src/service-stops.js`) decides both whether a stop applies to the requested
+product and whether a live line overrides it. Documents and A3 are the
+`document_printing` family and Plans is `blueprint_cad_plotting`; a live
+Booklets-only line does not override a Documents stop, and a Booklets-only stop
+does not remove a Documents pin. A shop is refused when it has lines and each
+is `suspended` or `withdrawn`; when a stop holds and it has no `live` line at
+all; or when a stop covers the requested product and no `live` line covers it.
+A `draft` or `pending_verification` line is never a stop: it does not remove a
+shop that otherwise qualifies. A refused shop is not a pin, a send to it
+returns `409 express_ask_price_unavailable`, and its answer to an ask that is
+already open returns `409 express_shop_unavailable` and creates no service
+line or listing, whether automatic publication is on or off. A shop with no
+lines and no stop stays eligible, because its
 first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
 every requested file. Different listings can cover different files. A mixed
 selection with a missing rate stays on the map as Ask price, with existing
