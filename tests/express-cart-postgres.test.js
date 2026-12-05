@@ -6,6 +6,8 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, AT } from './fixtures/reschedule.js';
 import { parityApiForTest } from './fixtures/read-parity.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
+import { ensureExpressPreview } from '../src/express-print.js';
+import { retentionDecision } from '../src/file-retention-policy.js';
 
 const skip = !process.env.DATABASE_URL;
 
@@ -84,6 +86,9 @@ for (const fulfillmentMode of ['pickup', 'delivery']) {
     }
     const placed = await api('client', 'POST', `/me/carts/${cartId}/checkout`, checkout);
     assert.equal(placed.status, 201, JSON.stringify(placed.body));
+    const discard = await api('client', 'DELETE', `/express/drafts/${cartId}`);
+    assert.equal(discard.status, 409);
+    assert.equal(discard.body.error, 'cart_checked_out');
     assert.equal(placed.body.order.orderType, 'express');
     assert.equal(placed.body.order.totalMinor, drafted.body.quote.totalMinor);
     assert.equal(placed.body.order.expressOrder.pickupCode, undefined);
@@ -114,6 +119,87 @@ for (const fulfillmentMode of ['pickup', 'delivery']) {
     assert.equal((await api('client', 'GET', `/orders/${order.id}`)).body.order.expressOrder.acceptBy, acceptance.deadlineAt);
   });
 }
+
+test('only the owner can discard an Express draft and release its file references', { skip }, async t => {
+  const { database, api } = await setup(t);
+  const input = { fileId: 'express_art', copies: 1, paper: 'a4', colourMode: 'auto', orientation: 'auto',
+    sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  const fileIds = [input.fileId, 'prepared_art'];
+  await database.transaction(async () => {
+    const store = await loadStore(database);
+    const source = store.files.find(file => file.fileId === input.fileId);
+    const { analysis, key } = ensureExpressPreview(store, source, input, 'documents', AT);
+    Object.assign(analysis, { status: 'ready', outputFileId: 'prepared_art', completedAt: AT,
+      pages: [1, 2, 3, 4].map(page => ({ page, strongColourBps: 0, printColour: 'bw' })) });
+    store.files.push({ ...source, fileId: 'prepared_art', objectKey: 'client/prepared.pdf', colourAnalyses: [],
+      expressRendering: { key, sourceFileId: source.fileId } });
+    for (const item of store.catalogItems) item.expressPricing = { a4: { bw: 200, light: 400, full: 600 } };
+    await saveStore(database, store);
+  });
+  const createDraft = async files => {
+    const result = await api('client', 'POST', '/express/drafts', { supplierId: 'supplier',
+      location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup', files });
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    return result.body.cartId;
+  };
+  const original = await createDraft([input, { ...input, copies: 3 }]);
+  const replacement = await createDraft([{ ...input, copies: 2 }]);
+  assert.notEqual(original, replacement);
+  const readCart = async id => (await api('client', 'GET', `/me/carts/${id}`)).body.cart;
+  const discard = (user, id) => api(user, 'DELETE', `/express/drafts/${id}`);
+  const originalCart = await readCart(original);
+  const replacementCart = await readCart(replacement);
+  assert.equal(originalCart.lines.length, 2);
+  assert.equal(replacementCart.lines.length, 1);
+  const regular = await api('client', 'POST', '/me/carts', {});
+  for (const [actor, cartId, status, error] of [
+    ['other', original, 403, 'forbidden'],
+    ['supplier', original, 403, 'membership_required'],
+    ['client', regular.body.cart.id, 409, 'express_draft_required'],
+    ['client', 'unknown_cart', 404, 'cart_not_found'],
+  ]) {
+    const result = await discard(actor, cartId);
+    assert.equal(result.status, status);
+    assert.equal(result.body.error, error);
+  }
+  assert.deepEqual(await readCart(original), originalCart);
+  const first = await discard('client', original);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.deepEqual(first.body, { cartId: original, state: 'discarded' });
+  const discarded = await readCart(original);
+  assert.equal(discarded.state, 'discarded');
+  assert.deepEqual(discarded.lines, []);
+  const retry = await discard('client', original);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(retry.body, first.body);
+  assert.deepEqual(await readCart(original), discarded);
+  assert.equal((await discard('other', original)).status, 403);
+  assert.deepEqual(await readCart(replacement), replacementCart);
+  const checkout = await api('client', 'POST', `/me/carts/${original}/checkout`, {});
+  assert.equal(checkout.body.error, 'cart_discarded');
+
+  const afterGrace = '2026-10-07T00:00:00.000Z';
+  async function checkFiles(reason, eligible) {
+    const store = await loadStore(database);
+    for (const fileId of fileIds) {
+      const file = store.files.find(row => row.fileId === fileId);
+      assert.equal(file.state, 'ready');
+      const decision = retentionDecision(store, file, afterGrace);
+      assert.equal(decision.reason, reason);
+      assert.equal(decision.eligible, eligible);
+    }
+  }
+  await checkFiles('active_cart', false);
+  assert.equal((await discard('client', replacement)).status, 200);
+  await checkFiles('unused', true);
+  for (const fileId of fileIds) {
+    // The library permits immediate owner deletion of unattached saved artwork.
+    assert.equal((await api('client', 'PATCH', `/me/files/${fileId}`, { saved: true })).status, 200);
+    const deleted = await api('client', 'DELETE', `/me/files/${fileId}`);
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    assert.equal(deleted.body.file.state, 'deleted');
+  }
+});
 
 test('ordinary HTTP cart retains custom page pricing after PostgreSQL round trips', { skip }, async t => {
   const { database, api } = await setup(t);

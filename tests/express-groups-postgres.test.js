@@ -35,6 +35,9 @@ test('group HTTP transaction, reload, owned artwork, one payment, inbox and mixe
  assert.equal((await api('other','POST',`/express/groups/${id}/leave`)).status,409);
  const prepared=await api('client','POST',`/express/groups/${id}/prepare`,{});assert.equal(prepared.status,200,JSON.stringify(prepared.body));
  const rawCart=await api('client','GET',`/me/carts/${prepared.body.cartId}`);assert.equal(rawCart.status,200);assert.equal(JSON.stringify(rawCart.body).includes('art_other'),false);
+ const discard = await api('client', 'DELETE', `/express/drafts/${prepared.body.cartId}`);
+ assert.equal(discard.status, 409);
+ assert.equal(discard.body.error, 'group_checkout_required');
  assert.equal((await api('other','POST',`/express/groups/${id}/checkout`,{})).status,403);
  const paid=await api('client','POST',`/express/groups/${id}/checkout`,{looksRight:true,expressConfirmation:prepared.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-PAYMENT',proofFileId:'proof'}});
  assert.equal(paid.status,201,JSON.stringify(paid.body));const orderId=paid.body.orderId;

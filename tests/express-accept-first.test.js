@@ -96,6 +96,7 @@ test('send: the shop has sixty seconds, no manual file check, nothing to pay, an
   assert.equal(order.supplierSubtotalMinor, 3600); assert.equal(order.totalMinor, 4350);
   assert.equal(order.supplierPlatformPayoutMinor, 3600, 'the shop keeps its full price');
   assert.equal(order.payments.initial.status, 'not_submitted');
+  await assert.rejects(ctx.call('DELETE', `/express/drafts/${draft.body.cartId}`), { status: 409, code: 'cart_checked_out' });
   assert.equal(order.payments.final_online.status, 'not_required');
   assert.equal(supplierArtworkReleased(order), true);
   assert.ok(ctx.store.notifications.some(n => n.userId === 'shop_a' && n.orderId === order.id && n.type === 'shop_express_offer'));
