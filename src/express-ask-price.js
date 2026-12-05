@@ -137,8 +137,17 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
   return true;
 }
 
+const askPriceVisible = (store, viewer) => store.settings.expressAskPriceVisible === true || isReviewData(viewer);
+
+// A rider needs the pickup location only. A file quote, price and client origin
+// are all unnecessary when deciding whether this shop can receive an inquiry.
+export function canReceiveDeliveryInquiry(store, profile, rider, at, blockers) {
+  return askPriceVisible(store, rider) && expressPriceProducts().some(config =>
+    eligibleProfile(store, profile, rider, config, null, 'delivery', at, blockers));
+}
+
 export function askPriceShops(source, client, options, at) {
-  if (options.acceptFirst !== true || !(source.settings.expressAskPriceVisible === true || isReviewData(client))) return [];
+  if (options.acceptFirst !== true || !askPriceVisible(source, client)) return [];
   const { location, fulfillmentMode: mode = 'pickup', productType = 'documents', files, paper, verifiedOnly, sort } = options;
   const config = productForFiles(productType, files, paper);
   if (!config) return [];

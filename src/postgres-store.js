@@ -1507,6 +1507,14 @@ async function readCatalogueRoute(database, graph, ids, pathname, searchParams) 
   try { id = parts[3] ? decodeURIComponent(parts[3]) : null; } catch { return identityOnly(); }
   if (id?.includes('\0')) return identityOnly();
   const summaryOnly = path === '/catalog/shops' && searchParams.get('includeBoards') !== 'true';
+  if (pathname === '/catalog/shops' && searchParams.get('view') === 'rider-map') {
+    await readIdentityPolicy(graph, ids);
+    if (!graph.loaded.user_role_memberships.some(row => row.role === 'rider' && ids.includes(row.user_id))) return graph.finish();
+    // An approved storefront can take an Express price inquiry before its first listing.
+    const { rows } = await database.query('SELECT user_id FROM supplier_profiles WHERE home_printer IS NULL');
+    await readCatalogueGraph(graph, ids, { supplierIds: rows.map(row => row.user_id), ratings: false });
+    return graph.finish();
+  }
   const category = pathname === '/catalog/shops' && searchParams.get('categoryCode')?.trim();
   if (category && !category.includes('\0')) {
     // Keep every shop's identity and home-privacy facts. Only hydrate listing

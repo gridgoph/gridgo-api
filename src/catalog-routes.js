@@ -1,3 +1,4 @@
+import { riderPickupShops } from './rider-pickup-shops.js';
 import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
@@ -731,6 +732,11 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
   }
 
   if (req.method === "GET" && pathname === "/catalog/shops") {
+    if (url.pathname === pathname && url.searchParams.get("view") === "rider-map") {
+      if (!user) fail(401, "unauthorized", "Sign in to read the rider map.");
+      if (user.role !== "rider") fail(403, "forbidden", "Select a rider membership.");
+      return { status: 200, body: { shops: riderPickupShops(store, user, now()), nextCursor: null } };
+    }
     const rawCategory = url.searchParams.has("categoryCode") ? String(url.searchParams.get("categoryCode") || "").trim() : null;
     const result = publicSupplierShops(store, {
       categoryCode: rawCategory || undefined,

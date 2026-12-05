@@ -454,6 +454,11 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
               );
             }
         }
+        if (row.kind === "supplier" && row.status !== old?.status) {
+          // The decision stays private. Riders only need to refresh their directory.
+          hint("catalog", null, (store.userRoleMemberships || [])
+            .filter(membership => membership.role === "rider").map(membership => membership.userId));
+        }
         hint("approvals", row.id, [row.userId]);
         hint("identity", null, [row.userId]);
         hint("dispatch");

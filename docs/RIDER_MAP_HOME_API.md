@@ -228,3 +228,17 @@ New rule coverage: `tests/rider-map-home.test.js` and
 `tests/rider-map-home-postgres.test.js`; existing six-check/shop-handover and
 receipt suites continue to cover the reused flow. Ship the rider app after this
 API and verify the complete map journey on a real phone.
+
+## Pickup shop pins
+
+`GET /catalog/shops?view=rider-map` requires the rider role. It returns
+`{shops: [{supplierId, shopName, shop: {lat, lng, label}}], nextCursor: null}`.
+It includes regular pickup storefronts, eligible Express listings, and shops
+that can take a delivery price inquiry before publishing their first price.
+Eligible onboarding-live storefronts can appear while verification is pending.
+The read applies account standing, closure and pause rules, rider map visibility
+and review-data isolation. Home printers have no browse pin. The assigned
+order supplies its own pickup point. The default catalogue read is unchanged.
+
+A supplier approval change sends riders a collection-level `catalog` hint.
+Refetch on tab focus, relevant resource invalidations and stream reconnect.
