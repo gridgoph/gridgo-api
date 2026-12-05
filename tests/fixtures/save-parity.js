@@ -37,7 +37,7 @@ export async function setupSaveParity(db) {
   });
 }
 
-export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, legacyRouteScope = false, traceInvalidates = false, timer = null, previewRender = null, env = {} } = {}) {
+export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, clockAt = SAVE_AT, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, legacyRouteScope = false, traceInvalidates = false, timer = null, previewRender = null, env = {} } = {}) {
   if (timer && !['sweepCalls', 'sweepDispatchOffers', 'sweepExpressAcceptFirst', 'sweepSaveUpkeep'].includes(timer)) throw new Error('Unsupported test timer');
   const injected = `async function query(text, values) { if (text.includes(${JSON.stringify(failSql)})) throw new Error("injected_sql_failure");`;
   const hook = `
@@ -47,7 +47,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
     import { fileURLToPath } from 'node:url';
     import { relative } from 'node:path';
     const NativeDate = Date;
-    ${timing ? '' : `globalThis.Date = class extends NativeDate { constructor(...args) { super(...(args.length ? args : [${SAVE_AT}])); } static now() { return ${SAVE_AT}; } };`}
+    ${timing ? '' : `globalThis.Date = class extends NativeDate { constructor(...args) { super(...(args.length ? args : [${clockAt}])); } static now() { return ${clockAt}; } };`}
     let uuid=0;const bytes=new Map();
     crypto.randomUUID = () => '00000000-0000-4000-8000-'+String(++uuid).padStart(12,'0');
     crypto.randomBytes = n => { const out=Buffer.alloc(n); const next=(bytes.get(n)||0)+1;bytes.set(n,next);out.writeUInt32BE(next,n-4); return out; };
@@ -82,7 +82,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
     } });`;
   const api = await apiForTest(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid', ...env }, { onOutput, storageHandler });
   return (who, method, pathname, body, opts = {}) => api(who, method, pathname, body, { ...opts,
-    claims: { iat: (timing ? Date.now()/1000 : SAVE_AT/1000)-5, nbf: (timing ? Date.now()/1000 : SAVE_AT/1000)-5, exp: (timing ? Date.now()/1000 : SAVE_AT/1000)+3600, ...opts.claims } });
+    claims: { iat: (timing ? Date.now()/1000 : clockAt/1000)-5, nbf: (timing ? Date.now()/1000 : clockAt/1000)-5, exp: (timing ? Date.now()/1000 : clockAt/1000)+3600, ...opts.claims } });
 }
 
 export async function saveRows(db) {

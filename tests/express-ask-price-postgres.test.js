@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
-import { sweepAcceptFirst } from '../src/express-accept-first.js';
+import { acceptFirstWorkDue, sweepAcceptFirst } from '../src/express-accept-first.js';
 import { expressPrintRequest } from '../src/express-print.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { pushMessageFor } from '../src/push.js';
@@ -218,6 +218,7 @@ test('A3 uses separate per-page fields and a reviewed listing publishes through 
 });
 
 async function sweepAt(db, instant) {
+  if (!await acceptFirstWorkDue(db, instant)) return false;
   return db.transaction(async () => {
     const current = await loadStore(db);
     const previous = new Set(current.notifications.map(row => row.id));
@@ -416,15 +417,91 @@ for (const saveFirst of [true, false]) {
   });
 }
 
+test('At the deadline a pending save is refused before the timer commits the timeout and missed-job push', { skip }, async t => {
+  const { saveParityApi } = await import('./fixtures/save-parity.js');
+  const { db, ask } = await setup(t, store => {
+    store.settings.expressAskPriceVisible = true;
+    store.settings.expressAskPriceAutoLive = true;
+  });
+  const asked = check(await ask(), 201).order;
+  const before = await loadStore(db);
+  assert.equal(await acceptFirstWorkDue(db, at(59)), false);
+  assert.equal(await acceptFirstWorkDue(db, at(60)), true);
+
+  // This API's clock is at the deadline and its background timers are held.
+  const clockAt = Date.parse(at(60));
+  const api = await saveParityApi(t, false, { clockAt });
+  const response = await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices });
+  assert.equal(check(response, 409).error, 'shop_acceptance_expired');
+  const after = await loadStore(db);
+  const order = after.orders.find(row => row.id === asked.id);
+  const original = before.orders.find(row => row.id === asked.id);
+  assert.equal(order.shopAcceptance.status, 'pending');
+  assert.equal(order.expressOrder.priceDiscussion.status, 'awaiting_prices');
+  assert.deepEqual(order.payments, original.payments);
+  assert.deepEqual(order.paymentAllocations, original.paymentAllocations);
+  assert.deepEqual(order.payoutMilestones, original.payoutMilestones);
+  assert.equal(order.totalMinor, original.totalMinor);
+  assert.deepEqual(after.catalogItems, before.catalogItems);
+  const cards = await db.query("SELECT 1 FROM client_shop_chat_messages WHERE order_id=$1 AND system_event='price_offer'", [asked.id]);
+  assert.equal(cards.rowCount, 0);
+
+  // Run the server's real one-second sweep once, including its normal save and outbox write.
+  let output = '';
+  await saveParityApi(t, false, { clockAt, timer: 'sweepExpressAcceptFirst', onOutput: chunk => { output += chunk; } });
+  const deadline = Date.now() + 10000;
+  while (!output.includes('fixture_timer_completed') && Date.now() < deadline) await delay(25);
+  assert.ok(output.includes('fixture_timer_completed'), output);
+
+  const expired = await loadStore(db);
+  const closed = expired.orders.find(row => row.id === asked.id);
+  assert.equal(closed.expressOrder.priceDiscussion.status, 'timed_out');
+  assert.equal(closed.expressOrder.reroute.status, 'discussion_choice');
+  assert.equal(await acceptFirstWorkDue(db, at(60)), false);
+  const missed = expired.notifications.filter(row => row.orderId === asked.id && row.type === 'express_ask_price_missed' && row.userId === 'supplier');
+  assert.equal(missed.length, 1);
+  const pushes = await db.query('SELECT device_id FROM notification_push_outbox WHERE notification_id=$1', [missed[0].id]);
+  assert.deepEqual(pushes.rows, [{ device_id: 'ask_device_supplier' }]);
+});
+
+test('Disabling public visibility after a real client asks sends the saved prices to review', { skip }, async t => {
+  const { api, ask, db, settings } = await setup(t, store => {
+    store.settings.expressAskPriceVisible = true;
+    store.settings.expressAskPriceAutoLive = true;
+  });
+  const asked = check(await ask(), 201).order;
+  const changed = check(await settings({ expressAskPriceVisible: false }), 200).settings;
+  assert.equal(changed.expressAskPriceVisible, false);
+  assert.equal(changed.expressAskPriceAutoLive, true);
+  const saved = check(await api('supplier', 'POST', `/orders/${asked.id}/express/ask-price`, { pricesMinor: prices }), 200);
+  assert.equal(saved.listingStatus, 'pending_review');
+  assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+  const current = await loadStore(db);
+  const listing = current.catalogItems.find(row => row.id === saved.listings[0].id);
+  assert.equal(listing.reviewStatus, 'pending');
+  assert.equal(current.orders.find(row => row.id === asked.id).expressOrder.reroute.status, 'discussion_choice');
+  const queue = check(await api('ops', 'GET', '/ops/catalog-reviews'), 200).items;
+  assert.ok(queue.some(row => row.id === listing.id));
+});
+
 test('An agreed Ask price delivery matches normal Express fees, client total and shop earnings', { skip }, async t => {
-  const { api, db } = await setup(t, store => {
+  const { api: clientApi, db } = await setup(t, store => {
     store.settings.expressAskPriceVisible = true;
     store.settings.expressAskPriceAutoLive = true;
   });
   const request = { location, dropoff: { lat: 7.07, lng: 125.61, label: 'Delivery counter' }, fulfillmentMode: 'delivery',
-    supplierId: 'supplier', acceptFirst: true, files: [{ ...document, copies: 5 }] };
-  const asked = check(await api('client', 'POST', '/express/ask-price', { ...request, looksRight: true }), 201).order;
+    supplierId: 'supplier', acceptFirst: true, files: [{ ...document, copies: 6 }] };
+  const asked = check(await clientApi('client', 'POST', '/express/ask-price', { ...request, looksRight: true }), 201).order;
   const path = `/orders/${asked.id}/express`;
+  const api = await apiForTest(t, domainClockEnv(at(59)));
+  const belowMinimum = await api('supplier', 'POST', `${path}/ask-price`, { pricesMinor: { documents: { bwMinor: 200, colourMinor: 700 } } });
+  assert.equal(check(belowMinimum, 409).error, 'express_delivery_minimum_not_met');
+  const pending = await loadStore(db);
+  const open = pending.orders.find(row => row.id === asked.id);
+  assert.equal(open.shopAcceptance.status, 'pending');
+  assert.equal(open.shopAcceptance.deadlineAt, at(60));
+  assert.equal(open.expressOrder.priceDiscussion.offer ?? null, null);
+  assert.equal(pending.catalogItems.some(row => row.templateData?.expressAskPrice), false);
   const saved = check(await api('supplier', 'POST', `${path}/ask-price`, { pricesMinor: prices }), 200);
   const card = saved.expressOrder.priceDiscussion.offer;
   const agreed = check(await api('client', 'POST', `${path}/price-offer/respond`, { offerId: card.id, decision: 'agree' }), 200);
@@ -434,10 +511,11 @@ test('An agreed Ask price delivery matches normal Express fees, client total and
   const normal = check(await api('client', 'POST', `/me/carts/${draft.cartId}/checkout`,
     { looksRight: true, expressConfirmation: draft.confirmation }), 201).order;
   const money = normal.expressOrder.money;
-  assert.equal(money.printingMinor, 6000);
-  assert.ok(money.gridgoFeeMinor > 0);
-  assert.ok(money.deliveryFeeMinor > 0);
-  assert.equal(money.totalMinor, money.printingMinor + money.gridgoFeeMinor + money.deliveryFeeMinor);
+  // 18 pages at PHP 4 plus 20% is PHP 86.40, rounded up to 86.50 before the PHP 89 nearby fare.
+  assert.equal(money.printingMinor, 7200);
+  assert.equal(money.gridgoFeeMinor, 1450);
+  assert.equal(money.deliveryFeeMinor, 8900);
+  assert.equal(money.totalMinor, 17550);
   assert.equal(card.newPrice.printingMinor, money.printingMinor);
   assert.equal(card.newPrice.gridgoFeeMinor, money.gridgoFeeMinor);
   assert.equal(card.deliveryFeeMinor, money.deliveryFeeMinor);
