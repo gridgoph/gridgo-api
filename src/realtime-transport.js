@@ -116,6 +116,7 @@ export function createRealtimeTransport({
       const payload = {
         resource: event.resource,
         ...(event.id ? { id: event.id } : {}),
+        ...(event.shopId ? { shopId: event.shopId } : {}),
       };
       for (const userId of invalidateAudienceIds(store, event))
         rows.push({ kind: "invalidate", userId, payload });

@@ -1,4 +1,4 @@
-import { replacementArtworkAllowed } from './express-replacement-policy.js';
+import { replacementArtworkAllowed, replacementAwaitingPayment } from './express-replacement-policy.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { supplierArtworkReleased } from "./artwork-gates.js";
 
@@ -16,6 +16,7 @@ export function canReadOrderArtwork(user, store, order, fileId, purpose, file = 
 
   if (user.role === "supplier" && !supplierArtworkReleased(order)) return false;
   if (purpose === 'artwork') {
+    if (user.role === 'supplier' && replacementAwaitingPayment(order)) return false;
     const replacement = replacementArtworkAllowed(order, fileId);
     if (replacement != null) return replacement && (user.role === 'supplier' ? order.supplierId === user.id : order.riderId === user.id);
   }

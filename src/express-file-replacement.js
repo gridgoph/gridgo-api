@@ -12,7 +12,7 @@ import { expressPreviewState, isExpressPrintV2 } from './express-shop-pricing.js
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_LIMIT, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, pendingReplacement,
   paidReplacementTotals, replacementAwaitingPayment, replacementCount, replacementError, replacementHistory, replacementLocked, replacementPaidBasis, replacementSummary,
   replacementWorkHold } from './express-replacement-policy.js';
-import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { privilegedAdminMemberships, queueShopOrderInvalidate } from './notifications.js';
 import { createExpressDraft, expressRouting, withClientCatalog } from './order-match-routes.js';
 import { assertCheckoutPrintLayout, parsePaperSize, printLayoutCheck, PRINT_LAYOUTS } from './print-layout.js';
 import { ACTIVE_REFUND_STATUSES, assertRefundWorkAllowed } from './refund-policy.js';
@@ -59,7 +59,7 @@ function event(store, order, row, ctx, action, auditOrderId = order.id) {
         ...(action === 'sent' ? { expiresAt: row.answerBy } : {}) } : {}) });
   }
   order.updatedAt = at;
-  queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
+  queueShopOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
 }
 
 function filePrint(store, user, order, file, ctx) {
@@ -197,7 +197,12 @@ function openPayment(store, order, row, quote, basis, options, ctx) {
   appendAudit(store, { actor: ctx.actor, action: 'express.file_replacement_payment_opened', entityType: 'order',
     entityId: order.id, orderId: order.id, detail: { replacementId: row.id, changeId, amountMinor, payBy: options.payBy } }, ctx);
   order.updatedAt = ctx.at;
-  queueOrderInvalidate(store, order, ['orders']);
+  invalidateWorkHold(store, order);
+}
+
+/** The top-up work hold changed: refetch pings reach every active member signed in to the assigned shop. */
+function invalidateWorkHold(store, order) {
+  queueShopOrderInvalidate(store, order, ['orders', 'jobs']);
 }
 
 export function updateReplacementPayment(store, order, change, ctx) {
@@ -214,6 +219,7 @@ export function updateReplacementPayment(store, order, change, ctx) {
   } else if (change.status === 'pending_payment') {
     order.expressOrder.fileReplacementAnswerBy = row.payment.payBy;
   }
+  invalidateWorkHold(store, order);
 }
 
 function sendToShop(store, order, row, ctx) {
@@ -237,7 +243,7 @@ function closeReplacementPayment(store, order, row, answer, ctx) {
   appendAudit(store, { actor: ctx.actor, action: `express.file_replacement_${answer}`, entityType: 'order',
     entityId: order.id, orderId: order.id, detail: { replacementId: row.id, changeId: change.id } }, ctx);
   order.updatedAt = ctx.at;
-  queueOrderInvalidate(store, order, ['orders']);
+  invalidateWorkHold(store, order);
 }
 
 export function sweepExpressReplacement(store, order, ctx) {

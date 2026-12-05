@@ -1,4 +1,4 @@
-import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementHistory } from './express-replacement-policy.js';
+import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementAwaitingPayment, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { expressAskPriceDefaults } from './express-checkout-rules.js';
@@ -1415,7 +1415,8 @@ export function publicOrderFor(order, user, store = null) {
     for (const field of ["supplierId", "subtotalMinor", "serviceFeeMinor", "serviceFeeRateBps", "grossServiceFeeMinor", "organizationDiscountRateBps"]) delete publicRecord[field];
   }
   if (store) fillOrderSpecFromLineItems(store, publicRecord);
-  publicRecord.productionItems = user?.role === "supplier" && !supplierArtworkReleased(order) ? [] : productionItemsFor(store, order, user);
+  const hideProductionFiles = user?.role === 'supplier' && (!supplierArtworkReleased(order) || replacementAwaitingPayment(order));
+  publicRecord.productionItems = hideProductionFiles ? [] : productionItemsFor(store, order, user);
   if (["ops_admin", "super_admin", "client"].includes(user?.role) && order.fileCheck) {
     publicRecord.fileCheck = fileCheckProjection(order);
     if (user.role === "client") {

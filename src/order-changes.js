@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { serviceFeeMoney } from './service-fee.js';
 import { specialInstructions, instructionLines } from './special-instructions.js';
 import { changesFor, changePaymentsFor, changePayoutsFor, changeWindowOpen, publicChange, supplementTotals } from './order-change-policy.js';
-import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { privilegedAdminMemberships, queueOrderInvalidate, queueShopOrderInvalidate } from './notifications.js';
 import { assertRefundWorkAllowed, refundHold, refundSettlementFor } from './refund-policy.js';
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { awaitedTopUp } from './shop-move-pricing.js';
@@ -37,7 +37,8 @@ function event(store, order, row, kind, user, at, id, audit, reason) {
   for (const { userId, role } of recipients) store.notifications.push({ id: id('ntf'), userId, appRole: role, orderId: order.id,
     type: `order_change_${row.status === 'applied' ? 'applied' : kind}`, title: 'Order change request',
     body: 'An order change request was updated. Open the order to review its terms and status.', read: false, at });
-  queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
+  // Replacement top-up changes keep the shop audience on the shop-scoped ping (docs/EXPRESS_API.md).
+  (row.data.expressReplacement ? queueShopOrderInvalidate : queueOrderInvalidate)(store, order, ['orders', 'jobs', 'notifications']);
 }
 function apply(store, order, row, at, id) {
   if (row.data.proposedReadyBy && (Date.parse(row.data.proposedReadyBy) <= Date.parse(at)
