@@ -90,6 +90,10 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
       ...(userIds ? { userIds: [...new Set(userIds.filter(Boolean))] } : {}),
     });
   }
+  function refreshRiderDirectory() {
+    hint("catalog", null, (store.userRoleMemberships || [])
+      .filter(membership => membership.role === "rider").map(membership => membership.userId));
+  }
   function notify(userId, type, title, order, occurrence, appRole, extra = {}, preserveOccurrences = false) {
     if (!userId || (appRole === "supplier" && order && !supplierArtworkReleased(order))) return;
     if (type === 'shop_job_assigned' && order?.orderType === 'express') {
@@ -456,8 +460,7 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
         }
         if (row.kind === "supplier" && row.status !== old?.status) {
           // The decision stays private. Riders only need to refresh their directory.
-          hint("catalog", null, (store.userRoleMemberships || [])
-            .filter(membership => membership.role === "rider").map(membership => membership.userId));
+          refreshRiderDirectory();
         }
         hint("approvals", row.id, [row.userId]);
         hint("identity", null, [row.userId]);
@@ -663,9 +666,13 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
     "supplierPayoutAccounts",
   ]) {
     const previous = keyed(before[table]);
-    for (const row of store[table] || [])
-      if (changed(previous.get(row.id || `${row.userId || row.supplierId}:`), row))
-        hint("identity", null, [row.userId || row.supplierId || row.id]);
+    for (const row of store[table] || []) {
+      const old = previous.get(row.id || `${row.userId || row.supplierId}:`);
+      if (!changed(old, row)) continue;
+      hint("identity", null, [row.userId || row.supplierId || row.id]);
+      if (table === "users" && old && (old.accountStatus ?? "active") !== (row.accountStatus ?? "active")
+        && hasRole(store, row.id, "supplier")) refreshRiderDirectory();
+    }
   }
   const catalogTables = [
     "catalog",

@@ -231,14 +231,15 @@ API and verify the complete map journey on a real phone.
 
 ## Pickup shop pins
 
-`GET /catalog/shops?view=rider-map` requires the rider role. It returns
-`{shops: [{supplierId, shopName, shop: {lat, lng, label}}], nextCursor: null}`.
-It includes regular pickup storefronts, eligible Express listings, and shops
-that can take a delivery price inquiry before publishing their first price.
-Eligible onboarding-live storefronts can appear while verification is pending.
-The read applies account standing, closure and pause rules, rider map visibility
-and review-data isolation. Home printers have no browse pin. The assigned
-order supplies its own pickup point. The default catalogue read is unchanged.
+`GET /catalog/shops?view=rider-map` requires the rider role. Each page returns
+`{view: "rider-map", shops: [{supplierId, shopName, shop: {lat, lng, label}}], nextCursor}`.
+Pass the opaque `nextCursor` as `cursor` until it is null. Shops are ordered by supplier ID.
 
-A supplier approval change sends riders a collection-level `catalog` hint.
-Refetch on tab focus, relevant resource invalidations and stream reconnect.
+A pin requires approved supplier standing and a published, eligible listing.
+Express-only storefronts qualify through a listing available for delivery.
+Onboarding switches and price inquiries alone do not qualify a shop. The read
+respects rider visibility, review-data isolation, closure and money holds. Home
+printers have no browse pin. The assigned order supplies its own pickup point.
+
+Supplier approval, suspension, removal and restoration send riders an ID-free
+`catalog` hint. Refresh on focus, relevant live events and stream reconnect.

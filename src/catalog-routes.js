@@ -1,4 +1,3 @@
-import { riderPickupShops } from './rider-pickup-shops.js';
 import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
@@ -677,6 +676,14 @@ export async function routeSupplierCatalog(args) {
   const review = await routeCatalogReview(args);
   if (review) return review;
   const { req, url, store } = args;
+  if (req.method === 'GET' && url.pathname === '/catalog/shops' && url.searchParams.get('view') === 'rider-map') {
+    if (!args.user) fail(401, 'unauthorized', 'Sign in to read the rider map.');
+    if (args.user.role !== 'rider') fail(403, 'forbidden', 'Select a rider membership.');
+    const cursor = parseCursor(url.searchParams.get('cursor'));
+    if (cursor?.includes('\0')) fail(400, 'invalid_cursor', 'Invalid shop cursor.');
+    const page = await args.readRiderPickupPage(args.user, cursor, args.now());
+    return { status: 200, body: { view: 'rider-map', shops: page.shops, nextCursor: page.nextCursor && opaqueCursor(page.nextCursor) } };
+  }
   const parts = url.pathname.split("/");
   const listingWrite = req.method !== "GET" && parts[1] === "me" && ["catalog-items", "catalog-option-groups"].includes(parts[2]);
   const itemId = parts[2] === "catalog-option-groups"
@@ -732,11 +739,6 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
   }
 
   if (req.method === "GET" && pathname === "/catalog/shops") {
-    if (url.pathname === pathname && url.searchParams.get("view") === "rider-map") {
-      if (!user) fail(401, "unauthorized", "Sign in to read the rider map.");
-      if (user.role !== "rider") fail(403, "forbidden", "Select a rider membership.");
-      return { status: 200, body: { shops: riderPickupShops(store, user, now()), nextCursor: null } };
-    }
     const rawCategory = url.searchParams.has("categoryCode") ? String(url.searchParams.get("categoryCode") || "").trim() : null;
     const result = publicSupplierShops(store, {
       categoryCode: rawCategory || undefined,

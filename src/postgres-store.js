@@ -16,6 +16,7 @@ import { bindClientSaveScope, clientSaveScope, isProfileSavePath } from './save-
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
+import { riderPickupShops } from './rider-pickup-shops.js';
 import { shopMapVisibility } from './shop-map-visibility.js';
 import { isShopMapVisibilityPath } from './shop-map-visibility-routes.js';
 import { isStaffDeskRead, readStaffDesk } from './staff-desk-reads.js';
@@ -25,7 +26,7 @@ import { identityHasMembership, selectActorRole } from './authorization-context.
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { testerProgramTables, emptyTesterProgram, testerProgramRows, loadTesterProgramRows } from './tester-program-store.js';
 import { foundingTesterTable, foundingTesterRows, loadFoundingTesterRows } from './founding-tester-store.js';
-import { enforceReviewData, labelReviewNotifications, reviewReportView } from './review-data.js';
+import { enforceReviewData, labelReviewNotifications, reviewReportView, reviewCatalogView, shopMapCatalogView } from './review-data.js';
 import { performanceTable, performanceRows, loadPerformanceRows } from './supplier-performance-store.js';
 import { hasPendingSupplierPerformanceOutside } from './supplier-performance.js';
 import { parsePaperSize } from './print-layout.js';
@@ -1423,7 +1424,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
  */
 async function readCatalogueGraph(graph, actorIds, {
   supplierIds = null, listingSupplierIds = supplierIds, itemIds = null, fileId = null, subcategoryCode = null,
-  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false,
+  ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false, publishedOnly = false,
   includeShopMedia = !listingOnly,
 } = {}) {
   const { loaded, read } = graph;
@@ -1445,7 +1446,8 @@ async function readCatalogueGraph(graph, actorIds, {
         AND NOT EXISTS (SELECT 1 FROM approval_cases approval WHERE approval.user_id=item.supplier_id
           AND approval.kind='supplier' AND approval.status='approved')))` : '';
     await read('supplier_catalog_items', `WHERE ${matches('')} ${pendingDocuments}`, [subcategoryCode || itemIds]);
-  } else if (listingSupplierIds) await read('supplier_catalog_items', 'WHERE supplier_id = ANY($1::text[])', [listingSupplierIds]);
+  } else if (listingSupplierIds) await read('supplier_catalog_items', `WHERE supplier_id = ANY($1::text[])
+    ${publishedOnly ? "AND active AND (review_status='approved' OR approved_snapshot IS NOT NULL)" : ''}`, [listingSupplierIds]);
   else await read('supplier_catalog_items', '');
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
     ...loaded.supplier_shop_media.map(row => row.supplier_id)])];
@@ -1491,6 +1493,41 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
+// Fill a page from bounded windows. Only an eligible, returned shop ID becomes
+// a public cursor, even when an entire candidate window has no usable pins.
+export async function readRiderPickupPage(database, rider, cursor, at) {
+  const pageSize = 20;
+  const windowSize = pageSize + 1;
+  return database.snapshot(async () => {
+    let after = cursor || '';
+    const shops = [];
+    for (;;) {
+      const { rows } = await database.query(`SELECT p.user_id FROM supplier_profiles p
+        JOIN users u ON u.id=p.user_id
+        WHERE p.user_id COLLATE "C" > $1 AND p.home_printer IS NULL AND p.visible_to_riders AND NOT p.is_closed
+          AND u.account_status='active' AND u.review_data=(SELECT review_data FROM users WHERE id=$2)
+          AND EXISTS (SELECT 1 FROM approval_cases a WHERE a.user_id=p.user_id AND a.kind='supplier' AND a.status='approved')
+          AND EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=p.user_id AND i.active
+            AND (i.review_status='approved' OR i.approved_snapshot IS NOT NULL))
+        ORDER BY p.user_id COLLATE "C" LIMIT $3`, [after, rider.id, windowSize]);
+      if (!rows.length) break;
+      const ids = rows.map(row => row.user_id);
+      const graph = readGraph(database);
+      await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, listingOnly: true, publishedOnly: true });
+      const visible = shopMapCatalogView(reviewCatalogView(graph.finish(), rider), rider);
+      const pins = new Map(riderPickupShops(visible, at).map(pin => [pin.supplierId, pin]));
+      for (const id of ids) {
+        if (!pins.has(id)) continue;
+        if (shops.length === pageSize) return { shops, nextCursor: shops.at(-1).supplierId };
+        shops.push(pins.get(id));
+      }
+      if (rows.length < windowSize) break;
+      after = ids.at(-1);
+    }
+    return { shops, nextCursor: null };
+  });
+}
+
 async function readCatalogueRoute(database, graph, ids, pathname, searchParams) {
   const callerUsers = graph.loaded.users;
   const identityOnly = async () => {
@@ -1508,12 +1545,8 @@ async function readCatalogueRoute(database, graph, ids, pathname, searchParams) 
   if (id?.includes('\0')) return identityOnly();
   const summaryOnly = path === '/catalog/shops' && searchParams.get('includeBoards') !== 'true';
   if (pathname === '/catalog/shops' && searchParams.get('view') === 'rider-map') {
-    await readIdentityPolicy(graph, ids);
-    if (!graph.loaded.user_role_memberships.some(row => row.role === 'rider' && ids.includes(row.user_id))) return graph.finish();
-    // An approved storefront can take an Express price inquiry before its first listing.
-    const { rows } = await database.query('SELECT user_id FROM supplier_profiles WHERE home_printer IS NULL');
-    await readCatalogueGraph(graph, ids, { supplierIds: rows.map(row => row.user_id), ratings: false });
-    return graph.finish();
+    // The authenticated handler reads the requested page after role selection.
+    return identityOnly();
   }
   const category = pathname === '/catalog/shops' && searchParams.get('categoryCode')?.trim();
   if (category && !category.includes('\0')) {

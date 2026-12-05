@@ -3,6 +3,11 @@ export const shopMoneyPolicy=(store,supplierId)=>(store.shopMoneyEvents||[]).fil
 export const payRequestClosed=(store,id)=>(store.shopMoneyEvents||[]).some(e=>['pay_confirmed','pay_offset'].includes(e.kind)&&e.data.requestId===id);
 export const activeShopTransferForKey=(store,key)=>(store.shopMoneyEvents||[]).find(e=>e.kind==='transfer_reserved'&&e.data.items.some(i=>i.key===key)
   &&!(store.shopMoneyEvents||[]).some(x=>['transfer_paid','transfer_cancelled'].includes(x.kind)&&x.data.transferId===e.id));
+// The scoped database read owns this private fact across derived catalog views.
+export function inheritShopMoneyDeadlines(source, view) {
+  if (source.shopMoneyDeadlines) Object.defineProperty(view, 'shopMoneyDeadlines', { value: source.shopMoneyDeadlines });
+  return view;
+}
 export function shopMoneyPaused(store,supplierId,at=new Date().toISOString()) {
   if(store.shopMoneyDeadlines?.has(supplierId)) {
     const deadline=store.shopMoneyDeadlines.get(supplierId);
