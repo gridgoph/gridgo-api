@@ -292,6 +292,35 @@ The API never executes DDL at boot. It checks database connectivity and the migr
 
 Every deployment runs `migrate` and `seed` before API start through compose dependencies. Forward migrations must be compatible with the image being deployed. Roll back application code by pinning `GRIDGO_API_TAG` to a prior immutable `sha-...` tag only when that image understands the already-forward database schema; database rollback requires a tested backup restore, not a down migration guess.
 
+Migration `1796490000000_supplier_service_stops` creates and backfills
+`supplier_service_stops`, one Ask price stop per shop that has a suspended line
+now, or a staff suspension with no later staff reinstatement of that shop:
+a line suspension or account suspension on record, an account-suspension tag
+never restored, or a shop change to a line its audit snapshot records as
+suspended (which recovers a legacy verification suspension of a line the shop
+has since deleted). It reads plainly, adds
+its only lock on `users` (the foreign key) last, just before commit, and bounds
+every lock wait with a 5 s `lock_timeout`; if it times out, rerun `migrate`.
+
+The old server keeps serving while the migration runs, and the suspensions it
+writes have no stop record. One that is still in place is covered at once,
+because Ask price treats any suspended line as a stop. One the shop undoes
+through the old server before the new one serves is caught by a second
+backfill run. After `/health.commit` shows the new release and no old API
+container remains, run from the production compose directory:
+
+```bash
+docker compose run --rm --no-deps api npm run backfill:service-stops
+```
+
+It prints `{"stopsWritten":n}`. It is idempotent: it adds a stop for a shop
+without one and reopens a cleared stop only on a staff suspension after that
+clear, never on a shop's own edit, move or deletion (a derived stop is always
+timed by the recorded staff suspension; evidence with no recorded time gets
+the epoch as an unknown, earliest time, so it blocks only a shop with no staff
+clearance on record); it never clears or rewrites a held stop. Keep both Ask price switches
+off until this rerun is done.
+
 ## 6. Durability and transaction model
 
 All HTTP mutations run in PostgreSQL transactions. A transaction-scoped advisory lock serializes route-compatible object-graph mutations across API processes. Order transitions, payment confirmation/rejection, payout milestone movement, final payout release, credits, claims, and issue-created holds commit with their audit/notification rows or roll back together.

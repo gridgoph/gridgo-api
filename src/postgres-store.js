@@ -114,6 +114,7 @@ const TABLES = [
   { name: "taxonomy_finishes", keys: ["id"], columns: ["id", "code", "name", "category_codes", "active", "position", "data"] },
   { name: "zones", keys: ["id"], columns: ["id", "code", "name", "active", "position", "data"] },
   { name: "supplier_services", keys: ["id"], columns: ["id", "supplier_id", "category_code", "state", "reference_rate_minor", "turnaround_hours", "turnaround_days", "turnaround_minutes", "pricing_basis", "standard_turnaround_hours", "standard_turnaround_days", "standard_turnaround_minutes", "rush_enabled", "rush_turnaround_hours", "rush_turnaround_days", "rush_turnaround_minutes", "rush_price_minor", "version", "created_at", "updated_at", "position", "data"] },
+  { name: "supplier_service_stops", keys: ["supplier_id"], columns: ["supplier_id", "supplier_service_id", "stopped_at", "stopped_by", "reason", "cleared_at", "cleared_by"] },
   { name: "supplier_service_price_tiers", keys: ["id"], columns: ["id", "supplier_service_id", "tier_code", "color_tier", "min_quantity", "max_quantity", "unit_price_minor", "sort_order"] },
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
@@ -230,6 +231,7 @@ export function emptyStore() {
     seasonWindows: [],
     zones: [],
     supplierServices: [],
+    supplierServiceStops: [],
     supplierServicePriceTiers: [],
     acceptedFileFormats: [],
     supplierServiceFileFormats: [],
@@ -495,6 +497,11 @@ function rowsFromStore(store) {
       created_at: service.createdAt, updated_at: service.updatedAt,
       position, data: without(service, ["id", "supplierId", "categoryCode", "state", "referenceRateMinor", "turnaroundHours", "turnaroundDays", "turnaroundMinutes", "pricingBasis", "standardTurnaroundHours", "standardTurnaroundDays", "standardTurnaroundMinutes", "rushEnabled", "rushTurnaroundHours", "rushTurnaroundDays", "rushTurnaroundMinutes", "rushPriceMinor", "version", "createdAt", "updatedAt"]),
     });
+  }
+  for (const stop of (store.supplierServiceStops || [])) {
+    rows.supplier_service_stops.push({ supplier_id: stop.supplierId, supplier_service_id: stop.supplierServiceId ?? null,
+      stopped_at: stop.stoppedAt, stopped_by: stop.stoppedBy ?? null, reason: stop.reason ?? null,
+      cleared_at: stop.clearedAt ?? null, cleared_by: stop.clearedBy ?? null });
   }
   for (const tier of (store.supplierServicePriceTiers || [])) {
     rows.supplier_service_price_tiers.push({
@@ -1022,8 +1029,27 @@ function readGraph(database) {
         WHERE f.owner_id=supplier_profiles.user_id AND f.purpose='verification_document' AND f.state='ready'
           AND f.data->>'deletedAt' IS NULL AND f.data->>'deleteRequestedAt' IS NULL
           AND r.reference_type='user' AND r.reference_id=supplier_profiles.user_id
-      ) END AS home_verification_types`]}:options;
+      ) END AS home_verification_types`,
+      // A loaded shop always carries the staff stops that still hold
+      // (src/service-stops.js): Ask price eligibility must never read a shop
+      // without it. A cleared stop is not needed here; the primary key serves
+      // this lookup.
+      `(SELECT to_jsonb(stop) FROM supplier_service_stops stop
+        WHERE stop.supplier_id=supplier_profiles.user_id AND stop.cleared_at IS NULL) AS service_stop_fact`]}:options;
     const sql=orderReadQuery(table,where,projection);
+    if(name==='supplier_profiles') {
+      const rows=(await database.query(sql,values)).rows;
+      const stops=new Map(loaded.supplier_service_stops.map(row=>[row.supplier_id,row]));
+      loaded[name]=rows.map(({service_stop_fact:stop,...profile})=>{
+        if(stop) {
+          for(const key of ['stopped_at','cleared_at'])if(stop[key])stop[key]=new Date(stop[key]).toISOString();
+          stops.set(stop.supplier_id,stop);
+        }
+        return profile;
+      });
+      loaded.supplier_service_stops=[...stops.values()];
+      return;
+    }
     if(name==='supplier_catalog_items') {
       // Tier facts share the parent read and snapshot; keep catalogue reads in
       // their fixed query budget rather than adding a round trip per request.
@@ -3542,6 +3568,10 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     if (row.version != null) item.version = row.version;
     return item;
   });
+  store.supplierServiceStops = orderedBy(loaded.supplier_service_stops, "supplier_id").map((row) => ({
+    supplierId: row.supplier_id, supplierServiceId: row.supplier_service_id ?? null, stoppedAt: row.stopped_at, stoppedBy: row.stopped_by,
+    reason: row.reason, clearedAt: row.cleared_at, clearedBy: row.cleared_by,
+  }));
   store.supplierServicePriceTiers = orderedBy(loaded.supplier_service_price_tiers, "supplier_service_id", "sort_order", "id").map((row) => ({
     id: row.id, supplierServiceId: row.supplier_service_id, tierCode: row.tier_code, colorTier: row.color_tier,
     minQuantity: row.min_quantity, maxQuantity: row.max_quantity, unitPriceMinor: row.unit_price_minor, sortOrder: row.sort_order,

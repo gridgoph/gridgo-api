@@ -1,3 +1,4 @@
+import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
   expressReplacementDefaults, expressScopedArtworkActive, expressScopedArtworkReads, replacementWorkHold } from './express-replacement-policy.js';
@@ -5675,6 +5676,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
               svc.suspendedBy = user.id;
               svc.suspendReason = body.reason || LEGACY_ACCOUNT_SUSPEND_REASON;
               svc.updatedAt = now();
+              recordServiceStop(store, svc, { at: svc.updatedAt, actorId: user.id, reason: svc.suspendReason });
             }
           }
         }
@@ -6055,6 +6057,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const prevMaterials = [...(service.materialCodes || [])];
 
       if (user.role === "supplier") {
+        if (body.categoryCode != null && body.categoryCode !== service.categoryCode) keepStopBeforeShopChange(store, service, now());
         if (body.categoryCode != null) service.categoryCode = body.categoryCode;
         if (body.materialCodes != null) service.materialCodes = body.materialCodes;
         if (body.finishCodes != null) service.finishCodes = body.finishCodes;
@@ -6119,6 +6122,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       if (service.state === "suspended") {
         // re-activation after suspension requires verification (blueprint)
+        keepStopBeforeShopChange(store, service, now());
         service.suspendedAt = null;
         service.suspendedBy = null;
         service.suspendReason = null;
@@ -6156,6 +6160,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       delete service.approvalSuspensionPreviousState;
       delete service.approvalSuspensionCaseId;
       service.updatedAt = now();
+      clearServiceStop(store, service, { at: service.updatedAt, actorId: user.id });
       audit(store, {
         actor: user,
         action: "supplier_service.verify",
@@ -6182,6 +6187,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       service.suspendedBy = user.id;
       service.suspendReason = body.reason;
       service.updatedAt = now();
+      recordServiceStop(store, service, { at: service.updatedAt, actorId: user.id, reason: body.reason });
       audit(store, {
         actor: user,
         action: "supplier_service.suspend",
@@ -6200,6 +6206,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (!service) return send(res, 404, { error: "service_not_found" });
       if (service.supplierId !== user.id) return send(res, 403, { error: "forbidden" });
       // Withdrawal never cancels in-flight orders — only removes from new matching
+      keepStopBeforeShopChange(store, service, now());
       service.state = "withdrawn";
       service.withdrawnAt = now();
       service.updatedAt = now();
@@ -9177,12 +9184,14 @@ async function runLifecycleWork() {
       },
       () => sweepDispatchOffers(true),
       async () => {
+        // Judge the deadline on the same clock expireShopAcceptances uses, so
+        // the preflight never takes the domain lock for work the sweep skips.
         const candidate = await database.query(`SELECT 1 FROM orders
           WHERE ${activeOrderSql('orders.id')} AND state = 'supplier_assigned' AND supplier_id IS NOT NULL AND (
             data->'shopAcceptance' IS NULL
             OR data #>> '{shopAcceptance,supplierId}' IS DISTINCT FROM supplier_id
             OR (data #>> '{shopAcceptance,status}' = 'pending'
-              AND (data #>> '{shopAcceptance,deadlineAt}')::timestamptz <= now())) LIMIT 1`);
+              AND (data #>> '{shopAcceptance,deadlineAt}')::timestamptz <= $1::timestamptz)) LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;
         await enqueueMutation(async () => {
           const store = await load();
