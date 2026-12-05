@@ -2001,6 +2001,11 @@ change the product code and its manual selection policy.
   window after the shop accepts. If it declines or times out, the unpaid request
   uses the price discussion's Disagree choices. Products with
   `requiresManualSelection: true` go directly to the map.
+  Shop owners, managers and staff see `expressOrder.fileReplacementResend: true`
+  on that successor offer and `false` on every other accept-first Express
+  order, including a successor at another shop after a paid replacement
+  refund. Use it to show the current-file preview and the unpaid re-send
+  outcome; it carries no money, proof or client contact.
 - When the client confirms `no_shop_price` during the initial Pay window, the
   same `orderId` returns to `supplier_assigned`. The shop acceptance is
   withdrawn, `expressOrder.payBy` and `expressOrder.payment.options` become
@@ -2079,6 +2084,11 @@ Shop print settings, production items, and artwork reads are empty during the
 hold. The shop cannot download either file through this order. The hold omits
 the amount, proof, and proposed file. Confirmation replaces the hold with the
 usual `fileReplacement.pending` shop offer.
+
+Opening the window, submitting or rejecting a receipt, cancellation, expiry,
+and confirmation each send identifier-only `orders` and `jobs` invalidations
+to every active member of the assigned shop, as well as the shop account.
+Removed members receive none. Refetch the order or job list on that event.
 
 The client can close an unsubmitted window with
 `POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.

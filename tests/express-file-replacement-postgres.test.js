@@ -148,7 +148,8 @@ test('the rollout defaults off and released clients can pay without acknowledgin
 });
 
 test('unpaid replacement re-sends to the same shop with a fresh one-minute deadline', { skip }, async t => {
-  const { db, lineId, api, orderId, waitForStorage } = await setup(t);
+  const { db, lineId, api, orderId, waitForStorage } = await setup(t, { configure: addStaff });
+  for (const job of await shopViews(api, '/orders/' + orderId, orderId)) assert.equal(job.expressOrder.fileReplacementResend, false);
   const { rows: [before] } = await db.query('SELECT data->\'shopAcceptance\' AS offer FROM orders WHERE id=$1', [orderId]);
   assert.equal(before.offer.deadlineAt, at(60));
   await waitForStorage();
@@ -168,6 +169,12 @@ test('unpaid replacement re-sends to the same shop with a fresh one-minute deadl
   assert.equal(sent.body.expressOrder.currentSupplierId, 'supplier');
   assert.equal(sent.body.expressOrder.acceptBy, at(60));
   assert.equal(sent.body.expressOrder.printSettings[0].fileId, 'new_art');
+  // The shop app needs this work-only disposition to present the re-sent file and its unpaid outcome.
+  for (const job of await shopViews(api, '/orders/' + sent.body.orderId, sent.body.orderId)) {
+    assert.equal(job.expressOrder.fileReplacementResend, true);
+    assert.equal(job.expressOrder.printSettings[0].fileId, 'new_art');
+  }
+  assert.equal((await api('client', 'GET', '/orders/' + sent.body.orderId)).body.order.expressOrder.fileReplacementResend, undefined);
   assert.equal((await api('supplier', 'GET', '/files/discussion_art')).status, 403);
   assert.equal((await api('supplier', 'GET', '/files/discussion_art/download-url')).status, 403);
   assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 200);
@@ -905,6 +912,10 @@ test('a refused paid Plans replacement refunds both collections before opening t
   assert.equal(moved.status, 200, JSON.stringify(moved.body));
   assert.equal(moved.body.expressOrder.money.printedPages, 24);
   assert.equal(moved.body.expressOrder.payment.status, 'not_submitted');
+  // A paid-refund successor has replacement history but is not a same-shop re-send.
+  const successor = await api('replacement', 'GET', '/orders/' + moved.body.orderId);
+  assert.equal(successor.status, 200, JSON.stringify(successor.body));
+  assert.equal(successor.body.order.expressOrder.fileReplacementResend, false);
 });
 
 test('an unpriced Plans replacement records exactly the verified original payment as owed', { skip }, async t => {

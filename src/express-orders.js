@@ -162,6 +162,8 @@ export function publicExpress(order,user) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+    // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
+    if (shop) result.fileReplacementResend = e.fileReplacementResend === true;
   }
   if(e.acceptFlow===2)Object.assign(result,acceptFirstProjection(order,{own,staff,shop}));
   else if ((own || staff) && e.fileReplacementRefund) {
