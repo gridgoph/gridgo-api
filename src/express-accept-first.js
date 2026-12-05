@@ -344,6 +344,13 @@ export function openRefundedReplacementChoices(store, order, ctx) {
 export function openUnpricedReplacementChoices(store, order, row, ctx) {
   if (discussionActive(order)) resolvePriceDiscussion(store, order, 'cancelled', ctx);
   order.shopAcceptance.status = 'withdrawn';
+  if (order.state === 'awaiting_initial_payment') {
+    order.state = 'supplier_assigned';
+    delete order.expressOrder.payBy;
+    delete order.expressOrder.paymentOptions;
+    order.timeline.push({ at: ctx.at, state: order.state, by: ctx.actor.id,
+      note: 'Payment window closed because the shop has no price for the replacement file.' });
+  }
   order.expressOrder.fileReplacementChoiceId = row.id;
   return openDisagreeChoices(store, order, ctx, row.product.requiresManualSelection || order.expressOrder.product?.requiresManualSelection, ctx.at);
 }

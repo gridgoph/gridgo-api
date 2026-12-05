@@ -1993,13 +1993,25 @@ change the product code and its manual selection policy.
   chooses to continue to Disagree after an unpriced quote. The send reprices
   under the order lock. A mismatched expected amount or a newly priced
   `confirmNoShopPrice` request returns `409 express_file_replacement_quote_changed`.
-- **Before the first payment is submitted.** Follow the returned new `orderId`.
+- **Before the first payment is submitted.** For a re-send to the same shop,
+  follow the returned new `orderId`.
   The superseded order points to the successor in `expressOrder.request.nextOrderId`.
   The same shop receives a fresh one-minute offer and uses the existing accept
   or price discussion routes. This also applies during the original open Pay
   window after the shop accepts. If it declines or times out, the unpaid request
   uses the price discussion's Disagree choices. Products with
   `requiresManualSelection: true` go directly to the map.
+- When the client confirms `no_shop_price` during the initial Pay window, the
+  same `orderId` returns to `supplier_assigned`. The shop acceptance is
+  withdrawn, `expressOrder.payBy` and `expressOrder.payment.options` become
+  null, and the initial installment stays `not_submitted`. Follow
+  `expressOrder.reroute`. Plans open `discussion_map` directly. Standard
+  Documents offer `discussion_choice` while the round has another slot.
+  Choose `find_shop` to open the map. Load `GET /orders/:id/express/reroute/shops`
+  and send `pick` with the selected shop and quoted total to
+  `POST /orders/:id/express/reroute`. Follow the returned successor order
+  for the proposed file. Its Pay window opens when the new shop accepts.
+  On review orders the successor's initial installment stays simulated.
 - **After payment, before Printing.** For a same or lower quote, the order
   retains its paid total, fee, allocations, and shop earnings. The shop receives
   a one-minute replacement offer with no additional payment. Original invoice
