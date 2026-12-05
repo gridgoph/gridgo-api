@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore } from '../src/postgres-store.js';
+import { loadHotReadStore, loadStore, saveStore } from '../src/postgres-store.js';
 import { startListingReview } from '../src/catalog-review-state.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { createSignupDocuments } from '../src/document-capabilities.js';
 import { fixture, AT, id } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
+import { instrument } from './fixtures/order-reads.js';
+import { routeWaitingShops } from '../src/waiting-shops.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 
 const skip = !process.env.DATABASE_URL;
@@ -185,10 +187,15 @@ function completeLegacySignup(store) {
 }
 
 test('a completed legacy shop with a reviewed per-page document price can be approved and seen on the map', { skip }, async t => {
-  const { api } = await setup(t, store => {
+  const { db, api } = await setup(t, store => {
     completeLegacySignup(store);
     for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) item.reviewStatus = 'approved';
+    store.catalogItemPhotos = store.catalogItemPhotos.filter(photo => photo.catalogItemId !== 'item_supplier');
   }, 'supplier');
+  // A flyer outside the document graph still counts toward the legacy checklist.
+  assert.ok(!ok(await api('ops','GET',base)).shops.some(shop => shop.shopId === 'supplier'));
+  await db.query(`INSERT INTO supplier_catalog_item_photos (catalog_item_id,file_id,sort_order,created_at)
+    VALUES ('item_supplier','photo_supplier',0,$1)`, [AT]);
   const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
   assert.equal(row.finishedAt,null);
   assert.equal(row.standardListingsWaiting,0);
@@ -422,6 +429,119 @@ test('approved legacy shops without a signup appear only while their Express doc
   await db.query(`UPDATE users SET account_status='removed',account_status_at=now(),
     account_status_by='admin',account_status_reason='Closed account' WHERE id='supplier'`);
   assert.deepEqual(await rows(),[]);
+});
+
+test('settings switch visibility requires the selected role and a current Super Admin membership', {skip}, async t => {
+  const { db, api } = await setup(t);
+  await db.query("INSERT INTO user_role_memberships(user_id,role,created_at) VALUES ('admin','ops_admin',now())");
+  const read = async role => ok(await api('admin','GET','/settings',undefined,
+    {headers:role ? {'x-gridgo-role':role} : {}})).settings;
+  assert.deepEqual((await read('super_admin')).supplierOnboarding,{autoApproveDocuments:false,unverifiedShopsEnabled:false});
+  assert.equal(Object.hasOwn(await read('ops_admin'),'supplierOnboarding'),false);
+  await db.query("DELETE FROM user_role_memberships WHERE user_id='admin' AND role='super_admin'");
+  assert.equal((await db.query("SELECT role FROM users WHERE id='admin'")).rows[0].role,'super_admin');
+  assert.equal(Object.hasOwn(await read(),'supplierOnboarding'),false);
+});
+
+test('adding an A3 option through the catalogue excludes a signup standard listing from the confirmed approval', {skip}, async t => {
+  let editedId, groupId;
+  const {db,api} = await setup(t,store => {
+    const item = store.catalogItems.find(i => i.supplierId === 'supplier' && i.signupDocumentStandard);
+    editedId = item.id;
+    groupId = store.catalogOptionGroups.find(g => g.catalogItemId === editedId && g.name === 'Paper size').id;
+    const capability = store.supplierServices.find(s => s.id === item.supplierServiceId).documentCapabilities;
+    capability.papers.push('a3');
+    capability.pricesMinor.a3 = {bw:600,light:800,full:1000};
+  });
+  const row = async () => ok(await api('admin','GET',base)).shops.find(s => s.shopId === 'supplier');
+  const before = await row();
+  assert.ok(before.pendingStandardListings.some(i => i.id === editedId));
+  const added = await api('supplier','POST','/me/catalog-option-groups/'+groupId+'/options',
+    {expectedVersion:1,label:'A3',sortOrder:1,priceModifierMinor:500});
+  assert.equal(added.status,201,JSON.stringify(added.body));
+  const after = await row();
+  assert.deepEqual(after.pendingStandardListings,before.pendingStandardListings.filter(i => i.id !== editedId));
+  assert.equal(after.listingsWaiting,4);
+  const bulk = ok(await api('admin','POST',base+'/approve',{shops:[
+    {...inputFor(after),expectedStandardListings:before.pendingStandardListings},
+    {...inputFor(after),expectedStandardListings:after.pendingStandardListings},
+  ]})).results;
+  assert.deepEqual([bulk[0].status,bulk[0].error],[409,'waiting_shop_stale']);
+  assert.deepEqual(bulk[1].approvedListingIds,after.pendingStandardListings.map(i => i.id));
+  const revised = (await loadStore(db)).catalogItems.find(i => i.id === editedId);
+  assert.equal(revised.signupDocumentStandard,true);
+  assert.equal(revised.reviewStatus,'pending');
+});
+
+test('completed approved shops retain Express diagnostics alongside unrelated catalogue reviews', {skip}, async t => {
+  const {db,api} = await setup(t,store => {
+    Object.assign(store.approvalCases.find(c => c.userId === 'supplier'),{status:'approved',decidedAt:AT});
+    store.catalogItems.find(i => i.id === 'item_supplier').reviewStatus = 'pending';
+    for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) {
+      Object.assign(item,{reviewStatus:'approved',express:false});
+    }
+  });
+  const row = async () => ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  const disabled = await row();
+  assert.deepEqual([disabled.listingsWaiting,disabled.documentPricesSet,disabled.printLayoutsSet,disabled.blockingReason],
+    [1,true,true,'express_off']);
+  await db.query("DELETE FROM supplier_catalog_items WHERE supplier_id='supplier' AND subcategory_code='document_printing'");
+  await db.query("UPDATE supplier_catalog_items SET review_status='needs_revision',review_reason='Revise',reviewed_by='admin',reviewed_at=now() WHERE id='item_supplier'");
+  const missing = await row();
+  assert.deepEqual([missing.listingsNeedingRevision,missing.listingCount,missing.documentPricesSet,missing.printLayoutsSet,missing.blockingReason],
+    [1,1,false,false,'no_document_listing']);
+});
+
+test('an explicit empty listing selection rejects a stale shop-only approval on both routes', {skip}, async t => {
+  const {api,db} = await setup(t,store => {
+    for (const i of store.catalogItems.filter(i => i.supplierId === 'supplier')) i.reviewStatus = 'approved';
+  });
+  const row = ok(await api('ops','GET',base)).shops.find(s => s.shopId === 'supplier');
+  assert.deepEqual(row.pendingStandardListings,[]);
+  const input = {...inputFor(row),expectedStandardListings:[]};
+  const path = base+'/supplier/approve';
+  assert.equal(ok(await api('admin','POST',path,input)).outcome,'approved');
+  const single = await api('admin','POST',path,input);
+  assert.deepEqual([single.status,single.body.error],[409,'waiting_shop_stale']);
+  const [bulk] = ok(await api('admin','POST',base+'/approve',{shops:[input]})).results;
+  assert.deepEqual([bulk.status,bulk.error],[409,'waiting_shop_stale']);
+  assert.equal(ok(await api('admin','POST',path,inputFor(row))).outcome,'already_approved');
+  assert.equal((await loadStore(db)).auditLog.filter(e => e.action === 'approval_case.approve').length,1);
+});
+
+test('waiting-shop read volume stays flat as unrelated catalogue boards grow', {skip}, async t => {
+  const { db } = await setup(t, store => {
+    Object.assign(store.approvalCases.find(c => c.userId === 'replacement'),{status:'approved',decidedAt:AT});
+    for (const item of store.catalogItems.filter(i => i.supplierId === 'replacement')) item.reviewStatus = 'approved';
+    for (const service of store.supplierServices.filter(s => s.supplierId === 'replacement')) service.state = 'live';
+  });
+  const project = async store => (await routeWaitingShops({req:{method:'GET'},url:new URL(base,'http://localhost'),canRead:true,store})).body.shops;
+  async function measure() {
+    const trace = instrument(db);
+    const start = performance.now();
+    const store = await loadHotReadStore(trace.db,'clerk_ops',base);
+    const shops = await project(store);
+    const elapsed = performance.now()-start;
+    assert.deepEqual(shops, await project(await loadStore(db)));
+    assert.deepEqual(shops.map(r => r.shopId),['supplier']);
+    return {rows:trace.queries.reduce((total,q) => total+q.rows,0),queries:trace.queries.length,elapsed};
+  }
+  const initial = await measure();
+  let previous = 0;
+  for (const size of [100,1000]) {
+    await db.query(`INSERT INTO supplier_catalog_items(id,supplier_id,supplier_service_id,subcategory_code,name,base_price_minor,sort_order,review_status,created_at,updated_at)
+      SELECT 'board_'||n, supplier_id,supplier_service_id,subcategory_code,'Board '||n,base_price_minor,n,'approved',now(),now()
+      FROM supplier_catalog_items CROSS JOIN generate_series($1::int,$2::int) n WHERE id='item_replacement'`,[previous+1,size]);
+    await db.query(`INSERT INTO supplier_catalog_option_groups(id,catalog_item_id,name,sort_order,created_at,updated_at)
+      SELECT 'group_'||n,'board_'||n,'Stock',0,now(),now() FROM generate_series($1::int,$2::int) n`,[previous+1,size]);
+    await db.query(`INSERT INTO supplier_catalog_options(id,option_group_id,label,sort_order,created_at,updated_at)
+      SELECT 'option_'||n,'group_'||n,'Plain',0,now(),now() FROM generate_series($1::int,$2::int) n`,[previous+1,size]);
+    const measured = await measure();
+    assert.equal(measured.rows,initial.rows);
+    assert.equal(measured.queries,initial.queries);
+    t.diagnostic(size+' additional listings with options: '+measured.rows+' SQL rows, '+measured.queries+' queries, '+measured.elapsed.toFixed(1)+' ms');
+    previous = size;
+  }
 });
 
 test('supplier onboarding audit filters actual changes before limiting and retains both booleans', { skip }, async t => {

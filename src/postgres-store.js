@@ -1424,6 +1424,7 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
 async function readCatalogueGraph(graph, actorIds, {
   supplierIds = null, listingSupplierIds = supplierIds, itemIds = null, fileId = null, subcategoryCode = null,
   ratings = true, listingOnly = false, recoveryOnly = false, pendingDocumentItems = false, callerUsers, summaryOnly = false,
+  includeShopMedia = !listingOnly,
 } = {}) {
   const { loaded, read } = graph;
   if (fileId) {
@@ -1462,7 +1463,7 @@ async function readCatalogueGraph(graph, actorIds, {
     await read(name, 'WHERE catalog_item_id = ANY($1::text[])', [items]);
   }
   await read('supplier_catalog_options', 'WHERE option_group_id = ANY($1::text[])', [loaded.supplier_catalog_option_groups.map(row => row.id)]);
-  if (!listingOnly) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+  if (includeShopMedia) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   const photos = loaded.supplier_catalog_items.flatMap(row => row.approved_snapshot?.catalogItemPhotos || []).map(row => row.fileId);
   if (ratings) {
     await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
@@ -2952,15 +2953,28 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {
       if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
       // Legacy approved shops may have no signup or listings at all.
-      const { rows } = await database.query(`SELECT c.user_id FROM approval_cases c
-        JOIN users u ON u.id = c.user_id WHERE c.kind = 'supplier' AND (
+      const { rows } = await database.query(`SELECT c.user_id, catalogue.*,
+        CASE WHEN s.supplier_id IS NOT NULL AND s.steps->>'finish' IS NULL AND s.steps #>> '{prints,documents,pricesMinor}' IS NULL
+          THEN EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=c.user_id
+            AND NOT EXISTS (SELECT 1 FROM supplier_catalog_item_photos p WHERE p.catalog_item_id=i.id))
+          ELSE false END AS missing_photo
+        FROM approval_cases c JOIN users u ON u.id=c.user_id
+        LEFT JOIN supplier_signups s ON s.supplier_id=c.user_id
+        CROSS JOIN LATERAL (SELECT count(*) AS listing_count,
+          count(*) FILTER (WHERE i.review_status='pending') AS waiting,
+          count(*) FILTER (WHERE i.review_status='needs_revision') AS revisions,
+          array_agg(i.id) FILTER (WHERE i.subcategory_code='document_printing'
+            OR i.approved_snapshot #>> '{item,subcategoryCode}'='document_printing') AS documents
+          FROM supplier_catalog_items i WHERE i.supplier_id=c.user_id AND i.quote_request_id IS NULL) catalogue
+        WHERE c.kind = 'supplier' AND (
           (c.status = 'approved' AND u.account_status = 'active')
-          OR EXISTS (SELECT 1 FROM supplier_signups s WHERE s.supplier_id = c.user_id)
+          OR s.supplier_id IS NOT NULL
         )`);
       const shops = rows.map(row => row.user_id);
       if (!shops.length) return graph.finish();
       await read('supplier_signups', 'WHERE supplier_id = ANY($1::text[])', [shops]);
-      await readCatalogueGraph(graph, ids, { supplierIds: shops, ratings: false, recoveryOnly: true });
+      await readCatalogueGraph(graph, ids, { supplierIds: shops, itemIds: rows.flatMap(row => row.documents || []),
+        ratings: false, recoveryOnly: true, summaryOnly: true, includeShopMedia: false });
       // Legacy signup completion derives from owner, team and payout facts.
       await read('shop_team_settings', 'WHERE shop_id = ANY($1::text[])', [shops]);
       await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [shops]);
@@ -2971,7 +2985,12 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
           [loaded.files.map(row => row.file_id), homes]);
         await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
       }
-      return graph.finish();
+      const store = graph.finish();
+      store.waitingShopCounts = new Map(rows.map(row => [row.user_id, {
+        listingCount: row.listing_count, listingsWaiting: row.waiting, listingsNeedingRevision: row.revisions,
+        listingMissingPhoto: row.missing_photo,
+      }]));
+      return store;
     }
     if (isShopMapVisibilityPath(pathname)) {
       const staff = loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role));

@@ -1123,7 +1123,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     pricingPaymentFeeBps: _pricingPaymentFeeBps,
     ...rest
   } = settings || {};
-  if (user?.role !== 'super_admin') delete rest.supplierOnboarding;
+  if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) delete rest.supplierOnboarding;
   if (!['ops_admin', 'super_admin'].includes(user?.role)) {
     delete rest.expressRates;
     delete rest.expressCheckout;

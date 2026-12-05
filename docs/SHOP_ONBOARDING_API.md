@@ -64,7 +64,7 @@ Super Admin and Operations can read `GET /ops/supplier-onboarding/waiting-shops`
 | `service_not_live` | Open the owning service line to review or restore it |
 | `item_inactive` | Open the listing to review its visibility or take-down |
 
-On catalogue setup rows, saved document prices and supported layouts are reported independently of the shop and listing Express switches. Fix the blocker through the existing shop or catalogue setup. The row disappears once an eligible variant is live with Express enabled, unless a review is still pending or returned. A shop missing a completed signup gets `404 waiting_shop_not_found` if submitted to an approval endpoint.
+On catalogue setup rows, saved document prices and supported layouts are reported independently of the shop and listing Express switches. Fix the blocker through the existing shop or catalogue setup. A pending or returned nonstandard listing contributes to the review counts even when the row shows an Express setup blocker. Once an eligible variant is live with Express enabled, only shops with outstanding reviews remain in the queue. A shop missing a completed signup gets `404 waiting_shop_not_found` if submitted to an approval endpoint.
 
 The setup columns describe the shop’s saved Express document prices, supported layouts and map pin. Prices use the directory’s paper and colour check, including a positive per-page price with selected options on older listings. Pending nonstandard listings and private revisions can supply these facts. An approved legacy shop whose only configured listings still need review therefore shows both setup columns as true and `manual_listing_review_required`.
 
@@ -74,7 +74,7 @@ The combined action checks the same public catalogue requirements as Express aga
 
 ### Approve shop and listings
 
-Use `pendingStandardListings` to load and show exactly the listed ID/version pairs for photo review. The API orders them by ID. If a listing’s current version differs from the row, reload before confirming.
+Use `pendingStandardListings` to load and show exactly the listed ID/version pairs for photo review. The API orders them by ID. The selection includes only standard signup papers with their own saved rates. Adding an active A3 or unpriced paper option sends that listing to ordinary Listing reviews. If a listing’s current version differs from the row, reload before confirming.
 
 Super Admin submits `POST /ops/supplier-onboarding/waiting-shops/:shopId/approve` with the row's `reviewVersion`. When any selected standard listing has photos, review them and send `photosUnbranded: true`. If every selected listing is photo-free, the field may be omitted or false. A mixed set with any photos still requires attestation.
 
@@ -82,9 +82,9 @@ Super Admin submits `POST /ops/supplier-onboarding/waiting-shops/:shopId/approve
 {"reviewVersion":"<version from GET>","expectedStandardListings":[{"id":"sci_a","version":1},{"id":"sci_b","version":3},{"id":"sci_c","version":1}],"photosUnbranded":true}
 ```
 
-Send `expectedStandardListings` in the single request or each bulk selection to bind the photo attestation to the exact reviewed set. The API compares IDs and versions under the mutation lock. Missing, extra, duplicate or changed pairs return `409 waiting_shop_stale` for that shop before any writes, including a replay after the listings have been approved. Pair order is immaterial. Clients that omit this optional field keep the existing version check and retry behavior.
+Send `expectedStandardListings` in the single request or each bulk selection to bind the photo attestation to the exact reviewed set. The API compares IDs and versions under the mutation lock. A changed shop review version or missing, extra, duplicate or changed pairs return `409 waiting_shop_stale` for that shop before any writes, including a replay of an empty selection after another administrator approved the shop. Pair order is immaterial. Clients that omit this optional field keep the existing version check and retry behavior.
 
-Success returns `200 {"shopId":"usr_shop","outcome":"approved","approvedListingIds":["sci_1","sci_2"]}`. The decision uses the same service publication, audit, notifications, listing version increments and photo checks as Shop verification and Listing reviews. A3, custom products, finishing, and returned revisions remain in their own review flows. A retry after successful publication returns `already_approved` and an empty array when the case is approved and no standard listing awaits review. A new pending review requires a fresh row version. The next Express map read uses the committed reviews and the shop's existing audience, eligibility and availability settings.
+Success returns `200 {"shopId":"usr_shop","outcome":"approved","approvedListingIds":["sci_1","sci_2"]}`. The decision uses the same service publication, audit, notifications, listing version increments and photo checks as Shop verification and Listing reviews. A3, custom products, finishing, and returned revisions remain in their own review flows. For clients that omit the explicit selection, a retry after successful publication returns `already_approved` and an empty array when the case is approved and no standard listing awaits review. A new pending review requires a fresh row version. The next Express map read uses the committed reviews and the shop's existing audience, eligibility and availability settings.
 
 For bulk approval send `POST /ops/supplier-onboarding/waiting-shops/approve` with `{"shops":[{"shopId":"usr_shop","reviewVersion":"<version from GET>","photosUnbranded":true}]}`. Send 1–50 rows. The response is `200 {"results":[...]}` in request order. Each element is a single success object or `{"shopId":"usr_shop","status":409,"error":"no_map_pin"}` with any manual review details. One shop's refusal contributes no case, listing, audit or inbox writes. The successful rows commit together.
 
@@ -97,7 +97,7 @@ For bulk approval send `POST /ops/supplier-onboarding/waiting-shops/approve` wit
 
 ### Last ten switch changes
 
-Only the Super Admin projection of `GET /settings` includes `settings.supplierOnboarding`. Other signed-in roles retain their existing settings views without the two switches.
+`GET /settings` includes `settings.supplierOnboarding` when the effective request role is Super Admin and the account currently holds that membership. A dual-role administrator reading as Operations gets the Operations projection.
 
 Super Admin reads `GET /audit?settingsSection=supplierOnboarding&limit=10`. The existing `{audit,limit,offset,nextOffset}` response carries `actorId`, `actorName`, `at`, `reason`, and `before.supplierOnboarding` / `after.supplierOnboarding`. The filter applies before paging and compares the two switch values. Saving the same values or editing an unrelated setting contributes no entry.
 
