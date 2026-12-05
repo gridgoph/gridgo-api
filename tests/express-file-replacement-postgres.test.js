@@ -12,6 +12,7 @@ import { expressPrintRequest } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
+import { invalidateAudienceIds, takeQueuedInvalidates } from '../src/notifications.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 
 const skip = !process.env.DATABASE_URL;
@@ -93,6 +94,38 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
     assert.ok(storageReady, 'the fixture storage server should be ready');
   }
   return { db, api, orderId, path, lineId, waitForStorage, independentOrder, post: (actor, action, body = {}) => api(actor, 'POST', `${path}/express/${action}`, body) };
+}
+
+const staffContext = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
+const addStaff = store => store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+// Fresh owner order read and separately signed-in staff job-list read of the same held job.
+async function shopViews(api, path, orderId) {
+  const owner = (await api('supplier', 'GET', path)).body.order;
+  const staff = (await api('other', 'GET', '/jobs', null, staffContext)).body.jobs.find(job => job.id === orderId);
+  return [owner, staff];
+}
+// Collects committed realtime frames; take() returns who was pinged for this order since the last take.
+async function realtimeFrames(t) {
+  const { default: pg } = await import('pg');
+  const listener = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  const frames = [];
+  await listener.connect();
+  await listener.query('LISTEN gridgo_realtime_v1');
+  listener.on('notification', message => frames.push(JSON.parse(message.payload)));
+  t.after(() => listener.end());
+  return async orderId => {
+    await delay(100);
+    const hits = frames.splice(0).filter(frame => frame.kind === 'invalidate' && frame.payload.id === orderId);
+    return resource => new Set(hits.filter(frame => frame.payload.resource === resource).map(frame => frame.userId));
+  };
+}
+function assertShopTeamPinged(pinged, label) {
+  for (const resource of ['orders', 'jobs']) {
+    const ids = pinged(resource);
+    assert.ok(ids.has('supplier'), `${label}: owner ${resource}`);
+    assert.ok(ids.has('other'), `${label}: staff ${resource}`);
+    assert.ok(!ids.has('rider'), `${label}: removed member ${resource}`);
+  }
 }
 
 const file = (fileId, pageRange, paper = 'a4', copies = 1) =>
@@ -424,8 +457,10 @@ for (const example of [
       configure: store => {
         const proof = store.files.find(row => row.fileId === 'review_payment');
         store.files.push({ ...structuredClone(proof), fileId: 'topup_payment', objectKey: 'client/topup.jpg' });
+        store.files.push({ ...structuredClone(proof), fileId: 'unreadable_topup', objectKey: 'client/unreadable-topup.jpg' });
         store.files.push({ ...structuredClone(proof), fileId: 'shop_transfer_receipt', ownerId: 'ops',
           purpose: 'payout_receipt', objectKey: 'ops/shop-transfer.jpg' });
+        addStaff(store);
       },
     });
     await payOrder(api, path);
@@ -459,8 +494,20 @@ for (const example of [
     assert.equal((await api('supplier', 'GET', '/files/third_art')).status, 403);
     assert.equal((await api('supplier', 'POST', path + '/transition', { state: 'production' })).body.error,
       'express_file_replacement_pending');
+    const firstProof = await api('client', 'POST', payPath, {
+      expectedVersion: payment.version, reference: 'REPLACEMENT-UNREADABLE', proofFileId: 'unreadable_topup',
+    });
+    assert.equal(firstProof.status, 200, JSON.stringify(firstProof.body));
+    const rejected = await api('ops', 'POST', payPath + '/reject', {
+      expectedVersion: firstProof.body.changeRequest.version, reason: 'Receipt unreadable',
+    });
+    assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+    // A timely rejection gives the shop back the client's remaining receipt deadline.
+    for (const job of await shopViews(api, path, orderId)) {
+      assert.deepEqual(job.expressOrder.fileReplacement.workHold, { reason: 'awaiting_client_top_up', deadlineAt: at(300) });
+    }
     const submitted = await api('client', 'POST', payPath, {
-      expectedVersion: payment.version, reference: 'REPLACEMENT-DIFFERENCE', proofFileId: 'topup_payment',
+      expectedVersion: rejected.body.changeRequest.version, reference: 'REPLACEMENT-DIFFERENCE', proofFileId: 'topup_payment',
     });
     assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
     const underReview = (await api('supplier', 'GET', path)).body.order.expressOrder;
@@ -477,6 +524,12 @@ for (const example of [
     const offered = (await api('supplier', 'GET', path)).body.order.expressOrder;
     assert.equal(offered.fileReplacement.workHold, undefined);
     assert.equal(offered.fileReplacement.pending.printSettings.fileId, 'new_art');
+    // Verified payment ends the hold, but production waits for the shop's review of the new file.
+    for (const state of ['production', 'ready_for_dispatch']) {
+      const refused = await api('supplier', 'POST', path + '/transition', { state });
+      assert.equal(refused.status, 409, JSON.stringify(refused.body));
+      assert.equal(refused.body.error, 'express_file_replacement_pending');
+    }
     const { pending } = (await api('client', 'GET', path)).body.order.expressOrder.fileReplacement;
     assert.equal(pending.answerBy, at(60));
     assert.equal(pending.differencePaidMinor, difference);
@@ -873,15 +926,15 @@ test('an unpriced Plans replacement records exactly the verified original paymen
 
 test('an unsubmitted QR top-up can be cancelled or expires at five minutes without sending artwork', { skip }, async t => {
   const { api, db, path, lineId, post, orderId } = await setup(t, { configure: store => {
-    store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+    addStaff(store);
+    store.shopMemberships.push({ shopId: 'supplier', userId: 'rider', role: 'staff', status: 'removed', createdAt: AT, updatedAt: AT });
   } });
   await payOrder(api, path);
+  const pinged = await realtimeFrames(t);
   const input = { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 };
   const first = await post('client', 'file-replacement', input);
-  const staffContext = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
-  const owner = (await api('supplier', 'GET', path)).body.order;
-  const staff = (await api('other', 'GET', '/jobs', null, staffContext)).body.jobs.find(job => job.id === orderId);
-  for (const job of [owner, staff]) {
+  assertShopTeamPinged(await pinged(orderId), 'hold opened');
+  for (const job of await shopViews(api, path, orderId)) {
     assert.deepEqual(job.expressOrder.fileReplacement.workHold, { reason: 'awaiting_client_top_up', deadlineAt: at(300) });
     assert.equal(job.expressOrder.fileReplacement.pending, null);
     assert.equal(job.expressOrder.fileReplacement.latest, null);
@@ -899,8 +952,10 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   assert.equal((await post('supplier', 'file-replacement/respond', {
     id: first.body.expressOrder.fileReplacement.payment.id, decision: 'decline',
   })).body.error, 'express_file_replacement_not_pending');
+  await pinged(orderId);
   const cancelled = await post('client', 'file-replacement/cancel-payment', { id: first.body.expressOrder.fileReplacement.payment.id });
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assertShopTeamPinged(await pinged(orderId), 'hold cancelled');
   assert.equal(cancelled.body.expressOrder.fileReplacement.changesLeft, 2);
   assert.equal(cancelled.body.expressOrder.fileReplacement.latest.shopAnswer, 'payment_cancelled');
   const resumed = (await api('supplier', 'GET', path)).body.order.expressOrder;
@@ -909,6 +964,7 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   assert.equal(resumed.printSettings[0].fileId, 'discussion_art');
   const opened = await post('client', 'file-replacement', input);
   assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  assertShopTeamPinged(await pinged(orderId), 'hold reopened');
   const payPath = path + '/change-requests/' + opened.body.expressOrder.fileReplacement.payment.changeId + '/payment';
   const expiredApi = await apiForTest(t, domainClockEnv(at(300)));
   const lateSubmission = await expiredApi('client', 'POST', payPath, {
@@ -918,8 +974,17 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   assert.ok(['express_payment_expired', 'change_payment_unavailable'].includes(lateSubmission.body.error));
   await db.transaction(async () => {
     const store = await loadStore(db);
-    if (sweepAcceptFirst(store, { at: at(300), id })) await saveStore(db, store);
+    assert.equal(sweepAcceptFirst(store, { at: at(300), id }), true);
+    // The lifecycle tick publishes exactly these queued pings after its commit.
+    const expired = takeQueuedInvalidates(store).filter(event => event.id === orderId);
+    assertShopTeamPinged(resource => new Set(expired.filter(event => event.resource === resource)
+      .flatMap(event => invalidateAudienceIds(store, event))), 'hold expired');
+    await saveStore(db, store);
   });
+  for (const job of await shopViews(api, path, orderId)) {
+    assert.equal(job.expressOrder.fileReplacement?.workHold, undefined);
+    assert.equal(job.expressOrder.printSettings[0].fileId, 'discussion_art');
+  }
   const { order } = (await api('client', 'GET', path)).body;
   assert.equal(order.expressOrder.fileReplacement.latest.shopAnswer, 'payment_expired');
   assert.equal(order.expressOrder.fileReplacement.changesLeft, 2);
