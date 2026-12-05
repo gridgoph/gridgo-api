@@ -203,8 +203,7 @@ function openPayment(store, order, row, quote, basis, options, ctx) {
 /** The top-up work hold changed: refetch pings reach every active member signed in to the assigned shop. */
 function invalidateWorkHold(store, order) {
   queueOrderInvalidate(store, order, ['orders', 'jobs']);
-  const userIds = (store.shopMemberships || []).filter(m => m.shopId === order.supplierId && m.status === 'active').map(m => m.userId);
-  if (userIds.length) for (const resource of ['orders', 'jobs']) queueInvalidate(store, { resource, id: order.id, userIds });
+  if (order.supplierId) for (const resource of ['orders', 'jobs']) queueInvalidate(store, { resource, id: order.id, shopId: order.supplierId });
 }
 
 export function updateReplacementPayment(store, order, change, ctx) {

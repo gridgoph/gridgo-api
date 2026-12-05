@@ -2087,8 +2087,10 @@ usual `fileReplacement.pending` shop offer.
 
 Opening the window, submitting or rejecting a receipt, cancellation, expiry,
 and confirmation each send identifier-only `orders` and `jobs` invalidations
-to every active member of the assigned shop, as well as the shop account.
-Removed members receive none. Refetch the order or job list on that event.
+to every active member of the assigned shop. A stream receives them only in
+supplier context with that shop selected and while the membership is still
+active. Removed members, including a removed primary shop account, receive
+none. Refetch the order or job list on that event.
 
 The client can close an unsubmitted window with
 `POST /orders/:id/express/file-replacement/cancel-payment` and `{id}`.

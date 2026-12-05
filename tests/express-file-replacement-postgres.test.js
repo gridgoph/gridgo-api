@@ -12,7 +12,6 @@ import { expressPrintRequest } from '../src/express-print.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
-import { invalidateAudienceIds, takeQueuedInvalidates } from '../src/notifications.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 
 const skip = !process.env.DATABASE_URL;
@@ -113,10 +112,16 @@ async function realtimeFrames(t) {
   await listener.query('LISTEN gridgo_realtime_v1');
   listener.on('notification', message => frames.push(JSON.parse(message.payload)));
   t.after(() => listener.end());
-  return async orderId => {
-    await delay(100);
-    const hits = frames.splice(0).filter(frame => frame.kind === 'invalidate' && frame.payload.id === orderId);
-    return resource => new Set(hits.filter(frame => frame.payload.resource === resource).map(frame => frame.userId));
+  // Waits (bounded) until `until` holds for the frames seen since the last call.
+  return async (orderId, until = () => true) => {
+    const hits = [];
+    const pinged = resource => new Set(hits.filter(frame => frame.payload.resource === resource).map(frame => frame.userId));
+    const deadline = Date.now() + 15000;
+    do {
+      await delay(100);
+      hits.push(...frames.splice(0).filter(frame => frame.kind === 'invalidate' && frame.payload.id === orderId));
+    } while (!until(pinged) && Date.now() < deadline);
+    return pinged;
   };
 }
 function assertShopTeamPinged(pinged, label) {
@@ -983,15 +988,9 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   });
   assert.equal(lateSubmission.status, 409);
   assert.ok(['express_payment_expired', 'change_payment_unavailable'].includes(lateSubmission.body.error));
-  await db.transaction(async () => {
-    const store = await loadStore(db);
-    assert.equal(sweepAcceptFirst(store, { at: at(300), id }), true);
-    // The lifecycle tick publishes exactly these queued pings after its commit.
-    const expired = takeQueuedInvalidates(store).filter(event => event.id === orderId);
-    assertShopTeamPinged(resource => new Set(expired.filter(event => event.resource === resource)
-      .flatMap(event => invalidateAudienceIds(store, event))), 'hold expired');
-    await saveStore(db, store);
-  });
+  // The late API's own sweep timer is the only sweeper: wait for its committed expiry pings.
+  const teamPinged = pinged => ['orders', 'jobs'].every(resource => ['supplier', 'other'].every(user => pinged(resource).has(user)));
+  assertShopTeamPinged(await pinged(orderId, teamPinged), 'hold expired');
   for (const job of await shopViews(api, path, orderId)) {
     assert.equal(job.expressOrder.fileReplacement?.workHold, undefined);
     assert.equal(job.expressOrder.printSettings[0].fileId, 'discussion_art');
@@ -1004,6 +1003,48 @@ test('an unsubmitted QR top-up can be cancelled or expires at five minutes witho
   const store = await loadStore(db);
   assert.equal(store.orderChangePayments.filter(row => row.orderId === orderId).length, 0);
   assert.equal(store.refundRequests.length, 0);
+});
+
+async function openStream(t, api, user, shopId) {
+  const abort = new AbortController();
+  t.after(() => abort.abort());
+  const res = await api(user, 'GET', '/notifications/stream', null, {
+    headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': shopId }, stream: true, signal: abort.signal });
+  assert.equal(res.status, 200);
+  let text = '';
+  const reader = res.body.getReader();
+  (async () => { try { for (;;) { const r = await reader.read(); if (r.done) break; text += new TextDecoder().decode(r.value); } } catch {} })();
+  return () => text;
+}
+
+test('top-up hold pings reach only active members of the assigned shop on that shop\'s stream', { skip }, async t => {
+  const { api, db, path, lineId, post, orderId } = await setup(t, { configure: store => {
+    addStaff(store);
+    store.shopMemberships.push({ shopId: 'replacement', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+    store.shopMemberships.push({ shopId: 'supplier', userId: 'rider', role: 'staff', status: 'removed', createdAt: AT, updatedAt: AT });
+  } });
+  await payOrder(api, path);
+  // The shop's primary account is removed from its own shop; the order stays with the shop.
+  await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at) VALUES('supplier','supplier','owner','removed',$1,$1)
+    ON CONFLICT (shop_id,user_id) DO UPDATE SET status='removed'`, [AT]);
+  const assignedShop = await openStream(t, api, 'other', 'supplier');
+  const otherShop = await openStream(t, api, 'other', 'replacement');
+  const pinged = await realtimeFrames(t);
+  const opened = await post('client', 'file-replacement', { ...replace(lineId, file('new_art', '1-12', 'a4', 2)), expectedTotalMinor: 8650 });
+  assert.equal(opened.status, 200, JSON.stringify(opened.body));
+  const frames = await pinged(orderId, p => p('orders').has('other') && p('jobs').has('other'));
+  for (const resource of ['orders', 'jobs']) {
+    assert.ok(frames(resource).has('other'), 'active staff ' + resource);
+    assert.ok(!frames(resource).has('rider'), 'removed staff ' + resource);
+    assert.ok(!frames(resource).has('supplier'), 'removed primary owner ' + resource);
+  }
+  for (const resource of ['orders', 'jobs']) {
+    const frame = `{"resource":"${resource}","id":"${orderId}"}`;
+    for (let n = 0; n < 200 && !assignedShop().includes(frame); n++) await delay(50);
+    assert.ok(assignedShop().includes(frame), 'assigned shop stream ' + resource);
+  }
+  await delay(300);
+  assert.equal(otherShop().includes(orderId), false, 'a stream for another selected shop gets no order ID');
 });
 
 async function settingsPatch(api, patch) {
