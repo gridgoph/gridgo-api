@@ -53,6 +53,9 @@ test('waiting shop approval honors roles and manual attestation, persists both d
     store.supplierPayoutAccounts.push({ supplierId:'supplier', provider:'other', accountName:'Shop', qrFileId:'payout_qr', updatedAt:AT });
     store.supplierPayoutPolicies.push({ supplierId:'supplier', holder:'business', consent:{accepted:true,wording:'Saved consent',at:AT}, updatedAt:AT });
     store.shopMemberships.push({ shopId:'supplier', userId:'supplier', role:'owner', status:'active', createdAt:AT, updatedAt:AT });
+    const document = store.catalogItems.find(item => item.supplierId === 'supplier' && item.signupDocumentStandard);
+    store.files.push({...store.files.find(f => f.fileId === 'photo_supplier'),fileId:'review_photo',objectKey:'private/review_photo'});
+    store.catalogItemPhotos.push({catalogItemId:document.id,fileId:'review_photo',sortOrder:0,createdAt:AT});
   });
   assert.deepEqual(ok(await api('ops','GET',base)).shops, []);
   const finish = ok(await api('supplier','POST','/me/supplier-signup/finish',{expectedVersion:5}));
@@ -67,13 +70,18 @@ test('waiting shop approval honors roles and manual attestation, persists both d
   assert.deepEqual(shops, ok(await api('admin','GET',base)).shops);
   assert.equal(shops.length, 1);
   const [row] = shops;
+  const expectedScope = (await loadStore(db)).catalogItems
+    .filter(item => item.supplierId === 'supplier' && item.signupDocumentStandard)
+    .map(({id,version}) => ({id,version})).sort((a,b) => a.id.localeCompare(b.id));
   assert.deepEqual({ ...row, reviewVersion: undefined }, { shopId: 'supplier', shopName: 'Fixture shop', signupAt: AT, finishedAt: finish.signup.steps.finish.at,
-    area: 'Pickup', approvalStatus: 'pending', listingsWaiting: 4, standardListingsWaiting: 4, listingsNeedingRevision: 0,
-    documentPricesSet: true, printLayoutsSet: true, mapPinSet: true, blockingReason: null, reviewVersion: undefined });
+    area: 'Pickup', approvalStatus: 'pending', listingCount: 5, listingsWaiting: 4, standardListingsWaiting: 4, listingsNeedingRevision: 0,
+    documentPricesSet: true, printLayoutsSet: true, mapPinSet: true, pendingStandardListings:expectedScope, blockingReason: null, reviewVersion: undefined });
   const input = inputFor(row);
   assert.equal((await api('ops','POST',path,input)).status,403);
   assert.equal((await api('ops','POST',base+'/approve',{shops:[input]})).status,403);
   assert.equal((await api('admin','POST',path,{ ...input, photosUnbranded: false })).body.error, 'photo_review_required');
+  const [unattested] = ok(await api('admin','POST',base+'/approve',{shops:[{shopId:row.shopId,reviewVersion:row.reviewVersion}]})).results;
+  assert.equal(unattested.error,'photo_review_required');
   assert.equal((await api('admin','POST',path,{ ...input, reviewVersion:'0'.repeat(64) })).body.error, 'waiting_shop_stale');
   assert.equal(ok(await api('client','GET',map)).shops.some(shop => shop.supplierId === 'supplier'), false);
   assert.ok(!ok(await api('client','GET',locations)).shops.some(shop => shop.supplierId === 'supplier' && shop.availability === 'open'));
@@ -334,6 +342,88 @@ test('approved shops can clear pending listings while returned revisions stay wi
   assert.equal(audit.filter(e => e.action === 'catalog_item.review').length,3);
 });
 
+test('single and bulk confirmation bind exact standard listing IDs and versions and leave custom document reviews pending', { skip }, async t => {
+  const selections = new Map(), customIds = [];
+  const { db, api } = await setup(t, store => {
+    for (const shopId of ['supplier','replacement']) {
+      const [standard, custom, ...approved] = store.catalogItems.filter(i => i.supplierId === shopId && i.signupDocumentStandard);
+      custom.signupDocumentStandard = false;
+      customIds.push(custom.id);
+      for (const item of approved) item.reviewStatus = 'approved';
+      selections.set(shopId,[{id:standard.id,version:standard.version}]);
+    }
+  });
+  const shops = ok(await api('ops','GET',base)).shops;
+  const confirmation = row => ({shopId:row.shopId,reviewVersion:row.reviewVersion,expectedStandardListings:row.pendingStandardListings});
+  for (const row of shops) {
+    assert.equal(row.listingsWaiting,2);
+    assert.deepEqual(row.pendingStandardListings,selections.get(row.shopId));
+  }
+  const supplier = shops.find(s => s.shopId === 'supplier'), replacement = shops.find(s => s.shopId === 'replacement');
+  const path = base+'/supplier/approve';
+  const [item] = supplier.pendingStandardListings;
+  for (const mismatch of [[],[{id:customIds[0],version:item.version}],[{id:item.id,version:item.version+1}],[item,item]]) {
+    const refused = await api('admin','POST',path,{...confirmation(supplier),expectedStandardListings:mismatch});
+    assert.equal(refused.status,409);
+    assert.equal(refused.body.error,'waiting_shop_stale');
+  }
+  const bulk = ok(await api('admin','POST',base+'/approve',{shops:[
+    {...confirmation(supplier),expectedStandardListings:replacement.pendingStandardListings},{...confirmation(replacement),photosUnbranded:false},
+  ]})).results;
+  assert.deepEqual([bulk[0].status,bulk[0].error],[409,'waiting_shop_stale']);
+  assert.deepEqual(bulk[1].approvedListingIds,[replacement.pendingStandardListings[0].id]);
+  assert.deepEqual(ok(await api('admin','POST',path,confirmation(supplier))).approvedListingIds,[item.id]);
+  assert.equal((await api('admin','POST',path,confirmation(supplier))).status,409);
+  assert.equal(ok(await api('admin','POST',path,inputFor(supplier))).outcome,'already_approved');
+  const saved = await loadStore(db);
+  assert.ok(customIds.every(id => saved.catalogItems.find(i => i.id === id).reviewStatus === 'pending'));
+  assert.equal(saved.auditLog.filter(e => e.action === 'catalog_item.review').length,2);
+  assert.ok(saved.auditLog.filter(e => e.action === 'catalog_item.review').every(e => e.detail.photosUnbranded === false && !e.detail.photoFileIds.length));
+});
+
+test('approved legacy shops without a signup appear only while their Express document setup needs work', { skip }, async t => {
+  const { db, api } = await setup(t, store => {
+    completeLegacySignup(store);
+    store.supplierSignups = [];
+    const approval = store.approvalCases.find(c => c.userId === 'supplier');
+    Object.assign(approval, {status:'approved', decidedAt:AT});
+    store.users.find(u => u.id === 'supplier').verificationStatus = 'approved';
+    for (const item of store.catalogItems.filter(i => i.supplierId === 'supplier' && i.express)) item.reviewStatus = 'approved';
+    store.supplierServices.find(s => s.supplierId === 'supplier' && s.categoryCode === 'document_publication').state = 'live';
+  }, 'supplier');
+  const rows = async () => ok(await api('ops','GET',base)).shops;
+  assert.deepEqual(await rows(),[]);
+  assert.equal(ok(await api('client','GET',locations)).shops.find(s => s.supplierId === 'supplier')?.availability,'open');
+  await db.query("UPDATE supplier_profiles SET express_enabled=false WHERE user_id='supplier'");
+  assert.equal((await rows())[0].blockingReason,'express_off');
+  await db.query("UPDATE supplier_profiles SET express_enabled=true WHERE user_id='supplier'");
+  await db.query("UPDATE supplier_catalog_items SET express=false WHERE supplier_id='supplier'");
+  let row = (await rows())[0];
+  assert.deepEqual([row.blockingReason,row.documentPricesSet,row.printLayoutsSet],['express_off',true,true]);
+  await db.query("UPDATE supplier_catalog_items SET express=true, print_layouts='{}' WHERE supplier_id='supplier' AND subcategory_code='document_printing'");
+  assert.equal((await rows())[0].blockingReason,'no_print_layouts');
+  await db.query("UPDATE supplier_catalog_items SET base_price_minor=0 WHERE supplier_id='supplier' AND express");
+  assert.equal((await rows())[0].blockingReason,'no_document_prices');
+  await db.query("DELETE FROM supplier_catalog_items WHERE supplier_id='supplier' AND express");
+  row = (await rows())[0];
+  assert.equal(row.blockingReason,'no_document_listing');
+  assert.equal(row.listingCount,1);
+  await db.query("DELETE FROM supplier_catalog_items WHERE supplier_id='supplier'");
+  row = (await rows())[0];
+  assert.deepEqual([row.shopId,row.approvalStatus,row.listingCount,row.listingsWaiting,row.standardListingsWaiting,
+    row.documentPricesSet,row.printLayoutsSet,row.mapPinSet,row.finishedAt,row.blockingReason],
+    ['supplier','approved',0,0,0,false,false,true,null,'no_listings']);
+  assert.deepEqual(ok(await api('admin','GET',base)).shops,[row]);
+  assert.deepEqual(row.pendingStandardListings,[]);
+  assert.equal((await api('admin','POST',base+'/supplier/approve',inputFor(row))).body.error,'waiting_shop_not_found');
+  const bulk = ok(await api('admin','POST',base+'/approve',{shops:[inputFor(row)]}));
+  assert.equal(bulk.results[0].error,'waiting_shop_not_found');
+  assert.ok(!(await loadStore(db)).auditLog.some(e => ['approval_case.approve','catalog_item.review'].includes(e.action)));
+  await db.query(`UPDATE users SET account_status='removed',account_status_at=now(),
+    account_status_by='admin',account_status_reason='Closed account' WHERE id='supplier'`);
+  assert.deepEqual(await rows(),[]);
+});
+
 test('supplier onboarding audit filters actual changes before limiting and retains both booleans', { skip }, async t => {
   const { api } = await setup(t, store => {
     store.auditLog.push({ id:id('aud'), at:AT, actorId:'admin', actorRole:'super_admin', action:'settings.operational_update',
@@ -350,7 +440,16 @@ test('supplier onboarding audit filters actual changes before limiting and retai
   }
   for (let i=1;i<=11;i++) await patch({supplierOnboarding:{autoApproveDocuments:i%2===1,unverifiedShopsEnabled:i===11}}, 'Switch '+i);
   await patch({supplierOnboarding:{autoApproveDocuments:true, unverifiedShopsEnabled:true}}, 'No change');
-  await patch({riderOfferTimeoutSeconds:60}, 'Other section');
+  assert.deepEqual(ok(await api('admin','GET','/settings')).settings.supplierOnboarding,
+    {autoApproveDocuments:true,unverifiedShopsEnabled:true});
+  for (const actor of ['ops','supplier','client','rider']) {
+    assert.equal(Object.hasOwn(ok(await api(actor,'GET','/settings')).settings,'supplierOnboarding'),false,actor);
+  }
+  await patch({handoverOtpEnabled:true}, 'Other section');
+  const [other] = ok(await api('admin','GET','/audit?action=settings.operational_update&limit=1')).audit;
+  assert.equal(other.before.handoverOtpEnabled,false);
+  assert.equal(other.after.handoverOtpEnabled,true);
+  assert.deepEqual(other.after.artworkGuidance.subcategories.document_printing,{minimumDpi:300,acceptsRgb:false});
   const {audit} = ok(await api('admin','GET',history));
   assert.deepEqual(audit.map(e=>e.reason),Array.from({length:10},(_,i)=>'Switch '+(11-i)));
   assert.ok(audit.every(e=>e.actorId==='admin' && e.actorName && e.at));

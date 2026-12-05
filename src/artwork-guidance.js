@@ -67,7 +67,7 @@ export function artworkGuidanceSettings(settings) {
   return structuredClone(settings?.artworkGuidance ?? defaultArtworkGuidance());
 }
 
-function validEntry(entry) {
+export function validArtworkGuidanceEntry(entry) {
   return entry && typeof entry === "object" && !Array.isArray(entry)
     && Object.keys(entry).every((key) => ["minimumDpi", "acceptsRgb"].includes(key))
     && (entry.minimumDpi === null || (Number.isSafeInteger(entry.minimumDpi) && entry.minimumDpi >= DPI_MIN && entry.minimumDpi <= DPI_MAX))
@@ -85,13 +85,13 @@ export function validateArtworkGuidance(value, taxonomy, fail) {
       || Object.keys(value).some((key) => !["version", "default", "subcategories"].includes(key))) {
     fail(400, "invalid_artwork_guidance", message, { field: "artworkGuidance" });
   }
-  if (!validEntry(value.default)) fail(400, "invalid_artwork_guidance", message, { field: "artworkGuidance.default" });
+  if (!validArtworkGuidanceEntry(value.default)) fail(400, "invalid_artwork_guidance", message, { field: "artworkGuidance.default" });
   const known = new Set((taxonomy?.subcategories || []).map((row) => row.code));
   for (const [code, entry] of Object.entries(value.subcategories)) {
     if (!known.has(code)) {
       fail(400, "unknown_artwork_guidance_subcategory", "Use a product type code from the taxonomy.", { field: `artworkGuidance.subcategories.${code}` });
     }
-    if (!validEntry(entry)) fail(400, "invalid_artwork_guidance", message, { field: `artworkGuidance.subcategories.${code}` });
+    if (!validArtworkGuidanceEntry(entry)) fail(400, "invalid_artwork_guidance", message, { field: `artworkGuidance.subcategories.${code}` });
   }
   return {
     version: 1,

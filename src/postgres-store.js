@@ -2951,12 +2951,15 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {
       if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
-      await read('supplier_signups', `WHERE supplier_id IS NOT NULL AND (
-        EXISTS (SELECT 1 FROM approval_cases c WHERE c.user_id = supplier_signups.supplier_id AND c.kind = 'supplier' AND c.status <> 'approved')
-        OR EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id = supplier_signups.supplier_id AND i.review_status <> 'approved')
-      )`);
-      const shops = loaded.supplier_signups.map(row => row.supplier_id);
+      // Legacy approved shops may have no signup or listings at all.
+      const { rows } = await database.query(`SELECT c.user_id FROM approval_cases c
+        JOIN users u ON u.id = c.user_id WHERE c.kind = 'supplier' AND (
+          (c.status = 'approved' AND u.account_status = 'active')
+          OR EXISTS (SELECT 1 FROM supplier_signups s WHERE s.supplier_id = c.user_id)
+        )`);
+      const shops = rows.map(row => row.user_id);
       if (!shops.length) return graph.finish();
+      await read('supplier_signups', 'WHERE supplier_id = ANY($1::text[])', [shops]);
       await readCatalogueGraph(graph, ids, { supplierIds: shops, ratings: false, recoveryOnly: true });
       // Legacy signup completion derives from owner, team and payout facts.
       await read('shop_team_settings', 'WHERE shop_id = ANY($1::text[])', [shops]);

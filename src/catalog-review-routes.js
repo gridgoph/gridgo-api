@@ -1,6 +1,7 @@
 import { templateNotice } from './product-template-common.js';
 import { retainApprovedPhotos } from "./catalog-review-state.js";
 import { isQuoteListing } from "./quote-listings.js";
+import { standardSignupDocument } from "./supplier-onboarding.js";
 import { identityHasMembership } from "./authorization-context.js";
 import { CatalogError, assertExpectedVersion, bumpVersion, catalogItemBlockers, catalogGroupsForItem, privateCatalogItem, publicCatalogItem, listingStartersFor } from "./supplier-catalog.js";
 import { privilegedAdminMemberships, queueInvalidate } from "./notifications.js";
@@ -71,8 +72,10 @@ export function prepareCatalogDecision(store, item, body, context) {
     complete(store, item);
     if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
     const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);
-    const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id);
-    if ((!priceOnly || hasPhotos) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
+    const standard = standardSignupDocument(store, item);
+    const hasPhotos = (store.catalogItemPhotos || []).some(photo => photo.catalogItemId === item.id)
+      || (standard && item.templateData?.stockPhotos?.length > 0);
+    if ((hasPhotos || (!priceOnly && !standard)) && body.photosUnbranded !== true) fail(400, "photo_review_required", "Confirm every photo has no watermark, logo or shop branding.");
   } else reason = text(body.reason, "reason", 2000);
 
   return () => {
