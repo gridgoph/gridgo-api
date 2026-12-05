@@ -233,7 +233,7 @@ API and verify the complete map journey on a real phone.
 
 `GET /catalog/shops?view=rider-map` requires the rider role. Each page returns
 `{view: "rider-map", shops: [{supplierId, shopName, shop: {lat, lng, label}}], nextCursor}`.
-Pass the opaque `nextCursor` as `cursor` until it is null. Shops are ordered by supplier ID.
+Pass the opaque `nextCursor` as `cursor` until it is null. Each request checks up to 20 candidate storefronts in stable key order. A page can contain zero pins and still have a continuation.
 
 A pin requires approved supplier standing and a published, eligible listing.
 Express-only storefronts qualify through a listing available for delivery.

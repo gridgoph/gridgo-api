@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore } from '../src/postgres-store.js';
+import { loadStore, readRiderPickupPage, saveStore } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
+import { instrument } from './fixtures/order-reads.js';
 import { AT } from './fixtures/reschedule.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { setupVerification } from './fixtures/supplier-verification.js';
@@ -33,7 +34,7 @@ test('rider map reads live regular and Express storefronts under rider visibilit
     assert.equal(res.status, 200, JSON.stringify(res.body));
     return res.body.shops;
   };
-  const ids = async () => (await read()).map(shop => shop.supplierId);
+  const ids = async () => (await read()).map(shop => shop.supplierId).sort();
   const change = fn => db.transaction(async () => {
     const store = await loadStore(db);
     fn(store);
@@ -114,9 +115,14 @@ test('rider map reads live regular and Express storefronts under rider visibilit
     profile.homePrinter = { startedAt: AT, barangay: 'Private district' };
   });
   assert.deepEqual(await read(), []);
+  // A stale legacy primary role selects "rider" implicitly even after membership removal.
+  await db.query("DELETE FROM user_role_memberships WHERE user_id='rider' AND role='rider'");
+  for (const headers of [{}, { 'X-GRIDGO-Role': 'rider' }]) {
+    assert.equal((await api('rider', 'GET', path, null, { headers })).status, 403);
+  }
 });
 
-test('rider map pages keep supplier ID order across ineligible candidate windows', { skip: !process.env.DATABASE_URL }, async t => {
+test('sparse rider map pages keep excluded IDs private and use one fixed query budget', { skip: !process.env.DATABASE_URL }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   const expected = [];
@@ -124,7 +130,7 @@ test('rider map pages keep supplier ID order across ineligible candidate windows
     // Copy complete storefronts; a whole SQL window passes the cheap checks but lacks a live service.
     for (let i = 0; i < 45; i++) {
       const id = 'map_' + String(i).padStart(2, '0');
-      const eligible = i < 19 || i >= 41;
+      const eligible = i === 44;
       if (eligible) expected.push(id);
       const user = s.users.find(u => u.id === 'replacement');
       s.users.push({ ...user, id, clerkUserId: 'clerk_' + id, email: id + '@example.invalid' });
@@ -138,15 +144,41 @@ test('rider map pages keep supplier ID order across ineligible candidate windows
       s.catalogItemPhotos.push({ catalogItemId: 'item_' + id, fileId: 'photo_' + id, sortOrder: 0, createdAt: AT });
     }
   });
+  // Make sparsity deterministic while retaining the production UUID keyset.
+  await db.query(`UPDATE supplier_profiles SET rider_map_key =
+    ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid
+    FROM (SELECT user_id, row_number() OVER (ORDER BY user_id COLLATE "C") n FROM supplier_profiles) ranks
+    WHERE supplier_profiles.user_id=ranks.user_id`);
   expected.push('replacement');
   const api = await apiForTest(t, domainClockEnv(AT));
   const path = '/catalog/shops?view=rider-map';
-  const first = await api('rider', 'GET', path);
-  assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.equal(first.body.shops.length, 20);
-  assert.ok(first.body.nextCursor);
-  const second = await api('rider', 'GET', path + '&cursor=' + encodeURIComponent(first.body.nextCursor));
-  assert.equal(second.status, 200);
-  assert.equal(second.body.nextCursor, null);
-  assert.deepEqual([...first.body.shops, ...second.body.shops].map(shop => shop.supplierId), expected);
+  const found = [];
+  const continuations = [];
+  let cursor = null;
+  for (let page = 0; page < 3; page++) {
+    const response = await api('rider', 'GET', path + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const measured = instrument(db);
+    const rawCursor = cursor && Buffer.from(cursor, 'base64url').toString();
+    const result = await readRiderPickupPage(measured.db, { id: 'rider', role: 'rider' }, rawCursor, AT);
+    assert.deepEqual(result.shops, response.body.shops);
+    assert.ok(measured.queries.length <= 35, `queries per request: ${measured.queries.length}`);
+    const windows = measured.queries.filter(q => q.sql.includes('ORDER BY rider_map_key LIMIT'));
+    assert.equal(windows.length, 1);
+    assert.ok(windows[0].rows <= 21, 'At most 20 candidates and one lookahead');
+    found.push(...response.body.shops.map(shop => shop.supplierId));
+    cursor = response.body.nextCursor;
+    if (page < 2) {
+      continuations.push(cursor);
+      assert.deepEqual(response.body.shops, []);
+      assert.match(Buffer.from(cursor, 'base64url').toString(), /^[0-9a-f-]{36}$/);
+    }
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(found, expected);
+  const invalid = Buffer.from('map_19').toString('base64url');
+  assert.equal((await api('rider', 'GET', path + '&cursor=' + invalid)).status, 400);
+  await db.query("DELETE FROM user_role_memberships WHERE user_id='rider' AND role='rider'");
+  const resumed = await api('rider', 'GET', path + '&cursor=' + encodeURIComponent(continuations[0]));
+  assert.equal(resumed.status, 403, 'A continuation does not retain revoked access');
 });

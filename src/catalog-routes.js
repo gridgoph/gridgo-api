@@ -21,7 +21,7 @@ import {
   measurementKindFor,
 } from "./pricing.js";
 import { identityHasMembership } from "./authorization-context.js";
-import { queueInvalidate } from "./notifications.js";
+import { hasRole, queueInvalidate } from "./notifications.js";
 import {
   FORMAT_QUERY_MAX,
   publicAcceptedFormats,
@@ -678,9 +678,9 @@ export async function routeSupplierCatalog(args) {
   const { req, url, store } = args;
   if (req.method === 'GET' && url.pathname === '/catalog/shops' && url.searchParams.get('view') === 'rider-map') {
     if (!args.user) fail(401, 'unauthorized', 'Sign in to read the rider map.');
-    if (args.user.role !== 'rider') fail(403, 'forbidden', 'Select a rider membership.');
+    if (args.user.role !== 'rider' || !hasRole(store, args.user.id, 'rider')) fail(403, 'forbidden', 'Select a rider membership.');
     const cursor = parseCursor(url.searchParams.get('cursor'));
-    if (cursor?.includes('\0')) fail(400, 'invalid_cursor', 'Invalid shop cursor.');
+    if (cursor && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(cursor)) fail(400, 'invalid_cursor', 'Invalid shop cursor.');
     const page = await args.readRiderPickupPage(args.user, cursor, args.now());
     return { status: 200, body: { view: 'rider-map', shops: page.shops, nextCursor: page.nextCursor && opaqueCursor(page.nextCursor) } };
   }

@@ -1493,38 +1493,33 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
-// Fill a page from bounded windows. Only an eligible, returned shop ID becomes
-// a public cursor, even when an entire candidate window has no usable pins.
+// Page by a persistent random key so even an empty window can advance without
+// disclosing an excluded supplier's ID. Hydrate at most one window per request.
 export async function readRiderPickupPage(database, rider, cursor, at) {
   const pageSize = 20;
-  const windowSize = pageSize + 1;
   return database.snapshot(async () => {
-    let after = cursor || '';
-    const shops = [];
-    for (;;) {
-      const { rows } = await database.query(`SELECT p.user_id FROM supplier_profiles p
-        JOIN users u ON u.id=p.user_id
-        WHERE p.user_id COLLATE "C" > $1 AND p.home_printer IS NULL AND p.visible_to_riders AND NOT p.is_closed
-          AND u.account_status='active' AND u.review_data=(SELECT review_data FROM users WHERE id=$2)
+    const { rows } = await database.query(`SELECT p.rider_map_key,
+        CASE WHEN u.account_status='active' AND u.review_data=$2
           AND EXISTS (SELECT 1 FROM approval_cases a WHERE a.user_id=p.user_id AND a.kind='supplier' AND a.status='approved')
           AND EXISTS (SELECT 1 FROM supplier_catalog_items i WHERE i.supplier_id=p.user_id AND i.active
             AND (i.review_status='approved' OR i.approved_snapshot IS NOT NULL))
-        ORDER BY p.user_id COLLATE "C" LIMIT $3`, [after, rider.id, windowSize]);
-      if (!rows.length) break;
-      const ids = rows.map(row => row.user_id);
-      const graph = readGraph(database);
-      await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, listingOnly: true, publishedOnly: true });
-      const visible = shopMapCatalogView(reviewCatalogView(graph.finish(), rider), rider);
-      const pins = new Map(riderPickupShops(visible, at).map(pin => [pin.supplierId, pin]));
-      for (const id of ids) {
-        if (!pins.has(id)) continue;
-        if (shops.length === pageSize) return { shops, nextCursor: shops.at(-1).supplierId };
-        shops.push(pins.get(id));
-      }
-      if (rows.length < windowSize) break;
-      after = ids.at(-1);
-    }
-    return { shops, nextCursor: null };
+        THEN p.user_id END AS supplier_id
+      FROM (
+        SELECT rider_map_key, user_id FROM supplier_profiles
+        WHERE home_printer IS NULL AND visible_to_riders AND NOT is_closed
+          AND rider_map_key > $1::uuid
+        ORDER BY rider_map_key LIMIT $3
+      ) p JOIN users u ON u.id=p.user_id ORDER BY p.rider_map_key`,
+      [cursor ?? '00000000-0000-0000-0000-000000000000', rider.reviewData === true, pageSize + 1]);
+    const batch = rows.slice(0, pageSize);
+    const nextCursor = rows.length > pageSize ? batch.at(-1).rider_map_key : null;
+    const ids = batch.map(row => row.supplier_id).filter(Boolean);
+    if (!ids.length) return { shops: [], nextCursor };
+    const graph = readGraph(database);
+    await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, listingOnly: true, publishedOnly: true });
+    const visible = shopMapCatalogView(reviewCatalogView(graph.finish(), rider), rider);
+    const pins = new Map(riderPickupShops(visible, at).map(shop => [shop.supplierId, shop]));
+    return { shops: ids.map(id => pins.get(id)).filter(Boolean), nextCursor };
   });
 }
 
