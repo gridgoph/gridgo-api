@@ -33,6 +33,7 @@ import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRou
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
+import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
@@ -1903,6 +1904,11 @@ function fixedAuthProjection(store, auth, role) {
 
 function isOps(user) {
   return identityHasMembership(user, "ops_admin") || identityHasMembership(user, "super_admin");
+}
+
+async function lockApprovalCase(caseId) {
+  const result = await database.query("SELECT id FROM approval_cases WHERE id = $1 FOR UPDATE", [caseId]);
+  return result.rowCount > 0;
 }
 
 function isSuper(user) {
@@ -4068,6 +4074,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res,200,{suppliers:queue.approvalCases.map(row=>project(store.approvalCases.find(c=>c.id===row.id))),nextCursor:queue.nextCursor});
     }
 
+    if (pathname.startsWith('/ops/supplier-onboarding/')) {
+      const result = await routeWaitingShops({ req, url, store, user, canRead: isOps(user), canApprove: isSuper(user),
+        readBody, id, now, audit, lockApprovalCase });
+      if (result) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (result.mutated) await save(store);
+        return send(res, result.status, result.body);
+      }
+    }
+
     // ---- Super Admin approval queue ----
     if (req.method === "GET" && pathname === "/approval-cases") {
       if (!isSuper(user) && !(isOps(user) && url.searchParams.get('kind') === 'rider')) return send(res, 403, { error: "forbidden" });
@@ -4103,11 +4119,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // Every decision request has already entered the global domain
       // transaction. The row lock makes the optimistic case boundary explicit
       // and remains necessary if the compatibility adapter is later narrowed.
-      const locked = await database.query(
-        "SELECT id FROM approval_cases WHERE id = $1 FOR UPDATE",
-        [caseId],
-      );
-      if (locked.rowCount === 0) return send(res, 404, { error: "approval_case_not_found" });
+      if (!await lockApprovalCase(caseId)) return send(res, 404, { error: "approval_case_not_found" });
       const actorRole = contextHasMembership(authorizationContextFor(user), "super_admin")
         ? "super_admin"
         : "ops_admin";
@@ -5146,7 +5158,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         action: "settings.operational_update",
         entityType: "settings",
         entityId: "operational",
-        detail: { previous, current: store.settings, reviewDelayedOrderIds },
+        detail: {
+          previous: { ...previous, supplierOnboarding: supplierOnboardingSettings(previous) },
+          current: { ...store.settings, supplierOnboarding: supplierOnboardingSettings(store.settings) },
+          reviewDelayedOrderIds,
+        },
         reason,
       });
       await save(store);

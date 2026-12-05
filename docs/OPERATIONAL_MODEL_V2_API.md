@@ -191,6 +191,8 @@ Enrollment-specific errors are `400 idempotency_key_required` for a missing key,
 
 ## Approval queue and decisions
 
+The Supplier onboarding settings section uses the [waiting-shops queue, single and bulk decisions, and switch history](SHOP_ONBOARDING_API.md#shops-waiting-for-approval). Operations may read this queue. Super Admin may approve a shop and its pending standard listings together.
+
 `GET /approval-cases`, case detail, all case decisions, business-permit requests, and legacy `POST /users/:id/verification` are Super Admin only except that Operations may list rider cases with `kind=rider`, read rider case detail, approve riders and request document re-upload. See [Rider onboarding](RIDER_ONBOARDING_API.md). An explicit `X-GRIDGO-Role: ops_admin` cannot borrow a secondary Super Admin membership. Operations retains service-line review and account-standing permissions. `status` defaults to `pending`; `kind` is optional and accepts `business_client`, `supplier`, or `rider`. Results contain only cases with `submittedAt`, sort by `submittedAt` then ID ascending, and return at most 50 rows plus an opaque `nextCursor`. An interrupted rider case with no submission timestamp never appears. `GET /approval-cases/:caseId` returns the applicant identity, case, immutable history, and kind-specific profile data. Supplier detail contains governed service lines and readiness but no commission or deduction field.
 
 List items and `detail.approvalCase` carry `status`, `decidedAt` (for a suspended case, when it was suspended), `decidedBy`, `decidedByName` (the deciding approver's display name, or `null`), `suspensionReason`, and `rejectionReason`.

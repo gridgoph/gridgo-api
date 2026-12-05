@@ -28,6 +28,7 @@ PostgreSQL memberships determine access.
 | `actorId` | Exact GRIDGO user ID |
 | `person` | Case-insensitive substring of snapshotted actor name or ID |
 | `action` | Exact action code |
+| `settingsSection` | Super Admin can filter actual changes to `supplierOnboarding`. Use `limit=10` for the settings page. Historical coverage is documented in [Shop onboarding](SHOP_ONBOARDING_API.md#last-ten-switch-changes). |
 | `orderId` | Exact order ID; on the order endpoint it must equal the URL ID |
 | `entityType`, `entityId` | Exact affected item type and ID |
 | `q` | Literal, case-insensitive substring of actor name, action, item ID, order ID, or reason; `%` and `_` are literal characters |
