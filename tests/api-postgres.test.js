@@ -2047,7 +2047,8 @@ test('delivery zone limit updates persist with the settings handshake and preser
     assert.equal(updated.status, 200, JSON.stringify(updated.body));
     assert.equal(updated.body.version, current.version + 1);
     assert.deepEqual(updated.body.settings.deliveryFeeBands, deliveryFeeBands);
-    const { expressRates, expressCheckout, shopLeaderboard, ...clientSettings } = updated.body.settings;
+    const { expressRates, expressCheckout, shopLeaderboard, supplierOnboarding, ...clientSettings } = updated.body.settings;
+    assert.deepEqual(supplierOnboarding, { autoApproveDocuments: false, unverifiedShopsEnabled: false });
     assert.equal(shopLeaderboard.minimumOrders, 5);
     assert.deepEqual(expressRates, { bwMinor: 300, colourMinor: 500 });
     assert.equal(expressCheckout.paymentConfirmation, 'manual');

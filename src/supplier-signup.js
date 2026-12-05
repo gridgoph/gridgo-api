@@ -20,7 +20,7 @@ export const signupForShop=(store,supplierId)=>(store.supplierSignups||[]).find(
 export function verifiedSignupPhone(clerkUser,value) {
   return (clerkUser?.phoneNumbers||clerkUser?.phone_numbers||[]).some(p=>p.verification?.status==='verified'&&(p.phoneNumber||p.phone_number)===value);
 }
-export function signupProjection(store,row) {
+export function signupProjection(store,row,{listingMissingPhoto}={}) {
   const steps=structuredClone(row?.steps||{});
   const required=['eligibility','shop','location',...(tierSignup(row)&&steps.eligibility?.shopKind==='home_printer'?['pickup']:[]),'prints'];
   let nextStep=required.find(step=>!steps[step])||'enroll';
@@ -32,8 +32,8 @@ export function signupProjection(store,row) {
     if(tierSignup(row)) {
       nextStep=!profile?.schedule?'hours':!owner?'owner_claim':!account?.qrFileId||!policy?.consent?'payout':!row.steps.finish?'finish':'complete';
     } else nextStep=!profile?.homePrinter&&!profile?.schedule?'hours':!(store.shopTeamSettings||[]).some(s=>s.shopId===row.supplierId)?'team':!owner?'owner_claim'
-      :!account?.qrFileId||!policy?.consent?'payout':(store.catalogItems||[]).some(i=>i.supplierId===row.supplierId
-        &&!(store.catalogItemPhotos||[]).some(p=>p.catalogItemId===i.id))?'listing_photos':'complete';
+      :!account?.qrFileId||!policy?.consent?'payout':(listingMissingPhoto ?? (store.catalogItems||[]).some(i=>i.supplierId===row.supplierId
+        &&!(store.catalogItemPhotos||[]).some(p=>p.catalogItemId===i.id)))?'listing_photos':'complete';
   }
   return {version:row?.version||0,supplierId:row?.supplierId||null,steps,nextStep,updatedAt:row?.updatedAt||null};
 }

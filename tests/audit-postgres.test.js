@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
-import { appendAudit, deriveMissingAudit, withAuditRequest, setAuditActor } from '../src/audit.js';
+import { appendAudit, deriveMissingAudit, safeAuditValue, withAuditRequest, setAuditActor } from '../src/audit.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, AT } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 import { syncShopMoney } from '../src/shop-money.js';
+import { defaultOperationalSettings } from '../src/operational-model.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 async function setup(t) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
@@ -20,6 +21,16 @@ async function setup(t) {
 async function write(db, callback) {
   return db.transaction(async () => { const store = await loadStore(db); await callback(store); await saveStore(db, store); });
 }
+test('audit keeps typed public settings and redacts document evidence and OTPs at any depth', () => {
+  const settings = defaultOperationalSettings();
+  const guidance = settings.artworkGuidance.subcategories.document_printing;
+  assert.deepEqual(safeAuditValue(settings),settings);
+  const privateFields = {document:{id:'private'},documents:['private'],verificationDocumentFileIds:['private'],
+    riderDocuments:[{fileId:'private'}],signedDocumentUrl:'private',otp:'123456',handoverOtp:'123456',
+    handoverOtpEnabled:'123456',autoApproveDocuments:{id:'private'},document_printing:{...guidance,body:'private'}};
+  assert.deepEqual(safeAuditValue({nested:[privateFields]}),{nested:[{}]});
+});
+
 test('audit SQL rejects UPDATE, DELETE, TRUNCATE and store edits; references and snapshots survive source changes', { skip: !DATABASE_URL }, async t => {
   const db = await setup(t);
   await write(db, store => appendAudit(store, { actor: store.users.find(u => u.id === 'other'), action: 'user.created', entityType: 'user', entityId: 'other' }));
