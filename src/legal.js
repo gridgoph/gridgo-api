@@ -32,21 +32,28 @@ export async function currentLegalVersions(database) {
     WHERE effective_at <= now() ORDER BY document_id, version DESC`)).rows;
 }
 export async function legalRequirements(database, user) {
-  const roles = rolesFor(user);
-  const versions = (await currentLegalVersions(database)).filter(v => applies(v, roles));
-  // A non-material follow-up does not erase an unaccepted material change.
-  const history = (await database.query(`SELECT document_id,version FROM legal_versions WHERE effective_at <= now()
-    AND material AND NOT placeholder ORDER BY version DESC`)).rows;
-  const accepted = (await database.query("SELECT version_id FROM legal_acceptances WHERE user_id=$1 AND purpose IN ('document','enrollment')", [user.id])).rows.map(r => r.version_id);
-  const acceptedVersions = (await database.query("SELECT v.document_id,v.version FROM legal_versions v JOIN legal_acceptances a ON a.version_id=v.id WHERE a.user_id=$1 AND a.purpose IN ('document','enrollment')", [user.id])).rows;
+  // Select the current version before filtering audiences: a document may
+  // change audience. A later editorial version still carries missed material.
+  const { rows } = await database.query(`WITH current_versions AS (
+      SELECT DISTINCT ON (document_id) * FROM legal_versions WHERE effective_at <= now()
+      ORDER BY document_id, version DESC
+    ), accepted AS (
+      SELECT v.document_id, max(v.version) AS previous, array_agg(v.id) AS ids
+      FROM legal_acceptances a JOIN legal_versions v ON v.id=a.version_id
+      WHERE a.user_id=$1 AND a.purpose IN ('document','enrollment') GROUP BY v.document_id
+    )
+    SELECT v.*, a.previous, EXISTS (
+      SELECT 1 FROM legal_versions h WHERE h.document_id=v.document_id AND h.effective_at<=now()
+        AND h.material AND NOT h.placeholder AND h.version>COALESCE(a.previous,0) AND h.version<=v.version
+    ) AS missed_material
+    FROM current_versions v LEFT JOIN accepted a USING (document_id)
+    WHERE v.audience=ANY($2::text[]) AND (a.ids IS NULL OR NOT (v.id=ANY(a.ids)))
+    ORDER BY v.document_id`, [user.id, ['all', ...rolesFor(user)]]);
   const pending = [], notices = [];
-  for (const v of versions) {
-    if (accepted.includes(v.id)) continue;
-    const previous = Math.max(0, ...acceptedVersions.filter(a => a.document_id === v.document_id).map(a => a.version));
-    const missedMaterial = history.some(h => h.document_id === v.document_id && h.version > previous && h.version <= v.version);
+  for (const v of rows) {
     // First-use agreements are required even if a later editorial version is current.
     const agreement = ['terms-of-service','privacy-notice','supplier-agreement','rider-agreement','hub-staff-terms'].includes(v.document_id);
-    (missedMaterial || (!previous && agreement) ? pending : notices).push(project(v));
+    (v.missed_material || (!v.previous && agreement) ? pending : notices).push(project(v));
   }
   return { blocking: pending.length > 0, pending, notices };
 }

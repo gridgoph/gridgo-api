@@ -384,7 +384,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -2697,7 +2697,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     const appUpdate = req.gridgoAppUpdateRequired || await custodyAppUpdateRequired(req, pathname);
     if (appUpdate) return send(res, 426, appUpdate);
-    if (await testOperationsSession(req) && !testOperationsRouteAllowed(req.method, pathname)) {
+    if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
     }
     if (pathname.startsWith('/legal/') && await legalResponse(req, res, url)) return;
@@ -2906,9 +2906,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const uploadIntake = req.method === 'POST' && pathname === '/files';
     const filePreviewRead = isFilePreviewReadPath(req.method, pathname);
     const printerDirectory = req.method === 'GET' && pathname === '/express/shops/locations';
-    // Lock-free Express reads never wait for this upkeep's domain lock; the
-    // lifecycle sweep and the next locked request expire elapsed windows.
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    // These reads do not consume issue-window transitions. The lifecycle
+    // sweep and the next relevant request still expire elapsed windows.
+    const ownerOrShopRead = req.method === 'GET' && isOwnerOrShopRead(pathname);
+    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     const inboxRead = req.method === 'GET' && pathname === '/notifications';
     let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
@@ -2965,7 +2966,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && isOrderSubresourceReadPath(pathname))) {
+    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
