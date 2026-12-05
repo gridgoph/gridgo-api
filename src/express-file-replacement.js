@@ -2,7 +2,7 @@ import { artworkGuidanceSnapshot } from './artwork-guidance.js';
 import { catalogGroupsForItem } from './supplier-catalog.js';
 import { createHash } from 'node:crypto';
 import { appendAudit } from './audit.js';
-import { draftBody, openUnpricedReplacementChoices, resendExpressReplacement } from './express-accept-first.js';
+import { closeAttempt, draftBody, openRefundedReplacementChoices, openUnpricedReplacementChoices, resendExpressReplacement } from './express-accept-first.js';
 import { documentPagesFor } from './document-pages.js';
 import { extraPrice } from './express-chat-extras.js';
 import { EXPRESS_PAY_WINDOW_MS, expressPaymentOptions, homePrinterLimitMinor, isAcceptFirst } from './express-checkout-rules.js';
@@ -10,7 +10,7 @@ import { createExpressSnapshot, expressFail as fail, expressLinePrice, publicExp
 import { expressPriceSettings, expressProductForOrder, expressProductSettings } from './express.js';
 import { expressPreviewState, isExpressPrintV2 } from './express-shop-pricing.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_LIMIT, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, pendingReplacement,
-  replacementAwaitingPayment, replacementCount, replacementError, replacementHistory, replacementLocked, replacementPaidBasis, replacementSummary,
+  paidReplacementTotals, replacementAwaitingPayment, replacementCount, replacementError, replacementHistory, replacementLocked, replacementPaidBasis, replacementSummary,
   replacementWorkHold } from './express-replacement-policy.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { createExpressDraft, expressRouting, withClientCatalog } from './order-match-routes.js';
@@ -20,7 +20,7 @@ import { requestExpressReplacementRefund } from './refunds.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { changesFor, supplementTotals } from './order-change-policy.js';
 import { deliveryPinPaymentPending } from './delivery-pin-policy.js';
-import { assertReviewMoneyAllowed, isReviewData } from './review-data.js';
+import { isReviewData, markReviewPayment } from './review-data.js';
 
 const staff = user => ['ops_admin', 'super_admin'].includes(user?.role);
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -105,7 +105,7 @@ function complete(store, order, row, shopAnswer, ctx) {
   row.shopAnswer = shopAnswer;
   row.answeredAt = ctx.at;
   delete order.expressOrder.fileReplacementAnswerBy;
-  if (shopAnswer !== 'accepted' && row.paidAttempt && !isReviewData(order)) {
+  if (shopAnswer !== 'accepted' && row.paidAttempt) {
     const basis = replacementPaidBasis(order);
     const refund = { replacementId: row.id, status: 'owed',
       printingFeeMinor: basis.principalMinor + basis.grossFeeMinor - basis.coverMinor,
@@ -116,7 +116,14 @@ function complete(store, order, row, shopAnswer, ctx) {
     order.expressOrder.fileReplacementRefund = refund;
     order.expressOrder.reroute = { status: 'replacement_refund_pending', at: ctx.at };
     row.refundRequired = true;
-    requestExpressReplacementRefund(store, order, refund, ctx);
+    if (isReviewData(order)) {
+      refund.simulated = true;
+      refund.amountMinor = order.payments.initial.amountMinor + paidReplacementTotals(order).totalMinor;
+      closeAttempt(store, order, ctx, { reason: 'Shop could not take the replacement. Simulated refund awaiting reconciliation.',
+        by: ctx.actor?.id });
+    } else {
+      requestExpressReplacementRefund(store, order, refund, ctx);
+    }
   }
   event(store, order, row, ctx, shopAnswer);
 }
@@ -176,13 +183,16 @@ function openPayment(store, order, row, quote, basis, options, ctx) {
   const changeId = ctx.id('change');
   const terms = { id: row.id, payBy: options.payBy, originalServiceFeeMinor,
     organizationDiscountRateBps: order.organizationDiscountRateBps || 0, memberPerkMinor: order.memberPerkMinor || 0 };
-  store.orderChanges.push({ id: changeId, orderId: order.id, supplierId: order.supplierId, lineItemId: row.lineItemId,
+  const change = { id: changeId, orderId: order.id, supplierId: order.supplierId, lineItemId: row.lineItemId,
     status: 'pending_payment', version: 1, extraPrincipalMinor: principalMinor, feeMinor, totalMinor: amountMinor, createdAt: ctx.at,
     data: { expressReplacement: terms, originalPrincipalMinor, feeSchedule: quote.serviceFeeSchedule,
-      reason: 'Express replacement file price difference.' } });
+      reason: 'Express replacement file price difference.' } };
+  // Review proofs follow the same change workflow, entirely on the order snapshot.
+  if (isReviewData(order)) row.reviewChange = change;
+  else store.orderChanges.push(change);
   row.shopAnswer = 'awaiting_payment';
-  row.payment = { changeId, amountMinor, principalMinor, feeMinor, grossFeeMinor, status: 'pending_payment', version: 1,
-    payBy: options.payBy, paymentOptions: options };
+  row.payment = markReviewPayment(order, { changeId, amountMinor, principalMinor, feeMinor, grossFeeMinor, status: 'pending_payment', version: 1,
+    payBy: options.payBy, paymentOptions: options });
   order.expressOrder.fileReplacementAnswerBy = options.payBy;
   appendAudit(store, { actor: ctx.actor, action: 'express.file_replacement_payment_opened', entityType: 'order',
     entityId: order.id, orderId: order.id, detail: { replacementId: row.id, changeId, amountMinor, payBy: options.payBy } }, ctx);
@@ -196,6 +206,7 @@ export function updateReplacementPayment(store, order, change, ctx) {
   Object.assign(row.payment, { status: change.status, version: change.version });
   if (change.status === 'applied') {
     row.payment.confirmedAt = ctx.at;
+    if (isReviewData(order)) row.payment.confirmationSource = change.data.payment.confirmationSource;
     row.shopAnswer = 'pending';
     sendToShop(store, order, row, ctx);
   } else if (change.status === 'pending_confirmation') {
@@ -245,6 +256,18 @@ function response(order, actor, { previous, error, mutated = true } = {}) {
   return { status: error ? 409 : 200, mutated, body: { ...(error ? { error, message: keepOriginal } : {}),
     orderId: order.id, state: order.state, expressOrder: publicExpress(order, actor),
     ...(previous ? { previousOrderId: previous.id } : {}) } };
+}
+
+function reconcileReviewRefund(store, order, body, ctx) {
+  const refund = order.expressOrder.fileReplacementRefund;
+  if (!isReviewData(order) || !refund?.simulated || refund.replacementId !== body.id || refund.amountMinor !== body.amountMinor) {
+    fail(409, 'express_file_replacement_reconciliation_mismatch');
+  }
+  if (refund.status === 'paid') return response(order, ctx.actor, { mutated: false });
+  openRefundedReplacementChoices(store, order, ctx);
+  appendAudit(store, { actor: ctx.actor, action: 'express.file_replacement_refund_reconciled', entityType: 'order',
+    entityId: order.id, orderId: order.id, detail: { replacementId: body.id, amountMinor: refund.amountMinor, simulated: true } }, ctx);
+  return response(order, ctx.actor);
 }
 
 function respond(store, order, body, ctx) {
@@ -378,7 +401,6 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
     fail(409, 'express_file_replacement_quote_changed', 'Preview the replacement price again.');
   }
   if (increaseMinor) {
-    assertReviewMoneyAllowed(order);
     acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, ctx.at);
   }
   Object.assign(row, proposed, { newUnitCount: proposed.product.unitCount, requestFile: rerouteFile(file) });
@@ -411,18 +433,20 @@ export async function routeExpressFileReplacement({ req, url, store, user, readB
     return { status: 200, body: { fileReplacements: logs.slice(offset, offset + limit),
       nextOffset: logs.length > offset + limit ? offset + limit : null } };
   }
-  const match = /^\/orders\/([^/]+)\/express\/file-replacement(?:\/(respond|preview|cancel-payment))?$/.exec(url.pathname);
+  const match = /^\/orders\/([^/]+)\/express\/file-replacement(?:\/(respond|preview|cancel-payment|reconcile))?$/.exec(url.pathname);
   if (!match || req.method !== 'POST') return null;
   const order = store.orders.find(row => row.id === match[1] && row.orderType === 'express' && row.expressOrder && !row.removedAt);
   if (!order) fail(404, 'order_not_found');
   const responding = match[2] === 'respond';
-  const authorized = responding ? user?.role === 'supplier' && user.id === order.supplierId
+  const reconciling = match[2] === 'reconcile';
+  const authorized = reconciling ? staff(user) : responding ? user?.role === 'supplier' && user.id === order.supplierId
     : user?.role === 'client' && user.id === order.clientId;
   if (!authorized) fail(403, 'forbidden');
   if (responding && !supplierCanWork(store, user.id)) fail(403, 'supplier_not_approved');
   const body = await readBody(req);
   if (!isObject(body)) fail(400, 'invalid_express_file_replacement');
   const ctx = { at: now(), id, actor: user };
+  if (reconciling) return reconcileReviewRefund(store, order, body, ctx);
   if (match[2] === 'cancel-payment') {
     const row = replacementHistory(order).find(row => row.id === body.id);
     if (!row) fail(409, 'express_file_replacement_not_pending');

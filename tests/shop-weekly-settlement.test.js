@@ -26,6 +26,21 @@ test('weekly netting uses cash handover fees and releasable QR earnings once, wi
  assert.equal(shopMoneyPaused(s,'supplier','2026-11-23T16:00:00.000Z'),true);
  s.settings.shopMoney.overduePauseEnabled=false;assert.equal(shopMoneyPaused(s,'supplier','2026-11-23T16:00:00.000Z'),false);
 });
+test('weekly settlement ignores historical review counter events and retries cannot replay them', () => {
+ const store = setup(), cash = store.orders.find(order => order.id === 'cash-order');
+ const review = { ...structuredClone(cash), id: 'review-counter', reviewData: true };
+ store.orders.push(review);
+ const recorded = store.shopMoneyEvents.find(event => event.key === 'counter:cash-order');
+ store.shopMoneyEvents.push({ ...structuredClone(recorded), id: 'old-review-event', key: 'counter:review-counter',
+   data: { ...recorded.data, orderId: review.id } });
+ assert.throws(() => recordCounterCash(store, review, { amountMinor: review.totalMinor, reason: 'Retry' }, ctx),
+   { code: 'review_data_money_forbidden' });
+ const shop = runShopSettlement(store, ctx).data.shops.find(row => row.supplierId === 'supplier');
+ assert.equal(shop.cashOrderCount, 1);
+ assert.equal(shop.cashFeesMinor, recorded.data.shareMinor);
+ assert.deepEqual(store.supplierVerificationLedger.filter(row => row.kind === 'recovery_due').map(row => row.payoutKey),
+   ['shop-money:due:counter:cash-order']);
+});
 test('weekly run pays a QR surplus and held principal cannot erase a cash balance',()=>{
  const s=setup(50000,34000),row=runShopSettlement(s,ctx).data.shops.find(x=>x.supplierId==='supplier');
  assert.equal(row.amountMinor,16000);assert.equal(row.offsetMinor,34000);

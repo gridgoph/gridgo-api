@@ -1,4 +1,5 @@
 import { expressFeeSchedule } from './service-fee.js';
+import { isReviewData } from './review-data.js';
 import { cashSettings } from './cash-policy.js';
 import { shopMoneyPolicy } from './shop-money-policy.js';
 
@@ -75,6 +76,14 @@ export function homePrinterLimitMinor(settings) {
   return rules.paymentConfirmation === 'manual' ? rules.manualQrInstantMaxMinor : null;
 }
 
+// Use the order mark for both newly computed and previously saved payment windows.
+export function restrictReviewPaymentOptions(order, options) {
+  if (!isReviewData(order) || !options) return options;
+  const methods = options.methods.map(option => option.method === 'cash_at_pickup'
+    ? { ...option, available: false, reason: 'review_data_money_forbidden' } : option);
+  return { ...options, methods, defaultMethod: methods.find(option => option.available)?.method ?? null };
+}
+
 /**
  * The payment choices shown after the shop accepts. Cash at pickup is the default
  * only where cash payments are switched on (platform cash switch and the shop's
@@ -106,7 +115,7 @@ export function expressPaymentOptions(store, order, client, at) {
       reviewHours: { opens: rules.manualQrReviewOpens, closes: rules.manualQrReviewCloses, timeZone: 'Asia/Manila' } },
   ];
   const preferred = methods.find(row => row.available)?.method ?? null;
-  return { amountMinor, payBy: order.expressOrder?.payBy ?? null, defaultMethod: preferred, methods };
+  return restrictReviewPaymentOptions(order, { amountMinor, payBy: order.expressOrder?.payBy ?? null, defaultMethod: preferred, methods });
 }
 
 /** Canonical resolved accept-first offers shared by rankings and performance.

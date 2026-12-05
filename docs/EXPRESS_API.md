@@ -1777,6 +1777,10 @@ the choices, computed at acceptance:
       "reviewHours": { "opens": "08:00", "closes": "17:00", "timeZone": "Asia/Manila" } } ] }
 ```
 
+Marked review orders, including rerouted attempts, offer simulated QR payment.
+Counter cash is unavailable with reason `review_data_money_forbidden`. The same
+order mark blocks cash selection and collection if an older payment window offered cash.
+
 The client pays with `POST /orders/:id/express/pay`:
 
 - `{ "method": "cash_at_pickup" }`. Offered, and then the default, only where
@@ -2020,10 +2024,18 @@ work-only view.
 
 ### Pay the difference
 
-An eligible higher quote opens the existing five-minute QR payment window
-using the platform QR from `GET /settings`. Use
-`expressOrder.fileReplacement.payment` on the opening response or order
-read. It contains `id` (replacement), `changeId`, `status`, `amountMinor`,
+An eligible higher quote opens a five-minute payment window. Read
+`expressOrder.fileReplacement.payment` on the opening response or order.
+
+- If `payment.simulated === true`, skip the platform QR. Upload a sample
+  receipt and submit a sample reference. Test Operations can reject the proof
+  for resubmission or confirm the exact difference. Confirmation sets
+  `confirmationSource: "review_data"` and starts the shop clock. The order
+  snapshot and invoice show the simulated difference. No money moves.
+- For a live payment, use the platform QR from `GET /settings` and upload
+  the transfer receipt.
+
+The payment contains `id` (replacement), `changeId`, `status`, `amountMinor`,
 `payBy`, `version`, `confirmedAt`, and `paymentOptions`. The options use the
 same QR policy and shape as initial Express payment. Shop release always
 requires verification. The cash option is omitted. The home printer cap
@@ -2035,13 +2047,13 @@ still applies to the resulting full order total.
    response contains `changeRequest`; its version advances. Use
    `GET /orders/:id/change-requests/:changeId` to refresh. Both this write
    and the staff writes take the usual supplement `Idempotency-Key`.
-2. Operations verifies the incoming transfer and calls the same endpoint
+2. Operations verifies the live transfer or the sample proof and calls the same endpoint
    with `/confirm` appended and `{expectedVersion, amountMinor, reason}`.
    `amountMinor` must equal the difference exactly. The transfer reference
    and proof must be unique across collections. `/reject` takes
    `{expectedVersion, reason}` and returns to the same window while time
    remains. An already submitted receipt can be verified after `payBy`.
-3. Confirmation writes the supplement and starts the one-minute shop
+3. Confirmation records the verified difference and starts the one-minute shop
    clock in the same transaction. The shop sees the original file until
    then. Work waits while the payment window or shop review is open.
 
@@ -2105,6 +2117,20 @@ stays owed and visible to Operations. The full refund returns unused delivery
 and every verified cash component, including earlier replacement top-ups,
 with zero shop or rider obligation. The original checkout stays available as
 history and any promotion remedy follows the existing refund rules.
+
+On a marked review order, a paid refusal (including timeout or a confirmed
+missing price) cancels the attempt and records a simulated refund on the order.
+The client and staff see `fileReplacement.refund` with `simulated: true`,
+`status: "owed"`, the replacement `id`, and the sum of the simulated initial
+payment and confirmed top-ups in `amountMinor`. Operations, including Test
+Operations, or Super Admin calls
+`POST /orders/:id/express/file-replacement/reconcile` with that
+`{id, amountMinor}`. An exact match marks it `paid`, audits the decision,
+and opens the same reroute choices. Repeating it is idempotent. A mismatched
+ID or amount on a review order returns
+`409 express_file_replacement_reconciliation_mismatch`. This flow needs no
+destination QR and creates no refund request, settlement, transfer or payout.
+Every successor in the review request requires the client to still be marked, including after later shop refusals or timeouts.
 
 Once reconciled, use the Disagree actions on the same request. The proposed
 file and any earlier accepted replacements follow into the new unpaid order.

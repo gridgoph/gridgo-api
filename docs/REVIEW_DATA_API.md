@@ -127,6 +127,12 @@ collections, statements, exports and pricing totals exclude review orders even
 with `includeReviewData=1`. Party order history and order invoices still show the
 sample prices needed to inspect the normal app flow.
 
+For Express file replacements, the order snapshot holds the simulated top-up,
+proof decision, and refusal reconciliation. Clients skip the platform QR and
+submit sample proof. Staff confirmation releases the file to the shop, and
+reconciliation after a paid refusal opens rerouting. See the
+[Express replacement payment and refusal workflow](EXPRESS_API.md#pay-the-difference).
+
 Review orders still cannot release supplier milestones, close as payout-released,
 reserve or record refund transfers, settle refund money, or record supplemental/
 delivery payments or supplemental payouts. These writes return
@@ -196,6 +202,10 @@ including unknown paths, returns `403 {"error":"test_operations_forbidden"}`:
   `production-no-communication`, `performance-no-fault`, `collection`, `issues`,
   `handover/escalate`, `hub-redelivery`, `dropoff-confirmation`, `shop-recovery[/accept|/refund]`,
   `reschedule-request/resolve|rematch` and chat messages;
+- [Express file replacement](EXPRESS_API.md#pay-the-difference) on a review order:
+  `GET /orders/:id/change-requests/:changeId`, `POST` its `payment/confirm` and
+  `payment/reject` actions, and `POST /orders/:id/express/file-replacement/reconcile`
+  for the simulated refund after a paid refusal;
 - `GET /jobs`; `GET /baskets[/:id[/invoice]]` and `POST /baskets/:id/payment/confirm|reject`;
 - `GET /claims[/:id]`, `POST /claims/:id/hold|release`; `GET /issues[/:id]`,
   `POST /issues/:id/resolve|decision`; `GET /escalations`, `POST /escalations/:id/resolve`;

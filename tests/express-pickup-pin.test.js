@@ -192,6 +192,8 @@ test('cash at pickup uses the accept-first cashReceived confirmation on the same
   assert.equal(counterCashDueMinor(order), 4350);
   assert.equal(publicExpress(order, shop).counterCollection, undefined, 'nothing to show before the client is on the way');
   const pin = (await call('on-my-way', client, {}, later(21))).body.expressOrder.pickupPin;
+  const reviewOrder = { ...order, reviewData: true };
+  assert.deepEqual(publicExpress(reviewOrder, shop).counterCollection, { amountMinor: 0 });
   assert.deepEqual(publicExpress(order, shop).counterCollection, { amountMinor: 4350 });
   assert.deepEqual(staffExpressProjection(publicExpress(order, staff)).counterCollection, { amountMinor: 4350 });
   assert.equal(publicExpress(order, client).counterCollection, undefined);

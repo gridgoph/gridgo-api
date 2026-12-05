@@ -2107,9 +2107,10 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     if (replacements.length) snapshot.expressFileReplacements = replacements.map(replacementSummary);
     const topUps = paidReplacementTotals(order);
     if (topUps.totalMinor) {
-      snapshot.totalIncludingSupplementsMinor = snapshot.totalMinor + supplementTotals(store, order).totalMinor;
+      snapshot.totalIncludingSupplementsMinor = snapshot.totalMinor + (isReviewData(order) ? topUps.totalMinor : supplementTotals(store, order).totalMinor);
       snapshot.expressReplacementPayments = replacementHistory(order).filter(row => row.payment?.confirmedAt).map(row => ({
         replacementId: row.id, amountMinor: row.payment.amountMinor, confirmedAt: row.payment.confirmedAt,
+        ...(row.payment.simulated ? { simulated: true } : {}),
         ...(privileged ? { principalMinor: row.payment.principalMinor, feeAdjustmentMinor: row.payment.feeMinor } : {}),
       }));
     }
