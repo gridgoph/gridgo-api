@@ -44,7 +44,7 @@ import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './sho
 import { isExpressDocumentOrder } from './express-offers.js';
 import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
-import { expressAskPriceDefaults, expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
@@ -1144,7 +1144,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
-    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
+    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressPriceLoweringDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
     expressFileReplacementDirectUrlsDrainUntil: settings.expressFileReplacementDirectUrlsDrainUntil ?? null,
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
@@ -5056,7 +5056,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
-        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
+        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressPriceLoweringDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.

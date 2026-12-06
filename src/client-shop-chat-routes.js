@@ -22,7 +22,7 @@ const invalid = error => Object.assign(new Error(error), { status: 400, code: er
 function mapMessage(row, user, store) {
   const files = new Map((store.files || []).map(file => [file.fileId, file]));
   const offer = row.system_event === 'price_offer' ? priceDiscussion(store.orders.find(order => order.id === row.order_id) ?? {})?.offer : null;
-  const change = row.system_event === 'price_lowered'
+  const change = row.system_event === 'price_lowered' && !['staff', 'manager'].includes(user?.shopRole)
     ? publicPriceChanges(store.orders.find(order => order.id === row.order_id) ?? {}).find(entry => entry.id === row.id) : null;
   return {
     id: row.id, senderLabel: row.sender_first_name && row.sender_shop ? `${row.sender_first_name} · ${row.sender_shop}` : LABELS[row.sender_role], body: row.masked_body,

@@ -118,7 +118,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    if (!shop && !(req.method === 'GET' && client)) fail(403, 'forbidden');
    if (shop && !supplierCanWork(store, user.id)) fail(403, 'supplier_not_approved');
    const response = mutated => ({ status: 200, body: { orderId: order.id, state: order.state,
-     ...(mutated ? { expressOrder: publicExpress(order, user) } : { priceDiscussion: publicPriceDiscussion(order) }) }, mutated });
+     ...(mutated ? { expressOrder: publicExpress(order, user) } : { priceDiscussion: publicPriceDiscussion(order, { workOnly: isShopStaff(user) }) }) }, mutated });
    if (req.method === 'GET') return response(false);
    const body = await readBody(req);
    if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
@@ -130,7 +130,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    } else {
      if (Object.keys(body).some(key => !['printingMinor', 'reason', 'note', 'specialInstructionsRead'].includes(key))) fail(400, 'invalid_express_price_offer');
      if (order.fileCheck?.status !== 'passed') fail(409, 'artwork_file_check_required');
-     if (isLowerPrice(order, body)) {
+     if (isLowerPrice(store, order, body)) {
        // A lower price in a discussion is the shop's acceptance, so it passes the accept gates.
        await lowerPrice(database, store, order, user, body, ctx, { beforeAccept: () => {
          if (supplierMatchBlockersFor(store, ctx.at)(user.id, store.supplierProfiles.find(p => p.userId === user.id))

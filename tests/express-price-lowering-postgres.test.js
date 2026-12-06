@@ -8,6 +8,7 @@ import { expressPaymentStarted, lowerPrice, lowerPriceStage } from '../src/expre
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
+import { issueVoucher } from '../src/vouchers.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 
 const skip = !process.env.DATABASE_URL;
@@ -15,7 +16,7 @@ const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 const higher = { printingMinor: 5001, reason: 'heavy_ink_or_photos', note: 'Full-page photos' };
 const lower = printingMinor => ({ printingMinor, reason: 'other', note: 'Listing was too high' });
 
-async function setup(t, { startAt = AT, basePriceMinor = 300, configure } = {}) {
+async function setup(t, { startAt = AT, basePriceMinor = 300, configure, lowering = true, fileCount = 1, voucherMinor = 0, replacement = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -31,21 +32,55 @@ async function setup(t, { startAt = AT, basePriceMinor = 300, configure } = {}) 
     createdAt: AT, detected: { pageCount: 12 }, artworkCheck: { status: 'passed' }, references: [] },
   { fileId: 'lower_qr', ownerId: 'client', purpose: 'payment_proof', state: 'ready', objectKey: 'client/lower-qr.jpg',
     declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: 'qr.jpg', size: 100, createdAt: AT, references: [] });
+  const art = store.files.find(row => row.fileId === 'lower_art');
+  for (const name of ['lower_art_2', 'lower_new']) {
+    store.files.push({ ...structuredClone(art), fileId: name, objectKey: `client/${name}.pdf`, originalFilename: `${name}.pdf` });
+  }
+  if (lowering) store.settings.expressPriceLoweringEnabled = true;
+  if (replacement) Object.assign(store.settings, { expressFileReplacementEnabled: true, expressFileReplacementScopedReadsEnabled: true,
+    expressFileReplacementDirectUrlsDrainUntil: at(-1) });
+  // Two members of the shop team without pricing rights.
+  store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT },
+    { shopId: 'supplier', userId: 'shopmanager', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
+  (store.shopTeamMemberSettings ||= []).push({ shopId: 'supplier', userId: 'shopmanager', manager: true, jobAlerts: true });
+  store.users.push({ id: 'shopmanager', role: 'client', email: 'shopmanager@example.invalid', name: 'shopmanager',
+    clerkUserId: 'clerk_shopmanager', createdAt: AT, accountType: 'individual' });
+  store.userRoleMemberships.push({ userId: 'shopmanager', role: 'client', createdAt: AT });
+  store.clientProfiles.push({ userId: 'shopmanager', clientKind: 'personal', updatedAt: AT });
+  let voucherId = null;
+  if (voucherMinor) {
+    const campaign = { id: 'LOWERV', code: 'LOWERV', name: 'Lower voucher', mode: 'assigned', status: 'active', valueMinor: voucherMinor,
+      totalLimit: 10, perAccountLimit: 1, validityDays: 7, createdAt: AT, updatedAt: AT };
+    store.voucherCampaigns.push(campaign);
+    voucherId = issueVoucher(store, campaign, 'client', { id, at: AT }).voucher.id;
+  }
   configure?.(store);
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
     user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => startAt });
   const draft = await call('/express/drafts', { acceptFirst: true, productType: 'documents', supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 },
-    fulfillmentMode: 'pickup', files: [{ fileId: 'lower_art', copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+    fulfillmentMode: 'pickup', files: ['lower_art', 'lower_art_2'].slice(0, fileCount).map(print) });
+  assert.ok(draft.body.cartId, JSON.stringify(draft.body));
+  if (voucherId) {
+    const chosen = await routeOrderMatch({ req: { method: 'POST' }, url: new URL(`/me/carts/${draft.body.cartId}/voucher`, 'http://test'), store,
+      user: store.users.find(row => row.id === actors.client.id), readBody: async () => ({ voucherId }), id, now: () => startAt });
+    assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
+  }
   const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
   assert.ok(placed.body.order, JSON.stringify(placed.body));
   await db.transaction(() => saveStore(db, store));
   const orderId = placed.body.order.id;
   const path = `/orders/${orderId}`;
-  const api = await apiForTest(t, domainClockEnv(startAt));
+  const api = await apiForTest(t, domainClockEnv(startAt), replacement ? { storageHandler(req, res) {
+    if (req.method === 'HEAD') res.writeHead(200, { 'Content-Length': 100, ETag: '"fixture"', 'Content-Type': 'application/pdf' }).end();
+    else res.writeHead(404).end();
+  } } : {});
   const post = (actor, action, body = {}) => api(actor, 'POST', `${path}/express/${action}`, body);
   const order = async () => (await loadStore(db)).orders.find(row => row.id === orderId);
   return { db, api, orderId, path, post, order };
 }
+
+const print = fileId => ({ fileId, copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] });
+const asShop = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
 
 const ok = (response, status = 200) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
 
@@ -303,6 +338,173 @@ test('races serialize: two lowers, lower against Agree, lower against payment', 
     assert.equal(lowered.body.error, 'express_price_payment_started');
     assert.equal(current.supplierSubtotalMinor, 3600);
   }
+});
+
+test('the rollout switch is off by default: a lower price takes the card path exactly as before', { skip }, async t => {
+  const { api, post, order } = await setup(t, { lowering: false });
+  const settings = ok(await api('ops', 'GET', '/settings'));
+  assert.equal((settings.settings ?? settings).expressPriceLoweringEnabled, false);
+  ok(await post('supplier', 'price-discussion'));
+  const refused = await post('supplier', 'price-offer', lower(2400));
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.error, 'express_price_must_increase');
+  const current = await order();
+  assert.equal(current.supplierSubtotalMinor, 3600);
+  assert.equal(current.expressOrder.priceChanges, undefined);
+  ok(await post('supplier', 'price-offer', higher));
+
+  const version = (settings.settings ?? settings).version ?? settings.version;
+  assert.equal((await api('ops', 'PATCH', '/settings', { expectedVersion: version, reason: 'Turn on lowering', expressPriceLoweringEnabled: true })).status, 403);
+  assert.equal((await api('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Bad value', expressPriceLoweringEnabled: 'yes' })).status, 400);
+  const changed = ok(await api('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Shop, client and dashboard builds are out', expressPriceLoweringEnabled: true }));
+  assert.equal((changed.settings ?? changed).expressPriceLoweringEnabled, true);
+});
+
+test('Owner only: shop Staff and Managers cannot lower the price and never see the price history', { skip }, async t => {
+  const { api, path, post } = await setup(t);
+  ok(await post('supplier', 'price-discussion'));
+  for (const member of ['other', 'shopmanager']) {
+    const refused = await api(member, 'POST', `${path}/express/price-offer`, lower(2400), asShop);
+    assert.equal(refused.status, 403, `${member}: ${JSON.stringify(refused.body)}`);
+  }
+  ok(await post('supplier', 'price-offer', lower(2400)));
+  for (const member of ['other', 'shopmanager']) {
+    const read = ok(await api(member, 'GET', path, null, asShop)).order;
+    assert.equal(read.expressOrder.priceChanges, undefined, member);
+    assert.equal(read.expressOrder.priceDiscussion?.priceChanges, undefined, member);
+    const discussion = ok(await api(member, 'GET', `${path}/express/price-discussion`, null, asShop));
+    assert.equal(discussion.priceDiscussion.priceChanges, undefined, member);
+    const chat = ok(await api(member, 'GET', `${path}/client-shop-chat`, null, asShop)).messages;
+    const line = chat.find(row => row.systemEvent === 'price_lowered');
+    assert.ok(line, member);
+    assert.equal(line.priceChange, undefined, member);
+  }
+  assert.ok(ok(await api('supplier', 'GET', path)).order.expressOrder.priceChanges.length);
+});
+
+test('starting to pay locks the price; a receipt for another amount goes to manual review', { skip }, async t => {
+  const started = await setup(t);
+  ok(await started.post('supplier', 'accept'));
+  const amount = (await started.order()).payments.initial.amountMinor;
+  assert.equal((await started.post('supplier', 'pay/start')).status, 403);
+  const first = ok(await started.post('client', 'pay/start'));
+  assert.deepEqual(first.paymentStart, { at: AT, amountMinor: amount, expiresAt: at(300) });
+  assert.deepEqual(ok(await started.post('client', 'pay/start')).paymentStart, first.paymentStart);
+  assert.equal(first.expressOrder.payment.start.amountMinor, amount);
+  assert.equal((await started.post('supplier', 'price-offer', lower(2400))).body.error, 'express_price_payment_started');
+  ok(await started.post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-START', proofFileId: 'lower_qr', expectedAmountMinor: amount }));
+  assert.equal((await started.order()).state, 'payment_authorized');
+
+  const stale = await setup(t);
+  ok(await stale.post('supplier', 'accept'));
+  const shown = (await stale.order()).payments.initial.amountMinor;
+  ok(await stale.post('supplier', 'price-offer', lower(2400)));
+  assert.equal((await stale.post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-BAD', proofFileId: 'lower_qr', expectedAmountMinor: -1 })).body.error,
+    'invalid_express_payment_amount');
+  const sent = ok(await stale.post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-STALE', proofFileId: 'lower_qr', expectedAmountMinor: shown }));
+  assert.equal(sent.state, 'initial_payment_review');
+  const current = await stale.order();
+  assert.equal(current.expressOrder.paymentRelease, undefined, 'never released to print');
+  assert.deepEqual({ ...current.expressOrder.paymentReview, requestedAt: undefined, dueAt: undefined },
+    { requestedAt: undefined, dueAt: undefined, reason: 'amount_mismatch', expectedAmountMinor: shown, payableAmountMinor: current.totalMinor });
+  assert.equal(current.payments.initial.expectedAmountMinor, shown);
+  assert.equal(current.payments.initial.status, 'pending_confirmation');
+  assert.notEqual(shown, current.totalMinor);
+  assert.equal((await stale.post('supplier', 'price-offer', lower(1200))).body.error, 'express_price_payment_started');
+  assert.equal((await stale.api('supplier', 'POST', `${stale.path}/transition`, { state: 'production' })).status >= 400, true);
+});
+
+test('an order with a voucher cannot be lowered below its reserved fee credit', { skip }, async t => {
+  const { post, order } = await setup(t, { voucherMinor: 700 });
+  const before = await order();
+  assert.ok(before.voucherServiceFeeMinor > 0, JSON.stringify({ voucher: before.voucherServiceFeeMinor, discount: before.voucherDiscountMinor }));
+  ok(await post('supplier', 'price-discussion'));
+  const refused = await post('supplier', 'price-offer', lower(2400));
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error, 'express_price_lower_voucher');
+  assert.equal(refused.body.message, 'This order uses a voucher, so its price cannot be lowered.');
+  assert.equal((await order()).supplierSubtotalMinor, 3600);
+});
+
+test('the invoice lines reconcile with the lowered total and keep the listed amounts', { skip }, async t => {
+  const { api, path, post, db } = await setup(t, { fileCount: 2 });
+  ok(await post('supplier', 'price-discussion'));
+  ok(await post('supplier', 'price-offer', lower(5001)));
+  const { invoice } = ok(await api('client', 'GET', `${path}/invoice`));
+  assert.deepEqual(invoice.lines.map(line => line.clientUnitPriceMinor), [208, 208]);
+  assert.equal(invoice.lines.reduce((sum, line) => sum + line.clientAmountMinor, 0), invoice.totalMinor);
+  for (const line of invoice.lines) assert.equal(line.listedAmountMinor, undefined, 'supplier amounts stay hidden from the client');
+  const staff = ok(await api('ops', 'GET', `${path}/invoice`)).invoice;
+  assert.equal(staff.lines.reduce((sum, line) => sum + line.clientAmountMinor, 0), staff.totalMinor);
+  // The stored receipt keeps the original line snapshots.
+  const { snapshot } = (await loadStore(db)).orderInvoices[0];
+  assert.deepEqual(snapshot.lines.map(line => [line.unitPriceMinor, line.amountMinor]), [[300, 3600], [300, 3600]]);
+  assert.equal(snapshot.totalMinor, invoice.totalMinor);
+});
+
+test('a paid replacement after a lower price keeps the untouched file at its lowered share', { skip }, async t => {
+  const { api, path, post, db, orderId } = await setup(t, { fileCount: 2, replacement: true });
+  ok(await post('supplier', 'price-discussion'));
+  ok(await post('supplier', 'price-offer', lower(4800)));
+  ok(await post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-REPLACE', proofFileId: 'lower_qr' }));
+  ok(await api('ops', 'POST', `${path}/payments/initial/confirm`, {}));
+  const paid = (await loadStore(db)).orders.find(row => row.id === orderId);
+  const lineId = (await loadStore(db)).orderLineItems.filter(line => line.orderId === orderId)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id))[0].id;
+  const preview = ok(await post('client', 'file-replacement/preview', { lineItemId: lineId, file: print('lower_new') })).preview;
+  // The new file is priced fresh (PHP 36.00); the untouched file keeps its PHP 24.00 share.
+  assert.equal(preview.paidTotalMinor, paid.totalMinor);
+  const fee = Math.max(500, Math.ceil((3600 + 2400) * 0.2 / 50) * 50);
+  assert.equal(preview.quotedTotalMinor, 3600 + 2400 + fee);
+  assert.equal(preview.differenceMinor, preview.quotedTotalMinor - paid.totalMinor);
+});
+
+test('the database requires an unsubmitted installment, no other amount and a change before the Pay deadline', { skip }, async t => {
+  const expired = await setup(t);
+  ok(await expired.post('supplier', 'accept'));
+  await assert.rejects(expired.db.transaction(async () => {
+    const store = await loadStore(expired.db);
+    const order = store.orders.find(row => row.id === expired.orderId);
+    await lowerPrice(expired.db, store, order, store.users.find(row => row.id === 'supplier'), lower(2400), { at: at(299), id }, {});
+    order.expressOrder.priceChanges.at(-1).at = at(300);
+    await saveStore(expired.db, store);
+  }), /Express price history is append-only/);
+  const unpaid = await setup(t);
+  ok(await unpaid.post('supplier', 'accept'));
+  await unpaid.db.transaction(async () => {
+    const store = await loadStore(unpaid.db);
+    const order = store.orders.find(row => row.id === unpaid.orderId);
+    await lowerPrice(unpaid.db, store, order, store.users.find(row => row.id === 'supplier'), lower(2400), { at: at(30), id }, {});
+    await saveStore(unpaid.db, store);
+  });
+  assert.equal((await unpaid.order()).supplierSubtotalMinor, 2400);
+  await unpaid.db.query(`UPDATE order_payments SET data = data || '{"submittedAt":"2026-10-05T00:01:00.000Z"}' WHERE order_id=$1 AND code='initial'`, [unpaid.orderId]);
+  await assert.rejects(unpaid.db.transaction(async () => {
+    const store = await loadStore(unpaid.db);
+    const order = store.orders.find(row => row.id === unpaid.orderId);
+    delete order.payments.initial.submittedAt;
+    await lowerPrice(unpaid.db, store, order, store.users.find(row => row.id === 'supplier'), lower(1200), { at: at(40), id }, {});
+    await saveStore(unpaid.db, store);
+  }), /append-only|price|money|immutable/i);
+});
+
+test('a raise agreed on the earlier build is recovered as history and keeps the listed baseline', { skip }, async t => {
+  const { db, api, path, post, orderId } = await setup(t);
+  ok(await post('supplier', 'price-discussion'));
+  const card = ok(await post('supplier', 'price-offer', higher)).expressOrder.priceDiscussion.offer;
+  ok(await post('client', 'price-offer/respond', { offerId: card.id, decision: 'agree' }));
+  // The earlier build wrote no history row for the agreed raise.
+  await db.transaction(async () => {
+    await db.query('SET LOCAL session_replication_role = replica');
+    await db.query(`UPDATE orders SET data = data #- '{expressOrder,priceChanges}' WHERE id=$1`, [orderId]);
+  });
+  assert.equal((await loadStore(db)).orders[0].expressOrder.priceChanges, undefined);
+  const lowered = ok(await post('supplier', 'price-offer', lower(4000)));
+  assert.deepEqual(lowered.expressOrder.priceChanges.map(row => [row.direction, row.oldPrintingMinor, row.newPrintingMinor, row.recovered ?? false]),
+    [['raised', 3600, 5001, true], ['lowered', 5001, 4000, false]]);
+  const { invoice } = ok(await api('client', 'GET', `${path}/invoice`));
+  assert.equal(invoice.priceAdjustment.oldPrintingMinor, 3600);
+  assert.equal(invoice.priceAdjustment.increaseMinor, 400);
 });
 
 test('the payment lock covers every method and excluded orders', () => {

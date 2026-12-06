@@ -1,10 +1,16 @@
 /**
- * A shop may lower an unpaid accept-first Express printing price at once (issue 570).
+ * A shop may lower an unpaid accept-first Express printing price at once (issue 570),
+ * behind expressPriceLoweringEnabled (seeded false).
  * One narrow, checked reprice: the same fee arithmetic as an agreed card, an append-only
  * price history, and no change once any payment has started.
  */
 export async function up(pgm) {
   pgm.sql(`
+    UPDATE platform_settings SET settings = '{"expressPriceLoweringEnabled":false}'::jsonb || settings
+    WHERE NOT settings ? 'expressPriceLoweringEnabled';
+    ALTER TABLE platform_settings ADD CONSTRAINT platform_settings_express_price_lowering_check CHECK (
+      NOT settings ? 'expressPriceLoweringEnabled' OR jsonb_typeof(settings->'expressPriceLoweringEnabled') = 'boolean');
+
     ALTER TABLE client_shop_chat_messages DROP CONSTRAINT client_shop_chat_messages_system_event_check;
     ALTER TABLE client_shop_chat_messages ADD CONSTRAINT client_shop_chat_messages_system_event_check
       CHECK (system_event IN ('accepted','ready','price_discussion_started','price_offer','price_lowered'));
@@ -17,13 +23,26 @@ export async function up(pgm) {
     DECLARE
       old_changes jsonb; new_changes jsonb; entry jsonb; extras jsonb; old_extras jsonb; item jsonb;
       printing numeric; old_printing numeric; principal numeric; gross numeric; discount numeric;
-      accepting boolean; open_keys text[];
+      accepting boolean; open_keys text[]; added integer; recovered jsonb; offer jsonb;
     BEGIN
       old_changes := COALESCE(old_order.data#>'{expressOrder,priceChanges}','[]'::jsonb);
       new_changes := new_order.data#>'{expressOrder,priceChanges}';
-      IF jsonb_typeof(old_changes) IS DISTINCT FROM 'array' OR jsonb_typeof(new_changes) IS DISTINCT FROM 'array'
-        OR jsonb_array_length(new_changes) <> jsonb_array_length(old_changes) + 1
-        OR (new_changes - jsonb_array_length(old_changes)) IS DISTINCT FROM old_changes THEN RETURN false; END IF;
+      IF jsonb_typeof(old_changes) IS DISTINCT FROM 'array' OR jsonb_typeof(new_changes) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+      added := jsonb_array_length(new_changes) - jsonb_array_length(old_changes);
+      IF added = 1 THEN
+        IF (new_changes - jsonb_array_length(old_changes)) IS DISTINCT FROM old_changes THEN RETURN false; END IF;
+      ELSIF added = 2 AND jsonb_array_length(old_changes) = 0 THEN
+        -- A raise agreed on an earlier build is recovered from its accepted card, once.
+        recovered := new_changes->0;
+        offer := old_order.data#>'{expressOrder,priceDiscussion,offer}';
+        IF old_order.data#>>'{expressOrder,priceDiscussion,status}' IS DISTINCT FROM 'agreed'
+          OR offer->>'source' IS DISTINCT FROM 'discussion'
+          OR recovered->>'direction' IS DISTINCT FROM 'raised' OR recovered->'recovered' IS DISTINCT FROM 'true'::jsonb
+          OR recovered->>'id' IS DISTINCT FROM offer->>'id'
+          OR recovered->'oldPrintingMinor' IS DISTINCT FROM offer#>'{oldPrice,printingMinor}'
+          OR recovered->'newPrintingMinor' IS DISTINCT FROM offer#>'{newPrice,printingMinor}'
+          OR recovered->'newTotalMinor' IS DISTINCT FROM offer->'totalMinor' THEN RETURN false; END IF;
+      ELSE RETURN false; END IF;
       entry := new_changes->-1;
       accepting := old_order.state = 'supplier_assigned';
       IF entry->>'direction' IS DISTINCT FROM 'lowered'
@@ -40,6 +59,16 @@ export async function up(pgm) {
           OR (new_order.data#>>'{shopAcceptance,acceptedAt}')::timestamptz >= (old_order.data#>>'{expressOrder,priceDiscussion,deadlineAt}')::timestamptz))
         OR COALESCE(old_order.data#>'{expressOrder,paymentRelease}','null'::jsonb) <> 'null'::jsonb
         OR COALESCE(old_order.data#>'{expressOrder,paymentReview}','null'::jsonb) <> 'null'::jsonb
+        OR COALESCE(old_order.data#>'{expressOrder,paymentStart}','null'::jsonb) <> 'null'::jsonb
+        OR COALESCE(old_order.data->'basketId','null'::jsonb) <> 'null'::jsonb
+        OR COALESCE(old_order.data->'groupOrder','null'::jsonb) <> 'null'::jsonb
+        OR COALESCE(old_order.data->'cash','null'::jsonb) <> 'null'::jsonb
+        OR (NOT accepting AND (old_order.data#>>'{expressOrder,payBy}' IS NULL
+          OR (entry->>'at')::timestamptz >= (old_order.data#>>'{expressOrder,payBy}')::timestamptz))
+        OR (accepting AND (entry->>'at')::timestamptz >= (old_order.data#>>'{expressOrder,priceDiscussion,deadlineAt}')::timestamptz)
+        OR NOT EXISTS(SELECT 1 FROM order_payments WHERE order_id=old_order.id AND code='initial' AND status='not_submitted'
+          AND COALESCE(data->'submittedAt','null'::jsonb) = 'null'::jsonb)
+        OR EXISTS(SELECT 1 FROM order_payments WHERE order_id=old_order.id AND code<>'initial' AND amount_minor <> 0)
         OR new_order.data->'serviceFeeSchedule' IS DISTINCT FROM old_order.data->'serviceFeeSchedule'
         OR new_order.data#>>'{serviceFeeSchedule,version}' IS DISTINCT FROM '3'
         OR EXISTS(SELECT 1 FROM order_payments WHERE order_id=old_order.id
@@ -54,6 +83,8 @@ export async function up(pgm) {
       IF jsonb_typeof(entry->'newPrintingMinor') IS DISTINCT FROM 'number' THEN RETURN false; END IF;
       printing := (entry->>'newPrintingMinor')::numeric;
       IF printing <> trunc(printing) OR printing < 1 OR printing >= old_printing
+        OR (old_order.fulfillment_mode = 'delivery'
+          AND printing < COALESCE((old_order.data#>>'{expressOrder,deliveryMinimumMinor}')::numeric, 0))
         OR (entry->>'oldPrintingMinor')::numeric IS DISTINCT FROM old_printing
         OR (entry->>'oldTotalMinor')::numeric IS DISTINCT FROM old_order.total_minor THEN RETURN false; END IF;
 
@@ -136,11 +167,13 @@ export async function up(pgm) {
       old_changes := COALESCE(OLD.data#>'{expressOrder,priceChanges}','[]'::jsonb);
       new_changes := COALESCE(NEW.data#>'{expressOrder,priceChanges}','[]'::jsonb);
       IF old_changes IS NOT DISTINCT FROM new_changes THEN RETURN NEW; END IF;
+      -- The lowering check owns its own growth rule, including a recovered earlier-build raise.
+      IF jsonb_typeof(new_changes) = 'array' AND new_changes->-1->>'direction' = 'lowered'
+        AND express_price_lowered(OLD,NEW) THEN RETURN NEW; END IF;
       IF jsonb_typeof(old_changes) = 'array' AND jsonb_typeof(new_changes) = 'array'
         AND jsonb_array_length(new_changes) = jsonb_array_length(old_changes) + 1
         AND (new_changes - jsonb_array_length(old_changes)) = old_changes THEN
         entry := new_changes->-1;
-        IF entry->>'direction' = 'lowered' AND express_price_lowered(OLD,NEW) THEN RETURN NEW; END IF;
         offer := NEW.data#>'{expressOrder,priceDiscussion,offer}';
         IF entry->>'direction' = 'raised'
           AND OLD.data#>>'{expressOrder,priceDiscussion,status}' = 'price_sent'

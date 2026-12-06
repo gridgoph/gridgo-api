@@ -13,7 +13,7 @@ import { releaseMemberPerk } from './member-perks.js';
 import { clientPaymentSnapshot } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { distanceMetersBetween, paymentSettled } from './operational-model.js';
-import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion } from './express-price-discussion.js';
+import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion, startExpressPayment } from './express-price-discussion.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
@@ -488,11 +488,18 @@ function pay(store, user, order, body, ctx) {
   const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'rejected';
   if (!resubmit && (order.state !== 'awaiting_initial_payment' || order.shopAcceptance?.status !== 'accepted' || installment?.status !== 'not_submitted')) fail(409, 'express_payment_not_due');
   if (!resubmit && e.payBy && Date.parse(at) >= Date.parse(e.payBy)) fail(409, 'express_payment_expired');
+  // A client that read the amount before paying sends it back; older clients send nothing.
+  if (body.expectedAmountMinor !== undefined && (!Number.isSafeInteger(body.expectedAmountMinor) || body.expectedAmountMinor < 0)) {
+    fail(400, 'invalid_express_payment_amount');
+  }
+  const mismatch = body.expectedAmountMinor !== undefined && body.expectedAmountMinor !== installment.amountMinor;
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
     if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    // Nothing has been handed over yet, so a stale amount is simply refused.
+    if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';
     Object.assign(installment, { method: 'cash', status: 'not_submitted', submittedAt: at });
     order.clientPayment = clientPaymentSnapshot(order);
@@ -523,7 +530,14 @@ function pay(store, user, order, body, ctx) {
     const rules = expressCheckoutSettings(store.settings);
     // A replacement receipt keeps handover blocked until Operations confirms it.
     if (resubmit) e.paymentRelease.receiptRejected.resubmittedAt = at;
-    else if (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor) {
+    else if (mismatch) {
+      // The transfer may already be made for another amount: never settle it silently and never
+      // release the print. Operations reviews both amounts by hand.
+      installment.expectedAmountMinor = body.expectedAmountMinor;
+      e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
+        expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
+      order.state = 'initial_payment_review';
+    } else if (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };
     } else {
       // GRIDGO checks receipts above the limit by hand; the shop's slot is held meanwhile.
@@ -579,7 +593,7 @@ export function acceptFirstPickupPayment(order, body) {
 }
 
 export async function routeAcceptFirst({ req, url, store, user, readBody, id, now }) {
-  const match = /^\/orders\/([^/]+)\/express\/(reroute|cancel|pay|price-offer\/respond|reroute\/shops)$/.exec(url.pathname);
+  const match = /^\/orders\/([^/]+)\/express\/(reroute|cancel|pay|pay\/start|price-offer\/respond|reroute\/shops)$/.exec(url.pathname);
   if (!match || req.method !== (match[2] === 'reroute/shops' ? 'GET' : 'POST')) return null;
   const order = heldOrder(store, user, decodeURIComponent(match[1]), match[2]);
   if (match[2] === 'reroute/shops') {
@@ -602,6 +616,11 @@ export async function routeAcceptFirst({ req, url, store, user, readBody, id, no
   const body = await readBody(req);
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
   const ctx = { at: now(), id };
+  if (match[2] === 'pay/start') {
+    if (Object.keys(body).length) fail(400, 'invalid_request');
+    const paymentStart = startExpressPayment(store, order, user, ctx);
+    return { status: 200, mutated: true, body: { orderId: order.id, state: order.state, paymentStart, expressOrder: publicExpress(order, user) } };
+  }
   if (match[2] === 'price-offer/respond') {
     assertRefundWorkAllowed(store, order);
     assertDiscussionOpen(order, ctx.at);

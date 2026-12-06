@@ -24,14 +24,14 @@ export function priceDiscussionHistory(order, user) {
     && discussion?.supplierId === user.id && historicalStatus.has(discussion.status);
 }
 
-export function publicPriceDiscussion(order) {
+export function publicPriceDiscussion(order, { workOnly = false } = {}) {
   const detail = priceDiscussion(order);
   if (!detail) return null;
   const { status, source, startedAt, deadlineAt, listedPrintingMinor, product, offer, resolvedAt, choiceDeadlineAt } = detail;
   const reroute = order.expressOrder.reroute?.status;
   const destination = reroute === 'moved' ? 'another_shop' : reroute === 'discussion_map' ? 'map' : null;
   return { status, ...(source ? { source } : {}), startedAt, deadlineAt, listedPrintingMinor: source === 'ask_price' ? null : listedPrintingMinor, product, offer: offer ?? null,
-    resolvedAt: resolvedAt ?? null, choiceDeadlineAt: choiceDeadlineAt ?? null, destination, priceChanges: publicPriceChanges(order) };
+    resolvedAt: resolvedAt ?? null, choiceDeadlineAt: choiceDeadlineAt ?? null, destination, ...(workOnly ? {} : { priceChanges: publicPriceChanges(order) }) };
 }
 
 /** The printing price the order charges now: the listed price until a price change applies. */
@@ -53,6 +53,7 @@ export function publicPriceChanges(order, { staff = false } = {}) {
 export function expressPaymentStarted(order) {
   const e = order.expressOrder || {}, initial = order.payments?.initial;
   return !initial || initial.status !== 'not_submitted' || Boolean(initial.submittedAt) || Boolean(e.paymentRelease) || Boolean(e.paymentReview)
+    || Boolean(e.paymentStart)
     || ['payment_authorized', 'initial_payment_review'].includes(order.state)
     || Object.entries(order.payments || {}).some(([code, payment]) => code !== 'initial' && payment.amountMinor !== 0)
     || (order.payoutMilestones || []).some(stage => stage.status !== 'pending_pof');
@@ -74,8 +75,71 @@ export function lowerPriceStage(order, at) {
   fail(409, 'express_price_discussion_closed');
 }
 
-export const isLowerPrice = (order, body) => order.orderType === 'express' && !order.expressOrder?.askPrice
+/** With the rollout switch off, every price-offer request takes today's card path. */
+export const isLowerPrice = (store, order, body) => store.settings?.expressPriceLoweringEnabled === true
+  && order.orderType === 'express' && !order.expressOrder?.askPrice
   && Number.isSafeInteger(body?.printingMinor) && body.printingMinor < currentPrintingMinor(order);
+
+/** Split a printing amount over the original print lines in proportion, largest remainder first. */
+export function shareMinor(total, weights) {
+  if (!weights.length) return [];
+  const denominator = weights.reduce((sum, weight) => sum + BigInt(weight), 0n);
+  const basis = denominator ? weights.map(BigInt) : weights.map(() => 1n);
+  const whole = denominator || BigInt(weights.length);
+  const shares = basis.map(weight => BigInt(total) * weight / whole);
+  const ranked = basis.map((weight, index) => ({ index, remainder: BigInt(total) * weight % whole }))
+    .sort((a, b) => a.remainder === b.remainder ? a.index - b.index : a.remainder > b.remainder ? -1 : 1);
+  let left = BigInt(total) - shares.reduce((sum, share) => sum + share, 0n);
+  for (let i = 0; left > 0n; i++, left--) shares[ranked[i].index] += 1n;
+  return shares.map(Number);
+}
+
+/**
+ * After a lower price, each untouched print line keeps its share of the reduction: the latest
+ * lowered printing price split over the original line amounts. Null when no lower price applies.
+ */
+export function loweredLineBasis(order, lines) {
+  const last = order.expressOrder?.priceChanges?.at(-1);
+  if (last?.direction !== 'lowered' || !lines.length) return null;
+  const shares = shareMinor(last.newPrintingMinor, lines.map(line => line.lineSubtotalMinor || 0));
+  return new Map(lines.map((line, index) => [line.id, shares[index]]));
+}
+
+/**
+ * A raise agreed on an earlier build has no history row. Recover it from the accepted card, so
+ * the listed baseline stays the real listed price and the history shows the raise.
+ */
+function recoveredRaise(order) {
+  const e = order.expressOrder, discussion = priceDiscussion(order), offer = discussion?.offer;
+  if (e.priceChanges?.length || discussion?.status !== 'agreed' || offer?.source !== 'discussion') return null;
+  const { proposedBy } = discussion;
+  return { id: offer.id, at: discussion.resolvedAt ?? offer.sentAt, direction: 'raised', oldPrintingMinor: offer.oldPrice.printingMinor,
+    newPrintingMinor: offer.newPrice.printingMinor, perUnitMinor: offer.newPrice.perUnitMinor, gridgoFeeMinor: offer.newPrice.gridgoFeeMinor,
+    extrasMinor: offer.extrasMinor ?? 0, oldTotalMinor: null, newTotalMinor: offer.totalMinor, reason: offer.reason ?? null, note: offer.note ?? null,
+    changedBy: { userId: proposedBy?.userId ?? null, firstName: proposedBy?.firstName ?? null, shop: proposedBy?.shop ?? null },
+    approvedBy: { userId: order.clientId, role: 'client' }, recovered: true };
+}
+
+/**
+ * The client starts paying: the payable amount is fixed from here, so a transfer already made in
+ * a bank or wallet can never meet a different price. Idempotent inside the existing Pay window.
+ */
+export function startExpressPayment(store, order, user, ctx) {
+  const e = order.expressOrder;
+  if (!isAcceptFirst(order) || order.state !== 'awaiting_initial_payment' || order.shopAcceptance?.status !== 'accepted'
+    || order.payments?.initial?.status !== 'not_submitted' || order.payments.initial.submittedAt || e.paymentRelease || e.paymentReview) {
+    fail(409, 'express_payment_not_due');
+  }
+  if (!e.payBy || Date.parse(ctx.at) >= Date.parse(e.payBy)) fail(409, 'express_payment_expired');
+  if (!e.paymentStart) {
+    e.paymentStart = { at: ctx.at, amountMinor: order.payments.initial.amountMinor, expiresAt: e.payBy };
+    appendAudit(store, { actor: user, action: 'express.payment_started', entityType: 'order', entityId: order.id, orderId: order.id,
+      detail: { amountMinor: e.paymentStart.amountMinor, expiresAt: e.payBy } }, ctx);
+    order.updatedAt = ctx.at;
+    queueOrderInvalidate(store, order, ['orders', 'jobs']);
+  }
+  return { ...e.paymentStart };
+}
 
 /**
  * A lower printing price applies at once, with no client answer, through the same Express
@@ -84,6 +148,8 @@ export const isLowerPrice = (order, body) => order.orderType === 'express' && !o
  * It never uses the one higher card.
  */
 export async function lowerPrice(database, store, order, user, body, ctx, { beforeAccept, accept }) {
+  // Lowering is a pricing action: only the roles that set prices today (the Owner).
+  if (user?.role !== 'supplier' || ['staff', 'manager'].includes(user.shopRole)) fail(403, 'shop_owner_required');
   const stage = lowerPriceStage(order, ctx.at);
   if (!Number.isSafeInteger(body.printingMinor) || body.printingMinor < 1 || (body.reason != null && !REASONS.has(body.reason))
     || (body.note !== undefined && (typeof body.note !== 'string' || [...body.note].length > 100))) fail(400, 'invalid_express_price_offer');
@@ -99,6 +165,10 @@ export async function lowerPrice(database, store, order, user, body, ctx, { befo
   } catch (error) {
     // A total at or below zero would be a payment the client cannot make.
     if (error.code === 'invalid_money') fail(409, 'express_price_below_minimum');
+    // Voucher re-allocation is not supported yet; the reserved fee credit stays as checked out.
+    if (error.code === 'express_extra_discount_requote_required') {
+      fail(409, 'express_price_lower_voucher', 'This order uses a voucher, so its price cannot be lowered.');
+    }
     throw error;
   }
   if (money.totalMinor <= 0) fail(409, 'express_price_below_minimum');
@@ -106,6 +176,8 @@ export async function lowerPrice(database, store, order, user, body, ctx, { befo
   if (stage === 'discussion') beforeAccept();
   const product = priceDiscussion(order)?.product ?? expressProductForOrder(order);
   const oldTotalMinor = order.totalMinor;
+  const recovered = recoveredRaise(order);
+  if (recovered) e.priceChanges = [recovered];
   const listedPrintingMinor = e.priceChanges?.[0]?.oldPrintingMinor ?? oldPrintingMinor;
   const message = await postMessage(database, store, order, user, ctx, 'price_lowered', 'The shop lowered the price.');
   applyExpressPrice(store, order, money, ctx.at, { source: 'shop_lowered', offerId: message.id, product,
