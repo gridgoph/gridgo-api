@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { routeOrderMatch } from '../src/order-match-routes.js';
+import { acceptFirstPickupPayment } from '../src/express-accept-first.js';
+import { expireExpressPayments } from '../src/express-orders.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+import { fixture, actors, id, AT } from './fixtures/reschedule.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+
+const skip = !process.env.DATABASE_URL;
+const resetTables = 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE';
+const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+
+test.after(async () => {
+  if (skip) return;
+  const db = createDatabase(process.env);
+  try { await resetDatabase(db, resetTables); } finally { await db.close(); }
+});
+
+/** One accept-first Express order placed and saved; `instantMaxMinor` picks the receipt mode. */
+async function placeOrder(t, { fulfillmentMode, instantMaxMinor }) {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(db, resetTables);
+  const store = fixture();
+  Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
+  for (const service of store.supplierServices) service.categoryCode = 'document_publication';
+  for (const item of store.catalogItems) {
+    Object.assign(item, { subcategoryCode: 'document_printing', express: true, pricingUnit: 'per_page', printLayouts: ['fit_to_paper'], basePriceMinor: 300 });
+  }
+  store.settings.expressCheckout = { ...(store.settings.expressCheckout || {}), manualQrInstantMaxMinor: instantMaxMinor };
+  const file = { ownerId: 'client', state: 'ready', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', size: 100, createdAt: AT, references: [] };
+  store.files.push({ ...file, fileId: 'rr_art', purpose: 'artwork', objectKey: 'client/rr.pdf', originalFilename: 'rr.pdf', detected: { pageCount: 12 }, artworkCheck: { status: 'passed' } });
+  for (const name of ['rr_proof_1', 'rr_proof_2']) {
+    store.files.push({ ...file, fileId: name, purpose: 'payment_proof', objectKey: `client/${name}.jpg`, declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: `${name}.jpg` });
+  }
+  const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
+    user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => AT });
+  const draft = await call('/express/drafts', { acceptFirst: true, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode,
+    ...(fulfillmentMode === 'delivery' ? { dropoff: { lat: 7.07, lng: 125.61, label: 'Delivery counter' } } : {}),
+    files: [{ fileId: 'rr_art', copies: fulfillmentMode === 'delivery' ? 2 : 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+  assert.equal(draft.status, 201, JSON.stringify(draft.body));
+  const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
+  assert.equal(placed.status, 201, JSON.stringify(placed.body));
+  await db.transaction(() => saveStore(db, store));
+  return { db, orderId: placed.body.order.id };
+}
+
+async function money(db, orderId) {
+  const rows = async (sql) => (await db.query(sql, [orderId])).rows;
+  return {
+    payments: await rows('SELECT code, amount_minor::bigint AS amount, status FROM order_payments WHERE order_id=$1 ORDER BY code'),
+    allocations: await rows('SELECT payment_code, component, amount_minor::bigint AS amount FROM order_payment_allocations WHERE order_id=$1 ORDER BY payment_code, component'),
+    payouts: await rows('SELECT code, amount_minor::bigint AS amount, status FROM payout_milestones WHERE order_id=$1 ORDER BY code'),
+    shopLedger: await rows('SELECT kind, owed_delta_minor::bigint AS owed, owing_delta_minor::bigint AS owing FROM shop_money_ledger WHERE order_id=$1 ORDER BY position'),
+  };
+}
+
+for (const mode of ['instant', 'manual']) {
+  for (const fulfillmentMode of ['pickup', 'delivery']) {
+    test(`a rejected ${mode} QR receipt on an Express ${fulfillmentMode} order can be sent again and confirmed once`, { skip }, async t => {
+      // Under the limit the receipt releases the shop at once; over it, GRIDGO checks first.
+      const { db, orderId } = await placeOrder(t, { fulfillmentMode, instantMaxMinor: mode === 'instant' ? 30000 : 100 });
+      const path = `/orders/${orderId}`;
+      const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+
+      const early = await apiForTest(t, domainClockEnv(at(30)));
+      check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
+      check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1' }), 200);
+      let order = (await loadStore(db)).orders.find(row => row.id === orderId);
+      const payBy = order.expressOrder.payBy;
+      assert.equal(order.state, mode === 'instant' ? 'payment_authorized' : 'initial_payment_review');
+      const before = await money(db, orderId);
+
+      // Operations rejects ten minutes later, after the original five-minute Pay window.
+      const rejectedAt = at(600);
+      assert.ok(Date.parse(rejectedAt) > Date.parse(payBy));
+      const late = await apiForTest(t, domainClockEnv(rejectedAt));
+      check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'The amount on the receipt does not match' }), 200);
+      let loaded = await loadStore(db);
+      order = loaded.orders.find(row => row.id === orderId);
+      assert.equal(order.payments.initial.status, 'not_submitted');
+      assert.equal(order.payments.initial.rejectionReason, 'The amount on the receipt does not match');
+      if (mode === 'instant') {
+        // The shop already started: work continues, handover waits.
+        assert.equal(order.state, 'payment_authorized');
+        assert.equal(order.expressOrder.paymentRelease.receiptRejected.reason, 'The amount on the receipt does not match');
+        assert.equal(acceptFirstPickupPayment(order, {}), null);
+      } else {
+        // Nothing was released, so the client gets a fresh Pay window from the rejection.
+        assert.equal(order.state, 'awaiting_initial_payment');
+        assert.equal(order.expressOrder.paymentRelease ?? null, null);
+        assert.equal(order.expressOrder.payBy, at(600 + 300));
+        assert.equal(expireExpressPayments(structuredClone(loaded), { at: at(600 + 299), id }), false);
+        // The usual rule still applies: no new receipt by then and the attempt is cancelled.
+        assert.equal(expireExpressPayments(structuredClone(loaded), { at: at(600 + 300), id }), true);
+      }
+      const clientView = check(await late('client', 'GET', path), 200).order;
+      assert.equal(clientView.payments.initial.status, 'not_submitted');
+
+      // The released client sends a new receipt to the same Pay route. Before the fix an instant
+      // rejection stopped here with express_payment_not_due and a checked one with express_payment_expired;
+      // the rejection route is unchanged for instant receipts, so orders already in this state recover.
+      const resent = await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-SECOND', proofFileId: 'rr_proof_2' });
+      check(resent, 200);
+      loaded = await loadStore(db);
+      order = loaded.orders.find(row => row.id === orderId);
+      assert.equal(order.payments.initial.status, 'pending_confirmation');
+      assert.equal(order.payments.initial.reference, 'RR-SECOND');
+      assert.equal(order.payments.initial.proofFileId, 'rr_proof_2');
+      if (mode === 'instant') {
+        // The shop is not released again: handover still waits for Operations to confirm.
+        assert.equal(order.state, 'payment_authorized');
+        assert.equal(order.expressOrder.paymentRelease.receiptRejected.resubmittedAt, rejectedAt);
+        assert.equal(acceptFirstPickupPayment(order, {}), null);
+      } else {
+        // Over the limit the new receipt goes back to review; the shop is not told to print.
+        assert.equal(order.state, 'initial_payment_review');
+        assert.equal(order.expressOrder.paymentRelease ?? null, null);
+        const shopNotes = loaded.notifications.filter(row => row.userId === 'supplier' && row.orderId === orderId).map(row => row.title);
+        assert.equal(shopNotes.includes('Start printing'), false, JSON.stringify(shopNotes));
+      }
+      // A second receipt while one is pending is refused.
+      check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-THIRD', proofFileId: 'rr_proof_2' }), 409);
+
+      // Operations sees the new receipt and is told about it.
+      const opsView = check(await late('ops', 'GET', path), 200).order;
+      assert.equal(opsView.payments.initial.status, 'pending_confirmation');
+      assert.equal(opsView.payments.initial.reference, 'RR-SECOND');
+      assert.ok(loaded.notifications.filter(row => row.userId === 'ops' && row.orderId === orderId && /payment/i.test(row.type)).length >= 2);
+
+      check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 200);
+      check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 409);
+      order = (await loadStore(db)).orders.find(row => row.id === orderId);
+      assert.equal(order.payments.initial.status, 'confirmed');
+      assert.equal(order.paymentStatus, 'paid');
+      assert.equal(order.state, 'payment_authorized');
+      assert.equal(order.expressOrder.paymentRelease?.receiptRejected, undefined);
+      if (mode === 'instant') assert.equal(acceptFirstPickupPayment(order, {}), 'released');
+
+      // One payment of the same amount; nothing in payouts or the shop ledger counted twice.
+      const after = await money(db, orderId);
+      assert.deepEqual(after.payments.map(({ code, amount }) => [code, amount]), before.payments.map(({ code, amount }) => [code, amount]));
+      assert.equal(after.payments.find(row => row.code === 'initial').status, 'confirmed');
+      assert.equal(Number(after.payments.find(row => row.code === 'initial').amount), order.totalMinor);
+      assert.deepEqual(after.allocations, before.allocations);
+      assert.deepEqual(after.payouts.map(({ code, amount }) => [code, amount]), before.payouts.map(({ code, amount }) => [code, amount]));
+      assert.deepEqual(after.shopLedger, before.shopLedger);
+    });
+  }
+}

@@ -244,7 +244,8 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-9', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
   // A rejected receipt keeps handover blocked, even after a replacement, until Operations confirms.
   order.state = 'ready_for_dispatch';
-  order.payments.initial.status = 'rejected';
+  // As the Operations reject route leaves it: the installment emptied, the release marked.
+  Object.assign(order.payments.initial, { status: 'not_submitted', reference: null, proofFileId: null, submittedAt: null, rejectedAt: later(90) });
   order.expressOrder.paymentRelease.receiptRejected = { at: later(90), reason: 'Amount does not match' };
   ctx.store.files.push({ fileId: 'file_qr3', ownerId: ctx.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
   await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(100));

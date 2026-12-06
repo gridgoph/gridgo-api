@@ -2073,9 +2073,18 @@ A receipt proves one payment: a proof file attached to another order returns
 order returns `409 payment_reference_already_used`.
 
 If Operations rejects a receipt that already released the shop, work continues,
-`paymentRelease.receiptRejected` is set, and handover waits. The client sends a
-new receipt to `/express/pay`. Handover still waits until Operations confirms that
-new receipt, which clears `receiptRejected`.
+`paymentRelease.receiptRejected` is set, and handover waits. The installment is
+emptied to `not_submitted` with its `rejectedAt` and `rejectionReason`, as for any
+order. The client sends a new receipt to `/express/pay`: QR only, with no Pay
+window, and again after each rejection, one receipt pending at a time. Handover
+still waits until Operations confirms that new receipt, which clears
+`receiptRejected`.
+
+If Operations rejects a receipt over the limit, the shop was never released. The
+order returns to `awaiting_initial_payment`, `paymentReview` is cleared, and a
+fresh five-minute `payBy` starts at the rejection. The client pays again through
+`/express/pay` with the order's payment options. If nothing is sent by then, the
+attempt is cancelled as above.
 
 An accept-first **delivery** moves to `ready_for_dispatch` or any rider state
 only once the payment is confirmed (`409 payment_required`). A receipt under the

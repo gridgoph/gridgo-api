@@ -534,7 +534,8 @@ function lateReceipt(store, user, order, body, ctx) {
 /** After acceptance: cash at the counter, or the GRIDGO QR with a receipt. */
 function pay(store, user, order, body, ctx) {
   const { at, id } = ctx, e = order.expressOrder, installment = order.payments?.initial;
-  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'rejected';
+  // Operations' rejection empties the installment (`not_submitted`, as for every order) and marks the release.
+  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'not_submitted' && installment.rejectedAt === e.paymentRelease.receiptRejected.at;
   // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
   if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
     && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
@@ -615,6 +616,17 @@ export function acceptFirstAccepted(store, order, at) {
   order.expressOrder.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
   order.expressOrder.paymentOptions = expressPaymentOptions(store, order, clientOf(store, order), at);
   if (order.expressOrder.reroute) order.expressOrder.reroute = { ...order.expressOrder.reroute, status: 'accepted', at };
+}
+
+/**
+ * Operations rejected a receipt that never released the shop (checked by hand, over the limit):
+ * the order is back to awaiting payment, so the client gets a fresh Pay window to send a new one.
+ */
+export function reopenExpressPayWindow(order, at) {
+  const e = order.expressOrder;
+  if (e?.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return;
+  e.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
+  delete e.paymentReview;
 }
 
 /** Cash at pickup: the shop's PIN entry confirms the cash and records GRIDGO's share. */
