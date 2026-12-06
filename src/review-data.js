@@ -109,8 +109,10 @@ export function enforceReviewData(store, previous) {
       markReviewPayment(members[0], basket.payment);
     }
   }
+  const priorJobs = new Map();
+  for (const row of previous?.orderJobs || []) if (!priorJobs.has(row.id)) priorJobs.set(row.id, row);
   for (const job of store.orderJobs || []) {
-    const old = previous?.orderJobs?.find(row => row.id === job.id), order = orders.get(job.orderId);
+    const old = priorJobs.get(job.id), order = orders.get(job.orderId);
     for (const key of ['supplierId', 'riderId']) if (job[key] && job[key] !== old?.[key] && !sameReviewData(order, users.get(job[key]))) fail('review_data_assignment_mismatch');
   }
   const financial = ['orderChangePayments', 'orderChangePayouts', 'deliveryPinPayments', 'refundAttempts', 'refundPayments', 'refundSettlements', 'orderChanges'];

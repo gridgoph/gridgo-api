@@ -389,7 +389,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -422,6 +422,10 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 const AUTH = authConfiguration(process.env);
 const clerkBackend = createClerkBackend(AUTH);
+// Sign-in (/auth/me) waits this long for the Clerk profile copy; see clerkProfileForSignIn.
+const CLERK_PROFILE_WAIT_MS = 1000;
+const CLERK_PROFILE_TIMED_OUT = Symbol('clerk profile timed out');
+const clerkProfileLookups = new Map();
 const database = createDatabase(process.env);
 // Baked into the image at build time (see Dockerfile). `/health` reports them so
 // a deploy can be *proven* to have taken: a stale container answering `ok` is
@@ -575,6 +579,13 @@ async function recordArtworkDownloadAuthorization(req, store, user, file, orderI
   await save(store);
 }
 
+/** The first row per id, as `rows.find(row => row.id === id)` returns it. */
+function firstById(rows) {
+  const byId = new Map();
+  for (const row of rows || []) if (!byId.has(row.id)) byId.set(row.id, row);
+  return byId;
+}
+
 function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
@@ -598,9 +609,9 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const scope = clientSaveScope(store);
   const maintenance = saveMaintenanceView(store);
   if (!scope) {
-    const before=originalDomainStore(store);
+    const beforeOrders=firstById(originalDomainStore(store)?.orders);
     for(const order of store.orders||[]) {
-      const previous=before?.orders?.find(o=>o.id===order.id);
+      const previous=beforeOrders.get(order.id);
       if(order.state==='cancelled' && previous && previous.state!=='cancelled'
         && order.cancelledBy===order.supplierId)recordVerificationRecovery(store,order,{at:order.cancelledAt||now(),failureId:`cancelled:${order.cancelledAt||order.id}`,actor:{id:order.cancelledBy,role:'supplier'},id});
       if(reconcileVerificationRecovery(store,order,{at:now(),actor:{role:'system'},id}))queueOrderInvalidate(store,order,['payouts']);
@@ -725,8 +736,9 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   sweepGroups(store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
+  const ordersById=firstById(store.orders);
   for(const n of store.notifications||[]) {
-    const o=n.orderId&&store.orders.find(o=>o.id===n.orderId);
+    const o=n.orderId&&ordersById.get(n.orderId);
     if(o?.groupOrder&&n.userId===o.clientId&&(!n.appRole||n.appRole==='client')&&['express_order','order_supplier_accepted','order_assignment_changed','order_receipt_ready','order_rate_reminder'].includes(n.type))n.push=false;
   }
   const previousNotificationIds = originalNotificationIds(store);
@@ -1388,6 +1400,52 @@ function noteLastAuthenticated(user, sessionId) {
 
 // Clerk owns sign-in. Record the first authenticated app bootstrap for a session;
 // the one-way session fingerprint deduplicates refreshes without storing credentials.
+/**
+ * The Clerk profile for /auth/me's name, email and photo copy. The copy never
+ * decides who is let in, their role or any account link: the verified session
+ * and GRIDGO's memberships already did. So sign-in waits at most
+ * CLERK_PROFILE_WAIT_MS and then answers from the stored identity (what the
+ * last copy or the Clerk user webhook saved). A later answer is still copied,
+ * after the response, through the same domain transaction; if the process
+ * stops first, the next /auth/me (or the webhook) makes the same copy. One
+ * lookup per Clerk subject is in flight at a time, so a slow Clerk is never
+ * asked again by every retry.
+ */
+async function clerkProfileForSignIn(user, store) {
+  let lookup = clerkProfileLookups.get(user.clerkUserId);
+  if (!lookup) {
+    lookup = { late: false, answer: Promise.resolve().then(() => clerkBackend.users.getUser(user.clerkUserId)).catch(() => null) };
+    const current = lookup;
+    clerkProfileLookups.set(user.clerkUserId, current);
+    void current.answer.then(async (clerkUser) => {
+      clerkProfileLookups.delete(user.clerkUserId);
+      if (current.late && clerkUser) await copyClerkProfile(user, clerkUser, store);
+    }).catch((error) => console.warn('[gridgo-api] late Clerk profile copy failed:', error?.code || error?.message || error));
+  }
+  let timer;
+  const answer = await Promise.race([lookup.answer,
+    new Promise((resolve) => { timer = setTimeout(resolve, CLERK_PROFILE_WAIT_MS, CLERK_PROFILE_TIMED_OUT); })]);
+  clearTimeout(timer);
+  if (answer !== CLERK_PROFILE_TIMED_OUT) return answer;
+  lookup.late = true;
+  return null;
+}
+
+/** Copy the Clerk name, email and photo onto the user's row when they differ. */
+async function copyClerkProfile(user, clerkUser, store) {
+  const identityProbe = { users: store.users.map(candidate => candidate.id === user.id ? structuredClone(candidate) : candidate) };
+  if (!applyClerkIdentityCopy(identityProbe, identityProbe.users.find(candidate => candidate.id === user.id), clerkUser).mutated) return user;
+  return enqueueMutation(async () => {
+    const latest = await load();
+    const latestUser = (latest.users || []).find((candidate) => candidate.id === user.id);
+    if (!latestUser) return user;
+    if (applyClerkIdentityCopy(latest, latestUser, clerkUser).mutated) {
+      await save(latest);
+    }
+    return latestUser;
+  });
+}
+
 async function recordStaffSignIn(req, store, user) {
   const staffRole = ['super_admin', 'ops_admin', 'staff'].find(role => hasRole(store, user.id, role));
   const session = req.gridgoVerifiedClaims?.claims?.sid;
@@ -2947,6 +3005,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       clientTeamContext: personalRead ? clientContext : null,
       sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
     };
+    // The shop app's Home polls these. An owner's own device reads the targeted
+    // graph; team members and bound devices keep the complete graph, without
+    // the write baseline these reads never use (see loadStore readOnly).
+    const shopHomeRead = req.method === 'GET' && SHOP_HOME_READ_PATHS.has(pathname);
     const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
     const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
     let expressFiles;
@@ -2969,7 +3031,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
         replay: true, lastEventId: String(req.headers['last-event-id'] || '').trim() || null,
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
-      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
+      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
+      : shopHomeRead ? await hydrateCashWallets(database, await loadStore(database, { readOnly: true }))
+      : scopedClientStore || await load());
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
@@ -3069,25 +3133,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const supplierBootstrap = shopBootstrap(req, store, auth.user, pathname);
       if (supplierBootstrap) { res.setHeader('Cache-Control', 'private, no-store'); return send(res, 200, supplierBootstrap); }
       res.setHeader('Cache-Control', 'private, no-store');
-      let clerkUser = null;
-      try {
-        clerkUser = await clerkBackend.users.getUser(auth.user.clerkUserId);
-      } catch {
-        clerkUser = null;
-      }
-      let user = auth.user;
-      const identityProbe = clerkUser ? { users: store.users.map(candidate => candidate.id === user.id ? structuredClone(candidate) : candidate) } : null;
-      if (clerkUser && applyClerkIdentityCopy(identityProbe, identityProbe.users.find(candidate => candidate.id === user.id), clerkUser).mutated) {
-        user = await enqueueMutation(async () => {
-          const latest = await load();
-          const latestUser = (latest.users || []).find((candidate) => candidate.id === auth.user.id);
-          if (!latestUser) return auth.user;
-          if (applyClerkIdentityCopy(latest, latestUser, clerkUser).mutated) {
-            await save(latest);
-          }
-          return latestUser;
-        });
-      }
+      const clerkUser = await clerkProfileForSignIn(auth.user, store);
+      let user = clerkUser ? await copyClerkProfile(auth.user, clerkUser, store) : auth.user;
       const requestedRole = req.headers['x-gridgo-role'];
       if (requestedRole && !EVENT_ROLES.includes(requestedRole)) return send(res,403,{error:'forbidden'});
       // An unenrolled app still receives the identity probe needed to enroll.

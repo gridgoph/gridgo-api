@@ -42,7 +42,7 @@ Staff-only `GET /users?role=supplier` rows additionally include `contactName` fr
 | POST | `/me/business-application` | client membership + `Idempotency-Key` | submit a pending business-client application without removing personal access |
 | POST | `/me/approval-cases/rider/submit` | rider membership + `Idempotency-Key` | idempotently confirm the current-licence gate and submit the pending case |
 | POST | `/me/approval-cases/:kind/reapply` | matching membership + `Idempotency-Key` | rejected applicant resubmission for `business-client`, `supplier`, or `rider` |
-| GET | `/auth/me` | authenticated | identity plus every DB membership and approval-case summary; refreshes the person name and email copy from Clerk |
+| GET | `/auth/me` | authenticated | identity plus every DB membership and approval-case summary; refreshes the person name and email copy from Clerk (waits at most 1 s for Clerk, then answers from the stored copy and refreshes it when Clerk answers) |
 | POST | `/webhooks/clerk` | Clerk Svix signature | refresh the person copy for a mapped account after a Clerk dashboard edit |
 | GET | `/auth/me/client` | client membership | client profile, business case, and capabilities |
 | GET | `/auth/me/supplier` | supplier membership | supplier profile, case, readiness, and capabilities |
