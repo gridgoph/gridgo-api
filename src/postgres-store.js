@@ -1,6 +1,7 @@
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
@@ -1525,6 +1526,13 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
+/** Shops whose night queue the rider map loads: an Express listing as Express
+ * reads see it, so a switched-off Add products table loads no queue. */
+export function riderExpressOwners(rows, settings) {
+  return new Set(rows.filter(row => expressFlag(settings, { express: row.express, templateData: row.template_data }))
+    .map(row => row.supplier_id));
+}
+
 // Page by a persistent random key so even an empty window can advance without
 // disclosing an excluded supplier's ID. Hydrate at most one window per request.
 export async function readRiderPickupPage(database, rider, cursor, at) {
@@ -1550,7 +1558,7 @@ export async function readRiderPickupPage(database, rider, cursor, at) {
     const graph = readGraph(database);
     // An Express listing can depend on document capabilities declared on a sibling service.
     await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, publishedOnly: true });
-    const expressOwners = new Set(graph.loaded.supplier_catalog_items.filter(item => item.express).map(item => item.supplier_id));
+    const expressOwners = riderExpressOwners(graph.loaded.supplier_catalog_items, graph.loaded.platform_settings[0]?.settings);
     const nightShops = graph.loaded.supplier_profiles
       .filter(profile => profile.express_enabled && expressOwners.has(profile.user_id) && nightWindow(profile, at))
       .map(profile => profile.user_id);
