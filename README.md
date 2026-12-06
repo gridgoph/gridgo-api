@@ -137,12 +137,11 @@ DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm run 
 DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm test
 ```
 
-`npm test` stops a test file that reports no test event for
-`TEST_FILE_IDLE_MINUTES` (default 15), naming the file and its last finished
-test, so a file held open by a timer, pool or server fails instead of hanging.
-`TEST_RUN_TIMEOUT_MINUTES` (default 120) is an absolute budget for the whole run
-and stops it even while tests are still progressing. Either stop, and Ctrl-C,
-ends every test process, including ones that ignore SIGTERM (SIGKILL after 10s).
+`npm test` writes `[run-tests] started` and `finished` lines to stderr for each
+test file and lists the five slowest files at the end. If a run hangs, the last
+`started` line without a `finished` line names the file. A file that reports no
+test event for `TEST_FILE_IDLE_MINUTES` (default 15) gets a warning line; nothing
+is stopped or killed, so CI's step timeout ends a stuck run.
 
 `npm run seed` creates only catalog, taxonomy, zones, file-format registry, listing starters, and global operational settings. It never creates users or operational records and has no destructive reset mode.
 

@@ -1,13 +1,42 @@
-import { Socket } from 'node:net';
-// Sends one JSON line per runner event that names a test file to the socket
-// scripts/run-tests.mjs passes as fd 3, so its watchdog can tell which file is
-// running and for how long. The TAP reporter still writes the suite output;
-// this reporter prints nothing itself.
+import { writeSync } from 'node:fs';
+import { relative } from 'node:path';
+// Writes one stderr line when each test file starts and one when it finishes,
+// and the five slowest files at the end. If CI times a stuck run out, the last
+// "started" line without its "finished" line names the file. It never stops
+// a test and prints nothing to the suite's own output.
+const idleMinutes = Number(process.env.TEST_FILE_IDLE_MINUTES) > 0 ? Number(process.env.TEST_FILE_IDLE_MINUTES) : 15;
+const line = text => { try { writeSync(2, `[run-tests] ${text}\n`); } catch {} };
+const seconds = ms => `${(ms / 1000).toFixed(1)}s`;
+
 export default async function* progress(source) {
-  const out = process.env.GRIDGO_TEST_PROGRESS_FD === '3' ? new Socket({ fd: 3, readable: false, writable: true }) : null;
+  const durations = [];
+  let current = null;
+  // Warns only: unreferenced, so it never keeps the runner alive or changes its exit.
+  const idle = setInterval(() => {
+    if (current && !current.warned && Date.now() - current.progressAt > idleMinutes * 60_000) {
+      current.warned = true;
+      line(`no test event from ${current.file} for ${idleMinutes} min; last finished test: ${current.lastTest ? `"${current.lastTest}"` : 'none'}`);
+    }
+  }, 10_000).unref();
   for await (const { type, data } of source) {
-    if (!out || !data?.file || !['test:dequeue', 'test:complete', 'test:pass', 'test:fail'].includes(type)) continue;
-    out.write(`${JSON.stringify({ type, file: data.file, name: data.name, nesting: data.nesting })}\n`);
+    if (!data?.file) continue;
+    const file = relative('.', data.file), now = Date.now();
+    // The runner wraps each file in a top-level test named after its path.
+    const fileLevel = data.nesting === 0 && typeof data.name === 'string' && relative('.', data.name) === file;
+    if (fileLevel && type === 'test:dequeue') {
+      current = { file, startedAt: now, progressAt: now, lastTest: null, warned: false };
+      line(`started ${file}`);
+    } else if (fileLevel && type === 'test:complete') {
+      const started = current?.file === file ? current.startedAt : now;
+      durations.push([file, now - started]);
+      line(`finished ${file} in ${seconds(now - started)}`);
+      current = null;
+    } else if (current?.file === file) {
+      current.progressAt = now; current.warned = false;
+      if (type === 'test:pass' || type === 'test:fail') current.lastTest = data.name;
+    }
   }
-  out?.end();
+  clearInterval(idle);
+  const slowest = durations.sort((a, b) => b[1] - a[1]).slice(0, 5).map(([file, ms]) => `${file} ${seconds(ms)}`);
+  if (slowest.length) line(`slowest files: ${slowest.join(', ')}`);
 }
