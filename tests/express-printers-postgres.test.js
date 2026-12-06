@@ -191,3 +191,24 @@ test('automatic selection permission round trips through PostgreSQL and refuses 
  assert.equal(refused.status,409);assert.equal(refused.body.error,'express_shop_unavailable');
  assert.equal((await db.query('SELECT count(*)::int AS n FROM orders')).rows[0].n,0);
 });
+
+for(const productType of ['a3','plans'])test(`${productType}: rejecting legacy after-acceptance evidence keeps its Pay deadline`,{skip},async t=>{
+ const {db,api,request}=await setup(t,productType);
+ const draft=ok(await api('client','POST','/express/drafts',{...request,supplierId:'supplier'}));
+ const placed=ok(await api('client','POST',`/me/carts/${draft.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.confirmation}));
+ const orderId=placed.order.id,path=`/orders/${orderId}`;
+ let loaded=await loadStore(db),order=loaded.orders.find(o=>o.id===orderId);
+ order.state='supplier_assigned';order.fileCheck={status:'passed'};startExpressAcceptance(order,AT);
+ await db.transaction(()=>saveStore(db,loaded));
+ ok(await api('supplier','POST',`${path}/express/accept`,{},supplier));
+ ok(await api('client','POST',`${path}/payments/initial/submit`,{method:'qr_manual',reference:'LEGACY',proofFileId:'choice_payment'}));
+ // Pretend the window was set earlier, so a reset at the frozen clock would be visible.
+ loaded=await loadStore(db);order=loaded.orders.find(o=>o.id===orderId);
+ assert.equal(order.expressOrder.acceptFlow===2,false);
+ order.expressOrder.payBy='2026-10-05T00:01:00.000Z';
+ await db.transaction(()=>saveStore(db,loaded));
+ ok(await api('ops','POST',`${path}/payments/initial/reject`,{reason:'Wrong amount'}));
+ loaded=await loadStore(db);order=loaded.orders.find(o=>o.id===orderId);
+ assert.equal(order.state,'awaiting_initial_payment');
+ assert.equal(order.expressOrder.payBy,'2026-10-05T00:01:00.000Z');
+});

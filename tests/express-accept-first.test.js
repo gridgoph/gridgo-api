@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, addShop, caller } from './fixtures/scheduling.js';
 import { routeExpressOrders } from '../src/express-routes.js';
-import { sweepAcceptFirst } from '../src/express-accept-first.js';
+import { reopenExpressPayWindow, sweepAcceptFirst } from '../src/express-accept-first.js';
 import { publicExpress } from '../src/express-orders.js';
 import { serviceFeeMoney, expressFeeSchedule } from '../src/service-fee.js';
 import { expressPaymentOptions, nextExpressCheckoutSettings, expressCheckoutSettings, manualReviewOpen, expressAcceptRate } from '../src/express-checkout-rules.js';
@@ -244,9 +244,26 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-9', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
   // A rejected receipt keeps handover blocked, even after a replacement, until Operations confirms.
   order.state = 'ready_for_dispatch';
-  order.payments.initial.status = 'rejected';
+  // As the Operations reject route leaves it: the installment emptied, the release marked.
+  Object.assign(order.payments.initial, { status: 'not_submitted', reference: null, proofFileId: null, submittedAt: null, rejectedAt: later(90) });
   order.expressOrder.paymentRelease.receiptRejected = { at: later(90), reason: 'Amount does not match' };
   ctx.store.files.push({ fileId: 'file_qr3', ownerId: ctx.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
+  // Without a stored rejection time the marker alone never reopens Pay.
+  const rejectedAt = order.payments.initial.rejectedAt;
+  delete order.payments.initial.rejectedAt; delete order.expressOrder.paymentRelease.receiptRejected.at;
+  await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(94)), e => e.code === 'express_payment_not_due');
+  order.payments.initial.rejectedAt = rejectedAt; order.expressOrder.paymentRelease.receiptRejected.at = rejectedAt;
+  // A closed order takes no new installment: the receipt goes to Operations to reconcile by hand.
+  for (const closed of ['cancelled', 'completed']) {
+    order.state = closed;
+    await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(95));
+    assert.deepEqual({ ...order.expressOrder.lateReceipt, at: undefined }, { at: undefined, reference: 'REF-1B', proofFileId: 'file_qr3',
+      lockedAmountMinor: order.payments.initial.amountMinor, expectedAmountMinor: null, reason: closed === 'cancelled' ? 'cancelled' : 'order_closed', status: 'ops_review' });
+    assert.equal(order.payments.initial.status, 'not_submitted');
+    assert.equal(order.state, closed);
+    delete order.expressOrder.lateReceipt;
+  }
+  order.state = 'ready_for_dispatch';
   await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(100));
   assert.equal(order.payments.initial.status, 'pending_confirmation');
   await assert.rejects(ctx.express('pickup', ctx.shop('shop_a'), order.id, { code: order.expressOrder.pickupCode }, later(120)), e => e.code === 'payment_required');
@@ -483,4 +500,43 @@ test('four-shop rounds keep the configured limit across moves and notifications'
   const fourth = current(ctx.store, order);
   await ctx.express('decline', ctx.shop(fourth.supplierId), fourth.id, { reason: 'No capacity' });
   assert.equal(fourth.expressOrder.reroute.status, 'exhausted');
+});
+
+test('only a rejected accept-first receipt reopens the Pay window', () => {
+  const at = '2026-10-05T00:10:00.000Z', old = '2026-10-05T00:05:00.000Z';
+  let n = 0; const id = prefix => `${prefix}_${++n}`;
+  const order = expressOrder => ({ id: 'o', orderType: expressOrder ? 'express' : 'regular', clientId: 'c', supplierId: 's', state: 'awaiting_initial_payment', expressOrder });
+  const store = { notifications: [] };
+  const acceptFirst = order({ acceptFlow: 2, paymentTiming: 'after_acceptance', payBy: old, paymentReview: { dueAt: old } });
+  reopenExpressPayWindow(store, acceptFirst, { at, id });
+  assert.equal(acceptFirst.expressOrder.payBy, '2026-10-05T00:15:00.000Z');
+  assert.equal(acceptFirst.expressOrder.paymentReview, undefined);
+  assert.deepEqual(store.notifications.map(row => [row.userId, row.title]), [['s', 'Waiting for a new payment receipt']]);
+  // Legacy after-acceptance Express (A3, Plans), checkout-timed Express and regular orders keep their deadline.
+  for (const other of [order({ paymentTiming: 'after_acceptance', payBy: old }), order({ acceptFlow: 2, paymentTiming: 'checkout', payBy: old }), order(undefined)]) {
+    const before = structuredClone(other);
+    reopenExpressPayWindow(store, other, { at, id });
+    assert.deepEqual(other, before);
+  }
+  assert.equal(store.notifications.length, 1);
+});
+
+test('after a checked receipt, a cash choice that would release the shop is refused', async () => {
+  const ctx = setup();
+  ctx.store.settings.cash = { ...ctx.store.settings.cash, enabled: true };
+  ctx.store.settings.expressCheckout = { ...ctx.store.settings.expressCheckout, manualQrInstantMaxMinor: 100 };
+  ctx.store.shopMoneyEvents = [{ id: 'policy_a', kind: 'policy', supplierId: 'shop_a', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  const { order } = await send(ctx);
+  await ctx.express('accept', ctx.shop('shop_a'), order.id, {}, later(30));
+  assert.equal(publicExpress(order, ctx.client).payment.options.methods.find(m => m.method === 'cash_at_pickup').available, true);
+  ctx.store.files.push({ fileId: 'file_qr_checked', ownerId: ctx.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
+  await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-CHK', proofFileId: 'file_qr_checked' }, later(40));
+  assert.equal(order.state, 'initial_payment_review');
+  assert.ok(order.expressOrder.receiptReviewRequired);
+  // As the Operations reject route leaves a checked receipt.
+  Object.assign(order.payments.initial, { status: 'not_submitted', reference: null, proofFileId: null, submittedAt: null, rejectedAt: later(60) });
+  order.state = 'awaiting_initial_payment';
+  order.expressOrder.payBy = later(360);
+  await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'cash_at_pickup' }, later(70)), e => e.code === 'express_cash_unavailable');
+  assert.equal(order.expressOrder.paymentRelease ?? null, null);
 });
