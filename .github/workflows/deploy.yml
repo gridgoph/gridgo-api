@@ -58,7 +58,11 @@ jobs:
       - run: npm ci
       - run: npm run migrate
       - run: npm run seed
+      # Successful runs take 34-68 minutes. GitHub stops a stuck run at the
+      # step limit; the log's last "[run-tests] started" line without a
+      # matching "finished" line names the file that hung.
       - run: npm test -- --maxWorkers=2
+        timeout-minutes: 120
       # Production dependencies, high/critical gate. Only the two approved IDs
       # in audit-check.js are exempt through 2026-11-14 UTC; see issue #330.
       - run: node scripts/audit-check.js

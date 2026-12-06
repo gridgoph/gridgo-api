@@ -2,6 +2,7 @@ import { keepStopBeforeShopChange } from './service-stops.js';
 import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
+import { routeAddProducts } from './add-products.js';
 import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit } from './production-time.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { previewProductionTime } from './production-time-preview.js';
@@ -670,6 +671,8 @@ function parseFormatFinderQuery(url) {
 }
 
 export async function routeSupplierCatalog(args) {
+  const addProducts = await routeAddProducts(args);
+  if (addProducts) return addProducts;
   const templates = await routeProductTemplates(args);
   if (templates) return templates;
   const hours = await routeShopHours(args);

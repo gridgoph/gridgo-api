@@ -681,7 +681,9 @@ Weeks run Monday 00:00 to Monday 00:00 **Asia/Manila**. `jobsThisWeek` counts
 unique jobs the person acted on during that week. Acceptance speed uses the
 append-only `order.accepted` evidence, with exact elapsed milliseconds from the
 snapshotted offer assignment to accepted time; failed/refused/retried actions
-never add an acceptance. This release records that evidence at save alongside
+never add an acceptance. When one order has more than one acceptance, the
+earliest `at` counts, then the lower action `id` for equal times; read or
+storage order never decides. This release records that evidence at save alongside
 the ordinary action log. Historical actions lacking measured acceptance
 evidence contribute to handled-job counts but have no invented speed.
 

@@ -1010,7 +1010,8 @@ and calls) retain their complete writable graphs. Their shared save boundary als
 matches unrelated invitations, writes their audit/inbox/outbox effects, and runs
 verification, reward, money and other maintenance. Tests exercise each positive
 timer with unrelated invitation work to guard against narrowing that boundary.
-Team home/stats retain the first duplicate-acceptance behavior. Shared-team and
+Team home/stats count the first duplicate acceptance by `at`, then `id`
+(`docs/SHOP_TEAM_API.md`). Shared-team and
 worker access to the new order reads still uses the established full fallback.
 Invoice GETs retain the full graph: signed artwork attachments need the complete
 file-access graph, which this slice has not proven. Checkout and audited

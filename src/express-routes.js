@@ -100,7 +100,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
      saved = result;
      if (saved.listingStatus === 'live') {
        await sendPriceOffer(database, store, order, user, { printingMinor }, ctx, 'ask_price');
-     } else refuseAskPrice(store, order, 'declined', { ...ctx, pricesInReview: true });
+     } else refuseAskPrice(store, order, 'declined', { ...ctx, ...(saved.listingStatus === 'pending_review' ? { pricesInReview: true } : { pricesUnpublished: true }) });
    }
    return { status: 200, mutated: true, body: { orderId: order.id, state: order.state, expressOrder: publicExpress(order, user), ...saved } };
  }

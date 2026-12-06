@@ -1,0 +1,42 @@
+import { writeSync } from 'node:fs';
+import { relative } from 'node:path';
+// Writes one stderr line when each test file starts and one when it finishes,
+// and the five slowest files at the end. If CI times a stuck run out, the last
+// "started" line without its "finished" line names the file. It never stops
+// a test and prints nothing to the suite's own output.
+const idleMinutes = Number(process.env.TEST_FILE_IDLE_MINUTES) > 0 ? Number(process.env.TEST_FILE_IDLE_MINUTES) : 15;
+const line = text => { try { writeSync(2, `[run-tests] ${text}\n`); } catch {} };
+const seconds = ms => `${(ms / 1000).toFixed(1)}s`;
+
+export default async function* progress(source) {
+  const durations = [];
+  let current = null;
+  // Warns only: unreferenced, so it never keeps the runner alive or changes its exit.
+  const idle = setInterval(() => {
+    if (current && !current.warned && Date.now() - current.progressAt > idleMinutes * 60_000) {
+      current.warned = true;
+      line(`no test event from ${current.file} for ${idleMinutes} min; last finished test: ${current.lastTest ? `"${current.lastTest}"` : 'none'}`);
+    }
+  }, 10_000).unref();
+  for await (const { type, data } of source) {
+    if (!data?.file) continue;
+    const file = relative('.', data.file), now = Date.now();
+    // The runner wraps each file in a top-level test named after its path.
+    const fileLevel = data.nesting === 0 && typeof data.name === 'string' && relative('.', data.name) === file;
+    if (fileLevel && type === 'test:dequeue') {
+      current = { file, startedAt: now, progressAt: now, lastTest: null, warned: false };
+      line(`started ${file}`);
+    } else if (fileLevel && type === 'test:complete') {
+      const started = current?.file === file ? current.startedAt : now;
+      durations.push([file, now - started]);
+      line(`finished ${file} in ${seconds(now - started)}`);
+      current = null;
+    } else if (current?.file === file) {
+      current.progressAt = now; current.warned = false;
+      if (type === 'test:pass' || type === 'test:fail') current.lastTest = data.name;
+    }
+  }
+  clearInterval(idle);
+  const slowest = durations.sort((a, b) => b[1] - a[1]).slice(0, 5).map(([file, ms]) => `${file} ${seconds(ms)}`);
+  if (slowest.length) line(`slowest files: ${slowest.join(', ')}`);
+}

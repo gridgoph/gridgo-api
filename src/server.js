@@ -36,6 +36,8 @@ import { routeShopStatus } from './shop-status.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
 import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
+import { addProductsSettings } from './add-products-settings.js';
+import { categoryAddProductsFields } from './add-products.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
 import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './shop-file-access.js';
@@ -5046,6 +5048,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         shopMoney: Object.hasOwn(body,"shopMoney") ? {...shopMoneySettings(store.settings),...body.shopMoney,launchedAt:shopMoneySettings(store.settings).launchedAt} : shopMoneySettings(store.settings),
         supplierVerification: Object.hasOwn(body,"supplierVerification") ? body.supplierVerification : verificationSettings(store.settings),
         supplierOnboarding: Object.hasOwn(body,"supplierOnboarding") ? body.supplierOnboarding : supplierOnboardingSettings(store.settings),
+        // Partial patches keep the other switch; validation rejects anything but the two booleans.
+        addProducts: Object.hasOwn(body,"addProducts")
+          ? (body.addProducts && typeof body.addProducts === "object" && !Array.isArray(body.addProducts)
+            ? { ...addProductsSettings(store.settings), ...body.addProducts } : body.addProducts)
+          : addProductsSettings(store.settings),
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
@@ -5169,6 +5176,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
         },
         reason,
       });
+      if (JSON.stringify(addProductsSettings(previous)) !== JSON.stringify(store.settings.addProducts)) {
+        audit(store, {
+          actor: user,
+          action: "settings.add_products_update",
+          entityType: "settings",
+          entityId: "addProducts",
+          detail: { previous: addProductsSettings(previous), current: store.settings.addProducts },
+          reason,
+        });
+      }
       await save(store);
       return send(res, 200, { version: store.version, settings: publicOperationalSettings(store.settings, store, user), operatingStatus: reviewTiming(store.settings, now()) });
     }
@@ -5770,6 +5787,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         sortOrder: body.sortOrder != null ? Number(body.sortOrder) : store.taxonomy.categories.length + 1,
         productFamilyIds: Array.isArray(body.productFamilyIds) ? body.productFamilyIds : [],
         active: body.active !== false,
+        ...categoryAddProductsFields(body),
       };
       store.taxonomy.categories.push(item);
       audit(store, { actor: user, action: "taxonomy.category_create", entityType: "taxonomy_category", entityId: item.id, detail: item });
@@ -5783,8 +5801,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const item = store.taxonomy.categories.find((c) => c.id === cid || c.code === cid);
       if (!item) return send(res, 404, { error: "category_not_found" });
       const body = await readBody(req);
+      const addProductsFields = categoryAddProductsFields(body);
       if (body.name != null) item.name = String(body.name);
       if (body.bestFor != null) item.bestFor = String(body.bestFor);
+      Object.assign(item, addProductsFields);
       if (body.sortOrder != null) item.sortOrder = Number(body.sortOrder);
       if (body.productFamilyIds != null) item.productFamilyIds = body.productFamilyIds;
       if (body.active != null) item.active = Boolean(body.active);
