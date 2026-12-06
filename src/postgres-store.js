@@ -1851,7 +1851,7 @@ export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.tes
 // Team home/stats retain the full adapter: their first duplicate acceptance
 // currently depends on unsorted action iteration, which an index can change.
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
-export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats']);
+export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
 export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);

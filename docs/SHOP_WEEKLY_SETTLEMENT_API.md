@@ -158,3 +158,7 @@ edits. New demand pushes recheck mute, owner membership and their immutable
 midnight expiry; legacy night-window notifications retain their original expiry
 rules. Notifications offer availability choices, never reserve jobs or promise
 ranking priority.
+
+With the `clientsWaiting` release switch on, demand carries the client's job
+facts and the alert becomes the counted Clients waiting push to closed shops:
+[Express API](EXPRESS_API.md#clients-waiting). It spends the same daily budget.

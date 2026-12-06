@@ -978,6 +978,95 @@ deadline and the current matching night window end for mobile expiry and
 browser TTL; shorter hours shorten retries, and later extensions never extend
 an already-issued notice. All implemented demand events also create current Operations/Super Admin inbox rows.
 
+With the `clientsWaiting` switch on, the demand route follows
+[Clients waiting](#clients-waiting) instead; with it off, it behaves as
+described here and in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
+
+### Clients waiting
+
+Piece S5 of api#583, behind the Super Admin release switch `clientsWaiting`
+(`{enabled:false}` by default). With it off, `POST /express/demand` and its
+pushes are unchanged, no demand row is stored and `GET /me/clients-waiting`
+answers `404`.
+
+**The look.** The client app sends, once per "Who prints it?" session when the
+client has a job:
+
+```json
+{"location":{"lat":7.06,"lng":125.6},"fulfillmentMode":"pickup",
+ "job":{"productType":"documents","paper":"a4","quantity":12,"colour":"bw"}}
+```
+
+- Documents: `paper` `a4|short|long|a3`, `colour` `bw|colour`, `quantity` = pages.
+- Plans: `paper` one of the Plans sizes, `planType` `whiteprint|blue_ink|blue_paper`,
+  `colour` `bw|colour` for Whiteprint and `blue` otherwise, `quantity` = sheets.
+- `quantity` is a whole number from 1 to 100000. `fulfillmentMode` defaults to `pickup`.
+- Any other key, in the body or the job, is refused: `400 invalid_express_demand`
+  or `invalid_express_demand_job`. No job is `400 express_job_required`. Signed
+  out is `401`; a supplier, shop context or non-client is `403 membership_required`.
+- The answer is always `{ok:true}`, with no shop identity or count.
+
+The route writes one row in `express_demand_events` under its own advisory lock
+(`gridgo-express-demand`), never the domain lock or the domain store, and
+answers. One client has at most one live row: a repeat look refreshes it (new
+facts or point are matched again), so a client never counts twice.
+
+**How long a client waits** (CEO question Q10, built as the plan recommends):
+until the client sends any order, or 60 minutes after their last look
+(`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
+after they end.
+
+**The alert.** After the look commits, a single-flight job takes the domain lock,
+matches the new rows to shops and writes the alerts through `save()`, so the
+push leaves at commit like every other notice. The lifecycle tick is the
+backstop for rows a failed pass left pending. A shop is matched when it could
+take the job on Express (the Express shop list's own eligibility for the product
+and fulfilment, closed or not) and is within `shopMoney.demandRadiusMeters`
+(5 km). Documents and Plans are both covered. A product whose Add products
+services are all shown as SOON is never matched.
+
+A matched shop gets a push only when all of these hold: it is closed for Express
+(not open, not in its night window), it has not muted `printerDemandPings`, this
+client has not already alerted it today, and it has budget left from
+`shopMoney.demandAlertsPerDay` (default 3) for the Manila day. The budget is
+the same per-shop history the previous demand alert used. Every push counts
+all of the shop's waiting clients, including those beyond the budget.
+
+The push is a `printer_demand` inbox row with `demandVersion: 3`, to the shop's
+active Owners only (CEO question Q1 is open; `clientsWaitingRecipients` is the
+one place staff would be added). The words are screen 5 of the report:
+
+- Two or more clients: `3 clients near you want to print now` /
+  `You're closed. 12 pages B&W, 2 A1 plans and 1 page colour. Nearest is 400 m away.`
+  At most three jobs are named, then `and N more`.
+- One client: `A client needs plans now` (or `documents`) /
+  `2 sheets A1 Whiteprint, 600 m from your shop. Open now and the job can be yours.`
+
+`now` stands in for the screen's `by 4 PM` because Express has no needed-by time
+(CEO question Q11); the per-job words and the three-job limit are interim
+wording awaiting the CEO. All of it is in `clientsWaitingCopy`.
+
+Push data keeps the allowlist (`notificationId`, `type`, `at`). Each counted push
+carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
+`apns-collapse-id`), so the newest replaces the last on the lock screen. It
+expires with the latest waiting client. Delivery rechecks mute, owner
+membership and expiry, and drops the push once the shop is open. Operations and
+Super Admin get their `ops_printer_demand` inbox row as before.
+
+**`GET /me/clients-waiting`** (shop app, screen 6). Owner and staff of the
+selected shop (`x-gridgo-shop-id`); staff read only. Returns:
+
+```json
+{"count":3,"closed":true,"clients":[
+  {"productType":"documents","paper":"a4","quantity":12,"colour":"bw","distanceMeters":400,"needed":"now"},
+  {"productType":"plans","paper":"a1","quantity":2,"colour":"bw","planType":"whiteprint","distanceMeters":600,"needed":"now"}]}
+```
+
+Nearest first, at most 50 rows; `count` covers every waiting client matched to
+the shop. Distance is rounded up to 100 m (500 m for a home printer). No client
+name, id, point, file or time is returned. The app refetches on open and on the
+`notifications` invalidate that comes with each alert.
+
 ### Supplier app and supplier web calls
 
 - My shop card/status sheet: `GET/PATCH /me/shop-status` as above. Staff get the
