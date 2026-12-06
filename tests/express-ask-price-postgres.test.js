@@ -9,6 +9,9 @@ import { expressPrintRequest } from '../src/express-print.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { pushMessageFor } from '../src/push.js';
 import { analysisKey } from '../src/colour-analysis.js';
+import { askPriceListing } from '../src/express-ask-price.js';
+import { expressPriceSettings } from '../src/express.js';
+import { listingSnapshot, startListingReview } from '../src/catalog-review-state.js';
 import { fixture, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
@@ -184,15 +187,20 @@ test('Saving Plans collects only the requested rate, queues normal review and re
   const updated = check(await api('supplier', 'POST', `${secondPath}/ask-price`, {
     pricesMinor: { 'whiteprint:20x30:bw': { sheetMinor: 3600 } } }), 200);
   assert.equal(updated.listings[0].id, first.listings[0].id);
-  assert.equal(updated.expressOrder.priceDiscussion.offer.newPrice.printingMinor, 21600);
-  const disagreed = check(await api('client', 'POST', `${secondPath}/price-offer/respond`,
-    { offerId: updated.expressOrder.priceDiscussion.offer.id, decision: 'disagree' }), 200);
-  assert.equal(disagreed.expressOrder.reroute.status, 'discussion_map');
+  // The listing has never been approved, so automatic publication does not
+  // publish it: the newer answer replaces its own draft rate and stays in review.
+  assert.equal(updated.listingStatus, 'pending_review');
+  assert.equal(updated.listings[0].reviewStatus, 'pending');
+  assert.equal(updated.expressOrder.priceDiscussion.offer, null);
+  assert.equal(check(await api('client', 'GET', `/orders/${second.id}`), 200).order.expressOrder.reroute.status, 'discussion_map');
+  const approved = check(await api('ops', 'POST', `/ops/catalog-reviews/${updated.listings[0].id}/decision`,
+    { expectedVersion: updated.listings[0].version, status: 'approved' }), 200).item;
+  assert.deepEqual(approved.expressPricing, { plans: { whiteprint: { '20x30': { bw: 3600 } } } });
   const shopsIndex = '/ops/shops/map-visibility?product=plans&noPricesYet=true';
   for (const actor of ['ops','admin']) assert.deepEqual(check(await api(actor,'GET',shopsIndex),200).shops.map(row => row.supplierId), ['replacement']);
   for (const actor of ['client','supplier']) check(await api(actor,'GET',shopsIndex),403);
   const revised = check(await api('supplier', 'PATCH', `/me/catalog-items/${updated.listings[0].id}`, {
-    expectedVersion: updated.listings[0].version, expressPricing: { plans: { whiteprint: { '20x30': { bw: 3700 } } } },
+    expectedVersion: approved.version, expressPricing: { plans: { whiteprint: { '20x30': { bw: 3700 } } } },
   }), 200);
   assert.equal(revised.item.expressPricing.plans.whiteprint['20x30'].bw, 3700);
   assert.equal(revised.item.reviewStatus, 'pending');
@@ -294,7 +302,7 @@ for (const autoLive of [true, false]) {
   });
 }
 
-test('A mixed Plans request stays on the map and becomes a quote when separate listings cover every file', { skip }, async t => {
+test('A mixed Plans request is not askable while one file is priced; the unpriced size is asked alone and then both quote', { skip }, async t => {
   const { api, ask } = await setup(t, store => {
     store.settings.expressAskPriceVisible = true;
     store.settings.expressAskPriceAutoLive = true;
@@ -306,14 +314,11 @@ test('A mixed Plans request stays on the map and becomes a quote when separate l
     acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier');
   assert.equal((await shopFor([plan])).quote.printingMinor, 21000);
   assert.equal((await shopFor([largerPlan])).askPrice, true);
-  assert.equal((await shopFor([plan, largerPlan]))?.askPrice, true);
-  const mixed = check(await ask('supplier', [plan, largerPlan], 'client', 'plans'), 201).order;
-  const form = check(await api('supplier', 'GET', `/orders/${mixed.id}/express/ask-price`), 200);
-  assert.deepEqual(form.priceGroups.map(group => [group.key, group.valuesMinor.sheetMinor]),
-    [['whiteprint:20x30:bw', 3500], ['whiteprint:24x36:bw', null]]);
-  const saved = await setPlanPrice(mixed, { 'whiteprint:20x30:bw': { sheetMinor: 3500 }, 'whiteprint:24x36:bw': { sheetMinor: 4000 } });
-  assert.equal(saved.listings[0].id, single.listings[0].id);
-  assert.notEqual(saved.listings[0].id, saved.listings[1].id);
+  assert.equal((await shopFor([plan, largerPlan]))?.askPrice, undefined);
+  assert.equal((await ask('supplier', [plan, largerPlan], 'client', 'plans')).body.error, 'express_ask_price_unavailable');
+  const larger = check(await ask('supplier', largerPlan, 'client', 'plans'), 201).order;
+  const saved = await setPlanPrice(larger, { 'whiteprint:24x36:bw': { sheetMinor: 4000 } });
+  assert.notEqual(saved.listings[0].id, single.listings[0].id);
   const priced = await shopFor([plan, largerPlan]);
   assert.equal(priced?.askPrice, undefined);
   assert.equal(priced.quote.printingMinor, 45000);
@@ -690,5 +695,206 @@ for (const [autoLive, shopMove] of [[true, null], [false, null], [true, 'draft']
     const discussion = after.orders.find(row => row.id === asked.id).expressOrder.priceDiscussion;
     assert.equal(discussion.status, 'awaiting_prices');
     assert.equal(discussion.offer ?? null, null);
+  });
+}
+
+
+// A shop that already sells Express Documents, priced per paper with separate
+// light and full colour rates (the way the 5 Dec 2026 production listings are
+// held). A3 stays unpriced, so an A3 ask still reaches the shop.
+const tieredPricing = {
+  a4: { bw: 300, light: 1000, full: 2000 },
+  short: { bw: 300, light: 1000, full: 2000 },
+  long: { bw: 400, light: 1200, full: 2400 },
+};
+const pricedDocuments = (autoLive, listing = {}) => store => {
+  withoutListings(store);
+  store.settings.expressAskPriceAutoLive = autoLive;
+  const item = askPriceListing(store, 'supplier', expressPriceSettings('documents'), 'documents', document, { id, at: AT }, true);
+  Object.assign(item, { expressPricing: structuredClone(tieredPricing), basePriceMinor: 300, ...listing });
+  return item;
+};
+const documentListings = store => store.catalogItems.filter(row => row.supplierId === 'supplier' && row.subcategoryCode === 'document_printing'
+  && row.templateData?.expressAskPrice !== 'a3');
+const a3Listing = store => store.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'a3');
+const quoteFor = async (api, print) => check(await api('client', 'POST', '/express/shops', { files: [print], location,
+  acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier');
+const long = { ...document, paper: 'long' };
+const a3Ask = { ...document, paper: 'a3' };
+const a3Prices = { a3: { bwMinor: 600, colourMinor: 900 } };
+const answer = async (api, order, pricesMinor) => check(await api('supplier', 'POST', `/orders/${order.id}/express/ask-price`, { pricesMinor }), 200);
+const sqlRows = async db => (await db.query(`SELECT catalog_item_id, paper_size, tier_code, price_minor::bigint AS price
+  FROM supplier_catalog_express_prices ORDER BY 1, 2, 3`)).rows;
+// A mixed request at a shop that already prices or keys part of it is not
+// askable: no pin, a refused send, and nothing written.
+async function notAskable({ api, ask, db }, files) {
+  const before = { listings: documentListings(await loadStore(db)), rows: await sqlRows(db) };
+  assert.equal((await quoteFor(api, files.at(-1)))?.askPrice, true, 'the unpriced part alone stays askable');
+  const pins = check(await api('client', 'POST', '/express/shops', { files, location, acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops;
+  assert.equal(pins.find(row => row.supplierId === 'supplier')?.askPrice, undefined);
+  assert.equal(check(await ask('supplier', files), 409).error, 'express_ask_price_unavailable');
+  const after = await loadStore(db);
+  assert.deepEqual({ listings: documentListings(after), rows: await sqlRows(db) }, before);
+  assert.equal(after.orders.length, 0);
+}
+
+for (const autoLive of [true, false]) {
+  const mode = `auto-live ${autoLive ? 'on' : 'off'}`;
+
+  test(`An A3 ask at a shop with Documents prices creates its own listing and leaves the Documents rows alone (${mode})`, { skip }, async t => {
+    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive)(store); });
+    const before = { listings: documentListings(await loadStore(db)), rows: await sqlRows(db) };
+    const saved = await answer(api, check(await ask('supplier', a3Ask), 201).order, a3Prices);
+    assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
+    const after = await loadStore(db);
+    assert.deepEqual(documentListings(after), before.listings);
+    assert.deepEqual((await sqlRows(db)).filter(row => row.catalog_item_id !== a3Listing(after).id), before.rows);
+    assert.deepEqual(a3Listing(after).expressPricing, { a3: { bw: 600, light: 900, full: 900 } });
+    assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+    assert.equal((await quoteFor(api, long)).quote.printingMinor, 2400);
+  });
+
+  test(`An answer writes nothing when the request's listing became established after the ask (${mode})`, { skip }, async t => {
+    const { api, ask, db, settings } = await setup(t, store => { visible(store); withoutListings(store); store.settings.expressAskPriceAutoLive = true; });
+    const first = check(await ask('supplier', a3Ask), 201).order;
+    const second = check(await ask('supplier', a3Ask), 201).order;
+    assert.equal((await answer(api, first, a3Prices)).listingStatus, 'live');
+    if (!autoLive) check(await settings({ expressAskPriceAutoLive: false }), 200);
+    const before = await loadStore(db);
+    const saved = await answer(api, second, { a3: { bwMinor: 1000, colourMinor: 2000 } });
+    assert.equal(saved.listingStatus, 'unchanged');
+    assert.deepEqual(saved.listings, []);
+    assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+    const after = await loadStore(db);
+    assert.deepEqual(a3Listing(after), a3Listing(before));
+    const added = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+    assert.deepEqual(added.filter(row => ['express_ask_price_missed', 'catalog_review_pending', 'catalog_review_decided'].includes(row.type)), []);
+    assert.equal(added.find(row => row.userId === 'client' && row.type === 'express_price_declined').title, 'The shop can’t send a price yet');
+    const saves = await db.query(`SELECT count(*)::int AS count FROM audit_log WHERE action = 'catalog_item.express_ask_price_saved'`);
+    assert.equal(saves.rows[0].count, 1);
+  });
+}
+
+// Every review round's overwrite came from a mixed request; none is askable.
+for (const [label, configure, files] of [
+  ['A4 is priced', () => {}, [document, a3Ask]],
+  ['Long colour sells at the option price from a partial row', item => { item.expressPricing.long = { bw: 400, light: 1200 }; },
+    [{ ...long, colour: 'colour' }, a3Ask]],
+  ['Long sells only duplex, at the option price plus the sides modifier', (item, store) => {
+    delete item.expressPricing.long;
+    const group = { id: 'cog_sides', catalogItemId: item.id, name: 'Sides', kind: 'spec', required: true, sortOrder: 1, version: 1, createdAt: AT, updatedAt: AT };
+    store.catalogOptionGroups.push(group);
+    store.catalogOptions.push({ id: 'cop_sides', optionGroupId: group.id, label: 'Back-to-back', priceModifierMinor: 100, active: true, sortOrder: 0, version: 1, createdAt: AT, updatedAt: AT });
+  }, [{ ...long, sides: 'two' }, { ...a3Ask, sides: 'two' }]],
+  ['a regular untagged listing prices A4 and the Ask price listing has Express off', (item, store) => {
+    const regular = structuredClone(item);
+    Object.assign(regular, { id: 'item_regular_documents', templateData: null });
+    store.catalogItems.push(regular);
+    for (const group of store.catalogOptionGroups.filter(row => row.catalogItemId === item.id)) {
+      store.catalogOptionGroups.push({ ...group, id: `${group.id}_regular`, catalogItemId: regular.id });
+      store.catalogOptions.push(...store.catalogOptions.filter(row => row.optionGroupId === group.id)
+        .map(option => ({ ...option, id: `${option.id}_regular`, optionGroupId: `${group.id}_regular` })));
+    }
+    item.express = false;
+  }, [document, a3Ask]],
+  ['the Ask price listing has Express off', item => { item.express = false; }, [document, a3Ask]],
+]) {
+  test(`A mixed request is not askable when ${label}`, { skip }, async t => {
+    const context = await setup(t, store => { visible(store); configure(pricedDocuments(true)(store), store); });
+    await notAskable(context, files);
+  });
+}
+
+test('A private Catalogue edit does not make an approved product look new: the mixed request is refused and nothing is duplicated', { skip }, async t => {
+  const context = await setup(t, store => { visible(store); pricedDocuments(true)(store); });
+  const { api, db } = context;
+  const [listing] = documentListings(await loadStore(db));
+  const edited = check(await api('supplier', 'PATCH', `/me/catalog-items/${listing.id}`, { expectedVersion: listing.version, pricingUnit: 'per_unit' }), 200).item;
+  assert.equal(edited.reviewStatus, 'pending');
+  const before = documentListings(await loadStore(db));
+  assert.equal(before[0].approvedSnapshot.item.pricingUnit, 'per_page');
+  assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+  await notAskable(context, [document, a3Ask]);
+  assert.deepEqual(documentListings(await loadStore(db)), before);
+});
+
+test('An answer updates only the shop\'s own earlier unapproved answer', { skip }, async t => {
+  const { api, ask, db } = await setup(t, store => { visible(store); withoutListings(store); });
+  const first = await answer(api, check(await ask(), 201).order, { documents: { bwMinor: 400, colourMinor: 700 } });
+  assert.equal(first.listingStatus, 'pending_review');
+  const saved = await answer(api, check(await ask('supplier', long), 201).order, { documents: { bwMinor: 500, colourMinor: 1500 } });
+  assert.equal(saved.listingStatus, 'pending_review');
+  assert.deepEqual(saved.listings.map(row => row.id), first.listings.map(row => row.id));
+  const [draft] = documentListings(await loadStore(db));
+  assert.deepEqual(draft.expressPricing, { a4: { bw: 400, light: 700, full: 700 }, short: { bw: 400, light: 700, full: 700 },
+    long: { bw: 500, light: 1500, full: 1500 } });
+  assert.equal(draft.approvedSnapshot ?? null, null);
+  assert.equal((await quoteFor(api, long)).quote, undefined);
+});
+
+test('The file-aware map groups files under the request\'s product type, as the direct send does', { skip }, async t => {
+  const { api, ask } = await setup(t, store => { visible(store); withoutListings(store); });
+  const files = [{ ...document, productType: 'not_a_product' }];
+  const pins = check(await api('client', 'POST', '/express/shops', { files, productType: 'documents', location, acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops;
+  assert.equal(pins.find(row => row.supplierId === 'supplier')?.askPrice, true);
+  check(await ask('supplier', files), 201);
+});
+
+for (const autoLive of [true, false]) {
+  test(`An answer writes nothing when staff approve a regular listing that quotes part of the request after the send (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    // The shop's regular, untagged Documents listing waits for its first review.
+    const { api, ask, db } = await setup(t, store => {
+      visible(store);
+      const regular = Object.assign(pricedDocuments(autoLive)(store), { templateData: null, reviewStatus: 'pending' });
+      store.catalogItemPhotos.push({ catalogItemId: regular.id, fileId: 'photo_supplier', sortOrder: 0, createdAt: AT });
+    });
+    const asked = check(await ask('supplier', [document, a3Ask]), 201).order;
+    const [regular] = documentListings(await loadStore(db));
+    check(await api('ops', 'POST', `/ops/catalog-reviews/${regular.id}/decision`,
+      { expectedVersion: regular.version, status: 'approved', photosUnbranded: true }), 200);
+    assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+    assert.equal(check(await ask('supplier', [document, a3Ask]), 409).error, 'express_ask_price_unavailable');
+    const before = await loadStore(db);
+    const rows = await sqlRows(db);
+    const saved = await answer(api, asked, { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices });
+    assert.equal(saved.listingStatus, 'unchanged');
+    assert.deepEqual(saved.listings, []);
+    assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+    const after = await loadStore(db);
+    assert.deepEqual(after.catalogItems, before.catalogItems);
+    assert.deepEqual(await sqlRows(db), rows);
+    assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+    const added = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+    assert.deepEqual(added.filter(row => ['express_ask_price_missed', 'catalog_review_pending', 'catalog_review_decided'].includes(row.type)), []);
+    assert.equal(added.find(row => row.userId === 'client' && row.type === 'express_price_declined').title, 'The shop can’t send a price yet');
+  });
+}
+
+for (const autoLive of [true, false]) {
+  test(`An ask sent before the server kept its selection expires at answer time without writing (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    const { api, ask, db } = await setup(t, store => { visible(store); withoutListings(store); store.settings.expressAskPriceAutoLive = autoLive; });
+    // A prepared (version 2) Plans selection and a Documents selection, each
+    // stored the way the previous release stored them: without the snapshot.
+    const asks = [check(await ask('supplier', plan, 'client', 'plans'), 201).order, check(await ask('supplier', [document, a3Ask]), 201).order];
+    await db.transaction(async () => {
+      const current = await loadStore(db);
+      for (const order of current.orders) delete order.expressOrder.askPriceRequest;
+      await saveStore(db, current);
+    });
+    for (const [order, pricesMinor] of [[asks[0], { 'whiteprint:20x30:bw': { sheetMinor: 3500 } }],
+      [asks[1], { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices }]]) {
+      const before = await loadStore(db);
+      const rows = await sqlRows(db);
+      const saved = await answer(api, order, pricesMinor);
+      assert.equal(saved.listingStatus, 'unchanged');
+      assert.deepEqual(saved.listings, []);
+      assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+      const after = await loadStore(db);
+      assert.deepEqual(after.catalogItems, before.catalogItems);
+      assert.deepEqual(await sqlRows(db), rows);
+      const added = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+      assert.equal(added.find(row => row.userId === 'client' && row.orderId === order.id && row.type === 'express_price_declined').title,
+        'The shop can’t send a price yet');
+    }
   });
 }

@@ -356,7 +356,7 @@ export function openUnpricedReplacementChoices(store, order, row, ctx) {
 }
 
 export function refuseAskPrice(store, order, status, ctx) {
-  if (!ctx.pricesInReview) notifyAskPriceMissed(store, order, ctx);
+  if (!ctx.pricesInReview && !ctx.pricesUnpublished) notifyAskPriceMissed(store, order, ctx);
   return endPriceDiscussion(store, order, status, ctx);
 }
 

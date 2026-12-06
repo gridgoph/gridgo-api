@@ -1683,9 +1683,15 @@ to an ask that is already open returns `409 express_shop_unavailable` and
 creates no service line or listing, whether automatic publication is on or
 off. A shop with no lines and no stop stays eligible, because its
 first answer creates its Express-only line. A shop uses the priced flow when its live listings cover
-every requested file. Different listings can cover different files. A mixed
-selection with a missing rate stays on the map as Ask price, with existing
-rates available as prefill. Review-data clients and shops match only each
+every requested file. Different listings can cover different files. Ask price
+is all or nothing: a shop is an Ask price pin for a request only when none of
+its files is quoted by one of the shop's approved public listings and none of
+its products (Documents A4/Short/Long, A3, or one Plans type, size and ink) has
+an established Ask price listing at the shop, in any review state (approved, a
+revision waiting for review or sent back, Express off). A mixed request, partly
+priced at the shop, has no Ask price pin there and its send is refused; the
+client sends the unpriced part on its own. The map groups the files under the
+request's product type, as the send does. Review-data clients and shops match only each
 other. The send rechecks eligibility under the domain lock. A stale pin returns `409 express_ask_price_unavailable`;
 refresh the map. The client may retry the same send with the same
 `Idempotency-Key`.
@@ -1710,7 +1716,8 @@ from the immutable print settings and ignores client totals.
 
 For example, a Documents form submits
 `{ "pricesMinor": { "documents": { "bwMinor": 400, "colourMinor": 700 } } }`.
-The two rates apply to A4, Short and Long. A3 has its own two per-page rates.
+The two rates apply to A4, Short and Long. A3 has its own two per-page rates
+and its own listing.
 For a black-and-white whiteprint in 20×30, Plans submits
 `{ "pricesMinor": { "whiteprint:20x30:bw": { "sheetMinor": 3500 } } }`.
 Plans only asks for the chosen type, size and ink, and multiple selections
@@ -1721,7 +1728,19 @@ consistent with Express catalogue rates.
 
 A successful save creates or updates a product listing with Express on and
 returns its `id`, `version` and `reviewStatus`. The initial send creates no
-catalogue listing. The resulting rates are for Express; existing general
+catalogue listing. An answer only ever creates a product's listing or updates
+the shop's own earlier answer that was never approved (only the asked papers,
+or the asked type, size and ink, change); that update stays in staff review
+whatever `expressAskPriceAutoLive` says. It never writes to an established
+listing: those prices change only in the shop's Catalogue through listing
+review. The answer replays the send's eligibility decision, both legs, on
+the selection the send checked (kept with the request). If since the send one
+of the shop's approved public listings has come to quote a file, or an
+established listing appeared for one of the request's products (a race, a
+private Catalogue edit or a staff approval), the answer writes nothing, sends
+no card and returns `listingStatus: "unchanged"` with no listings. An ask
+sent before the server kept that selection cannot be replayed and expires the
+same way. The resulting rates are for Express; existing general
 catalogue prices and colour tiers stay intact. For a shop without a matching
 service line, the saved listing has an Express-only service parent.
 Document offers, quotes and checkout use the shop's declared paper, colour
@@ -1740,6 +1759,9 @@ parent. These listings are editable in the shop's Catalogue.
   into the no-deal flow. Later approval publishes the listing for new
   requests. It does not reopen a past request. The shop receives a review
   notification.
+- `listingStatus: "unchanged"` means nothing was written or queued and no
+  price card was sent. The shop gets no missed-job notice; the client is
+  released into the no-deal flow with “The shop can’t send a price yet”.
 - `Not now` and time elapsing before save use the same no-deal flow. The
   shop Owner receives `express_ask_price_missed` with the message “You missed
   a job. Set your prices so students can order from you.” A late save returns
@@ -1775,6 +1797,7 @@ unit. An attempt before a card has no new price or card message ID.
   Ask price to real shops. Review-data clients can still ask review-data
   shops.
 - With `expressAskPriceAutoLive: false`, all saves use catalogue review.
+  With it on, only a first answer (a new listing) can publish immediately.
   With it on, review-data saves can publish immediately. Real saves can
   publish immediately only while real-client visibility is also on. The
   server reads both switches again at save, so an in-flight request can

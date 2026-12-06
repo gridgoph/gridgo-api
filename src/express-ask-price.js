@@ -76,6 +76,33 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
     listings.some(item => priced(item, { paper, colour, sides: 'one' }))));
 }
 
+// An Ask price answer may only create a product's listing or update the
+// shop's own earlier answer that was never approved. Any other listing under
+// the product's Ask price key (approved, a revision of an approved listing,
+// Express off) is established: its prices change only in the shop's Catalogue.
+const everApproved = item => Boolean(item.approvedSnapshot) || (item.reviewStatus ?? 'approved') === 'approved';
+
+function established(store, supplierId, key) {
+  return store.catalogItems.some(row => row.supplierId === supplierId && row.templateData?.expressAskPrice === key && everApproved(row));
+}
+
+// All or nothing: a request is askable only when no part of it is priced or
+// keyed at the shop. The client sends an unpriced part on its own.
+function askPriceKeysOpen(store, supplierId, config, files, productType) {
+  const keys = files?.length ? [...askPriceSelections(files.map(file => ({ ...file, productType })), productType).keys()]
+    : config.pricePath ? [] : [config.code];
+  return keys.every(key => !established(store, supplierId, key));
+}
+
+// The one Ask price decision for a request at a shop, for the pin list, the
+// send and the answer: no file is quoted by one of the shop's approved public
+// listings (view) and no product key is established (source).
+function requestOpen(view, source, supplierId, config, files, productType, clientId, at) {
+  const quoted = files?.length ? files.some(print => hasLivePrice(view, supplierId, config, [print], at, clientId))
+    : hasLivePrice(view, supplierId, config, files, at, clientId);
+  return !quoted && askPriceKeysOpen(source, supplierId, config, files, productType);
+}
+
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
 export function listingOffersPaper(store, item, config, paper) {
@@ -162,7 +189,7 @@ export function askPriceShops(source, client, options, at) {
   return store.supplierProfiles.flatMap(profile => {
     const supplierId = profile.userId;
     if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers)
-      || hasLivePrice(store, supplierId, config, files, at, client.id)) return [];
+      || !requestOpen(store, source, supplierId, config, files, productType, client.id, at)) return [];
     const verified = supplierVerified(store, supplierId);
     if (verifiedOnly && !verified) return [];
     const distanceMeters = distanceMetersBetween(location, profile.shop);
@@ -253,10 +280,12 @@ export function askPriceFields(store, order) {
   });
 }
 
-function setRate(item, config, print, prices) {
+// A new listing takes the answer for every paper, as the shop's first price;
+// the shop's own unapproved answer gains only the asked papers.
+function setRate(item, config, print, prices, papers = config.papers) {
   const pricing = item.expressPricing ||= {};
   if (!config.pricePath) {
-    for (const paper of config.papers) {
+    for (const paper of papers) {
       const row = pricing[paper] ||= {};
       for (const field of config.priceFields) {
         for (const tier of field.tiers) row[tier] = prices[field.key];
@@ -327,27 +356,45 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   if (!client || !sameReviewData(order, client) || !eligibleProfile(store, shop, client, productForFiles(order.expressOrder.product.type, prints),
     prints, order.fulfillmentMode, at, supplierMatchBlockersFor(store, at))) fail(409, 'express_shop_unavailable');
   const autoLive = store.settings.expressAskPriceAutoLive === true && (isReviewData(order) || store.settings.expressAskPriceVisible === true);
+  const groups = [...askPriceSelections(prints, order.expressOrder.product.type)];
+  // Since the send, one of the shop's listings may have come to quote a file,
+  // or an established listing may have appeared (a race, a private Catalogue
+  // edit or a staff approval): replay the send's decision on the selection the
+  // send checked, and write nothing and send no card unless it still holds.
+  // An ask sent before the selection was kept cannot be replayed and expires.
+  const request = order.expressOrder.askPriceRequest;
+  if (!request || !requestOpen(approvedCatalogView(store), store, order.supplierId, productForFiles(request.productType, request.files),
+    request.files, request.productType, order.clientId, at)) {
+    return { listingStatus: 'unchanged', listings: [], printingMinor: 0 };
+  }
   const listings = [];
-  for (const [key, { config, print }] of askPriceSelections(prints, order.expressOrder.product.type)) {
-    let item = store.catalogItems.find(row => row.supplierId === order.supplierId && row.templateData?.expressAskPrice === key
-      && configListing(config, row));
-    if (item && (item.active === false || item.suspendedAt || item.suspendReason
+  let queued = false;
+  for (const [key, { config, print, prints: asked }] of groups) {
+    let item = store.catalogItems.find(row => row.supplierId === order.supplierId && row.templateData?.expressAskPrice === key);
+    if (item && (!configListing(config, item) || item.active === false || item.suspendedAt || item.suspendReason
       || !store.supplierServices.some(service => service.id === item.supplierServiceId && service.state === 'live'))) fail(409, 'express_listing_unavailable');
     const prior = item && listingSnapshot(store, item);
-    if (!item) item = askPriceListing(store, order.supplierId, config, key, print, { id, at });
+    const created = !item;
+    if (created) item = askPriceListing(store, order.supplierId, config, key, print, { id, at });
     else bumpVersion(item, at);
     const prices = pricesMinor[key];
-    setRate(item, config, print, prices);
+    setRate(item, config, print, prices, created ? config.papers : config.papers?.filter(paper => asked.some(row => row.paper === paper)));
     item.basePriceMinor ||= Math.min(...Object.values(prices));
     item.express = true;
-    if (autoLive) {
+    // Only a first answer can publish itself; the shop's earlier unapproved
+    // answer stays with staff review.
+    const publish = autoLive && created;
+    if (publish) {
       item.reviewStatus = 'approved';
       item.reviewReason = null;
       item.reviewedAt = at;
       item.reviewedBy = null;
       item.approvedSnapshot = null;
-    } else startListingReview(store, item, prior);
-    catalogReviewNotice(store, item, { id, now: () => at }, autoLive ? 'catalog_review_decided' : 'catalog_review_pending');
+    } else {
+      startListingReview(store, item, prior);
+      queued = true;
+    }
+    catalogReviewNotice(store, item, { id, now: () => at }, publish ? 'catalog_review_decided' : 'catalog_review_pending');
     appendAudit(store, { actor: user, action: 'catalog_item.express_ask_price_saved', entityType: 'supplier_catalog_item',
       entityId: item.id, orderId: order.id, detail: { productCode: config.code, reviewStatus: item.reviewStatus } }, { at, id });
     listings.push({ id: item.id, version: item.version, reviewStatus: item.reviewStatus });
@@ -355,7 +402,7 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   const subtotal = fields.reduce((sum, group) => sum + group.fields.reduce((amount, field) =>
     amount + BigInt(group.unitCounts[field.key]) * BigInt(pricesMinor[group.key][field.key]), 0n), 0n);
   if (subtotal > BigInt(Number.MAX_SAFE_INTEGER)) fail(400, 'invalid_money');
-  return { listingStatus: autoLive ? 'live' : 'pending_review', listings, printingMinor: Number(subtotal) };
+  return { listingStatus: queued ? 'pending_review' : 'live', listings, printingMinor: Number(subtotal) };
 }
 
 export function notifyAskPriceMissed(store, order, { at, id }) {
