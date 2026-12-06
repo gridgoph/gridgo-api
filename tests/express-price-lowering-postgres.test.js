@@ -507,6 +507,93 @@ test('a raise agreed on the earlier build is recovered as history and keeps the 
   assert.equal(invoice.priceAdjustment.increaseMinor, 400);
 });
 
+test('a started payment blocks an unpaid file replacement and a shop cancel; orders without it behave as before', { skip }, async t => {
+  const started = await setup(t, { replacement: true });
+  ok(await started.post('supplier', 'accept'));
+  ok(await started.post('client', 'pay/start'));
+  const lineId = (await loadStore(started.db)).orderLineItems.find(line => line.orderId === started.orderId).id;
+  for (const action of ['file-replacement/preview', 'file-replacement']) {
+    const refused = await started.post('client', action, { lineItemId: lineId, file: print('lower_new') });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'express_payment_in_progress');
+  }
+  for (const action of ['shop-cancel', 'decline']) {
+    const refused = await started.api('supplier', 'POST', `${started.path}/${action}`, { reason: 'Printer jammed' });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, action === 'decline' ? 'decline_not_available' : 'express_payment_in_progress');
+  }
+  const kept = await started.order();
+  assert.equal(kept.state, 'awaiting_initial_payment');
+  assert.equal(kept.expressOrder.paymentStart.amountMinor, kept.totalMinor);
+
+  const plain = await setup(t, { replacement: true });
+  ok(await plain.post('supplier', 'accept'));
+  const plainLine = (await loadStore(plain.db)).orderLineItems.find(line => line.orderId === plain.orderId).id;
+  assert.notEqual((await plain.post('client', 'file-replacement/preview', { lineItemId: plainLine, file: print('lower_new') })).body.error,
+    'express_payment_in_progress');
+  const cancelled = await plain.api('supplier', 'POST', `${plain.path}/shop-cancel`, { reason: 'Printer jammed' });
+  assert.notEqual(cancelled.body.error, 'express_payment_in_progress');
+});
+
+for (const close of ['expired', 'cancelled']) test(`a receipt for a started payment after the order ${close} is kept for manual review, never settled`, { skip }, async t => {
+  {
+    const { api, path, post, order, db } = await setup(t);
+    ok(await post('supplier', 'accept'));
+    const { paymentStart } = ok(await post('client', 'pay/start'));
+    let submit = post;
+    if (close === 'cancelled') ok(await post('client', 'cancel'));
+    else {
+      const late = await apiForTest(t, domainClockEnv(at(301)));
+      submit = (actor, action, body) => late(actor, 'POST', `${path}/express/${action}`, body);
+    }
+    const sent = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
+    assert.equal(sent.status, 200, `${close}: ${JSON.stringify(sent.body)}`);
+    const current = await order();
+    assert.ok(['expired', 'cancelled'].includes(current.expressOrder.lateReceipt.reason), close);
+    if (close === 'cancelled') assert.equal(current.expressOrder.lateReceipt.reason, 'cancelled');
+    assert.deepEqual({ ...current.expressOrder.lateReceipt, at: undefined, reason: undefined }, { at: undefined, reason: undefined,
+      reference: `LATE-${close}`, proofFileId: 'lower_qr', lockedAmountMinor: paymentStart.amountMinor, expectedAmountMinor: paymentStart.amountMinor,
+      status: 'ops_review' });
+    assert.notEqual(current.state, 'payment_authorized');
+    assert.equal(current.expressOrder.paymentRelease, undefined);
+    assert.notEqual(current.payments.initial.status, 'confirmed');
+    const store = await loadStore(db);
+    assert.ok(store.notifications.some(row => row.userId === 'ops' && row.type === 'express_late_payment_receipt' && row.orderId === current.id));
+    assert.ok(store.auditLog.some(row => row.action === 'express.late_payment_receipt' && row.orderId === current.id));
+    const read = ok(await api('ops', 'GET', path)).order.expressOrder.payment;
+    assert.equal(read.lateReceipt.lockedAmountMinor, paymentStart.amountMinor);
+  }
+});
+
+test('the whole chat response hides the price history from shop Staff and Managers', { skip }, async t => {
+  const { api, path, post, order } = await setup(t);
+  ok(await post('supplier', 'price-discussion'));
+  ok(await post('supplier', 'price-offer', lower(2400)));
+  const lowered = await order();
+  for (const member of ['other', 'shopmanager']) {
+    const text = JSON.stringify(ok(await api(member, 'GET', `${path}/client-shop-chat`, null, asShop)));
+    assert.doesNotMatch(text, /priceChange/, member);
+    assert.doesNotMatch(text, /newPrintingMinor|newTotalMinor/, member);
+    for (const amount of [2400, lowered.totalMinor, lowered.grossServiceFeeMinor]) assert.doesNotMatch(text, new RegExp(`\\b${amount}\\b`), `${member} ${amount}`);
+  }
+  assert.match(JSON.stringify(ok(await api('supplier', 'GET', `${path}/client-shop-chat`))), /priceChanges/);
+});
+
+test('the database requires the change time and binds it to the chat evidence', { skip }, async t => {
+  const { db, post, orderId, order } = await setup(t);
+  ok(await post('supplier', 'accept'));
+  for (const tamper of [entry => { delete entry.at; }, entry => { entry.at = at(10); }]) {
+    await assert.rejects(db.transaction(async () => {
+      const store = await loadStore(db);
+      const current = store.orders.find(row => row.id === orderId);
+      await lowerPrice(db, store, current, store.users.find(row => row.id === 'supplier'), lower(2400), { at: at(30), id }, {});
+      tamper(current.expressOrder.priceChanges.at(-1));
+      await saveStore(db, store);
+    }), /Express price history is append-only/);
+  }
+  assert.equal((await order()).supplierSubtotalMinor, 3600);
+});
+
 test('the payment lock covers every method and excluded orders', () => {
   const base = () => ({ orderType: 'express', state: 'awaiting_initial_payment', shopAcceptance: { status: 'accepted' },
     expressOrder: { acceptFlow: 2, payBy: at(300) }, payments: { initial: { status: 'not_submitted', amountMinor: 4350 } }, payoutMilestones: [] });

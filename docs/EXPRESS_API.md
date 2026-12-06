@@ -1575,7 +1575,9 @@ Turn-on order:
 Only the shop Owner may lower a price, because only the Owner sets prices. Shop
 Staff and Managers get `403 shop_owner_required`. Their work-only projections
 omit `priceChanges`, `priceDiscussion.priceChanges` and the chat
-`priceChange`. The higher-price card keeps its existing access rules.
+`priceChange`. This includes the shared chat thread projection
+(`chat.priceDiscussion`), so no part of their chat response carries the price
+history. The higher-price card keeps its existing access rules.
 
 The shop lowers the price with the same `POST /orders/:id/express/price-offer`
 and the same body. The server compares `printingMinor` with the printing price
@@ -1668,6 +1670,25 @@ keeps `expectedAmountMinor`, and `expressOrder.payment.review` records
 `reason: "amount_mismatch"`, `expectedAmountMinor` and `payableAmountMinor` for
 Operations to resolve by hand. Cash at pickup with a different expected amount
 is refused with `409 express_price_changed`, because nothing has been paid yet.
+A started payment is never thrown away silently. While the `pay/start` lock is
+live and no receipt has arrived, an unpaid file replacement (preview and submit)
+and a shop `POST /orders/:id/shop-cancel` are refused with
+`409 express_payment_in_progress`. The client's own cancel stays allowed. The
+Pay expiry sweep still closes the attempt at `payBy`.
+
+A QR receipt that arrives for an order whose payment was started, after the
+attempt stopped being payable, is not refused. This covers an expired Pay
+window, a client cancel, or an attempt replaced by a new one. The API answers
+`200` and records `expressOrder.lateReceipt` as
+`{ at, reference, proofFileId, lockedAmountMinor, expectedAmountMinor, reason, status: "ops_review" }`,
+where `reason` is `expired`, `cancelled` or `replaced`. The installment is not
+settled and the shop is never released. Operations and Super Admin get an
+`express_late_payment_receipt` notification and an
+`express.late_payment_receipt` audit row, and reconcile the transfer by hand.
+`expressOrder.payment.lateReceipt` shows it. A second late receipt returns the
+first unchanged. Cash at pickup has nothing to reconcile and is still refused
+with `409 express_payment_not_due`.
+
 A client that sends neither `pay/start` nor `expectedAmountMinor` keeps the
 earlier behaviour. This is why the switch stays off until the new client is
 out.
@@ -1684,7 +1705,9 @@ refuses a lower price unless all of these hold:
 - the initial installment is unsubmitted
 - every other installment amount is zero
 - no payment has started
-- the change is before `payBy`, or before the discussion deadline
+- the change has a concrete event time, equal to the `created_at` of its
+  recorded `price_lowered` chat row, and that time is before `payBy`, or
+  before the discussion deadline
 - the delivery minimum holds
 - the route exclusions hold
 
@@ -1815,6 +1838,8 @@ records the start, offer, decision and destination with the appropriate actor.
   `409 express_price_lower_voucher`, `409 express_delivery_minimum_not_met`
   and `409 express_payment_expired` refuse a lower price outside its rules.
   `403 shop_owner_required` refuses a lower price from shop Staff or Managers.
+- `409 express_payment_in_progress` refuses an unpaid file replacement or a
+  shop cancel while a started payment awaits its receipt.
 - `400 invalid_express_payment_amount` and `409 express_price_changed` cover
   `expectedAmountMinor` on Pay.
 - `409 express_price_unpayable`, `409 express_price_payment_started`,

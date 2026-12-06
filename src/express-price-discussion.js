@@ -59,6 +59,11 @@ export function expressPaymentStarted(order) {
     || (order.payoutMilestones || []).some(stage => stage.status !== 'pending_pof');
 }
 
+/** The client started paying and nothing has been received or reviewed yet. */
+export const expressPaymentInProgress = order => Boolean(order?.expressOrder?.paymentStart) && !order.expressOrder.paymentRelease
+  && !order.expressOrder.paymentReview && order.payments?.initial?.status === 'not_submitted';
+export const PAYMENT_IN_PROGRESS_MESSAGE = 'The client has started paying for this order. Wait for the payment, or ask GRIDGO for help.';
+
 /** Where a lower price can apply: inside an open discussion, or in the unpaid Pay window. */
 export function lowerPriceStage(order, at) {
   const e = order.expressOrder;

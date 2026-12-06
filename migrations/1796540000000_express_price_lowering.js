@@ -74,8 +74,11 @@ export async function up(pgm) {
         OR EXISTS(SELECT 1 FROM order_payments WHERE order_id=old_order.id
           AND (status NOT IN ('not_submitted','not_required') OR COALESCE(data->'submittedAt','null'::jsonb) <> 'null'::jsonb))
         OR EXISTS(SELECT 1 FROM payout_milestones WHERE order_id=old_order.id AND status <> 'pending_pof')
+        -- The change time is required and must be the time of its recorded chat evidence.
+        OR jsonb_typeof(entry->'at') IS DISTINCT FROM 'string'
         OR NOT EXISTS(SELECT 1 FROM client_shop_chat_messages WHERE id::text=entry->>'id'
-          AND order_id=old_order.id AND supplier_id=old_order.supplier_id AND sender_role='supplier' AND system_event='price_lowered') THEN RETURN false; END IF;
+          AND order_id=old_order.id AND supplier_id=old_order.supplier_id AND sender_role='supplier' AND system_event='price_lowered'
+          AND created_at = (entry->>'at')::timestamptz) THEN RETURN false; END IF;
 
       old_extras := old_order.data#>'{expressOrder,shopExtras}';
       extras := new_order.data#>'{expressOrder,shopExtras}';
