@@ -3,8 +3,9 @@ import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
 import { routeAddProducts } from './add-products.js';
+import { routeAddProductsGoLive } from './add-products-golive.js';
 import { assertGridUnchanged, gridFingerprint, isAddProductsItem, refuseGridWrite, withoutEchoedGrid } from './add-products-save.js';
-import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit } from './production-time.js';
+import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit, PRODUCTION_TIME_FIELDS } from './production-time.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { previewProductionTime } from './production-time-preview.js';
 import { reviewCatalogView, includeReviewData, shopMapCatalogView } from './review-data.js';
@@ -260,6 +261,8 @@ function activeFormatCodes(store, codes) {
   }
   return unique;
 }
+
+const readyTimeKey = (item) => JSON.stringify(PRODUCTION_TIME_FIELDS.map((key) => item[key] ?? null));
 
 function pathIdentifier(value) {
   try {
@@ -672,6 +675,8 @@ function parseFormatFinderQuery(url) {
 }
 
 export async function routeSupplierCatalog(args) {
+  const goLive = await routeAddProductsGoLive(args);
+  if (goLive) return goLive;
   const addProducts = await routeAddProducts(args);
   if (addProducts) return addProducts;
   const templates = await routeProductTemplates(args);
@@ -1042,7 +1047,9 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     const at = now();
     for (const item of items) {
       const previous = productionTimeAudit(item);
+      const turnaround = readyTimeKey(item);
       Object.assign(item, fields, { express: false, productionTimeReviewReasons: [] });
+      if (readyTimeKey(item) !== turnaround) item.readyByClose = null;
       bumpVersion(item, at);
       auditChange(audit, store, user, 'catalog_item.update', 'supplier_catalog_item', item.id,
         { bulk: true, productionTimeConfirmed: true, previous, current: productionTimeAudit(item) });
@@ -1180,7 +1187,10 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (body.description != null) item.description = optionalText(body.description, "description", 4000);
     if (body.basePriceMinor != null) item.basePriceMinor = moneyMinor(body.basePriceMinor, "basePriceMinor");
     if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;
+    const turnaround = readyTimeKey(item);
     Object.assign(item, pricingFields(body, item, shopProductionDayMinutes(store, item.supplierId)));
+    // A different ready time from the ordinary editor ends Same day (until close) on an Add products table.
+    if (readyTimeKey(item) !== turnaround) item.readyByClose = null;
     Object.assign(item, printerCapFields(body, item, item.subcategoryCode));
     // Which layouts the shop prints, replaced as a set like the tiers below.
     if (writesLayouts) item.printLayouts = printLayouts;
