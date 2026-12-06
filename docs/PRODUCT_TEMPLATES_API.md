@@ -282,16 +282,25 @@ shows it with `categoryCode: null`).
     "rows":    [{"key","label","hint","renamable?","express?"}],   // 1–20
     "columns": [{"key","label","hint","express?"}],                // 1–8
     "extraAxis": null | {"key","label","values":[{"key","label","hint"}]}, // 2–6, e.g. sheet size
-    "notes": ["…"], "priceNote": {"title","body"}
+    "notes": ["…"], "priceNote": {"title": "…" | null, "body"}
   },
   "units": null | {"fixed": null | "page"|"sheet"|"pc"|"set"|"shirt",
             "choices": [{"code"}, {"code":"pack"|"box"|"dozen","packQty","editable"}],
             "default", "allowOther"},
   "minimumOrder": null | {"default", "word", "hint"},
   "readyChips": null | {"choices": ["same_day"|"next_day"|"2_3_days"|"4_7_days"], "default"},
-  "expressReadyMinutes": null | {"choices": [15,30,60,120], "sameDay", "default"}
+  "expressReadyMinutes": null | {"choices": [15,30,60,120], "sameDay", "default"},
+  "goLive": "auto" | "review"
 }
 ```
+
+`goLive` is the per-service go-live rule (CEO answer Q10), stored for the save
+release to read. A shop's save of an `auto` service goes live at once only while
+the global `addProducts.autoApprove` switch is on; with the switch off (the
+default), or for a `review` service, the save enters the price check. A row
+without `goLive` (one the team edited before this field existed, which the seed
+leaves as it is) reads as `review`. Staff edits from the dashboard go live at
+once, audited (also Q10); that belongs to the staff edit release.
 
 Staff routes (Operations and Super Admin):
 
@@ -300,7 +309,7 @@ Staff routes (Operations and Super Admin):
 - `PUT /ops/add-products/services/:id` with `{expectedVersion, service}` (no
   version for a new ID) saves the whole definition: every field above except
   `id`, `version`, `categoryCode` and `options`, with unused ones sent as
-  `null`. A stale version is `409 add_products_service_stale`. It audits
+  `null` (`goLive` is always `auto` or `review`). A stale version is `409 add_products_service_stale`. It audits
   `add_products_service.save` and sends the catalogue-updated inbox notice.
   `active:false` hides a service.
 
@@ -322,15 +331,40 @@ the offending `field`.
   `blueprint_cad_plotting`) and map every row and column to Express price rows:
   Documents rows `{tiers:[bw|light|full]}` and columns `{papers:[a4|short|long|a3]}`;
   Plans rows `{planType, tiers}` (`whiteprint` bw/colour, `blue_ink`/`blue_paper`
-  blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0`. Two boxes
-  may not write the same Express row. An Express table has no extra axis.
+  blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0, 36x42`.
+  Two boxes may not write the same Express row. An Express table has no extra
+  axis. `36x42` is catalogue-only for now: the Express engine, its price-row
+  constraint and the client size picker gain it with the Express-from-table
+  release, before any save writes it.
+- `priceNote.title` may be `null` (one paragraph, no bold title).
 - Tabs: the first is the open price table; others stay `soon` this release.
 
 ### Seeded services
 
-`npm run seed` appends missing service IDs only, so a team edit (or a
-switched-off service) survives; a deleted one comes back, as with every
-reference row. It never writes `product_templates` beyond the v1 list above.
+`npm run seed` appends missing service IDs; a deleted one comes back, as with
+every reference row. It never writes `product_templates` beyond the v1 list
+above.
+
+**Catalogue revisions** (`src/add-products-revision.js`). The same seed step
+brings a revised definition to rows nobody has edited. A stored row that still
+equals, field for field (key order and `version` ignored), a definition an
+earlier seed wrote takes this build's definition, and its `version` advances
+by one. A row the team edited (any field, including `active`) is left exactly
+as it is and reported. A row already equal to this build's definition is left
+alone, so a second run changes nothing. The seed logs each update and each
+skip:
+
+```
+Add products service ap_plans: updated to this build's catalogue (version 1 -> 2).
+Add products service ap_brochures: skipped, edited by the team (version 2 kept as it is).
+```
+
+Earlier definitions are kept as SHA-256 fingerprints in
+`ADD_PRODUCTS_EARLIER_SEEDS`; revision 1 is S1 (gridgo-api#569), whose exact
+rows are `tests/fixtures/add-products-services-s1.json`. A later revision
+appends the fingerprint of each definition the current build seeds and never
+removes one. Only `add_products_services` rows are written: no listing, price,
+option, snapshot or v1 template.
 
 | Category | Open | SOON |
 | --- | --- | --- |
@@ -340,11 +374,23 @@ reference row. It never writes `product_templates` beyond the v1 list above.
 | Corporate & Event Merchandise | Shirts (`custom_apparel`) | — |
 | Recognition, Awards & Signage | — (category shows SOON) | — |
 
-Choices pending the CEO are data, changed by a service edit, not code: one
-Colour row writing both Express colour tiers; Plans A0 labelled "36×42" with
-only the `a0` Express size; no minimum on Shirts, ID photos, Documents or Plans;
-Stickers per logo SOON; Shirts rows Plain/Sport/Office. Whole pesos is a save
-rule for the later release.
+The CEO's answers of 6 December 2026 (plan questions C1–C12), as seeded in
+catalogue revision 2:
+
+- **Q3:** Document printing has two colour rows, `light` "Light colour" and
+  `full` "Full colour", each writing its own Express tier. Automatic colour
+  detection is kept. Row hints and other copy wait for the updated screen.
+- **Q4:** Documents and Plans carry the note "Clients pay these prices. You can
+  lower a price in chat anytime. Big jobs above the limit can be talked over in
+  chat." (`priceNote.title` `null`). The other services keep the base-price note.
+- **Q6:** the Plans A0 column writes both `a0` and `36x42`.
+- **Q10:** `goLive` is `auto` on Documents and Plans and `review` elsewhere; the
+  global `autoApprove` stays `false`.
+- **Q12:** Shirts has the minimum-order control (`{default: 1, word: "shirts"}`);
+  ID photos, Documents and Plans have none.
+- Unchanged: Stickers per logo SOON (Q11), no PVC service (Q9), Shirts rows
+  Plain/Sport/Office. Whole pesos (Q5) is a save rule for the later release. The
+  Extras table (Q8) waits for its screen.
 
 ### Category card fields
 

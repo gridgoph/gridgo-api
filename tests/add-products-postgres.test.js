@@ -10,6 +10,7 @@ import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultAcceptedFileFormats } from "../src/reference-data.js";
 import { defaultProductTemplates } from "../src/product-template-data.js";
 import { defaultAddProductsServices, defaultCategoryAddProducts } from "../src/add-products.js";
+import { readFileSync } from "node:fs";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const REFERENCE_TABLES = `TRUNCATE
@@ -209,6 +210,7 @@ test("a service never blocks an older binary's taxonomy delete, and a missing su
   const staffService = {
     subcategoryCode: "custom_job", active: false, status: "soon", name: "Custom job", subtitle: "Made to order", symbol: "custom", sortOrder: 500,
     express: null, tabs: null, bigOrderLimit: null, table: null, units: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null,
+    goLive: "review",
   };
   assert.equal((await api("ops", "PUT", "/ops/add-products/services/ops_custom", { service: staffService })).status, 200);
 
@@ -234,4 +236,71 @@ test("a service never blocks an older binary's taxonomy delete, and a missing su
   const hidden = await api("supplier", "GET", "/me/add-products");
   assert.equal(hidden.status, 200);
   assert.equal(hidden.body.services.some((x) => x.subcategoryCode === "flyers"), false);
+});
+
+test("a catalogue revision reaches untouched S1 rows, skips team edits, is idempotent and touches no listing or v1 template", { skip: !DATABASE_URL }, async (t) => {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
+  // Production after S1: the 13 services as S1 seeded them, one of them since
+  // edited by the team, next to shops' listings and the v1 templates.
+  const s1 = JSON.parse(readFileSync(new URL("./fixtures/add-products-services-s1.json", import.meta.url), "utf8"));
+  const s = fixture();
+  s.productTemplates = defaultProductTemplates();
+  s.taxonomy = defaultTaxonomy();
+  for (const c of s.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  s.acceptedFileFormats = defaultAcceptedFileFormats();
+  s.addProductsServices = structuredClone(s1);
+  Object.assign(s.addProductsServices.find((x) => x.id === "ap_brochures"), { subtitle: "Bi-fold and tri-fold", version: 2 });
+  s.catalogItems[0].templateData = { addProductsServiceId: "ap_flyers" };
+  await db.transaction(() => saveStore(db, s));
+  const tables = ["product_templates", "supplier_catalog_items", "supplier_catalog_option_groups", "supplier_catalog_options", "supplier_catalog_express_prices", "supplier_services", "supplier_service_price_tiers"];
+  const untouched = async () => Object.fromEntries(await Promise.all(tables.map(async (name) => [name, (await db.query(`SELECT * FROM ${name} ORDER BY 1`)).rows])));
+  const serviceRows = async () => (await db.query("SELECT id, subcategory_code, active, version, data FROM add_products_services ORDER BY id")).rows;
+  const api = await apiForTest(t);
+  const before = await api("supplier", "GET", "/me/add-products");
+  assert.equal(before.status, 200);
+  const beforeTables = await untouched();
+  assert.ok(beforeTables.supplier_catalog_items.length > 0);
+
+  const report = await seedReferenceData(db);
+  const revised = report.addProductsServices;
+  assert.deepEqual(revised.skipped, [{ id: "ap_brochures", version: 2 }]);
+  assert.deepEqual(revised.updated, s1.filter((x) => x.id !== "ap_brochures").map((x) => ({ id: x.id, fromVersion: 1, toVersion: 2 })));
+  const stored = (await db.transaction(() => loadStore(db))).addProductsServices;
+  for (const seed of defaultAddProductsServices()) {
+    const row = stored.find((x) => x.id === seed.id);
+    if (seed.id === "ap_brochures") assert.deepEqual(row, { ...s1.find((x) => x.id === seed.id), subtitle: "Bi-fold and tri-fold", version: 2 });
+    else assert.deepEqual(row, { ...seed, version: 2 }, seed.id);
+  }
+  assert.deepEqual(await untouched(), beforeTables, "no listing, price, option or v1 template changed");
+
+  // The shop app's route keeps its shape: the same keys of the same kinds,
+  // plus additive fields only.
+  const after = await api("supplier", "GET", "/me/add-products");
+  assert.equal(after.status, 200);
+  assert.deepEqual(after.body.categories, before.body.categories);
+  assert.deepEqual(after.body.readyTimes, before.body.readyTimes);
+  assert.deepEqual(after.body.services.map((x) => x.id), before.body.services.map((x) => x.id));
+  const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+  for (const old of before.body.services) {
+    const now = after.body.services.find((x) => x.id === old.id);
+    // A row the team edited keeps its S1 content, so it has no goLive; the
+    // write path reads a missing goLive as review.
+    assert.deepEqual(Object.keys(now).filter((k) => !(k in old)), old.id === "ap_brochures" ? [] : ["goLive"], old.id);
+    for (const [k, v] of Object.entries(old)) {
+      if (k === "minimumOrder" && old.id === "ap_shirts") assert.equal(kind(now[k]), "object");
+      else assert.equal(kind(now[k]), kind(v), `${old.id}.${k}`);
+    }
+  }
+  assert.deepEqual(after.body.services.find((x) => x.id === "ap_flyers").addedItemIds, [s.catalogItems[0].id]);
+  assert.deepEqual(after.body.services.find((x) => x.id === "ap_document_printing").options.map((o) => o.key).slice(0, 5), ["bw.a4", "bw.short", "bw.long", "bw.a3", "light.a4"]);
+
+  // Running it again changes nothing and still reports the edited row.
+  const rows = await serviceRows();
+  const again = await seedReferenceData(db);
+  assert.deepEqual(again.addProductsServices, { updated: [], skipped: [{ id: "ap_brochures", version: 2 }] });
+  assert.deepEqual(await serviceRows(), rows, "idempotent");
+  assert.deepEqual(await untouched(), beforeTables);
+  assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts ?? { enabled: false, autoApprove: false }, { enabled: false, autoApprove: false });
 });

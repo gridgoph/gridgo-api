@@ -2,6 +2,7 @@ import { seedProductTemplatePhotos } from './product-template-media.js';
 import { createObjectStorage } from './object-storage.js';
 import { defaultProductTemplates } from './product-template-data.js';
 import { defaultAddProductsServices, defaultCategoryAddProducts } from './add-products.js';
+import { reviseAddProductsServices } from './add-products-revision.js';
 import { seedLegalDocuments } from './legal.js';
 import { fileURLToPath } from "node:url";
 
@@ -40,8 +41,12 @@ function replaceAll(target, definitions) {
   for (const definition of definitions) target.push(structuredClone(definition));
 }
 
+/**
+ * Returns what the seed did to existing Add products services:
+ * `{addProductsServices: {updated: [{id, fromVersion, toVersion}], skipped: [{id, version}]}}`.
+ */
 export async function seedReferenceData(database) {
-  await database.transaction(async () => {
+  return database.transaction(async () => {
     await seedLegalDocuments(database);
     const store = await loadStore(database);
     const reference = referenceData();
@@ -52,11 +57,15 @@ export async function seedReferenceData(database) {
       appendMissing(store.taxonomy[key], reference.taxonomy[key], "code");
     }
     // Add products services live in their own table, which no v1 code reads.
-    // Missing IDs only, so a team edit (or a switched-off service) is kept.
-    // A service never stores its category; it follows its live subcategory.
+    // Missing IDs are appended. A row that still equals an earlier seed takes
+    // this build's revision; a team edit (or a switched-off service) is kept
+    // as it is and reported. A service never stores its category; it follows
+    // its live subcategory.
     store.addProductsServices ||= [];
     const subcategoryCodes = new Set(store.taxonomy.subcategories.map((s) => s.code));
-    appendMissing(store.addProductsServices, defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode)), "id");
+    const services = defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode));
+    const addProductsServices = reviseAddProductsServices(store.addProductsServices, services);
+    appendMissing(store.addProductsServices, services, "id");
     // Category card text for Add products: filled only where a category has
     // none, so a Super Admin edit (including a deliberate null) survives.
     for (const [code, fields] of Object.entries(defaultCategoryAddProducts())) {
@@ -84,6 +93,7 @@ export async function seedReferenceData(database) {
     replaceAll(store.listingStarterGroups, reference.listingStarterGroups);
     replaceAll(store.listingStarterOptions, reference.listingStarterOptions);
     await saveStore(database, store);
+    return { addProductsServices };
   });
 }
 
@@ -94,7 +104,11 @@ async function main() {
   const database = createDatabase(process.env);
   try {
     await database.assertReady();
-    await seedReferenceData(database);
+    const { addProductsServices } = await seedReferenceData(database);
+    for (const { id, fromVersion, toVersion } of addProductsServices.updated)
+      console.log(`Add products service ${id}: updated to this build's catalogue (version ${fromVersion} -> ${toVersion}).`);
+    for (const { id, version } of addProductsServices.skipped)
+      console.log(`Add products service ${id}: skipped, edited by the team (version ${version} kept as it is).`);
     if (process.env.MINIO_ENDPOINT) await seedProductTemplatePhotos(createObjectStorage(process.env));
     console.log("Seeded GRIDGO platform reference data (no users or operational records).\n");
   } finally {

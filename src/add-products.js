@@ -20,6 +20,8 @@ import { identityHasMembership } from "./authorization-context.js";
 export { addProductsSettings, validateAddProductsSettings } from "./add-products-settings.js";
 
 export const ADD_PRODUCTS_STATUSES = ["open", "soon"];
+/** How a shop's save of this service goes live (CEO Q10): `auto` only while the global `addProducts.autoApprove` switch is on; `review` always enters the price check. */
+export const ADD_PRODUCTS_GO_LIVE = ["auto", "review"];
 export const ADD_PRODUCTS_UNIT_CODES = ["page", "sheet", "pc", "pack", "box", "set", "shirt", "dozen"];
 const PACK_UNITS = ["pack", "box", "dozen"];
 const MAX_TABLE_CELLS = 200;
@@ -32,14 +34,15 @@ const EXPRESS = {
   documents: { subcategoryCode: "document_printing", columns: { papers: ["a4", "short", "long", "a3"] }, rowTiers: ["bw", "light", "full"] },
   plans: {
     subcategoryCode: "blueprint_cad_plotting",
-    columns: { sizes: ["20x30", "24x36", "30x40", "a2", "a1", "a0"] },
+    // 36x42 is what Davao shops call A0 (CEO Q6); it shares the A0 box.
+    columns: { sizes: ["20x30", "24x36", "30x40", "a2", "a1", "a0", "36x42"] },
     planTiers: { whiteprint: ["bw", "colour"], blue_ink: ["blue"], blue_paper: ["blue"] },
   },
 };
 
 const SERVICE_FIELDS = [
   "subcategoryCode", "active", "status", "name", "subtitle", "symbol", "sortOrder", "express", "tabs", "bigOrderLimit",
-  "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes",
+  "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes", "goLive",
 ];
 
 /* ------------------------------------------------------------------ */
@@ -144,7 +147,8 @@ function validateTable(table, express) {
   if (table.notes != null) list(table.notes, 0, 6, `${field}.notes`).forEach((n, i) => words(n, 240, `${field}.notes[${i}]`));
   if (table.priceNote != null) {
     only(table.priceNote, ["title", "body"], `${field}.priceNote`);
-    words(table.priceNote.title, 60, `${field}.priceNote.title`);
+    // A note may be one paragraph with no bold title (Documents and Plans).
+    words(table.priceNote.title, 60, `${field}.priceNote.title`, { optional: true });
     words(table.priceNote.body, 240, `${field}.priceNote.body`);
   }
   // Every Express box must land on exactly one Express price row, and an
@@ -270,6 +274,7 @@ export function validateAddProductsService(store, service) {
   integer(service.sortOrder, 0, 999, "service.sortOrder");
   for (const k of ["express", "tabs", "bigOrderLimit", "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes"])
     if (!Object.hasOwn(service, k)) bad(`Send ${k} (null when unused).`, k);
+  if (!ADD_PRODUCTS_GO_LIVE.includes(service.goLive)) bad("Use auto or review.", "goLive");
   const express = service.express;
   if (express != null) {
     if (typeof express !== "string" || !Object.hasOwn(EXPRESS, express)) bad("Use documents, plans or null.", "service.express");
@@ -469,15 +474,20 @@ const PRICE_NOTE = {
   title: "These are base prices",
   body: "Clients see them as starting prices. You can still talk and change the price for each job in chat.",
 };
+// Documents and Plans are fixed-price Express (CEO Q4, wording exactly as given).
+const FIXED_PRICE_NOTE = {
+  title: null,
+  body: "Clients pay these prices. You can lower a price in chat anytime. Big jobs above the limit can be talked over in chat.",
+};
 const row = (k, label, hint = null, extra = {}) => ({ key: k, label, hint, ...extra });
 const PIECE = { code: "pc" };
 const pack = (code, qty, editable = true) => ({ code, packQty: qty, editable });
 const soon = (id, subcategoryCode, sortOrder, name, subtitle, symbol) => ({
   id, subcategoryCode, sortOrder, status: "soon", name, subtitle, symbol,
   express: null, tabs: null, bigOrderLimit: null,
-  table: null, units: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null,
+  table: null, units: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null, goLive: "review",
 });
-const open = (fields) => ({ status: "open", express: null, tabs: null, bigOrderLimit: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null, ...fields });
+const open = (fields) => ({ status: "open", express: null, tabs: null, bigOrderLimit: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null, goLive: "review", ...fields });
 
 const SERVICES = [
   open({
@@ -489,8 +499,10 @@ const SERVICES = [
       rowHeader: "Per page",
       rows: [
         row("bw", "B&W", "black text", { express: { tiers: ["bw"] } }),
-        // One Colour box writes both Express colour tiers (pending CEO C3).
-        row("colour", "Colour", "any colour on page", { express: { tiers: ["light", "full"] } }),
+        // Two colour rows, one Express tier each (CEO Q3). Copy beyond the
+        // labels waits for the updated screen.
+        row("light", "Light colour", null, { express: { tiers: ["light"] } }),
+        row("full", "Full colour", null, { express: { tiers: ["full"] } }),
       ],
       columns: [
         row("a4", "A4", null, { express: { papers: ["a4"] } }),
@@ -504,10 +516,11 @@ const SERVICES = [
         "GRIDGO checks each page's colour, so students pay B&W for pages without colour.",
         "Every filled box takes Express orders. You can change prices anytime from Home.",
       ],
-      priceNote: PRICE_NOTE,
+      priceNote: FIXED_PRICE_NOTE,
     },
     units: { fixed: "page", choices: [], default: "page", allowOther: false },
     expressReadyMinutes: { choices: [15, 30, 60, 120], sameDay: false, default: 15 },
+    goLive: "auto",
   }),
   open({
     id: "ap_id_photos", subcategoryCode: "id_photos", sortOrder: 20,
@@ -624,8 +637,8 @@ const SERVICES = [
         row("a2_20x30", "A2", "20×30", { express: { sizes: ["a2", "20x30"] } }),
         row("a1_24x36", "A1", "24×36", { express: { sizes: ["a1", "24x36"] } }),
         row("30x40", "30×40", "in", { express: { sizes: ["30x40"] } }),
-        // Labelled as drawn; no 36×42 Express size exists (pending CEO C6).
-        row("a0", "A0", "36×42", { express: { sizes: ["a0"] } }),
+        // A 36×42 sheet paired with A0, which Davao shops call A0 (CEO Q6).
+        row("a0", "A0", "36×42", { express: { sizes: ["a0", "36x42"] } }),
       ],
       extraAxis: null,
       notes: [
@@ -633,10 +646,11 @@ const SERVICES = [
         "A2 and 20×30 share one price, same for A1 and 24×36.",
         "Plans print on one side. Every filled box takes Express orders.",
       ],
-      priceNote: PRICE_NOTE,
+      priceNote: FIXED_PRICE_NOTE,
     },
     units: { fixed: "sheet", choices: [], default: "sheet", allowOther: false },
     expressReadyMinutes: { choices: [30, 60, 120], sameDay: true, default: 60 },
+    goLive: "auto",
   }),
   open({
     // Rows from report 7C573DCD's later screen (plan B14).
@@ -653,12 +667,16 @@ const SERVICES = [
       priceNote: PRICE_NOTE,
     },
     units: { fixed: null, choices: [{ code: "shirt" }, pack("dozen", 12, false)], default: "shirt", allowOther: true },
-    // No minimum drawn (pending CEO C12).
+    // The minimum-order control, as on Flyers (CEO Q12); the shop sets its own.
+    minimumOrder: { default: 1, word: "shirts", hint: "Smallest order you take" },
     readyChips: { choices: ["next_day", "2_3_days", "4_7_days"], default: "4_7_days" },
   }),
 ];
 
-/** The seeded Add products services. The seed appends missing IDs only. */
+/**
+ * The seeded Add products services. The seed appends missing IDs and brings
+ * rows nobody has edited up to this revision (`src/add-products-revision.js`).
+ */
 export function defaultAddProductsServices() {
   return SERVICES.map((service) => ({ ...structuredClone(service), active: true, version: 1 }));
 }
