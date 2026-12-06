@@ -1,4 +1,4 @@
-import { availableDispatch, riderOfferVisible } from './dispatch-policy.js';
+import { availableDispatch, dispatchHoursReopenAt, riderOfferVisible } from './dispatch-policy.js';
 import { approvedRole, riderCanReceiveOrder, riderDispatchLevel, starterOrderEligible, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 import { hasStartedRiding, riderCase, starterJobCount, STARTER_JOB_LIMIT } from './rider-starter.js';
 import { notifyAdmins } from './domain-events.js';
@@ -101,10 +101,14 @@ export function reconcileDispatchOffers(store, ctx) {
       return true;
     };
     if (!availableDispatch(order, store, ctx.at)) {
-      // A hold, closed hours or anything order-wide: no due time the sweep would
-      // wake for. The lifecycle tick re-checks a held re-offer once it can run.
-      if (current?.status === 'exhausted' && (current.retryAt || current.retryRiders || legacy))
-        changed = setMeta({ ...memo, retryHeld: true }) || changed;
+      // Parked: no probe selects a blocked order. Closed hours store the next
+      // opening as the due time. A hold has none: every order mutation that
+      // clears one commits through a full save, whose reconcile (this function)
+      // runs in that same transaction and re-offers or restores the due time.
+      if (current?.status === 'exhausted' && (current.retryAt || current.retryRiders || current.retryHeld || legacy)) {
+        const reopen = dispatchHoursReopenAt(order, store, ctx.at);
+        changed = setMeta({ ...memo, retryHeld: true, ...(reopen ? { retryAt: reopen } : {}) }) || changed;
+      }
       continue;
     }
     const presenceOnly = Boolean(memo.presenceOnly);

@@ -1,3 +1,4 @@
+import { availableDispatch } from './dispatch-policy.js';
 import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementAwaitingPayment, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
@@ -1544,8 +1545,11 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
-    // Operations also sees when an exhausted order is next offered on its own.
-    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at', ...(ops ? ['retryAt'] : [])]
+    // Operations also sees when an exhausted order is next offered on its own,
+    // only while it can be dispatched now: a parked (held or closed) order's
+    // wake time is not a re-offer time.
+    const retryShown = ops && store && !order.dispatchOffer.retryHeld && availableDispatch(order, store);
+    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at', ...(retryShown ? ['retryAt'] : [])]
       .filter(key => Object.hasOwn(order.dispatchOffer, key)).map(key => [key, order.dispatchOffer[key]]));
   }
   delete publicRecord.acknowledgementSignatureFileIds;

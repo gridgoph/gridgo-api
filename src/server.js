@@ -51,7 +51,7 @@ import { discussionActive, resolvePriceDiscussion } from './express-price-discus
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
-import { DISPATCH_RETRY_DUE_SQL, DISPATCH_RETRY_HELD_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from './dispatch-probes.js';
+import { DISPATCH_RETRY_DUE_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from './dispatch-probes.js';
 import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, recordStarterAcceptance, offerTimeoutSeconds } from './dispatch-offers.js';
 import { routeCash, collectCash, cashRequest, settleCashRedelivery } from './cash-routes.js';
 import { hydrateCashWallets, reserveCash } from './cash-ledger.js';
@@ -3340,11 +3340,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
 
     res.gridgoHomeUser=user;
     if (user && ['rider', 'ops_admin', 'super_admin'].includes(user.role)
-      && (pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      && (req.method === 'GET' && pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
       // A rider's own offer read is the only presence the server has: it lifts
       // the scheduler's re-offer limit for that rider. Accept and decline only
       // close reservations; they act on one already live and never make one.
-      const reading = pathname === '/dispatch/offers';
+      const reading = req.method === 'GET' && pathname === '/dispatch/offers';
       const presentRiderIds = reading && user.role === 'rider' ? new Set([user.id]) : undefined;
       const dispatchCtx = () => ({ at: now(), id, audit, presentRiderIds, ...(reading ? {} : { allocate: false }) });
       if (database.inWriteTransaction()) {
@@ -9142,8 +9142,7 @@ async function dispatchOffersDue(includeWaiting = false) {
       ($2::boolean AND (data->'dispatchOffer' IS NULL OR data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')))
       OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)) LIMIT 1`,
   [now(), includeWaiting])).rowCount > 0
-    || (await database.query(DISPATCH_RETRY_DUE_SQL, [now()])).rowCount > 0
-    || (includeWaiting && (await database.query(DISPATCH_RETRY_HELD_SQL)).rowCount > 0);
+    || (await database.query(DISPATCH_RETRY_DUE_SQL, [now()])).rowCount > 0;
 }
 /** A rider's offer read: its own pending re-offers, or an exhausted order from before re-offers. */
 async function riderReofferDue(riderId) {

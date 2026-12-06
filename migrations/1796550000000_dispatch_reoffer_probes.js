@@ -6,8 +6,6 @@ export async function up(pgm) {
     WHERE ${exhausted} AND data#>>'{dispatchOffer,retryAt}' IS NOT NULL;`);
   pgm.sql(`CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_dispatch_retry_riders ON orders USING gin ((data->'dispatchOffer'->'retryRiders'))
     WHERE ${exhausted};`);
-  pgm.sql(`CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_dispatch_retry_held ON orders (id)
-    WHERE ${exhausted} AND data->'dispatchOffer' ? 'retryHeld';`);
   pgm.sql(`CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_dispatch_exhausted_legacy ON orders (id)
     WHERE ${exhausted} AND NOT data->'dispatchOffer' ? 'exhaustedNoticeAt';`);
 }

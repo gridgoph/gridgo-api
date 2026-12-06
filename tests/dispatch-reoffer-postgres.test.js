@@ -5,7 +5,10 @@ import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
-import { DISPATCH_RETRY_DUE_SQL, DISPATCH_RETRY_HELD_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from '../src/dispatch-probes.js';
+import pg from 'pg';
+import { DISPATCH_RETRY_DUE_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from '../src/dispatch-probes.js';
+import { DOMAIN_MUTATION_LOCK } from '../src/database.js';
+import { domainClockEnv } from './fixtures/reschedule-http.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const ok = (r, status = 200) => { assert.equal(r.status, status, JSON.stringify(r.body)); return r.body; };
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
@@ -236,48 +239,147 @@ test('a due re-offer that can no longer be made is dropped, so the sweep goes qu
 });
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+/** Four unanswered offers: the scheduler is done, only the rider's offer read may re-offer. */
+function fourExpired(order, at) {
+  order.dispatchOfferAttempts = [1, 2, 3, 4].map(n => ({ id: `offer_old_${n}`, status: 'expired', riderId: 'rider',
+    offeredAt: at, expiresAt: at, timeoutSeconds: 30, respondedAt: at }));
+  order.dispatchOffer = { status: 'exhausted', at, exhaustedNoticeAt: at, retryRiders: { rider: new Date(Date.parse(at) + 600_000).toISOString() } };
+}
 async function until(db, predicate, message) {
   for (let n = 0; n < 80; n++) { const order = (await loadStore(db)).orders[0]; if (predicate(order)) return order; await sleep(100); }
   assert.fail(message);
 }
 const rowVersion = async db => (await db.query(`SELECT xmin::text AS v FROM orders WHERE id = 'order'`)).rows[0].v;
-const manilaDay = offsetDays => new Date(Date.now() + 8 * 3600_000 + offsetDays * 86400_000).toISOString().slice(0, 10);
-const allDay = { utcOffsetMinutes: 480, week: [0, 1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 0, closesMinute: 1440 })), closures: [] };
 
-for (const [name, block, unblock] of [
-  ['a recovery hold', s => { s.orders[0].shopRecovery = { status: 'pending' }; }, s => { delete s.orders[0].shopRecovery; }],
-  ['closed platform hours', s => { s.settings.operatingHours.schedule.closures = [{ startDay: manilaDay(-1), endDay: manilaDay(1) }]; },
-    s => { s.settings.operatingHours.schedule.closures = []; }],
-]) {
-  test(`a due re-offer under ${name} parks without waking the sweep, then runs when it clears`, { skip: !DATABASE_URL }, async t => {
-    const ctx = await setup(t, { env: { GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' }, mutate: s => {
-      s.orders[0].operatingClock = true;
-      s.settings.operatingHours = { ...s.settings.operatingHours, schedule: structuredClone(allDay) };
-    } });
-    const { api, edit, db } = ctx;
-    await expireUnseen(ctx);
-    await edit(s => { age(s.orders[0], 60); block(s); });
-    const parked = await until(db, o => o.dispatchOffer.retryHeld, 'the held re-offer was not parked');
-    assert.equal(parked.dispatchOffer.status, 'exhausted');
-    assert.equal(parked.dispatchOffer.retryAt, undefined);
+/**
+ * Hold the domain lock from outside for `ms` while `during` runs. Any API work
+ * that wants the lock shows as a waiting advisory lock; the parked order must
+ * cause none, and a rider read must not wait for it.
+ */
+async function noDomainLockWanted(ms, during) {
+  const client = new pg.Client({ connectionString: DATABASE_URL });
+  await client.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
+    let waits = 0;
+    const end = Date.now() + ms;
+    const watching = (async () => {
+      while (Date.now() < end) {
+        waits += (await client.query(`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)).rows[0].n;
+        await sleep(50);
+      }
+    })();
+    await during();
+    await watching;
+    assert.equal(waits, 0, 'the API waited for the domain lock while the order was parked');
+  } finally {
+    await client.query('SELECT pg_advisory_unlock_all()').catch(() => {});
+    await client.end();
+  }
+}
+async function assertParkedCostsNothing({ api, db }, at = () => new Date().toISOString()) {
+  for (const [sql, params] of [[DISPATCH_RETRY_DUE_SQL, [at()]], [RIDER_REOFFER_DUE_SQL, [at(), 'rider']], [LEGACY_EXHAUSTED_SQL, []]])
+    assert.equal((await db.query(sql, params)).rowCount, 0, sql);
+  const version = await rowVersion(db);
+  await noDomainLockWanted(2500, async () => {
+    // Two lifecycle sweeps (one-second test interval) and a rider read.
+    await sleep(1200);
+    const read = await Promise.race([api('rider', 'GET', '/dispatch/offers'), sleep(1200).then(() => null)]);
+    assert.ok(read, 'the rider read waited for the domain lock');
+    assert.deepEqual(ok(read).offers, []);
+  });
+  assert.equal(await rowVersion(db), version);
+  assert.equal(ok(await api('ops', 'GET', '/orders/order')).order.dispatchOffer.retryAt, undefined, 'no re-offer time for Operations while parked');
+}
+
+test('a due re-offer under a recovery hold parks at no cost, then runs from the save after the hold clears', { skip: !DATABASE_URL }, async t => {
+  const ctx = await setup(t, { env: { GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' } });
+  const { api, edit, db } = ctx;
+  await expireUnseen(ctx);
+  await edit(s => { age(s.orders[0], 60); s.orders[0].shopRecovery = { status: 'pending' }; });
+  const parked = await until(db, o => o.dispatchOffer.retryHeld, 'the held re-offer was not parked');
+  assert.equal(parked.dispatchOffer.status, 'exhausted');
+  assert.equal(parked.dispatchOffer.retryAt, undefined, 'a hold has no wake time');
+  assert.equal(parked.dispatchOffer.retryRiders, undefined);
+  await assertParkedCostsNothing(ctx);
+  // The hold clears; the next full save (here an Operations settings change)
+  // reconciles in its own transaction and re-offers.
+  await edit(s => { delete s.orders[0].shopRecovery; });
+  const settings = ok(await api('ops', 'GET', '/settings'));
+  ok(await api('ops', 'PATCH', '/settings', { expectedVersion: settings.version, reason: 'Any full save', riderOfferTimeoutSeconds: 30 }));
+  const offered = await until(db, o => o.dispatchOffer.status === 'offered', 'no re-offer after the hold cleared');
+  assert.equal(offered.dispatchOffer.riderId, 'rider');
+  assert.equal(offered.dispatchOffer.retryHeld, undefined);
+});
+
+test('Sunday platform closure: a parked re-offer waits for Monday\'s opening at no cost, then is offered', { skip: !DATABASE_URL }, async t => {
+  // Sunday 10:00 in Manila; GRIDGO opens Monday 08:00 (00:00 UTC).
+  const sunday = '2026-12-06T02:00:00.000Z', monday = '2026-12-07T00:00:00.000Z';
+  const before = new Date(Date.parse(sunday) - 120_000).toISOString();
+  const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store = fixture();
+  Object.assign(store.orders[0], { state: 'ready_for_dispatch', operatingClock: true,
+    dispatchOfferAttempts: [{ id: 'offer_sat', status: 'expired', riderId: 'rider', offeredAt: before, expiresAt: before, timeoutSeconds: 30, respondedAt: before }],
+    // The pre-close state: a scheduler re-offer due during the closure.
+    dispatchOffer: { status: 'exhausted', at: before, exhaustedNoticeAt: before, retryAt: new Date(Date.parse(sunday) - 1000).toISOString(),
+      retryRiders: { rider: new Date(Date.parse(sunday) - 1000).toISOString() } } });
+  await db.transaction(() => saveStore(db, store));
+  await t.test('closed', async st => {
+    const api = await apiForTest(st, { GRIDGO_LIFECYCLE_INTERVAL_MS: '1000', ...domainClockEnv(sunday) });
+    assert.equal(ok(await api('ops', 'GET', '/orders/order')).order.dispatchOffer.retryAt, undefined);
+    const parked = await until(db, o => o.dispatchOffer.retryHeld, 'not parked');
+    assert.equal(parked.dispatchOffer.retryAt, monday, 'wakes at the next opening');
     assert.equal(parked.dispatchOffer.retryRiders, undefined);
-    // Two sweeps later: nothing due for the one-second sweep, the row untouched, no offer.
-    const version = await rowVersion(db);
-    await sleep(2500);
-    assert.equal(await rowVersion(db), version);
-    assert.equal((await db.query(DISPATCH_RETRY_DUE_SQL, [new Date().toISOString()])).rowCount, 0);
-    assert.equal((await db.query(RIDER_REOFFER_DUE_SQL, [new Date().toISOString(), 'rider'])).rowCount, 0);
-    assert.equal(ok(await api('ops', 'GET', '/orders/order')).order.dispatchOffer.retryAt, undefined, 'no stale due time for Operations');
-    assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
+    await assertParkedCostsNothing({ api, db }, () => sunday);
     assert.equal((await loadStore(db)).orders[0].dispatchOffer.status, 'exhausted');
-    // Cleared: the lifecycle tick finds the parked re-offer and the scheduler makes it.
-    await edit(unblock);
-    const offered = await until(db, o => o.dispatchOffer.status === 'offered', 'no re-offer after the hold cleared');
+  });
+  await t.test('open', async st => {
+    await apiForTest(st, { ...domainClockEnv(new Date(Date.parse(monday) + 1000).toISOString()) });
+    const offered = await until(db, o => o.dispatchOffer.status === 'offered', 'no re-offer at the opening');
     assert.equal(offered.dispatchOffer.riderId, 'rider');
     assert.equal(offered.dispatchOffer.retryHeld, undefined);
-    assert.equal((await db.query(DISPATCH_RETRY_HELD_SQL)).rowCount, 0);
   });
-}
+});
+
+test('a POST to /dispatch/offers is not presence and commits nothing', { skip: !DATABASE_URL }, async t => {
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const { api, db } = await setup(t, { mutate: s => fourExpired(s.orders[0], at) });
+  // Let boot upkeep (order clock backfill) settle before measuring.
+  ok(await api('ops', 'GET', '/dispatch/offers'));
+  await sleep(1500);
+  const version = await rowVersion(db);
+  const audits = (await db.query('SELECT count(*)::int AS n FROM audit_log')).rows[0].n;
+  assert.equal((await api('rider', 'POST', '/dispatch/offers', {})).status, 404);
+  assert.equal(await rowVersion(db), version);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM audit_log')).rows[0].n, audits);
+  assert.equal((await loadStore(db)).orders[0].dispatchOffer.status, 'exhausted');
+});
+
+test('accept and decline never act as presence on any order', { skip: !DATABASE_URL }, async t => {
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const { api, db } = await setup(t, { mutate: s => {
+    fourExpired(s.orders[0], at);
+    const second = structuredClone(s.orders[0]);
+    second.id = 'order2';
+    fourExpired(second, at);
+    s.orders.push(second);
+  } });
+  const offered = async () => (await loadStore(db)).orders.filter(o => o.dispatchOffer?.status === 'offered').map(o => o.id);
+  assert.equal((await api('rider', 'POST', '/dispatch/order/accept', {})).status, 409);
+  assert.deepEqual(await offered(), []);
+  assert.equal((await api('rider', 'POST', '/dispatch/order2/decline', { offerId: 'offer_old_4' })).status, 409);
+  assert.deepEqual(await offered(), []);
+  // The rider's offer read is presence: one reservation (the rider holds one at a time).
+  assert.equal(ok(await api('rider', 'GET', '/dispatch/offers')).offers.length, 1);
+  const [live] = await offered();
+  // Accepting it must not re-offer the other order under the read's presence.
+  ok(await api('rider', 'POST', `/dispatch/${live}/accept`, {}));
+  assert.deepEqual(await offered(), []);
+  const other = (await loadStore(db)).orders.find(o => o.id !== live);
+  assert.equal(other.dispatchOffer.status, 'exhausted');
+  assert.equal(other.riderId ?? null, null);
+});
 
 test('an ID-less accept never makes its own reservation; it still accepts a live one', { skip: !DATABASE_URL }, async t => {
   const at = new Date(Date.now() - 3600_000).toISOString();
@@ -356,7 +458,7 @@ test('with nothing due the re-offer probes stay on their partial indexes among m
     const now = new Date().toISOString();
     for (const [sql, params, index] of [[DISPATCH_RETRY_DUE_SQL, [now], 'orders_dispatch_retry_at'],
       [RIDER_REOFFER_DUE_SQL, [now, 'rider'], 'orders_dispatch_retry_riders'],
-      [DISPATCH_RETRY_HELD_SQL, [], 'orders_dispatch_retry_held'], [LEGACY_EXHAUSTED_SQL, [], 'orders_dispatch_exhausted_legacy']]) {
+      [LEGACY_EXHAUSTED_SQL, [], 'orders_dispatch_exhausted_legacy']]) {
       const plan = JSON.stringify((await db.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, params)).rows[0]['QUERY PLAN']);
       assert.ok(plan.includes(index), `${index} not used: ${plan}`);
       assert.ok(!/"Node Type":"Seq Scan","Parent Relationship":"[^"]*","Parallel Aware":false,"Async Capable":false,"Relation Name":"orders"/.test(plan), plan);
