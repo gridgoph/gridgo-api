@@ -3,10 +3,10 @@ import { supplierCanWork } from "./supplier-verification.js";
 import { actorUserId } from './shop-team.js';
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { supplierArtworkReleased } from './artwork-gates.js';
-import { publicRecovery } from './shop-recovery-projection.js';
+import { publicRecovery, releasedReceiptRejected } from './shop-recovery-projection.js';
 import { recordShopFailure, recoveryHeld, paidShopShare, findReplacementShop, rankedReplacements, startShopAcceptance, notifyRecovery, CANCELLABLE_SHOP_STATES } from './shop-recovery.js';
 import { routeRefunds, changeDestination } from './refunds.js';
-import { refundHold, refundSettlementFor, sumMinor, collectedRefundComponents, productionStarted, ACTIVE_REFUND_STATUSES } from './refund-policy.js';
+import { refundHold, refundSettlementFor, sumMinor, collectedRefundComponents, noCashVoucherRemedy, productionStarted, ACTIVE_REFUND_STATUSES } from './refund-policy.js';
 import { createPayoutMilestones } from './operational-model.js';
 import { changesFor, changeWindowOpen, supplementTotals } from './order-change-policy.js';
 import { productionLatenessTier } from './production-penalties.js';
@@ -124,8 +124,10 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
     if (match[3] === 'refund') {
       if (recovery.status === 'refund_requested') return { status: 200, body: { recovery: publicRecovery(order, user) } };
       if (!['awaiting_client', 'ops_review', 'awaiting_payment'].includes(recovery.status)) fail(409, 'shop_recovery_not_available');
-      const collected = sumMinor(Object.values(collectedRefundComponents(order)));
-      if (!collected) {
+      // Operations decides a released receipt first; a confirmed supplement never closes the order as unpaid.
+      if (order.payments?.initial?.status === 'pending_confirmation') fail(409, 'refund_collection_reconciliation_required');
+      const collected = sumMinor(Object.values(collectedRefundComponents(order, store)));
+      if (!collected && !noCashVoucherRemedy(order, store)) {
         if (Object.values(order.payments || {}).some((row) => row.status === 'pending_confirmation')) fail(409, 'refund_collection_reconciliation_required');
         order.state = 'cancelled'; order.cancelledAt = at; order.cancelledBy = user.id;
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
@@ -144,6 +146,9 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
       notifyRecovery(store, order, 'refund_requested', at, id);
     } else if (match[3] === 'accept') {
       if (['accepted', 'awaiting_payment'].includes(recovery.status)) return { status: 200, body: { recovery: publicRecovery(order, user) } };
+      // Operations decides the receipt before the order moves; a rejected one leaves only the refund.
+      if (order.payments?.initial?.status === 'pending_confirmation') fail(409, 'refund_collection_reconciliation_required');
+      if (releasedReceiptRejected(order)) fail(409, 'shop_recovery_not_available');
       if (recovery.status !== 'awaiting_client' || !recovery.proposal || !recoveryHeld(order)) fail(409, 'shop_recovery_not_available');
       if (rescheduleHold(order)) fail(409, 'reschedule_fulfillment_stopped');
       if (paidShopShare(store, order)) fail(409, 'shop_recovery_requires_operations');

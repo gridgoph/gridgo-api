@@ -73,13 +73,17 @@ export function supplierRefundPayouts(store, order) {
   }));
 }
 
-export function assertRefundWorkAllowed(store, order) {
+/**
+ * `releasedReceipt` is Operations deciding a receipt that already released the shop: money already sent,
+ * decided without reopening work, so the shop recovery and an unsettled refund do not stop it.
+ */
+export function assertRefundWorkAllowed(store, order, { releasedReceipt = false } = {}) {
   if(order.groupOrder?.shopDecision?.status==='pending')refundFail(409,'group_shop_decision_pending','The host is reviewing the replacement shop.');
   if (rescheduleHold(order)) refundFail(409, 'reschedule_fulfillment_stopped', 'Resolve the deadline request before continuing production or fulfillment.');
-  if (order.shopRecovery && order.shopRecovery.status !== 'accepted') {
+  if (!releasedReceipt && order.shopRecovery && order.shopRecovery.status !== 'accepted') {
     refundFail(409, 'shop_recovery_pending', 'Resolve the shop replacement or refund before continuing.');
   }
-  if (refundHold(store, order) || refundSettlementFor(store, order)) {
+  if ((!releasedReceipt && refundHold(store, order)) || refundSettlementFor(store, order)) {
     refundFail(409, 'refund_fulfillment_stopped', 'This order is stopped for a refund. Resolve the refund before continuing.');
   }
 }
