@@ -31,7 +31,14 @@ three such re-offers per rider and order on its own; after that only the
 rider's own app asking for offers (`GET /dispatch/offers`, which the app makes
 when it goes online, returns to the map after a delivery, or polls while online)
 brings the order back, still after the back-off. This is the only presence the
-server reads; it has no online register. Every eligibility, review-data,
+server reads; it has no online register. `POST /dispatch/:id/accept` and
+`/decline` never create a reservation: they act only on one already live when
+the request takes the domain lock (an ID-less accept from a released build
+still takes that live reservation). While an order-wide hold or closed
+shop/platform hours blocks dispatch, a pending re-offer is parked with no due
+time; the lifecycle tick resumes it once the order can be dispatched again. An
+order exhausted before re-offers existed counts as already notified and as
+having used its scheduler re-offers: only the rider's offer read brings it back. Every eligibility, review-data,
 cash-wallet, Starter, hold and hours rule applies to a re-offer unchanged. A
 temporarily withdrawn offer (e.g. an order hold) is not a decline.
 

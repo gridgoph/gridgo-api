@@ -5,6 +5,7 @@ import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
+import { DISPATCH_RETRY_DUE_SQL, DISPATCH_RETRY_HELD_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from '../src/dispatch-probes.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const ok = (r, status = 200) => { assert.equal(r.status, status, JSON.stringify(r.body)); return r.body; };
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
@@ -21,7 +22,7 @@ function age(order, seconds) {
 }
 /** End the current offer now, without moving anything else. */
 const expireNow = order => { order.dispatchOffer.expiresAt = new Date(Date.now() - 1000).toISOString(); };
-async function setup(t, { riders = [] } = {}) {
+async function setup(t, { riders = [], mutate = () => {}, env = {} } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -30,9 +31,10 @@ async function setup(t, { riders = [] } = {}) {
     store.userRoleMemberships.push({ userId: key, role: 'rider', createdAt: store.users[0].createdAt });
   }
   store.orders[0].state = 'ready_for_dispatch';
+  mutate(store);
   await db.transaction(() => saveStore(db, store));
   const edit = fn => db.transaction(async () => { const s = await loadStore(db); fn(s); await saveStore(db, s); });
-  return { db, api: await apiForTest(t), edit };
+  return { db, api: await apiForTest(t, env), edit };
 }
 /** The order is offered while the only rider's app is closed, and nobody answers in time. */
 async function expireUnseen({ api, edit, db }) {
@@ -231,4 +233,135 @@ test('a due re-offer that can no longer be made is dropped, so the sweep goes qu
   assert.equal(order.dispatchOffer.retryRiders, undefined);
   const due = await db.query(`SELECT count(*)::int AS n FROM orders WHERE data#>>'{dispatchOffer,retryAt}' IS NOT NULL`);
   assert.equal(due.rows[0].n, 0);
+});
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function until(db, predicate, message) {
+  for (let n = 0; n < 80; n++) { const order = (await loadStore(db)).orders[0]; if (predicate(order)) return order; await sleep(100); }
+  assert.fail(message);
+}
+const rowVersion = async db => (await db.query(`SELECT xmin::text AS v FROM orders WHERE id = 'order'`)).rows[0].v;
+const manilaDay = offsetDays => new Date(Date.now() + 8 * 3600_000 + offsetDays * 86400_000).toISOString().slice(0, 10);
+const allDay = { utcOffsetMinutes: 480, week: [0, 1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 0, closesMinute: 1440 })), closures: [] };
+
+for (const [name, block, unblock] of [
+  ['a recovery hold', s => { s.orders[0].shopRecovery = { status: 'pending' }; }, s => { delete s.orders[0].shopRecovery; }],
+  ['closed platform hours', s => { s.settings.operatingHours.schedule.closures = [{ startDay: manilaDay(-1), endDay: manilaDay(1) }]; },
+    s => { s.settings.operatingHours.schedule.closures = []; }],
+]) {
+  test(`a due re-offer under ${name} parks without waking the sweep, then runs when it clears`, { skip: !DATABASE_URL }, async t => {
+    const ctx = await setup(t, { env: { GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' }, mutate: s => {
+      s.orders[0].operatingClock = true;
+      s.settings.operatingHours = { ...s.settings.operatingHours, schedule: structuredClone(allDay) };
+    } });
+    const { api, edit, db } = ctx;
+    await expireUnseen(ctx);
+    await edit(s => { age(s.orders[0], 60); block(s); });
+    const parked = await until(db, o => o.dispatchOffer.retryHeld, 'the held re-offer was not parked');
+    assert.equal(parked.dispatchOffer.status, 'exhausted');
+    assert.equal(parked.dispatchOffer.retryAt, undefined);
+    assert.equal(parked.dispatchOffer.retryRiders, undefined);
+    // Two sweeps later: nothing due for the one-second sweep, the row untouched, no offer.
+    const version = await rowVersion(db);
+    await sleep(2500);
+    assert.equal(await rowVersion(db), version);
+    assert.equal((await db.query(DISPATCH_RETRY_DUE_SQL, [new Date().toISOString()])).rowCount, 0);
+    assert.equal((await db.query(RIDER_REOFFER_DUE_SQL, [new Date().toISOString(), 'rider'])).rowCount, 0);
+    assert.equal(ok(await api('ops', 'GET', '/orders/order')).order.dispatchOffer.retryAt, undefined, 'no stale due time for Operations');
+    assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
+    assert.equal((await loadStore(db)).orders[0].dispatchOffer.status, 'exhausted');
+    // Cleared: the lifecycle tick finds the parked re-offer and the scheduler makes it.
+    await edit(unblock);
+    const offered = await until(db, o => o.dispatchOffer.status === 'offered', 'no re-offer after the hold cleared');
+    assert.equal(offered.dispatchOffer.riderId, 'rider');
+    assert.equal(offered.dispatchOffer.retryHeld, undefined);
+    assert.equal((await db.query(DISPATCH_RETRY_HELD_SQL)).rowCount, 0);
+  });
+}
+
+test('an ID-less accept never makes its own reservation; it still accepts a live one', { skip: !DATABASE_URL }, async t => {
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const { api, db } = await setup(t, { mutate: s => {
+    // Four unanswered offers: the scheduler is done, only the rider's offer read may re-offer.
+    s.orders[0].dispatchOfferAttempts = [1, 2, 3, 4].map(n => ({ id: `offer_old_${n}`, status: 'expired', riderId: 'rider',
+      offeredAt: at, expiresAt: at, timeoutSeconds: 30, respondedAt: at }));
+    s.orders[0].dispatchOffer = { status: 'exhausted', at, exhaustedNoticeAt: at, retryRiders: { rider: at } };
+  } });
+  const refused = await api('rider', 'POST', '/dispatch/order/accept', {});
+  assert.equal(refused.status, 409);
+  let saved = (await loadStore(db)).orders[0];
+  assert.equal(saved.riderId ?? null, null);
+  assert.equal(saved.state, 'ready_for_dispatch');
+  assert.notEqual(saved.dispatchOffer.status, 'offered');
+  assert.equal(saved.dispatchOfferAttempts.filter(a => a.status === 'accepted').length, 0);
+  assert.equal((await api('rider', 'POST', '/dispatch/order/decline', { offerId: 'offer_old_4' })).status, 409);
+  assert.equal((await loadStore(db)).orders[0].dispatchOfferAttempts.filter(a => a.status === 'declined').length, 0);
+  // The rider's offer read makes the reservation; an older build's ID-less accept then takes it.
+  assert.equal(ok(await api('rider', 'GET', '/dispatch/offers')).offers.length, 1);
+  ok(await api('rider', 'POST', '/dispatch/order/accept', {}));
+  saved = (await loadStore(db)).orders[0];
+  assert.equal(saved.riderId, 'rider');
+  assert.equal(saved.dispatchOfferAttempts.filter(a => a.status === 'accepted').length, 1);
+});
+
+test('an order exhausted before this build: no burst at boot, no second staff alert, the rider read brings it back', { skip: !DATABASE_URL }, async t => {
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  const ctx = await setup(t, { mutate: s => {
+    // Exactly the shape the previous build saved.
+    s.orders[0].dispatchOfferAttempts = [{ id: 'offer_old', status: 'expired', riderId: 'rider', offeredAt: at,
+      expiresAt: at, timeoutSeconds: 30, respondedAt: at }];
+    s.orders[0].dispatchOffer = { status: 'exhausted', at };
+    for (const userId of ['ops', 'admin']) s.notifications.push({ id: `ntf_old_${userId}`, userId,
+      appRole: userId === 'ops' ? 'ops_admin' : 'super_admin', type: 'dispatch_offer_exhausted', orderId: 'order',
+      title: 'No rider accepted this delivery', body: 'old', at, read: false });
+  } });
+  const { api, db } = ctx;
+  const exhaustedRows = async () => (await loadStore(db)).notifications.filter(n => n.type === 'dispatch_offer_exhausted').length;
+  assert.equal((await db.query(LEGACY_EXHAUSTED_SQL)).rowCount, 1);
+  await sleep(2500);
+  // Booted and swept: still exhausted, nothing offered, nothing new for staff.
+  assert.equal((await loadStore(db)).orders[0].dispatchOffer.status, 'exhausted');
+  ok(await api('ops', 'GET', '/dispatch/offers'));
+  let order = (await loadStore(db)).orders[0];
+  assert.equal(order.dispatchOffer.status, 'exhausted');
+  assert.equal(order.dispatchOffer.retryAt, undefined, 'the scheduler never re-offers it on its own');
+  assert.equal(await exhaustedRows(), 2);
+  // The rider's own offer read brings it back.
+  const offers = ok(await api('rider', 'GET', '/dispatch/offers')).offers;
+  assert.equal(offers.length, 1);
+  assert.equal((await db.query(LEGACY_EXHAUSTED_SQL)).rowCount, 0);
+  // Unanswered again: no second alert, and still no scheduler re-offer.
+  await ctx.edit(s => { expireNow(s.orders[0]); });
+  ok(await api('ops', 'GET', '/dispatch/offers'));
+  order = (await loadStore(db)).orders[0];
+  assert.equal(order.dispatchOffer.status, 'exhausted');
+  assert.equal(order.dispatchOffer.retryAt, undefined);
+  assert.ok(order.dispatchOffer.retryRiders.rider);
+  assert.equal(await exhaustedRows(), 2);
+});
+
+test('with nothing due the re-offer probes stay on their partial indexes among many exhausted orders', { skip: !DATABASE_URL }, async t => {
+  const { db } = await setup(t);
+  const future = new Date(Date.now() + 3600_000).toISOString();
+  await db.transaction(async () => {
+    await db.query(`SET LOCAL session_replication_role = replica`);
+    // Copy the fixture order 3000 times as exhausted orders whose re-offers are not yet due.
+    const columns = (await db.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'orders'
+      AND table_schema = current_schema() AND is_generated = 'NEVER' ORDER BY ordinal_position`)).rows.map(r => `"${r.column_name}"`).join(', ');
+    await db.query(`INSERT INTO orders (${columns}) SELECT ${columns} FROM (SELECT (jsonb_populate_record(o, jsonb_build_object('id', 'bulk_' || g,
+        'data', o.data || jsonb_build_object('dispatchOffer', jsonb_build_object('status', 'exhausted', 'at', $1::text,
+          'exhaustedNoticeAt', $1::text, 'retryAt', $1::text, 'retryRiders', jsonb_build_object('rider_other', $1::text)))))).*
+      FROM orders o, generate_series(1, 3000) g WHERE o.id = 'order') copies`, [future]);
+    await db.query('ANALYZE orders');
+    const now = new Date().toISOString();
+    for (const [sql, params, index] of [[DISPATCH_RETRY_DUE_SQL, [now], 'orders_dispatch_retry_at'],
+      [RIDER_REOFFER_DUE_SQL, [now, 'rider'], 'orders_dispatch_retry_riders'],
+      [DISPATCH_RETRY_HELD_SQL, [], 'orders_dispatch_retry_held'], [LEGACY_EXHAUSTED_SQL, [], 'orders_dispatch_exhausted_legacy']]) {
+      const plan = JSON.stringify((await db.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, params)).rows[0]['QUERY PLAN']);
+      assert.ok(plan.includes(index), `${index} not used: ${plan}`);
+      assert.ok(!/"Node Type":"Seq Scan","Parent Relationship":"[^"]*","Parallel Aware":false,"Async Capable":false,"Relation Name":"orders"/.test(plan), plan);
+      assert.equal((await db.query(sql, params)).rowCount, 0);
+    }
+    throw Object.assign(new Error('rollback'), { rollback: true });
+  }).catch(error => { if (!error.rollback) throw error; });
 });
