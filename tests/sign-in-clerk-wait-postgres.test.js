@@ -12,13 +12,17 @@ const skip = !process.env.DATABASE_URL;
 
 /** A Clerk Backend API that answers GET /v1/users/:id only when the test lets it. */
 async function fakeClerk(t) {
-  const clerk = { calls: 0, status: 200, firstName: 'Fresh', release: null };
+  const clerk = { calls: 0, answered: 0, status: 200, firstName: 'Fresh', release: null, gates: [] };
   let open = Promise.resolve();
   clerk.hold = () => { open = new Promise(resolve => { clerk.release = resolve; }); };
+  // Holds only the next lookup; later lookups answer at once.
+  clerk.holdNext = () => { let release; clerk.gates.push(new Promise(resolve => { release = resolve; })); return () => release(); };
   const server = http.createServer(async (req, res) => {
     clerk.calls++;
     const id = decodeURIComponent(/\/v1\/users\/([^/?]+)/.exec(req.url)?.[1] || '');
-    await open;
+    const gate = clerk.gates.shift();
+    await (gate || open);
+    clerk.answered++;
     if (clerk.status !== 200) { res.writeHead(clerk.status, { 'Content-Type': 'application/json' }); res.end('{"errors":[]}'); return; }
     const local = id.replace(/^clerk_/, '');
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -29,7 +33,7 @@ async function fakeClerk(t) {
       public_metadata: {}, private_metadata: {}, unsafe_metadata: {}, created_at: 0, updated_at: 0 }));
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  t.after(() => { clerk.release?.(); server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  t.after(() => { clerk.release?.(); clerk.gates.length = 0; server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   clerk.url = `http://127.0.0.1:${server.address().port}`;
   return clerk;
 }
@@ -85,4 +89,63 @@ test('a Clerk error still signs in with the stored identity and never another ac
   assert.equal(me.body.user.name, 'client');
   assert.equal(await storedName(), 'client');
   assert.equal((await api('unmapped', 'GET', '/auth/me')).status, 401);
+});
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(check, what) {
+  for (let n = 0; n < 400; n++) { if (await check()) return; await pause(25); }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+test('a timed-out lookup still answers with the account standing at the moment of answering', { skip }, async t => {
+  const { db, clerk, api } = await setup(t);
+  assert.equal((await api('client', 'GET', '/auth/me')).body.user.accountStatus, 'active');
+  clerk.firstName = 'Changed'; clerk.hold();
+  const pending = api('client', 'GET', '/auth/me');
+  await until(() => clerk.calls === 2, 'the Clerk lookup');
+  await db.query(`UPDATE users SET account_status='suspended', account_status_reason='Standing check', account_status_at=$1, account_status_by='ops' WHERE id='client'`, [new Date().toISOString()]);
+  const me = await pending;
+  assert.equal(me.status, 200, JSON.stringify(me.body));
+  assert.equal(me.body.user.accountStatus, 'suspended');
+  assert.equal(me.body.user.accountStatusReason, 'Standing check');
+  // Only the display copy may be older than the answer.
+  assert.equal(me.body.user.name, 'Fresh Person');
+});
+
+test('a late Clerk answer is dropped when the row was re-linked to another Clerk subject', { skip }, async t => {
+  const { db, clerk, api, storedName } = await setup(t);
+  await api('client', 'GET', '/auth/me');
+  const before = (await db.query("SELECT name, email FROM users WHERE id='client'")).rows[0];
+  clerk.firstName = 'Previous'; clerk.hold();
+  const me = await api('client', 'GET', '/auth/me');
+  assert.equal(me.body.user.name, 'Fresh Person');
+  await db.query("UPDATE users SET clerk_user_id='clerk_relinked' WHERE id='client'");
+  clerk.release();
+  await until(() => clerk.answered === 2, 'the late Clerk answer');
+  await pause(1500);
+  assert.deepEqual((await db.query("SELECT name, email, clerk_user_id FROM users WHERE id='client'")).rows[0],
+    { ...before, clerk_user_id: 'clerk_relinked' });
+  assert.equal(await storedName(), 'Fresh Person');
+});
+
+test('a stalled Clerk lookup is abandoned after its limit; the next sign-in asks again and the stale answer never lands', { skip }, async t => {
+  const { clerk, api, storedName } = await setup(t);
+  await api('client', 'GET', '/auth/me');
+  const releaseStalled = clerk.holdNext();
+  const started = Date.now();
+  assert.equal((await api('client', 'GET', '/auth/me')).body.user.name, 'Fresh Person');
+  // Within the limit, sign-ins share the one lookup.
+  assert.equal((await api('client', 'GET', '/auth/me')).body.user.name, 'Fresh Person');
+  assert.equal(clerk.calls, 2);
+  await pause(Math.max(0, started + 5_300 - Date.now()));
+  clerk.firstName = 'New';
+  const fresh = await api('client', 'GET', '/auth/me');
+  assert.equal(clerk.calls, 3);
+  assert.equal(fresh.body.user.name, 'New Person');
+  assert.equal(await storedName(), 'New Person');
+  clerk.firstName = 'Stale';
+  releaseStalled();
+  await until(() => clerk.answered === 3, 'the stalled Clerk answer');
+  await pause(1500);
+  assert.equal(await storedName(), 'New Person');
 });

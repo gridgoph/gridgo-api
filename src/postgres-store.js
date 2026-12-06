@@ -996,13 +996,21 @@ function orderedBy(rows, ...columns) {
   });
 }
 
+export async function loadStore(database) {
+  return loadCompleteStore(database, false);
+}
+
 /**
- * `readOnly` returns the same complete graph without the write baseline (two
- * deep copies of the whole store) that only save() consumes. saveStore refuses
- * such a store, so a read that later tries to write fails loudly.
+ * The same complete graph as loadStore without the write baseline (two deep
+ * copies of the whole store) that only save() consumes. saveStore refuses such
+ * a store, so a read that later tries to write fails loudly.
  */
-export async function loadStore(database, { readOnly = false } = {}) {
-  if (!database.inTransaction()) return database.snapshot(() => loadStore(database, { readOnly }));
+export async function loadReadOnlyStore(database) {
+  return loadCompleteStore(database, true);
+}
+
+async function loadCompleteStore(database, readOnly) {
+  if (!database.inTransaction()) return database.snapshot(() => loadCompleteStore(database, readOnly));
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
@@ -3088,7 +3096,18 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
-    if (SHOP_HOME_READ_PATHS.has(pathname)) return readShopHomeGraph(database, graph, ids);
+    if (SHOP_HOME_READ_PATHS.has(pathname)) {
+      // The server chose this owner graph from a team/worker preflight taken
+      // before this snapshot. Recheck both here: a device bound or a team
+      // membership added since then needs the complete graph, as before.
+      const { rows: [team] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id = ANY($1::text[]) AND session_hash = $2 AND expires_at IS NOT NULL) AS bound,
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+          AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked`, [ids, sessionHash || '']);
+      if (team.bound || team.linked) return loadReadOnlyStore(database);
+      return readShopHomeGraph(database, graph, ids);
+    }
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {
       if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
       // Legacy approved shops may have no signup or listings at all.

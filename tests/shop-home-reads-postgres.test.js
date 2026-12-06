@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { createDatabase } from '../src/database.js';
 import { loadHotReadStore, saveStore, loadStore } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
@@ -155,5 +159,40 @@ test('the shop Home graph reads a fixed set of queries and none of the unrelated
     assert.equal(count, before[pathname], pathname);
     assert.equal(graph.orders.length, 3, pathname);
     assert.deepEqual(graph.notifications, [], pathname);
+  }
+});
+
+test('a device bound after the preflight and before the graph snapshot gets the original full reader\'s answer', { skip }, async t => {
+  const db = createDatabase(process.env); t.after(() => db.close());
+  await seedShop(db);
+  const seconds = Math.floor(Date.parse(NOW) / 1000);
+  const start = async full => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-home-pause-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const raw = await apiForTest(t, { NODE_OPTIONS: `--import=${new URL('./fixtures/shop-home-hook.mjs', import.meta.url).href}`,
+      GRIDGO_TEST_SHOP_HOME_TIME: String(Date.parse(NOW)), GRIDGO_TEST_SHOP_HOME_PAUSE_DIR: dir, ...(full ? { GRIDGO_TEST_SHOP_HOME_FULL: '1' } : {}) });
+    const get = pathname => raw('supplier', 'GET', pathname, undefined, { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' },
+      claims: { iat: seconds - 5, nbf: seconds - 5, exp: seconds + 300 } });
+    /** Binds this device while the read waits between its preflight and its graph. */
+    return async pathname => {
+      await db.query('DELETE FROM shop_worker_sessions');
+      assert.equal((await get(pathname)).status, 200, pathname);
+      fs.writeFileSync(path.join(dir, 'arm'), '');
+      const pending = get(pathname);
+      for (let n = 0; n < 800 && !fs.existsSync(path.join(dir, 'paused')); n++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(fs.existsSync(path.join(dir, 'paused')), `${pathname} reached the pause`);
+      fs.rmSync(path.join(dir, 'paused'));
+      await db.query(`INSERT INTO shop_worker_sessions(shop_id,user_id,session_hash,failed_attempts,expires_at,updated_at)
+        VALUES ('supplier','supplier',$1,0,$2,$2)`, [createHash('sha256').update('session_supplier').digest('hex'), NOW]);
+      fs.writeFileSync(path.join(dir, 'release'), '');
+      const response = await pending;
+      return { status: response.status, body: response.body };
+    };
+  };
+  const original = await start(true), targeted = await start(false);
+  for (const pathname of ['/me/shop-status', '/me/home-printer', '/me/shop-chats']) {
+    const expected = await original(pathname);
+    assert.notEqual(expected.status, 200, pathname);
+    assert.deepEqual(await targeted(pathname), expected, pathname);
   }
 });
