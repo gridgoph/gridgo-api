@@ -1725,15 +1725,23 @@ A successful save creates or updates a product listing with Express on and
 returns its `id`, `version` and `reviewStatus`. The initial send creates no
 catalogue listing. An answer to a shop that already has the product's listing
 adds only what was asked: the requested papers (Documents) or the requested
-type, size and ink (Plans), with each tier that has no live rate yet. It never
-rewrites another paper, and it never replaces a live rate, so per-paper prices
-and separate light and full colour rates the shop already sells stay as they
-are. When every asked rate is already live the listing is left unchanged:
-no new version, review or audit row, and it is returned with its current
-`reviewStatus`. The committed subtotal still uses the entered rates. A save
-that goes to review keeps the approved rows live until staff decide. The
-resulting rates are for Express; existing general catalogue prices and colour
-tiers stay intact. For a shop without a matching
+type, size and ink (Plans), with each tier a client cannot already buy. The
+server resolves that on the approved listing the way the quote does: a tier on
+the paper's own row, or, for a paper without a row, the listing's own option
+price. It never rewrites another paper or a rate a client can buy, and an
+answer never changes an existing listing's base price, so per-paper prices,
+separate light and full colour rates and fallback prices stay as they are.
+When every asked rate is already on sale and the listing has Express on, the
+listing is left unchanged: no new version, review, notice or audit row, and
+it is returned with its current `reviewStatus`. A listing with Express off
+keeps its saved rates and is switched back on through the same review or
+automatic publication as any other save. An answer never publishes a revision
+it did not write: when the listing was never approved, or has a revision the
+shop has waiting or staff sent back (`needs_revision`), the answer's rates join
+that revision in review whatever `expressAskPriceAutoLive` says, and the
+approved rows stay live until staff decide. The committed subtotal still uses
+the entered rates. The resulting rates are for Express; existing general
+catalogue prices and colour tiers stay intact. For a shop without a matching
 service line, the saved listing has an Express-only service parent.
 Document offers, quotes and checkout use the shop's declared paper, colour
 and duplex capabilities, including for listings with an Express-only
@@ -1746,11 +1754,17 @@ parent. These listings are editable in the shop's Catalogue.
   Agree/Disagree endpoint. Agree commits the price and opens the five-minute
   Pay window. The invoice records the new principal as an Ask price
   adjustment to the unpriced line snapshots.
-- `listingStatus: "pending_review"` submits the listing to the normal
-  Operations/Super Admin catalogue queue and releases the client immediately
-  into the no-deal flow. Later approval publishes the listing for new
-  requests. It does not reopen a past request. The shop receives a review
-  notification.
+- `listingStatus: "pending_review"` means this answer submitted at least
+  one listing to the normal Operations/Super Admin catalogue queue. No price
+  card is sent, and the client is released immediately into the no-deal flow
+  with “The shop’s prices are awaiting review”. Later approval publishes the
+  listing for new requests. It does not reopen a past request. The shop
+  receives a review notification.
+- `listingStatus: "unchanged"` means automatic publication is off and the
+  answer changed no listing: every asked rate is already on sale. Nothing is
+  queued for review, no price card is sent and the shop gets no missed-job
+  notice. The client is released into the no-deal flow with “The shop can’t
+  send a price yet”.
 - `Not now` and time elapsing before save use the same no-deal flow. The
   shop Owner receives `express_ask_price_missed` with the message “You missed
   a job. Set your prices so students can order from you.” A late save returns
@@ -1785,7 +1799,8 @@ unit. An attempt before a card has no new price or card message ID.
 - With `expressAskPriceVisible: false`, real clients cannot see or send
   Ask price to real shops. Review-data clients can still ask review-data
   shops.
-- With `expressAskPriceAutoLive: false`, all saves use catalogue review.
+- With `expressAskPriceAutoLive: false`, every save that writes a listing
+  uses catalogue review and no answer sends a price card.
   With it on, review-data saves can publish immediately. Real saves can
   publish immediately only while real-client visibility is also on. The
   server reads both switches again at save, so an in-flight request can

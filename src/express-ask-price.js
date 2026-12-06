@@ -253,36 +253,45 @@ export function askPriceFields(store, order) {
   });
 }
 
-// What clients can buy from this listing now: the approved revision while a
-// shop edit waits for review, nothing while the listing was never approved.
-function livePricing(item) {
-  if (item.approvedSnapshot) return item.approvedSnapshot.item?.expressPricing ?? null;
-  return (item.reviewStatus ?? 'approved') === 'approved' ? item.expressPricing ?? null : null;
+// The rate a client can buy at today for one asked paper and tier (or Plans
+// path), resolved on the approved composite the way the quote resolves it: an
+// explicit tier row wins; a paper with no row sells at the listing's own option
+// price. A listing that was never approved sells nothing. The Express switch
+// is not part of the rate, so an Express-off listing keeps its saved rates.
+function liveRate(view, item, config, path) {
+  const live = view?.catalogItems.find(row => row.id === item.id);
+  if (!live || (live.reviewStatus ?? 'approved') !== 'approved') return null;
+  if (config.pricePath) return positive(atPath(live.expressPricing, path)) ? atPath(live.expressPricing, path) : null;
+  const [paper, tier] = path;
+  const row = live.expressPricing?.[paper];
+  if (row) return positive(row[tier]) ? row[tier] : null;
+  try {
+    const print = { productType: config.type, printVersion: 2, sides: 'one', paper, colour: tier === 'bw' ? 'bw' : 'colour' };
+    const { rateMinor } = expressCatalogOptions(view, live, print, { ownPrice: true });
+    return positive(rateMinor) ? rateMinor : null;
+  } catch (error) {
+    if (error.status) return null;
+    throw error;
+  }
 }
 
 // A new listing takes the answer for every paper, as the shop's first price.
-// An existing listing gains only the papers and tiers this request asked for,
-// and never loses a live rate: per-paper and light/full colour prices the shop
-// already sells stay as they are. Returns whether any asked rate was not live.
-function setRate(item, config, print, prints, prices, created) {
-  const live = created ? null : livePricing(item);
-  const write = (path, value) => {
-    if (positive(atPath(live, path))) return false;
-    const container = path.slice(0, -1).reduce((node, key) => node[key] ||= {}, item.expressPricing ||= {});
-    container[path.at(-1)] = value;
-    return true;
-  };
+// An existing listing gains only the papers and tiers this request asked for
+// that a client cannot already buy: per-paper, light/full colour and fallback
+// rates the shop already sells stay as they are. Returns whether it wrote one.
+function setRate(view, item, config, print, prints, prices, created) {
+  let rates = [[pricePath(config, print), prices[config.priceFields[0].key]]];
   if (!config.pricePath) {
     const papers = created ? config.papers : [...new Set(prints.map(row => row.paper))].filter(paper => config.papers.includes(paper));
-    let changed = false;
-    for (const paper of papers) {
-      for (const field of config.priceFields) {
-        for (const tier of field.tiers) changed = write([paper, tier], prices[field.key]) || changed;
-      }
-    }
-    return changed;
+    rates = papers.flatMap(paper => config.priceFields.flatMap(field => field.tiers.map(tier => [[paper, tier], prices[field.key]])));
   }
-  return write(pricePath(config, print), prices[config.priceFields[0].key]);
+  // Resolve every live rate before the first write changes the draft.
+  const missing = created ? rates : rates.filter(([path]) => !liveRate(view, item, config, path));
+  for (const [path, value] of missing) {
+    const container = path.slice(0, -1).reduce((node, key) => node[key] ||= {}, item.expressPricing ||= {});
+    container[path.at(-1)] = value;
+  }
+  return missing.length > 0;
 }
 
 function owningService(store, supplierId, config, id, at) {
@@ -344,6 +353,8 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
     prints, order.fulfillmentMode, at, supplierMatchBlockersFor(store, at))) fail(409, 'express_shop_unavailable');
   const autoLive = store.settings.expressAskPriceAutoLive === true && (isReviewData(order) || store.settings.expressAskPriceVisible === true);
   const listings = [];
+  const view = approvedCatalogView(store);
+  let queued = false;
   for (const [key, { config, print, prints: asked }] of askPriceSelections(prints, order.expressOrder.product.type)) {
     let item = store.catalogItems.find(row => row.supplierId === order.supplierId && row.templateData?.expressAskPrice === key
       && configListing(config, row));
@@ -351,24 +362,34 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
       || !store.supplierServices.some(service => service.id === item.supplierServiceId && service.state === 'live'))) fail(409, 'express_listing_unavailable');
     const created = !item;
     const prior = item && listingSnapshot(store, item);
+    // A revision the shop has waiting, or one staff sent back, is never
+    // published by an answer: the answer's rates join it in review.
+    const revision = !created && (Boolean(item.approvedSnapshot) || (item.reviewStatus ?? 'approved') !== 'approved');
     if (created) item = askPriceListing(store, order.supplierId, config, key, print, { id, at });
     const prices = pricesMinor[key];
-    if (!setRate(item, config, print, asked, prices, created) && !created) {
-      // Every asked rate is already live: nothing to publish or review.
+    const wrote = setRate(view, item, config, print, asked, prices, created);
+    if (!created && !wrote && item.express === true) {
+      // Every asked rate is already on sale: nothing to publish or review.
       listings.push({ id: item.id, version: item.version, reviewStatus: item.reviewStatus ?? 'approved' });
       continue;
     }
     if (!created) bumpVersion(item, at);
-    item.basePriceMinor ||= Math.min(...Object.values(prices));
+    // Only a new listing takes a base price: on an existing one it is the
+    // fallback rate of every paper without its own row.
+    if (created) item.basePriceMinor ||= Math.min(...Object.values(prices));
     item.express = true;
-    if (autoLive) {
+    const publish = autoLive && !revision;
+    if (publish) {
       item.reviewStatus = 'approved';
       item.reviewReason = null;
       item.reviewedAt = at;
       item.reviewedBy = null;
       item.approvedSnapshot = null;
-    } else startListingReview(store, item, prior);
-    catalogReviewNotice(store, item, { id, now: () => at }, autoLive ? 'catalog_review_decided' : 'catalog_review_pending');
+    } else {
+      startListingReview(store, item, prior);
+      queued = true;
+    }
+    catalogReviewNotice(store, item, { id, now: () => at }, publish ? 'catalog_review_decided' : 'catalog_review_pending');
     appendAudit(store, { actor: user, action: 'catalog_item.express_ask_price_saved', entityType: 'supplier_catalog_item',
       entityId: item.id, orderId: order.id, detail: { productCode: config.code, reviewStatus: item.reviewStatus } }, { at, id });
     listings.push({ id: item.id, version: item.version, reviewStatus: item.reviewStatus });
@@ -376,7 +397,10 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   const subtotal = fields.reduce((sum, group) => sum + group.fields.reduce((amount, field) =>
     amount + BigInt(group.unitCounts[field.key]) * BigInt(pricesMinor[group.key][field.key]), 0n), 0n);
   if (subtotal > BigInt(Number.MAX_SAFE_INTEGER)) fail(400, 'invalid_money');
-  return { listingStatus: autoLive ? 'live' : 'pending_review', listings, printingMinor: Number(subtotal) };
+  // The rollout gate decides whether this answer can become a price card; a
+  // review queued by this answer always holds the card back.
+  const listingStatus = queued ? 'pending_review' : autoLive ? 'live' : 'unchanged';
+  return { listingStatus, listings, printingMinor: Number(subtotal) };
 }
 
 export function notifyAskPriceMissed(store, order, { at, id }) {

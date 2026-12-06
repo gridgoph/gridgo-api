@@ -186,8 +186,9 @@ export function resolvePriceDiscussion(store, order, status, ctx) {
     cancelled: { title: 'Price discussion closed', body: 'The client cancelled without paying.', shop: true },
   };
   if (discussion.source === 'ask_price' && !discussion.offer && status !== 'cancelled') {
-    const review = ctx.pricesInReview === true;
-    recordEvent(store, order, status, ctx, { title: review ? 'The shop’s prices are awaiting review' : 'The shop did not send a price',
+    const title = ctx.pricesInReview === true ? 'The shop’s prices are awaiting review'
+      : ctx.pricesUnpublished === true ? 'The shop can’t send a price yet' : 'The shop did not send a price';
+    recordEvent(store, order, status, ctx, { title,
       body: 'You can choose another shop. Nothing was charged.', client: true });
   } else recordEvent(store, order, status, ctx, copy[status]);
 }
