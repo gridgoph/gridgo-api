@@ -1,0 +1,2655 @@
+[
+ [
+  "supplier GET /me/product-templates?group=marketing",
+  {
+   "status": 200,
+   "body": {
+    "templates": [
+     {
+      "id": "tpl_flyers",
+      "name": "Flyers",
+      "description": "Flyers made to your selected specifications.",
+      "categoryCode": "marketing_collateral",
+      "subcategoryCode": "flyers",
+      "group": "marketing",
+      "unit": "piece",
+      "options": [
+       {
+        "key": "standard",
+        "label": "A5 / Matte 150gsm / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A5"
+        }
+       },
+       {
+        "key": "variant_1",
+        "label": "A5 / Matte 150gsm / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A5"
+        }
+       },
+       {
+        "key": "variant_2",
+        "label": "A5 / Gloss cardstock / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A5"
+        }
+       },
+       {
+        "key": "variant_3",
+        "label": "A5 / Gloss cardstock / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A5"
+        }
+       },
+       {
+        "key": "variant_4",
+        "label": "A4 / Matte 150gsm / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_5",
+        "label": "A4 / Matte 150gsm / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_6",
+        "label": "A4 / Gloss cardstock / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_7",
+        "label": "A4 / Gloss cardstock / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       }
+      ],
+      "optionLists": [
+       {
+        "name": "Size",
+        "options": [
+         "A5",
+         "A4"
+        ]
+       },
+       {
+        "name": "Paper",
+        "options": [
+         "Matte 150gsm",
+         "Gloss cardstock"
+        ]
+       },
+       {
+        "name": "Sides",
+        "options": [
+         "Single-sided",
+         "Double-sided"
+        ]
+       }
+      ],
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "fileTypes": [
+       "pdf",
+       "png",
+       "jpeg"
+      ],
+      "clientTips": [
+       "Send a clear, print-ready file. Confirm size and quantity before ordering."
+      ],
+      "express": false,
+      "machinesNeeded": [
+       "specialist_equipment"
+      ],
+      "priceRange": {
+       "minMinor": 100,
+       "maxMinor": 500000
+      },
+      "active": true,
+      "version": 1,
+      "addedItemIds": [],
+      "machineMatch": null
+     },
+     {
+      "id": "tpl_brochures",
+      "name": "Brochures",
+      "description": "Brochures made to your selected specifications.",
+      "categoryCode": "marketing_collateral",
+      "subcategoryCode": "brochures",
+      "group": "marketing",
+      "unit": "piece",
+      "options": [
+       {
+        "key": "standard",
+        "label": "A4 / Bi-fold / Matte 150gsm",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_1",
+        "label": "A4 / Bi-fold / Gloss cardstock",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_2",
+        "label": "A4 / Tri-fold / Matte 150gsm",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_3",
+        "label": "A4 / Tri-fold / Gloss cardstock",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A4"
+        }
+       },
+       {
+        "key": "variant_4",
+        "label": "A3 / Bi-fold / Matte 150gsm",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A3"
+        }
+       },
+       {
+        "key": "variant_5",
+        "label": "A3 / Bi-fold / Gloss cardstock",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A3"
+        }
+       },
+       {
+        "key": "variant_6",
+        "label": "A3 / Tri-fold / Matte 150gsm",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A3"
+        }
+       },
+       {
+        "key": "variant_7",
+        "label": "A3 / Tri-fold / Gloss cardstock",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "A3"
+        }
+       }
+      ],
+      "optionLists": [
+       {
+        "name": "Size",
+        "options": [
+         "A4",
+         "A3"
+        ]
+       },
+       {
+        "name": "Fold",
+        "options": [
+         "Bi-fold",
+         "Tri-fold"
+        ]
+       },
+       {
+        "name": "Paper",
+        "options": [
+         "Matte 150gsm",
+         "Gloss cardstock"
+        ]
+       }
+      ],
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_brochures.jpg",
+        "altText": "Brochures"
+       }
+      ],
+      "fileTypes": [
+       "pdf",
+       "png",
+       "jpeg"
+      ],
+      "clientTips": [
+       "Send a clear, print-ready file. Confirm size and quantity before ordering."
+      ],
+      "express": false,
+      "machinesNeeded": [
+       "specialist_equipment"
+      ],
+      "priceRange": {
+       "minMinor": 100,
+       "maxMinor": 500000
+      },
+      "active": true,
+      "version": 1,
+      "addedItemIds": [],
+      "machineMatch": null
+     },
+     {
+      "id": "tpl_business_cards",
+      "name": "Business cards",
+      "description": "Business cards made to your selected specifications.",
+      "categoryCode": "marketing_collateral",
+      "subcategoryCode": "business_cards",
+      "group": "marketing",
+      "unit": "piece",
+      "options": [
+       {
+        "key": "standard",
+        "label": "Standard / Matte / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "standard"
+        }
+       },
+       {
+        "key": "variant_1",
+        "label": "Standard / Matte / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "standard"
+        }
+       },
+       {
+        "key": "variant_2",
+        "label": "Standard / Gloss cardstock / Single-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "standard"
+        }
+       },
+       {
+        "key": "variant_3",
+        "label": "Standard / Gloss cardstock / Double-sided",
+        "specBinding": {
+         "fieldCode": "size",
+         "value": "standard"
+        }
+       }
+      ],
+      "optionLists": [
+       {
+        "name": "Size",
+        "options": [
+         "Standard"
+        ]
+       },
+       {
+        "name": "Paper",
+        "options": [
+         "Matte",
+         "Gloss cardstock"
+        ]
+       },
+       {
+        "name": "Sides",
+        "options": [
+         "Single-sided",
+         "Double-sided"
+        ]
+       }
+      ],
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_business_cards.jpg",
+        "altText": "Business cards"
+       }
+      ],
+      "fileTypes": [
+       "pdf",
+       "png",
+       "jpeg"
+      ],
+      "clientTips": [
+       "Send a clear, print-ready file. Confirm size and quantity before ordering."
+      ],
+      "express": false,
+      "machinesNeeded": [
+       "specialist_equipment"
+      ],
+      "priceRange": {
+       "minMinor": 100,
+       "maxMinor": 500000
+      },
+      "active": true,
+      "version": 1,
+      "addedItemIds": [],
+      "machineMatch": null
+     }
+    ],
+    "readyTimes": [
+     {
+      "code": "same_day",
+      "label": "Same day",
+      "productionTime": {
+       "mode": "same_day",
+       "hours": 2
+      }
+     },
+     {
+      "code": "next_day",
+      "label": "Next working day",
+      "productionTime": {
+       "mode": "days",
+       "minDays": 1,
+       "maxDays": 1
+      }
+     },
+     {
+      "code": "2_3_days",
+      "label": "2–3 working days",
+      "productionTime": {
+       "mode": "days",
+       "minDays": 2,
+       "maxDays": 3
+      }
+     },
+     {
+      "code": "4_7_days",
+      "label": "4–7 working days",
+      "productionTime": {
+       "mode": "days",
+       "minDays": 4,
+       "maxDays": 7
+      }
+     }
+    ],
+    "checkYourProducts": {
+     "supplierId": "supplier",
+     "actions": [],
+     "manual": [
+      {
+       "itemId": "item_supplier",
+       "reason": "open_orders"
+      }
+     ],
+     "unpricedItemIds": []
+    }
+   }
+  }
+ ],
+ [
+  "supplier POST /me/template-products/preview",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_1",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_1_template_variants",
+      "optionKeys": {
+       "sco_2": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": true,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": []
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": false,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1250,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 1,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_1_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_2",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    },
+    "prices": [
+     {
+      "optionKey": "standard",
+      "priceMinor": 1250
+     }
+    ],
+    "productionTime": {
+     "mode": "days",
+     "minDays": 1,
+     "maxDays": 1
+    },
+    "scheduling": {
+     "version": 1,
+     "status": "secured",
+     "reason": null,
+     "earliestReadyBy": "2026-10-06T04:00:00.000Z",
+     "securedReadyBy": "2026-10-06T04:00:00.000Z",
+     "readyBy": "2026-10-06T04:00:00.000Z",
+     "sameDay": false,
+     "tightDeadline": false,
+     "label": null,
+     "rushTier": null,
+     "expressListing": false
+    },
+    "calendar": {
+     "days": [
+      {
+       "day": "2026-10-05",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "before_shortest_time",
+       "readyBy": null,
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-06",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-07",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-08",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-09",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-10",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-11",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "gridgo_closed_sunday",
+       "readyBy": null,
+       "rushTier": null
+      }
+     ],
+     "operatingStatus": {
+      "timeZone": "Asia/Manila",
+      "isOpenNow": true,
+      "reviewDelayed": false,
+      "artworkReviewMinutes": 60,
+      "scheduledReviewAt": "2026-10-05T00:00:00.000Z",
+      "reviewCompletesAt": "2026-10-05T01:00:00.000Z"
+     },
+     "sameDayOrderBy": null,
+     "earliest": "2026-10-06T04:00:00.000Z",
+     "expressAvailable": false
+    }
+   }
+  }
+ ],
+ [
+  "supplier POST /me/template-products",
+  {
+   "status": 201,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": true,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": []
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": false,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1250,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 1,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    }
+   }
+  }
+ ],
+ [
+  "supplier GET /me/template-products/sci_6",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": true,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": []
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": false,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1250,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 1,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    },
+    "prices": [
+     {
+      "optionKey": "standard",
+      "priceMinor": 1250
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "supplier PUT /me/template-products/sci_6",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": true,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": []
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": false,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1475,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 2,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    }
+   }
+  }
+ ],
+ [
+  "supplier POST /me/template-products/preview",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": true,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": []
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": false,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1250,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 3,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 2,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    },
+    "prices": [
+     {
+      "optionKey": "standard",
+      "priceMinor": 1250
+     }
+    ],
+    "productionTime": {
+     "mode": "days",
+     "minDays": 1,
+     "maxDays": 1
+    },
+    "scheduling": {
+     "version": 1,
+     "status": "secured",
+     "reason": null,
+     "earliestReadyBy": "2026-10-06T04:00:00.000Z",
+     "securedReadyBy": "2026-10-06T04:00:00.000Z",
+     "readyBy": "2026-10-06T04:00:00.000Z",
+     "sameDay": false,
+     "tightDeadline": false,
+     "label": null,
+     "rushTier": null,
+     "expressListing": false
+    },
+    "calendar": {
+     "days": [
+      {
+       "day": "2026-10-05",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "before_shortest_time",
+       "readyBy": null,
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-06",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-07",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-08",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-09",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-10",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-06T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-11",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "gridgo_closed_sunday",
+       "readyBy": null,
+       "rushTier": null
+      }
+     ],
+     "operatingStatus": {
+      "timeZone": "Asia/Manila",
+      "isOpenNow": true,
+      "reviewDelayed": false,
+      "artworkReviewMinutes": 60,
+      "scheduledReviewAt": "2026-10-05T00:00:00.000Z",
+      "reviewCompletesAt": "2026-10-05T01:00:00.000Z"
+     },
+     "sameDayOrderBy": null,
+     "earliest": "2026-10-06T04:00:00.000Z",
+     "expressAvailable": false
+    }
+   }
+  }
+ ],
+ [
+  "supplier POST /me/template-products/sci_6/ready-preview",
+  {
+   "status": 200,
+   "body": {
+    "productionTime": {
+     "mode": "days",
+     "minDays": 2,
+     "maxDays": 3
+    },
+    "scheduling": {
+     "version": 1,
+     "status": "tight",
+     "reason": null,
+     "earliestReadyBy": "2026-10-07T04:00:00.000Z",
+     "securedReadyBy": "2026-10-08T04:00:00.000Z",
+     "readyBy": "2026-10-07T04:00:00.000Z",
+     "sameDay": false,
+     "tightDeadline": true,
+     "label": "Tight deadline",
+     "rushTier": null,
+     "expressListing": false
+    },
+    "calendar": {
+     "days": [
+      {
+       "day": "2026-10-05",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "before_shortest_time",
+       "readyBy": null,
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-06",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "before_shortest_time",
+       "readyBy": null,
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-07",
+       "state": "tight",
+       "status": "tight",
+       "reason": null,
+       "readyBy": "2026-10-07T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-08",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-08T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-09",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-08T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-10",
+       "state": "open",
+       "status": "secured",
+       "reason": null,
+       "readyBy": "2026-10-08T04:00:00.000Z",
+       "rushTier": null
+      },
+      {
+       "day": "2026-10-11",
+       "state": "cannot",
+       "status": "not_possible",
+       "reason": "gridgo_closed_sunday",
+       "readyBy": null,
+       "rushTier": null
+      }
+     ],
+     "operatingStatus": {
+      "timeZone": "Asia/Manila",
+      "isOpenNow": true,
+      "reviewDelayed": false,
+      "artworkReviewMinutes": 60,
+      "scheduledReviewAt": "2026-10-05T00:00:00.000Z",
+      "reviewCompletesAt": "2026-10-05T01:00:00.000Z"
+     },
+     "sameDayOrderBy": null,
+     "earliest": "2026-10-07T04:00:00.000Z",
+     "expressAvailable": false
+    }
+   }
+  }
+ ],
+ [
+  "supplier POST /me/template-products",
+  {
+   "status": 400,
+   "error": "template_price_required"
+  }
+ ],
+ [
+  "supplier POST /me/template-products",
+  {
+   "status": 409,
+   "error": "template_already_added"
+  }
+ ],
+ [
+  "ops POST /ops/catalog-reviews/sci_6/decision",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": true,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": false,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": [],
+       "reviewedAt": "2026-10-05T00:00:00.000Z"
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "approved",
+     "reviewReason": null,
+     "reviewedAt": "2026-10-05T00:00:00.000Z",
+     "hasApprovedVersion": true,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1475,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 3,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    }
+   }
+  }
+ ],
+ [
+  "supplier PATCH /me/catalog-items/sci_6",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "sci_6",
+     "template": {
+      "templateId": "tpl_flyers",
+      "templateVersion": 1,
+      "managed": true,
+      "priceOnly": false,
+      "unit": "piece",
+      "readyTime": "next_day",
+      "stockPhotos": [
+       {
+        "url": "/product-template-photos/lst_flyers.jpg",
+        "altText": "Flyers"
+       }
+      ],
+      "clientTips": [
+       "Send a PDF."
+      ],
+      "groupId": "sci_6_template_variants",
+      "optionKeys": {
+       "sco_7": "standard"
+      },
+      "shopConfirmed": true,
+      "confirmedAt": "2026-10-05T00:00:00.000Z",
+      "priceCheck": {
+       "required": false,
+       "submittedAt": "2026-10-05T00:00:00.000Z",
+       "targetBy": "2026-10-05",
+       "flags": [],
+       "reviewedAt": "2026-10-05T00:00:00.000Z"
+      }
+     },
+     "productionTime": {
+      "mode": "days",
+      "minDays": 1,
+      "maxDays": 1
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": true,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyers",
+     "description": "Flyers made to your selected specifications.",
+     "basePriceMinor": 1500,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": 3,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "override",
+     "turnaroundHours": 10,
+     "minimumTurnaroundHours": 10,
+     "productionDayMinutes": 600,
+     "turnaroundDays": 1,
+     "turnaroundMinutes": 600,
+     "minimumTurnaroundDays": 1,
+     "minimumTurnaroundMinutes": 600,
+     "fileFormatMode": "override",
+     "acceptedFormats": [
+      {
+       "code": "jpeg",
+       "displayName": "JPEG",
+       "inputKind": "file",
+       "extensions": [
+        "jpg",
+        "jpeg"
+       ],
+       "mimeTypes": [
+        "image/jpeg"
+       ],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      },
+      {
+       "code": "png",
+       "displayName": "PNG",
+       "inputKind": "file",
+       "extensions": [
+        "png"
+       ],
+       "mimeTypes": [
+        "image/png"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 1,
+     "version": 4,
+     "photos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers",
+       "downloadUrl": "/product-template-photos/lst_flyers.jpg",
+       "sortOrder": 0,
+       "realPhoto": false
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "name": "Option",
+       "kind": "spec",
+       "helpText": null,
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "options": [
+        {
+         "id": "sco_7",
+         "label": "A5 / Matte 150gsm / Single-sided",
+         "priceModifierMinor": 0,
+         "priceMultiplierBps": null,
+         "specBinding": {
+          "fieldCode": "size",
+          "value": "A5"
+         },
+         "active": true,
+         "sortOrder": 0
+        }
+       ]
+      }
+     ],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    },
+    "reviewStatus": "pending",
+    "reviewReason": null
+   }
+  }
+ ],
+ [
+  "supplier PATCH /me/catalog-items/item_supplier",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "item_supplier",
+     "productionTime": {
+      "mode": "same_day",
+      "hours": 2
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": true,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyer",
+     "description": "Single-sided flyer",
+     "basePriceMinor": 1100,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": null,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "inherit",
+     "turnaroundHours": null,
+     "minimumTurnaroundHours": null,
+     "productionDayMinutes": 600,
+     "turnaroundDays": null,
+     "turnaroundMinutes": null,
+     "minimumTurnaroundDays": null,
+     "minimumTurnaroundMinutes": null,
+     "fileFormatMode": "inherit",
+     "acceptedFormats": [
+      {
+       "code": "canva_link",
+       "displayName": "Canva link",
+       "inputKind": "url",
+       "extensions": [],
+       "mimeTypes": [],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 0,
+     "version": 2,
+     "photos": [
+      {
+       "fileId": "photo_supplier",
+       "sortOrder": 0,
+       "altText": null
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    },
+    "reviewStatus": "pending",
+    "reviewReason": null
+   }
+  }
+ ],
+ [
+  "supplier GET /me/catalog-items/item_supplier",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "id": "item_supplier",
+     "productionTime": {
+      "mode": "same_day",
+      "hours": 2
+     },
+     "productionTimeReview": {
+      "required": false,
+      "reasons": [],
+      "message": null
+     },
+     "reviewStatus": "pending",
+     "reviewReason": null,
+     "reviewedAt": null,
+     "hasApprovedVersion": true,
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "subcategoryCode": "flyers",
+     "name": "Flyer",
+     "description": "Single-sided flyer",
+     "basePriceMinor": 1100,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": null,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "turnaroundMode": "inherit",
+     "turnaroundHours": null,
+     "minimumTurnaroundHours": null,
+     "productionDayMinutes": 600,
+     "turnaroundDays": null,
+     "turnaroundMinutes": null,
+     "minimumTurnaroundDays": null,
+     "minimumTurnaroundMinutes": null,
+     "fileFormatMode": "inherit",
+     "acceptedFormats": [
+      {
+       "code": "canva_link",
+       "displayName": "Canva link",
+       "inputKind": "url",
+       "extensions": [],
+       "mimeTypes": [],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      }
+     ],
+     "active": true,
+     "suspendReason": null,
+     "suspendedAt": null,
+     "sortOrder": 0,
+     "version": 2,
+     "photos": [
+      {
+       "fileId": "photo_supplier",
+       "sortOrder": 0,
+       "altText": null
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [],
+     "complete": true,
+     "blockers": [],
+     "createdAt": "2026-10-05T00:00:00.000Z",
+     "updatedAt": "2026-10-05T00:00:00.000Z"
+    }
+   }
+  }
+ ],
+ [
+  "client GET /catalog/items/item_supplier",
+  {
+   "status": 200,
+   "body": {
+    "item": {
+     "verified": true,
+     "shopHours": {
+      "timeZone": "Asia/Manila",
+      "schedule": {
+       "utcOffsetMinutes": 480,
+       "week": [
+        {
+         "weekday": 1,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        },
+        {
+         "weekday": 2,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        },
+        {
+         "weekday": 3,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        },
+        {
+         "weekday": 4,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        },
+        {
+         "weekday": 5,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        },
+        {
+         "weekday": 6,
+         "opensMinute": 480,
+         "closesMinute": 1080
+        }
+       ],
+       "closures": []
+      },
+      "version": 1,
+      "temporarilyClosed": false,
+      "isOpenNow": false,
+      "nextOpeningAt": "2026-12-07T00:00:00.000Z",
+      "todayExtension": null,
+      "calendarAvailable": true,
+      "dispatchNotice": null,
+      "features": {
+       "weekdayOverrides": true,
+       "multipleWindows": false,
+       "overnightWindows": false,
+       "riderShifts": false,
+       "hubDays": false
+      }
+     },
+     "distanceZone": null,
+     "id": "item_supplier",
+     "supplierId": "supplier",
+     "supplierServiceId": "service_supplier",
+     "categoryCode": "marketing_collateral",
+     "subcategoryCode": "flyers",
+     "name": "Flyer",
+     "description": "Single-sided flyer",
+     "basePriceMinor": 1000,
+     "clientBasePriceMinor": 1100,
+     "fromPriceMinor": 1000,
+     "effectivePriceMinor": 1000,
+     "clientFromPriceMinor": 1100,
+     "clientEffectivePriceMinor": 1100,
+     "pricingUnit": "per_unit",
+     "packageQty": null,
+     "measurementKind": "none",
+     "measureUnit": null,
+     "minimumWidthMilli": null,
+     "minimumHeightMilli": null,
+     "minimumLengthMilli": null,
+     "minimumOrderQuantity": null,
+     "printerMaxWidthFeet": null,
+     "printLayouts": [],
+     "pricedByColour": false,
+     "oneColour": false,
+     "colourPricing": null,
+     "express": false,
+     "sampleAvailable": false,
+     "samplePriceMinor": null,
+     "clientSamplePriceMinor": null,
+     "coverSpineForm": false,
+     "priceTiers": [],
+     "speedTiers": [],
+     "pricingBasis": "per_unit",
+     "turnaroundMode": "inherit",
+     "productionDayMinutes": 600,
+     "turnaroundDays": null,
+     "turnaroundMinutes": 120,
+     "turnaroundHours": 2,
+     "minimumTurnaroundDays": null,
+     "minimumTurnaroundMinutes": null,
+     "minimumTurnaroundHours": null,
+     "rush": null,
+     "acceptedFormats": [
+      {
+       "code": "canva_link",
+       "displayName": "Canva link",
+       "inputKind": "url",
+       "extensions": [],
+       "mimeTypes": [],
+       "active": true
+      },
+      {
+       "code": "pdf",
+       "displayName": "PDF",
+       "inputKind": "file",
+       "extensions": [
+        "pdf"
+       ],
+       "mimeTypes": [
+        "application/pdf"
+       ],
+       "active": true
+      }
+     ],
+     "photos": [
+      {
+       "fileId": "photo_supplier",
+       "sortOrder": 0,
+       "altText": null,
+       "url": "/catalog/media/photo_supplier"
+      }
+     ],
+     "prepSteps": [],
+     "optionGroups": [],
+     "version": 1,
+     "serviceVersion": 1
+    }
+   }
+  }
+ ],
+ [
+  "publicCatalogItem item_supplier",
+  {
+   "verified": true,
+   "shopHours": {
+    "timeZone": "Asia/Manila",
+    "schedule": {
+     "utcOffsetMinutes": 480,
+     "week": [
+      {
+       "weekday": 1,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      },
+      {
+       "weekday": 2,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      },
+      {
+       "weekday": 3,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      },
+      {
+       "weekday": 4,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      },
+      {
+       "weekday": 5,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      },
+      {
+       "weekday": 6,
+       "opensMinute": 480,
+       "closesMinute": 1080
+      }
+     ],
+     "closures": []
+    },
+    "version": 1,
+    "temporarilyClosed": false,
+    "isOpenNow": false,
+    "nextOpeningAt": "2026-12-07T00:00:00.000Z",
+    "todayExtension": null,
+    "calendarAvailable": true,
+    "dispatchNotice": null,
+    "features": {
+     "weekdayOverrides": true,
+     "multipleWindows": false,
+     "overnightWindows": false,
+     "riderShifts": false,
+     "hubDays": false
+    }
+   },
+   "distanceZone": null,
+   "id": "item_supplier",
+   "supplierId": "supplier",
+   "supplierServiceId": "service_supplier",
+   "categoryCode": "marketing_collateral",
+   "subcategoryCode": "flyers",
+   "name": "Flyer",
+   "description": "Single-sided flyer",
+   "basePriceMinor": 1000,
+   "clientBasePriceMinor": 1100,
+   "fromPriceMinor": 1000,
+   "effectivePriceMinor": 1000,
+   "clientFromPriceMinor": 1100,
+   "clientEffectivePriceMinor": 1100,
+   "pricingUnit": "per_unit",
+   "packageQty": null,
+   "measurementKind": "none",
+   "measureUnit": null,
+   "minimumWidthMilli": null,
+   "minimumHeightMilli": null,
+   "minimumLengthMilli": null,
+   "minimumOrderQuantity": null,
+   "printerMaxWidthFeet": null,
+   "printLayouts": [],
+   "pricedByColour": false,
+   "oneColour": false,
+   "colourPricing": null,
+   "express": false,
+   "sampleAvailable": false,
+   "samplePriceMinor": null,
+   "clientSamplePriceMinor": null,
+   "coverSpineForm": false,
+   "priceTiers": [],
+   "speedTiers": [],
+   "pricingBasis": "per_unit",
+   "turnaroundMode": "inherit",
+   "productionDayMinutes": 600,
+   "turnaroundDays": null,
+   "turnaroundMinutes": 120,
+   "turnaroundHours": 2,
+   "minimumTurnaroundDays": null,
+   "minimumTurnaroundMinutes": null,
+   "minimumTurnaroundHours": null,
+   "rush": null,
+   "acceptedFormats": [
+    {
+     "code": "canva_link",
+     "displayName": "Canva link",
+     "inputKind": "url",
+     "extensions": [],
+     "mimeTypes": [],
+     "active": true
+    },
+    {
+     "code": "pdf",
+     "displayName": "PDF",
+     "inputKind": "file",
+     "extensions": [
+      "pdf"
+     ],
+     "mimeTypes": [
+      "application/pdf"
+     ],
+     "active": true
+    }
+   ],
+   "photos": [
+    {
+     "fileId": "photo_supplier",
+     "sortOrder": 0,
+     "altText": null,
+     "url": "/catalog/media/photo_supplier"
+    }
+   ],
+   "prepSteps": [],
+   "optionGroups": [],
+   "version": 1,
+   "serviceVersion": 1
+  }
+ ],
+ [
+  "catalogItems",
+  [
+   {
+    "id": "item_supplier",
+    "supplierId": "supplier",
+    "supplierServiceId": "service_supplier",
+    "subcategoryCode": "flyers",
+    "name": "Flyer",
+    "description": "Single-sided flyer",
+    "basePriceMinor": 1100,
+    "pricingUnit": "per_unit",
+    "turnaroundMode": "inherit",
+    "fileFormatMode": "inherit",
+    "active": true,
+    "sortOrder": 0,
+    "version": 2,
+    "createdAt": "2026-10-05T00:00:00.000Z",
+    "updatedAt": "2026-10-05T00:00:00.000Z",
+    "packageQty": null,
+    "measureUnit": null,
+    "minimumWidthMilli": null,
+    "minimumHeightMilli": null,
+    "minimumLengthMilli": null,
+    "minimumOrderQuantity": null,
+    "turnaroundDays": null,
+    "turnaroundMinutes": null,
+    "turnaroundHours": null,
+    "minimumTurnaroundDays": null,
+    "minimumTurnaroundMinutes": null,
+    "minimumTurnaroundHours": null,
+    "printerMaxWidthFeet": null,
+    "pricedByColour": false,
+    "oneColour": false,
+    "colourPricing": null,
+    "sampleAvailable": false,
+    "samplePriceMinor": null,
+    "approvedSnapshot": {
+     "item": {
+      "id": "item_supplier",
+      "supplierId": "supplier",
+      "supplierServiceId": "service_supplier",
+      "subcategoryCode": "flyers",
+      "name": "Standard flyer",
+      "description": "Single-sided flyer",
+      "basePriceMinor": 1000,
+      "pricingUnit": "per_unit",
+      "turnaroundMode": "inherit",
+      "fileFormatMode": "inherit",
+      "active": true,
+      "sortOrder": 0,
+      "version": 1,
+      "createdAt": "2026-10-05T00:00:00.000Z",
+      "updatedAt": "2026-10-05T00:00:00.000Z"
+     },
+     "catalogOptionGroups": [],
+     "catalogOptions": [],
+     "catalogItemPhotos": [
+      {
+       "catalogItemId": "item_supplier",
+       "fileId": "photo_supplier",
+       "sortOrder": 0,
+       "createdAt": "2026-10-05T00:00:00.000Z"
+      }
+     ],
+     "catalogPriceTiers": [],
+     "catalogSpeedTiers": [],
+     "catalogItemFileFormats": []
+    },
+    "reviewStatus": "pending",
+    "reviewReason": null,
+    "reviewedAt": null,
+    "reviewedBy": null
+   },
+   {
+    "id": "item_replacement",
+    "supplierId": "replacement",
+    "supplierServiceId": "service_replacement",
+    "subcategoryCode": "flyers",
+    "name": "Standard flyer",
+    "description": "Single-sided flyer",
+    "basePriceMinor": 1000,
+    "pricingUnit": "per_unit",
+    "turnaroundMode": "inherit",
+    "fileFormatMode": "inherit",
+    "active": true,
+    "sortOrder": 0,
+    "version": 1,
+    "createdAt": "2026-10-05T00:00:00.000Z",
+    "updatedAt": "2026-10-05T00:00:00.000Z"
+   },
+   {
+    "id": "sci_6",
+    "supplierId": "supplier",
+    "sortOrder": 1,
+    "version": 4,
+    "createdAt": "2026-10-05T00:00:00.000Z",
+    "updatedAt": "2026-10-05T00:00:00.000Z",
+    "supplierServiceId": "service_supplier",
+    "subcategoryCode": "flyers",
+    "name": "Flyers",
+    "description": "Flyers made to your selected specifications.",
+    "basePriceMinor": 1500,
+    "pricingUnit": "per_unit",
+    "measureUnit": null,
+    "minimumWidthMilli": null,
+    "minimumHeightMilli": null,
+    "minimumLengthMilli": null,
+    "packageQty": null,
+    "printerMaxWidthFeet": null,
+    "minimumOrderQuantity": 3,
+    "fileFormatMode": "override",
+    "express": false,
+    "active": true,
+    "turnaroundMode": "override",
+    "turnaroundDays": 1,
+    "turnaroundMinutes": 600,
+    "turnaroundHours": 10,
+    "minimumTurnaroundDays": 1,
+    "minimumTurnaroundMinutes": 600,
+    "minimumTurnaroundHours": 10,
+    "templateData": {
+     "templateId": "tpl_flyers",
+     "templateVersion": 1,
+     "managed": true,
+     "priceOnly": false,
+     "unit": "piece",
+     "readyTime": "next_day",
+     "stockPhotos": [
+      {
+       "url": "/product-template-photos/lst_flyers.jpg",
+       "altText": "Flyers"
+      }
+     ],
+     "clientTips": [
+      "Send a PDF."
+     ],
+     "groupId": "sci_6_template_variants",
+     "optionKeys": {
+      "sco_7": "standard"
+     },
+     "shopConfirmed": true,
+     "confirmedAt": "2026-10-05T00:00:00.000Z",
+     "priceCheck": {
+      "required": false,
+      "submittedAt": "2026-10-05T00:00:00.000Z",
+      "targetBy": "2026-10-05",
+      "flags": [],
+      "reviewedAt": "2026-10-05T00:00:00.000Z"
+     }
+    },
+    "reviewStatus": "pending",
+    "reviewReason": null,
+    "reviewedAt": null,
+    "reviewedBy": null,
+    "approvedSnapshot": {
+     "item": {
+      "id": "sci_6",
+      "supplierId": "supplier",
+      "sortOrder": 1,
+      "version": 3,
+      "createdAt": "2026-10-05T00:00:00.000Z",
+      "updatedAt": "2026-10-05T00:00:00.000Z",
+      "supplierServiceId": "service_supplier",
+      "subcategoryCode": "flyers",
+      "name": "Flyers",
+      "description": "Flyers made to your selected specifications.",
+      "basePriceMinor": 1475,
+      "pricingUnit": "per_unit",
+      "measureUnit": null,
+      "minimumWidthMilli": null,
+      "minimumHeightMilli": null,
+      "minimumLengthMilli": null,
+      "packageQty": null,
+      "printerMaxWidthFeet": null,
+      "minimumOrderQuantity": 3,
+      "fileFormatMode": "override",
+      "express": false,
+      "active": true,
+      "turnaroundMode": "override",
+      "turnaroundDays": 1,
+      "turnaroundMinutes": 600,
+      "turnaroundHours": 10,
+      "minimumTurnaroundDays": 1,
+      "minimumTurnaroundMinutes": 600,
+      "minimumTurnaroundHours": 10,
+      "templateData": {
+       "templateId": "tpl_flyers",
+       "templateVersion": 1,
+       "managed": true,
+       "priceOnly": true,
+       "unit": "piece",
+       "readyTime": "next_day",
+       "stockPhotos": [
+        {
+         "url": "/product-template-photos/lst_flyers.jpg",
+         "altText": "Flyers"
+        }
+       ],
+       "clientTips": [
+        "Send a PDF."
+       ],
+       "groupId": "sci_6_template_variants",
+       "optionKeys": {
+        "sco_7": "standard"
+       },
+       "shopConfirmed": true,
+       "confirmedAt": "2026-10-05T00:00:00.000Z",
+       "priceCheck": {
+        "required": false,
+        "submittedAt": "2026-10-05T00:00:00.000Z",
+        "targetBy": "2026-10-05",
+        "flags": [],
+        "reviewedAt": "2026-10-05T00:00:00.000Z"
+       }
+      }
+     },
+     "catalogOptionGroups": [
+      {
+       "id": "sci_6_template_variants",
+       "catalogItemId": "sci_6",
+       "name": "Option",
+       "kind": "spec",
+       "required": true,
+       "selectionMode": "single",
+       "sortOrder": 0,
+       "version": 1,
+       "createdAt": "2026-10-05T00:00:00.000Z",
+       "updatedAt": "2026-10-05T00:00:00.000Z"
+      }
+     ],
+     "catalogOptions": [
+      {
+       "id": "sco_7",
+       "optionGroupId": "sci_6_template_variants",
+       "label": "A5 / Matte 150gsm / Single-sided",
+       "priceModifierMinor": 0,
+       "specBinding": {
+        "fieldCode": "size",
+        "value": "A5"
+       },
+       "active": true,
+       "sortOrder": 0,
+       "createdAt": "2026-10-05T00:00:00.000Z",
+       "updatedAt": "2026-10-05T00:00:00.000Z"
+      }
+     ],
+     "catalogItemPhotos": [],
+     "catalogPriceTiers": [],
+     "catalogSpeedTiers": [],
+     "catalogItemFileFormats": [
+      {
+       "catalogItemId": "sci_6",
+       "formatCode": "pdf"
+      },
+      {
+       "catalogItemId": "sci_6",
+       "formatCode": "png"
+      },
+      {
+       "catalogItemId": "sci_6",
+       "formatCode": "jpeg"
+      }
+     ]
+    },
+    "pricedByColour": false,
+    "oneColour": false,
+    "colourPricing": null,
+    "sampleAvailable": false,
+    "samplePriceMinor": null
+   }
+  ]
+ ]
+]
