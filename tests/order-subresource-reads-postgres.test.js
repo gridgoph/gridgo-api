@@ -183,22 +183,33 @@ test('history growth leaves subresource and team read budgets and decoded facts 
 test('team metrics preserve week boundaries, legacy actions and the first duplicate acceptance', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
   await setupResources(database);
+  // The first acceptance is the earliest `at`, then the lower id. z_first is
+  // earlier than a_duplicate although its id sorts later; c_tie is stored
+  // before b_tie at an equal time. A wrong choice gives 35 or 22, not 3.
   for (const [id, orderId, shopId, seconds, at] of [
-    ['z_first', 'a_active', 'supplier', 4, AT], ['a_duplicate', 'a_active', 'supplier', 100, AT],
+    ['z_first', 'a_active', 'supplier', 4, '2026-10-04T23:59:59.000Z'], ['a_duplicate', 'a_active', 'supplier', 100, AT],
+    ['c_tie', 'held_offer', 'supplier', 60, AT], ['b_tie', 'held_offer', 'supplier', 3, AT],
     ['legacy', 'order', null, 2, AT], ['prior_week', 'm_offer', 'supplier', 1, '2026-10-04T15:59:59.999Z'],
     ['future', 'multi', 'supplier', 1, '2026-10-05T00:00:00.001Z'],
   ]) await database.query(`INSERT INTO order_actions(id,order_id,actor_user_id,actor_name,actor_role,action,at,shop_id,acceptance_milliseconds)
     VALUES($1,$2,'supplier','Fixture','owner','order.accepted',$3,$4,$5)`, [id, orderId, at, shopId, seconds * 1000]);
-  const before = teamStats(await loadStore(database), 'supplier', 'owner', AT);
-  assert.equal(before.members.find(row => row.userId === 'supplier').averageAcceptSeconds, 3);
   assert.equal(isHotReadPath('/me/shop-team/stats'), false);
   assert.equal(isHotReadPath('/me/shop-team'), false);
-  // The legacy unsorted action loop chooses the first heap acceptance. An
-  // indexed subset chose the other duplicate, so these two reads stay full.
   const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true });
-  const response = await api('supplier', 'GET', '/me/shop-team/stats');
-  assert.equal(response.status, 200);
-  assert.deepEqual(response.body, before);
+  const check = async () => {
+    const before = teamStats(await loadStore(database), 'supplier', 'owner', AT);
+    assert.equal(before.members.find(row => row.userId === 'supplier').averageAcceptSeconds, 3);
+    const response = await api('supplier', 'GET', '/me/shop-team/stats');
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, before);
+  };
+  // Read order must not decide. ANALYZE flips the read to a hash right anti
+  // join that reverses rows per order; CLUSTER rewrites the heap in id order.
+  await database.query('ANALYZE order_actions');
+  await check();
+  await database.query('CLUSTER order_actions USING order_actions_pkey');
+  await database.query('ANALYZE order_actions');
+  await check();
 });
 
 test('subresource reads keep identity and order facts in one repeatable-read snapshot', { skip }, async t => {
