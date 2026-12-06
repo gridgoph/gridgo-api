@@ -42,6 +42,19 @@ function replaceAll(target, definitions) {
 }
 
 /**
+ * The only tables the seed writes. It loads the whole store to read what is
+ * already there, and loading re-derives shops' listing durations (and their
+ * approved snapshots) from their current hours; the seed must never persist
+ * that or any other shop, order or account row. Legal documents are written
+ * separately by seedLegalDocuments.
+ */
+export const SEED_TABLES = Object.freeze([
+  "platform_settings", "catalog_products", "taxonomy_categories", "taxonomy_category_aliases", "taxonomy_subcategories",
+  "taxonomy_materials", "taxonomy_finishes", "product_templates", "add_products_services", "zones",
+  "accepted_file_formats", "listing_starters", "listing_starter_groups", "listing_starter_options",
+]);
+
+/**
  * Returns what the seed did to existing Add products services:
  * `{addProductsServices: {updated: [{id, fromVersion, toVersion}], skipped: [{id, version}]}}`.
  */
@@ -97,7 +110,7 @@ export async function seedReferenceData(database) {
     replaceAll(store.listingStarters, reference.listingStarters);
     replaceAll(store.listingStarterGroups, reference.listingStarterGroups);
     replaceAll(store.listingStarterOptions, reference.listingStarterOptions);
-    await saveStore(database, store);
+    await saveStore(database, store, { tables: SEED_TABLES });
     return { addProductsServices };
   });
 }
