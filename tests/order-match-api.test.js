@@ -4005,12 +4005,12 @@ test("the cancellation reason is trimmed, bounded and free of control characters
   const post = (path, body) => call(path, { method: "POST", subject: "clerk_ops", body });
   assert.equal((await post(`/orders/${orderId}/payments/initial/reject`, { reason: "No transfer" })).status, 200);
   const cancel = (reason) => post(`/orders/${orderId}/transition`, { state: "cancelled", reason });
-  for (const reason of ["Bad\u0000reason", "x".repeat(2001), 42]) {
+  for (const reason of ["Bad\u0000reason", "x".repeat(2001), 42, "Unpaired \ud800 surrogate", "Unpaired \udfff low"]) {
     const refused = await cancel(reason);
     assert.equal(refused.status, 400, JSON.stringify(refused.body));
     assert.ok(["cancellation_reason_invalid", "cancellation_reason_required"].includes(refused.body.error), refused.body.error);
   }
-  const done = await cancel("  Client \u0007asked\tto\u001bstop  ");
+  const done = await cancel("  Client \u0007asked\tto\u001b\u0085stop\u009b  ");
   assert.equal(done.status, 200, JSON.stringify(done.body));
   assert.equal(done.body.order.cancellationReason, "Client asked to stop");
   const told = (await loadStore(database)).notifications.find(row => row.userId === "user_client" && row.orderId === orderId && row.type === "order_cancelled");
@@ -4021,7 +4021,7 @@ test("Operations has no cancel edge from any state outside the listed ones", { s
   const { call, database, orderId } = await placedOrder(t);
   assert.equal((await call(`/orders/${orderId}/payments/initial/reject`, { method: "POST", subject: "clerk_ops", body: { reason: "No transfer" } })).status, 200);
   const original = structuredClone((await loadStore(database)).orders.find(row => row.id === orderId));
-  for (const state of ["proof_approval", "production", "supplier_self_qc", "ready_for_dispatch", "out_for_delivery",
+  for (const state of ["proof_approval", "production", "supplier_self_qc", "ready_for_dispatch", "rider_assigned", "picked_up", "out_for_delivery",
     "awaiting_collection", "delivered", "issue_window_open", "completed", "payout_released"]) {
     await database.transaction(async () => {
       const store = await loadStore(database);

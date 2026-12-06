@@ -7751,13 +7751,13 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
       }
       if (next === "cancelled") {
-        if (body.reason != null && typeof body.reason !== "string" || /\u0000/.test(body.reason || "")
+        if (body.reason != null && typeof body.reason !== "string" || /\u0000/.test(body.reason || "") || !String(body.reason || "").isWellFormed()
           || String(body.reason || "").length > CANCELLATION_REASON_MAX) {
           return send(res, 400, { error: "cancellation_reason_invalid",
             message: `Write the reason as plain text of at most ${CANCELLATION_REASON_MAX} characters.` });
         }
-        // Control characters become spaces; the client reads this text in a notice.
-        const reason = String(body.reason || "").replace(/[\u0001-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+        // C0 and C1 control characters become spaces; the client reads this text in a notice.
+        const reason = String(body.reason || "").replace(/[\u0001-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
         body.reason = reason;
         if (!reason) {
           return send(res, 400, {

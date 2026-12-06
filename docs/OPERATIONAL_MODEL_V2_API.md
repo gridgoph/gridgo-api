@@ -1105,7 +1105,7 @@ POST /orders/:id/payments/final_online/confirm
 { "note": "Reference matched Operations wallet" }
 ```
 
-Only Operations/Super Admin. **On a cancelled order:** do not take away any reconciliation that works on dev today. A cancelled order never reopens. A receipt decision that only records money and leaves the state alone stays allowed exactly as before: the `final_online`/`balance` receipt, and an Express receipt the shop was already released on (`expressOrder.paymentRelease`, the instant receipt). Confirm keeps the order `cancelled` and the refund request route then works; reject keeps it `cancelled`. Only a decision that would move the cancelled order is refused with `409 payment_order_cancelled` (`{state, installment, status}`): the `initial`/`downpayment` receipt of a regular order or a checked Express receipt. That transfer is reconciled by hand. A completed order keeps both routes, because an Express order can be handed over on an instant receipt that Operations has not yet decided. Confirmation sets `status: "confirmed"`, actor/timestamp, and `confirmationSource: "manual_ops"`. Initial confirmation changes the order to `payment_authorized`; final-online confirmation marks online collection paid. Delivery is blocked until final online payment is confirmed or `not_required`.
+Only Operations/Super Admin. **On a cancelled order:** do not take away any reconciliation that works on dev today. A cancelled order never reopens. A receipt decision that only records money and leaves the state alone stays allowed exactly as before: the `final_online`/`balance` receipt, and an Express receipt the shop was already released on (the instant receipt; staff see it as a non-null `expressOrder.payment.release` in the order response). Confirm keeps the order `cancelled` and the refund request route then works; reject keeps it `cancelled`. Only a decision that would move the cancelled order is refused with `409 payment_order_cancelled` (`{state, installment, status}`): the `initial`/`downpayment` receipt of a regular order or a checked Express receipt. That transfer is reconciled by hand. A completed order keeps both routes, because an Express order can be handed over on an instant receipt that Operations has not yet decided. Confirmation sets `status: "confirmed"`, actor/timestamp, and `confirmationSource: "manual_ops"`. Initial confirmation changes the order to `payment_authorized`; final-online confirmation marks online collection paid. Delivery is blocked until final online payment is confirmed or `not_required`.
 
 Manual rejection:
 
@@ -1120,7 +1120,7 @@ POST /orders/:id/payments/final_online/reject
 }
 ```
 
-Only Operations/Super Admin. Rejection restores `status: "not_submitted"`, clears the submitted reference/timestamp, and records `rejectedAt`, `rejectedBy`, and `rejectionReason`. Initial rejection restores `awaiting_initial_payment`; final-online rejection leaves the production state intact. The timeline and audit log retain the rejection.
+Only Operations/Super Admin. Rejection restores `status: "not_submitted"`, clears the submitted reference/timestamp, and records `rejectedAt`, `rejectedBy`, and `rejectionReason`. Where the order goes depends on the receipt: a regular or checked Express initial receipt returns the order to `awaiting_initial_payment` (`awaiting_downpayment` on a revision-1, money-model-1 order); an Express instant receipt the shop was already released on leaves the state as it is (work continues, `expressOrder.payment.release.receiptRejected` is set, and handover waits for a new receipt); final-online rejection leaves the production state intact. The timeline and audit log retain the rejection.
 
 Exact rejection errors:
 
@@ -1581,19 +1581,24 @@ The [Client refunds contract](REFUNDS_API.md) defines the durable request/review
 
 | Order | Result |
 |---|---|
+| The order is stopped by an open refund request or settlement, a pending deadline request or an unaccepted shop recovery (the existing work guard for every order mutation, before this route runs) | `409 refund_fulfillment_stopped` (or `reschedule_fulfillment_stopped`, `shop_recovery_pending`); resolve that case first. |
 | `reason` is not a string, contains U+0000, or is longer than 2000 characters | `400 cancellation_reason_invalid`. Other control characters become spaces; the reason is trimmed. |
 | Blank reason | `400 cancellation_reason_required` |
 | A receipt waits on any installment (`payments.*.status: "pending_confirmation"`, including a basket transfer) in any state | `409 payment_decision_pending` `{installment, basketId}`. This takes precedence over every edge below, including a legacy `downpayment_review` row whose receipt is pending. |
 | `draft`, `submitted`, `awaiting_checkout`, `awaiting_initial_payment` (never paid, or due again after a rejected receipt), `awaiting_downpayment`, `downpayment_review` with nothing collected | `200 {order}`, state `cancelled`. A legacy `downpayment_review` row with no pending or confirmed installment is eligible. |
-| The same states with anything collected: a confirmed installment (a zero-cash voucher settlement included), a confirmed change or supplement payment, a paid delivery adjustment, or an open refund or settlement | `409 payment_confirmed_refund_required`; use the refund request route. |
+| The same states with anything collected: a confirmed installment (a zero-cash voucher settlement included), a confirmed change or supplement payment, or a paid delivery adjustment | `409 payment_confirmed_refund_required`; use the refund request route. |
 | Already `cancelled`, or a client, shop or rider | `409 transition_not_allowed` (or `403`) |
 | Any state outside the transition table's cancel edges (production onwards) | `409 transition_not_allowed`; use refund and recovery. |
 
-**After Operations decides a waiting receipt**, cancel from the state the decision actually leads to:
-- Reject: the order returns to `awaiting_initial_payment` (or the balance stays unpaid) and the cancel above applies.
-- Confirm a regular initial receipt: `needs_qa`; cancel from there and file the refund.
-- Confirm a checked accept-first Express receipt: `payment_authorized`, which has its own ops/super cancel edge; file the refund.
-- Confirm an Express instant receipt or a balance receipt: the state does not change. In `payment_authorized` the cancel edge applies; in `production` or later there is no staff cancel, so use refund and recovery.
+**After Operations decides a waiting receipt**, the next step follows the state the decision actually leads to:
+
+| Receipt | Reject leads to | Confirm leads to |
+|---|---|---|
+| Regular initial receipt | `awaiting_initial_payment`: Cancel is available | `needs_qa` (money model 3; `payment_authorized` on older models): Cancel is available; file the refund |
+| Revision-1 (money model 1) initial or downpayment receipt | `awaiting_downpayment`: Cancel is available | `payment_authorized`: Cancel is available; file the refund |
+| Checked accept-first Express receipt (over the instant limit) | `awaiting_initial_payment`, with a new pay window: Cancel is available | `payment_authorized`: Cancel is available; file the refund |
+| Express instant receipt (the shop was already released) | The state does not change. In `payment_authorized`, Cancel is available. In `production` or later, Cancel answers `409 transition_not_allowed`: the shop keeps working, the client sends a new receipt to `POST /orders/:id/express/pay`, and handover waits until Operations confirms it. | The state does not change. In `payment_authorized`, Cancel is available; in `production` or later use refund and shop recovery. |
+| Balance (`final_online`) receipt | The state does not change; Cancel only where the state has a cancel edge (up to `payment_authorized`) | The state does not change; as for reject, then file the refund |
 
 The cancel records `cancelledAt`, `cancelledBy` and `cancellationReason`, writes the `order.transition` audit row with the actor role and reason, and moves no money. A staff cancel releases a reserved voucher without forfeit, decided from the acting role rather than from `cancelledBy`: an identity that is also the order's client, cancelling as Operations, does not forfeit it. Client cancellations and older rows behave as before. The member perk is returned as for every cancel; a perk shared by a basket stays reserved until every unpaid group is cancelled. The client's "Your job was cancelled" notice ends with `Reason: <reason>`, except a Group Express order, which suppresses the ordinary client notice and sends its own group event. A shop is told only if it had the job: an Express shop that accepted and was holding the slot gets the cancellation notice, the Express jobs are cancelled, and a pending acceptance is withdrawn. A later client receipt on the closed order is refused for every installment (`409 payment_order_cancelled`), or, through `POST /orders/:id/express/pay`, kept as an Express late receipt for Operations. Test Operations can cancel review orders only.
 
