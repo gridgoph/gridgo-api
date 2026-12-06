@@ -7,6 +7,7 @@
  * Contract: docs/PRODUCT_TEMPLATES_API.md#files-and-save-and-go-live.
  */
 import { catalogItemBlockers } from "./supplier-catalog.js";
+import { listingSnapshot } from "./catalog-review-state.js";
 
 // Moment-to-moment availability (open now, paused for missed jobs or money
 // owed) and the price check itself are not holds on a table.
@@ -53,8 +54,51 @@ export function addProductsHolds(store, item, at) {
   }));
 }
 
-/** `live`, `in_review` or `held` (with its holds), for the Review screen's result. */
+const CHANGE_NAMES = { photos: "photos", extras: "Extras", rush: "rush prices", files: "its own files" };
+export const changeName = (code) => CHANGE_NAMES[code] || code;
+
+/**
+ * Review-sensitive changes on a listing that a table save does not own:
+ * `photos`, `extras` (option groups other than the table's own), `rush`
+ * (speed tiers) and `files` (unless this save set them), compared with the
+ * approved version, or with none for a listing never approved. Auto-approve
+ * never carries them to approved (firstmate decision of 6 December 2026).
+ */
+export function otherPendingChanges(store, item, filesSet = false) {
+  const table = item.templateData?.groupId || `${item.id}_template_variants`;
+  const strip = (rows) => JSON.stringify((rows || []).map(({ version: _v, createdAt: _c, updatedAt: _u, ...row }) => row)
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  const parts = (snapshot) => {
+    const groups = (snapshot.catalogOptionGroups || []).filter((g) => g.id !== table);
+    const ids = new Set(groups.map((g) => g.id));
+    return {
+      photos: strip(snapshot.catalogItemPhotos),
+      extras: strip(groups) + strip((snapshot.catalogOptions || []).filter((o) => ids.has(o.optionGroupId))),
+      rush: strip(snapshot.catalogSpeedTiers),
+      files: strip(snapshot.catalogItemFileFormats) + (snapshot.item?.fileFormatMode ?? "inherit"),
+    };
+  };
+  const now = parts(listingSnapshot(store, item));
+  const approved = parts(item.approvedSnapshot ?? { item: {} });
+  return Object.keys(now).filter((key) => (key !== "files" || !filesSet) && now[key] !== approved[key]);
+}
+
+/**
+ * `live`, `in_review` (with `review`: why it waits, as `{code, message}` and,
+ * for other changes, `changes`) or `held` (with its holds), for the Review
+ * screen's result.
+ */
 export function addProductsResult(store, item, at) {
   const holds = addProductsHolds(store, item, at);
-  return { status: holds.length ? "held" : item.reviewStatus === "approved" ? "live" : "in_review", holds };
+  if (holds.length) return { status: "held", holds };
+  if (item.reviewStatus === "approved") return { status: "live", holds };
+  const changes = item.templateData?.waitingWith;
+  return {
+    status: "in_review",
+    holds,
+    review: changes?.length
+      ? { code: "other_changes_pending", changes,
+        message: `Your prices go live after GRIDGO checks them together with your other changes: ${changes.map(changeName).join(", ")}.` }
+      : { code: "price_check", message: "Your prices go live after GRIDGO's price check." },
+  };
 }

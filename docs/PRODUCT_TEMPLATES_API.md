@@ -441,9 +441,10 @@ Supplier membership required (`401`/`403` otherwise).
   merged-away rows excluded. Existing v1 or custom listings are not counted;
   nothing converts them.
 - `added` (server part 4) is the same listings as
-  `{id, version, status, holds}` for the Review result: `status` is `live`,
+  `{id, version, status, holds, review?}` for the Review result: `status` is `live`,
   `in_review` or `held`, and `holds` lists why a held table is not on sale
-  ([Holds](#holds)). It is computed from data the route already loads: no
+  ([Holds](#holds)); an `in_review` one says why in `review`
+  ([Go live](#go-live)). It is computed from data the route already loads: no
   extra query.
 - `serviceLine` (server part 4, review finding F1 on gridgo-supplier#358) says
   whether the shop can save that card, per service and per category:
@@ -766,7 +767,7 @@ the shop's service lines.
   (`fileFormatMode: inherit`), `just_this` stores its own (`override`). It is
   recorded as `template.filesMode`; omitted, a later save keeps the earlier
   choice and files.
-- `200 {items: [{addProductsServiceId, status, holds, item}], acceptedFormats}`
+- `200 {items: [{addProductsServiceId, status, holds, review?, item}], acceptedFormats}`
   with `acceptedFormats` `{formatCodes, services}` or `null`.
 
 ### Go live
@@ -781,6 +782,23 @@ is): `reviewStatus` `approved`, no approved snapshot left behind,
 a `catalog_review_decided` inbox notice to every Operations and Super Admin
 membership, and a `template_product_live` notice to the shop. With the switch
 off, or for a `review` service, the save enters the price check as before.
+
+**Auto-approve covers the saved price table only** (firstmate decision of
+6 December 2026). It covers what the table save writes: prices, unit,
+minimum, its option group, Express rows, and the files when this save sends
+`files`. It never carries an unreviewed ordinary-editor change to approved. A
+listing with such a change pending against its approved version (or, never
+approved, present at all): `photos`, `extras` (option groups other than the
+table's own), `rush` (rush tiers) or `files` (its own files, unless this save
+sends `files`), is not approved at save. The save enters the price check
+exactly as with auto-approve off, and its approved version keeps selling
+until staff decide. The save's item and `GET /me/add-products` `added[]` then
+answer `status: "in_review"` with
+`review: {code: "other_changes_pending", changes, message}`, and the price-check
+notice to the shop, Operations and Super Admin says the new prices wait
+together with those changes. Any other `in_review` answers
+`review: {code: "price_check", message}`. The changes are recorded at the save
+(`template.waitingWith`); the next save records them again.
 
 A save never changes an order already placed: orders keep their frozen lines
 and prices.

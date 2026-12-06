@@ -95,3 +95,41 @@ test("preview never goes live; the bulk ready-time route ends Same day", async (
   assert.equal(bulk.status, 200, JSON.stringify(bulk.body));
   assert.equal(item.readyByClose, null);
 });
+
+test("auto-approve covers the table only: a pending change from the ordinary editor still waits for staff", async () => {
+  const s = setup({ autoApprove: true });
+  const first = (await call(s, "supplier", "POST", "/me/add-products/save", { services: [plans(60)] })).body.items[0];
+  assert.equal(first.status, "live");
+  const item = s.catalogItems.find((i) => i.id === first.item.id);
+  // A table-only re-save goes live again.
+  const again = (await call(s, "supplier", "POST", "/me/add-products/save", { services: [{ ...plans(30), expectedVersion: item.version }] })).body.items[0];
+  assert.deepEqual([again.status, again.item.reviewStatus], ["live", "approved"]);
+  // The ordinary editor gives the listing its own files: a checked change.
+  const own = await call(s, "supplier", "PUT", `/me/catalog-items/${item.id}/file-formats`, { expectedVersion: item.version, mode: "override", formatCodes: ["pdf"] });
+  assert.equal(own.status, 200, JSON.stringify(own.body));
+  const editorPending = item.reviewStatus === "pending";
+  const saved = (await call(s, "supplier", "POST", "/me/add-products/save", { services: [{ ...plans(60), expectedVersion: item.version }] })).body.items[0];
+  assert.deepEqual([saved.status, saved.item.reviewStatus], ["in_review", "pending"], `editor change pending: ${editorPending}`);
+  // The shop is told it waits, and why; never that it is live.
+  assert.deepEqual(saved.review, { code: "other_changes_pending", changes: ["files"],
+    message: "Your prices go live after GRIDGO checks them together with your other changes: its own files." });
+  const card = (await call(s, "supplier", "GET", "/me/add-products")).body.services.find((x) => x.id === "ap_plans").added[0];
+  assert.deepEqual([card.status, card.review.code, card.review.changes], ["in_review", "other_changes_pending", ["files"]]);
+  // Operations see that the table save waits together with the other change.
+  const staff = s.notifications.filter((n) => n.type === "template_product_price_check" && ["ops", "admin"].includes(n.userId)).at(-1);
+  assert.match(staff.body, /together with other changes on this product: its own files/);
+  assert.equal(s.notifications.filter((n) => n.type === "template_product_live" && n.userId === "supplier").length, 2, "no live notice for this save");
+  assert.ok(item.approvedSnapshot, "the approved version keeps selling");
+  assert.equal(s.auditLog.filter((a) => a.action === "catalog_item.add_products_auto_live").length, 2);
+  // Choosing the files in this save makes them part of the table's save: live.
+  const withFiles = (await call(s, "supplier", "POST", "/me/add-products/save",
+    { services: [{ ...plans(60), expectedVersion: item.version, files: { mode: "just_this", formatCodes: ["pdf"] } }] })).body.items[0];
+  assert.deepEqual([withFiles.status, withFiles.item.reviewStatus], ["live", "approved"]);
+  assert.equal(withFiles.review, undefined);
+});
+
+test("in review without other changes says it waits for the price check", async () => {
+  const s = setup({ autoApprove: false });
+  const saved = (await call(s, "supplier", "POST", "/me/add-products/save", { services: [plans(60)] })).body.items[0];
+  assert.deepEqual([saved.status, saved.review], ["in_review", { code: "price_check", message: "Your prices go live after GRIDGO's price check." }]);
+});
