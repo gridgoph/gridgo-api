@@ -4023,11 +4023,15 @@ async function upsertChanged(database, table, before, current) {
 }
 
 /**
- * `tables`, when given, is the complete list of tables this save may write;
- * every other table is left exactly as it is, whatever the store holds for it.
- * The reference seed uses it so that loading the whole store (which
- * re-derives listing durations from shop hours) can never persist anything
- * but the reference data it owns.
+ * `tables`, when given, is the complete list of tables this save writes
+ * directly; it issues no INSERT, UPDATE or DELETE against any other table,
+ * whatever the store holds for it. The reference seed uses it so that loading
+ * the whole store (which re-derives listing durations from shop hours) is
+ * never persisted. It is a direct-write boundary only: database triggers and
+ * foreign-key actions still run when an allowed row changes (renaming a
+ * subcategory rewrites its listings' search text, and a code change can
+ * cascade into them), so review those side effects before a reference update
+ * changes existing rows.
  */
 export async function saveStore(database, store, { tables: only } = {}) {
   if (notificationReadStores.has(store)) throw new Error('Projection stores are read-only');

@@ -12,6 +12,7 @@ import { defaultAddProductsServices, defaultCategoryAddProducts } from "../src/a
 import { listingSnapshot } from "../src/catalog-review-state.js";
 import { defaultShopSchedule } from "../src/availability.js";
 import { routeShopHours } from "../src/shop-hours.js";
+import { LEGAL_SLOTS } from "../src/legal.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const RESET = "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services, catalog_products, zones, listing_starters RESTART IDENTITY CASCADE";
@@ -23,8 +24,10 @@ const SEED_OWNED = new Set([
   "catalog_products", "product_templates", "add_products_services", "taxonomy_categories", "taxonomy_category_aliases",
   "taxonomy_subcategories", "taxonomy_materials", "taxonomy_finishes", "platform_settings", "zones",
   "accepted_file_formats", "listing_starters", "listing_starter_groups", "listing_starter_options",
-  "legal_documents", "pgmigrations", "store_collection_counts",
+  "legal_documents", "legal_versions", "pgmigrations", "store_collection_counts",
 ]);
+// Bookkeeping that the seed's own tables move; checked separately.
+const BOOKKEEPING = new Set(["pgmigrations", "store_collection_counts"]);
 
 async function tables(db) {
   const { rows } = await db.query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename");
@@ -39,6 +42,9 @@ async function fingerprint(db, names) {
     const { rows } = await db.query(`SELECT xmin::text AS xmin, to_jsonb(t)::text AS row FROM ${name} t ORDER BY 2`);
     out[name] = { count: rows.length, rows };
   }
+  // The scoped-save collection counts of every operational table.
+  out.store_collection_counts = (await db.query(`SELECT xmin::text AS xmin, to_jsonb(t)::text AS row FROM store_collection_counts t
+    WHERE NOT (name = ANY($1::text[])) ORDER BY 2`, [[...SEED_OWNED]])).rows;
   return out;
 }
 
@@ -128,7 +134,11 @@ test("seed is idempotent on a populated database and writes no operational table
 test("seed fills a fresh empty database with all of its reference data", { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, RESET);
+  // A database that has only been migrated: every table the seed fills is empty,
+  // listed here independently of the seed's own allowlist.
+  const owned = [...SEED_OWNED].filter((name) => !BOOKKEEPING.has(name));
+  await resetDatabase(db, `TRUNCATE users, legal_acceptances, ${owned.join(", ")} RESTART IDENTITY CASCADE`);
+  for (const name of owned) assert.equal(Number((await db.query(`SELECT count(*) FROM ${name}`)).rows[0].count), 0, `${name} starts empty`);
   const empty = Object.fromEntries(await Promise.all(["supplier_catalog_items", "orders", "users", "audit_log", "notifications"]
     .map(async (name) => [name, Number((await db.query(`SELECT count(*) FROM ${name}`)).rows[0].count)])));
   await seedReferenceData(db);
@@ -148,6 +158,9 @@ test("seed fills a fresh empty database with all of its reference data", { skip:
   assert.equal(store.listingStarterGroups.length, reference.listingStarterGroups.length);
   assert.equal(store.listingStarterOptions.length, reference.listingStarterOptions.length);
   for (const key of Object.keys(reference.settings)) assert.ok(Object.hasOwn(store.settings, key), key);
+  for (const name of owned) assert.ok(Number((await db.query(`SELECT count(*) FROM ${name}`)).rows[0].count) > 0, `${name} is seeded`);
+  const legal = (await db.query("SELECT d.id, v.version, v.placeholder FROM legal_documents d JOIN legal_versions v ON v.document_id = d.id ORDER BY d.id")).rows;
+  assert.deepEqual(legal, LEGAL_SLOTS.map(([id]) => ({ id, version: 1, placeholder: true })).sort((a, b) => a.id.localeCompare(b.id)));
   for (const [name, count] of Object.entries(empty)) {
     assert.equal(Number((await db.query(`SELECT count(*) FROM ${name}`)).rows[0].count), count, `${name} gains no rows`);
   }
