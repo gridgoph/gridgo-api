@@ -110,7 +110,7 @@ const eventFromRow = row => ({
   id: row.id, clientId: row.client_id, reviewData: row.review_data, productType: row.product_type,
   fulfillmentMode: row.fulfillment_mode, facts: row.facts, location: { lat: row.lat, lng: row.lng },
   createdAt: new Date(row.created_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString(),
-  evaluated: row.evaluated_at != null, matchedShopIds: row.matched_shop_ids || [],
+  evaluated: row.evaluated_at != null, matchedShopIds: row.matched_shop_ids || [], matchedDistances: row.matched_distances || {},
 });
 
 /** Live rows: not expired and not ended by an order the client sent since. */
@@ -133,10 +133,10 @@ export async function pendingDemands(database, limit = 200) {
 export async function markDemandEvaluated(database, pending, matches, at) {
   if (!pending.length) return;
   await database.query(`UPDATE express_demand_events e SET evaluated_at = $2::timestamptz,
-      matched_shop_ids = ARRAY(SELECT jsonb_array_elements_text(m.shops))
+      matched_shop_ids = ARRAY(SELECT jsonb_object_keys(m.shops)), matched_distances = m.shops
     FROM jsonb_to_recordset($1::jsonb) AS m(id text, seen text, shops jsonb)
     WHERE e.id = m.id AND e.last_seen_at = m.seen::timestamptz AND e.evaluated_at IS NULL`,
-  [JSON.stringify(pending.map(row => ({ id: row.id, seen: row.seen, shops: matches[row.id] || [] }))), at]);
+  [JSON.stringify(pending.map(row => ({ id: row.id, seen: row.seen, shops: matches[row.id] || {} }))), at]);
 }
 
 export async function purgeDemandEvents(database, at) {
@@ -219,7 +219,7 @@ const isShopMember = (store, shopId, userId) => shopId === userId
  */
 function matchingShops(store, event, rules, at) {
   const client = (store.users || []).find(u => u.id === event.clientId);
-  if (!client || productShownSoon(store, event.productType)) return [];
+  if (!client || productShownSoon(store, event.productType)) return {};
   // Closed or offline shops may hear demand; their real eligibility is unchanged.
   const targetStore = { ...store, supplierProfiles: (store.supplierProfiles || []).map(p => ({ ...p, isClosed: true,
     availability: { ...p.availability, pausedUntil: null, missedJobPause: null, openRestoreClosed: false },
@@ -228,12 +228,14 @@ function matchingShops(store, event, rules, at) {
   try {
     shops = expressShopList(targetStore, client, { location: event.location, fulfillmentMode: event.fulfillmentMode,
       includeClosed: true, productType: event.productType }, at);
-  } catch { return []; }
-  return shops.map(shop => shop.supplierId).filter(shopId => {
+  } catch { return {}; }
+  const matched = {};
+  for (const { supplierId: shopId } of shops) {
     const profile = store.supplierProfiles.find(p => p.userId === shopId);
-    return profile?.shop && distanceMetersBetween(event.location, profile.shop) <= rules.demandRadiusMeters
-      && !isShopMember(store, shopId, event.clientId);
-  });
+    if (profile?.shop && distanceMetersBetween(event.location, profile.shop) <= rules.demandRadiusMeters
+      && !isShopMember(store, shopId, event.clientId)) matched[shopId] = shopDistance(profile, event.location);
+  }
+  return matched;
 }
 
 /**
@@ -246,10 +248,11 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
   const rules = shopMoneySettings(store.settings), day = manilaDay(at);
   const pending = new Set(pendingIds), matches = {};
   for (const event of live) if (pending.has(event.id)) matches[event.id] = matchingShops(store, event, rules, at);
-  const shopsOf = event => matches[event.id] ?? event.matchedShopIds;
+  // Distances are fixed when a row is matched; a shop's later move never re-measures a client.
+  const distancesOf = event => matches[event.id] ?? event.matchedDistances;
   let changed = false;
   for (const event of live.filter(e => pending.has(e.id))) {
-    for (const shopId of matches[event.id]) {
+    for (const shopId of Object.keys(matches[event.id])) {
       const profile = store.supplierProfiles.find(p => p.userId === shopId);
       if (profile.availability?.printerDemandPings === false) continue;
       // A shop that is open (or in its night window) gets nothing: it can already take the job.
@@ -257,8 +260,8 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
       const history = (profile.availability?.demandPings || []).filter(p => manilaDay(p.at) === day);
       if (history.length >= rules.demandAlertsPerDay || history.some(p => p.clientId === event.clientId)) continue;
       const seen = new Set();
-      const waiting = live.filter(e => shopsOf(e).includes(shopId) && !seen.has(e.clientId) && seen.add(e.clientId))
-        .map(e => ({ ...e, distanceMeters: shopDistance(profile, e.location) }))
+      const waiting = live.filter(e => Number.isSafeInteger(distancesOf(e)[shopId]) && !seen.has(e.clientId) && seen.add(e.clientId))
+        .map(e => ({ ...e, distanceMeters: distancesOf(e)[shopId] }))
         .sort((a, b) => a.distanceMeters - b.distanceMeters || a.createdAt.localeCompare(b.createdAt));
       history.push({ day, night: day, clientId: event.clientId, at, demandVersion: 3 });
       profile.availability = { ...profile.availability, demandPings: history };
@@ -287,12 +290,12 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
  * no "needed by" time yet (CEO Q11), so every row is `needed:"now"`.
  */
 export async function clientsWaitingFor(database, store, profile, at) {
-  const { rows } = await database.query(`SELECT e.client_id, e.product_type, e.facts, e.lat, e.lng, e.created_at
+  const { rows } = await database.query(`SELECT e.client_id, e.product_type, e.facts, (e.matched_distances->>$2)::int AS distance, e.created_at
     FROM express_demand_events e WHERE ${LIVE} AND $2 = ANY(e.matched_shop_ids)`, [at, profile.userId]);
   const seen = new Set();
   const waiting = rows.filter(row => !seen.has(row.client_id) && seen.add(row.client_id)
       && !isShopMember(store, profile.userId, row.client_id))
-    .map(row => ({ productType: row.product_type, ...row.facts, distanceMeters: shopDistance(profile, { lat: row.lat, lng: row.lng }),
+    .map(row => ({ productType: row.product_type, ...row.facts, distanceMeters: row.distance,
       at: new Date(row.created_at).toISOString() }))
     .sort((a, b) => a.distanceMeters - b.distanceMeters || a.at.localeCompare(b.at));
   return { count: waiting.length,

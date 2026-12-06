@@ -1063,7 +1063,9 @@ selected shop (`x-gridgo-shop-id`); staff read only. Returns:
 ```
 
 Nearest first, at most 50 rows; `count` covers every waiting client matched to
-the shop. Distance is rounded up to 100 m (500 m for a home printer). No client
+the shop. Distance is rounded up to 100 m (500 m for a home printer) and fixed
+when the row is matched, so a shop that moves its point cannot re-measure a
+client from elsewhere. No client
 name, id, point, file or time is returned. The app refetches on open and on the
 `notifications` invalidate that comes with each alert.
 

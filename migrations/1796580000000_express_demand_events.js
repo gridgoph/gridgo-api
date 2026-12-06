@@ -20,6 +20,9 @@ export async function up(pgm) {
       expires_at timestamptz NOT NULL,
       evaluated_at timestamptz,
       matched_shop_ids text[] NOT NULL DEFAULT '{}',
+      -- Rounded distance per matched shop, fixed when matched: a shop that moves
+      -- its point cannot re-measure the client from somewhere else.
+      matched_distances jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(matched_distances) = 'object'),
       CHECK (last_seen_at >= created_at AND expires_at > last_seen_at)
     );
     -- The read and the alert job select the live window by expiry.

@@ -203,6 +203,9 @@ test('the read is scoped to the caller\'s shop, owner and staff, and never names
   assert.equal(member.status, 200, JSON.stringify(member.body));
   assert.deepEqual(member.body, owner.body);
   assert.equal(owner.body.count, 2);
+  // A shop that moves its point after the match cannot re-measure the clients from there.
+  await db.query("UPDATE supplier_profiles SET shop_lat = shop_lat + 0.03 WHERE user_id = 'supplier'");
+  assert.deepEqual((await api('supplier', 'GET', '/me/clients-waiting')).body.clients.map(row => row.distanceMeters), [400, 600]);
   // Staff cannot read another shop by naming it.
   assert.equal((await api('other', 'GET', '/me/clients-waiting', null, { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'replacement' } })).status, 403);
   // The second shop sells documents only: it sees the documents client alone.
