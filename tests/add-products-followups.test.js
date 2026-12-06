@@ -12,6 +12,7 @@ import { catalogItemBlockers } from "../src/supplier-catalog.js";
 import { appendUnavailableExpressShops } from "../src/express-unavailable-shops.js";
 import { projectListingGroup } from "../src/order-match.js";
 import { listingExpress } from "../src/express.js";
+import { riderExpressOwners } from "../src/postgres-store.js";
 
 const LINES = { document_publication: "service_documents", specialized_prototyping: "service_plans" };
 
@@ -70,4 +71,16 @@ test("a group of Express table lines is projected as an Express listing (setting
   const projected = () => projectListingGroup(s, lines, { now: AT }).projection.scheduling.expressListing;
   assert.equal(projected(), true, "switch on: the approved table is an Express listing");
   assert.equal(projected(), listingExpress(item, s.settings));
+});
+
+test("the rider map loads a night queue for a table listing only while the switch is on", async () => {
+  // Raw supplier_catalog_items rows, as the rider-map page reads them.
+  const rows = [
+    { supplier_id: "older", express: true, template_data: null },
+    { supplier_id: "table", express: true, template_data: { addProductsServiceId: "ap_document_printing", addProductsExpress: "documents" } },
+    { supplier_id: "regular", express: false, template_data: { addProductsServiceId: "ap_flyers", addProductsExpress: null } },
+  ];
+  assert.deepEqual([...riderExpressOwners(rows, { addProducts: { enabled: true } })].sort(), ["older", "table"]);
+  assert.deepEqual([...riderExpressOwners(rows, { addProducts: { enabled: false } })], ["older"]);
+  assert.deepEqual([...riderExpressOwners(rows, {})], ["older"], "absent switch is off");
 });
