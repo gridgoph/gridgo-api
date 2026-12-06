@@ -4049,8 +4049,22 @@ async function saveCatalogOptions(database, table, before, current) {
   }
 }
 
-export async function saveStore(database, store) {
+/**
+ * `tables`, when given, is the complete list of tables this save writes
+ * directly; it issues no INSERT, UPDATE or DELETE against any other table,
+ * whatever the store holds for it. The reference seed uses it so that loading
+ * the whole store (which re-derives listing durations from shop hours) is
+ * never persisted. It is a direct-write boundary only: database triggers and
+ * foreign-key actions still run when an allowed row changes (renaming a
+ * subcategory rewrites its listings' search text, and a code change can
+ * cascade into them), so review those side effects before a reference update
+ * changes existing rows.
+ */
+export async function saveStore(database, store, { tables: only } = {}) {
   if (notificationReadStores.has(store)) throw new Error('Projection stores are read-only');
+  const unknown = only && only.filter((name) => !TABLES.some((table) => table.name === name));
+  if (unknown?.length) throw new Error(`saveStore: unknown tables ${unknown.join(', ')}`);
+  const written = only ? TABLES.filter((table) => only.includes(table.name)) : TABLES;
   if (!database.inWriteTransaction()) throw new Error("saveStore requires an active write transaction");
   for(const order of store.orders||[])order.clientPayment??=clientPaymentSnapshot(order);
   enforceReviewData(store, originalDomainStore(store));
@@ -4079,12 +4093,12 @@ export async function saveStore(database, store) {
       }
     }
   }
-  const maps = new Map(TABLES.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));
-  for (const table of [...TABLES].reverse()) {
+  const maps = new Map(written.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));
+  for (const table of [...written].reverse()) {
     const { before, current } = maps.get(table.name);
     await deleteMissing(database, table, before, current);
   }
-  for (const table of TABLES) {
+  for (const table of written) {
     const { before, current } = maps.get(table.name);
     if (table.name === "order_line_items") {
       // New (or still-open) lines must land with snapshot_finalized=false, then
@@ -4109,7 +4123,7 @@ export async function saveStore(database, store) {
   }
   // Finalize new snapshots only after their children have been written.
   const lines = maps.get("order_line_items");
-  for (const [key, row] of lines.current) {
+  for (const [key, row] of lines?.current || []) {
     if (row.snapshot_finalized && !lines.before.get(key)?.snapshot_finalized) {
       await database.query("UPDATE order_line_items SET snapshot_finalized = true WHERE id = $1", [row.id]);
     }
@@ -4118,9 +4132,13 @@ export async function saveStore(database, store) {
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (completeTransaction && productionHoursSynchronized(store)) {
+  if (!only && completeTransaction && productionHoursSynchronized(store)) {
     await database.query(`UPDATE store_production_normalization SET dirty=false
       WHERE singleton AND dirty AND pg_current_xact_id()::text=$1`, [completeTransaction]);
+  }
+  if (only) {
+    // What was not written still stands in the database as the baseline has it.
+    for (const table of TABLES) if (!only.includes(table.name)) currentRows[table.name] = baselineRows[table.name] || [];
   }
   if (scope) scope.rawRows = structuredClone(currentRows);
   if (Object.hasOwn(store, BASELINE)) {

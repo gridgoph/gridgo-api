@@ -46,11 +46,12 @@ import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
 import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
-import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
+import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
+import { DISPATCH_RETRY_DUE_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from './dispatch-probes.js';
 import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, recordStarterAcceptance, offerTimeoutSeconds } from './dispatch-offers.js';
 import { routeCash, collectCash, cashRequest, settleCashRedelivery } from './cash-routes.js';
 import { hydrateCashWallets, reserveCash } from './cash-ledger.js';
@@ -3339,13 +3340,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
 
     res.gridgoHomeUser=user;
     if (user && ['rider', 'ops_admin', 'super_admin'].includes(user.role)
-      && (pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      && (req.method === 'GET' && pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      // A rider's own offer read is the only presence the server has: it lifts
+      // the scheduler's re-offer limit for that rider. Accept and decline only
+      // close reservations; they act on one already live and never make one.
+      const reading = req.method === 'GET' && pathname === '/dispatch/offers';
+      const presentRiderIds = reading && user.role === 'rider' ? new Set([user.id]) : undefined;
+      const dispatchCtx = () => ({ at: now(), id, audit, presentRiderIds, ...(reading ? {} : { allocate: false }) });
       if (database.inWriteTransaction()) {
-        if (reconcileDispatchOffers(store, { at: now(), id, audit })) await save(store);
-      } else if (await dispatchOffersDue(true)) {
+        if (reconcileDispatchOffers(store, dispatchCtx())) await save(store);
+      } else if (await dispatchOffersDue(true) || (presentRiderIds && await riderReofferDue(user.id))) {
         store = await enqueueMutation(async () => {
           const latest = await load();
-          if (reconcileDispatchOffers(latest, { at: now(), id, audit })) await save(latest);
+          if (reconcileDispatchOffers(latest, dispatchCtx())) await save(latest);
           return latest;
         });
       } else if (req.method === 'GET' && user.role === 'rider') {
@@ -7144,6 +7151,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
       }
       const rejectedAt = now();
+      let retryBy = null;
       installment.status = "not_submitted";
       installment.reference = null;
       installment.proofFileId = null;
@@ -7163,6 +7171,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? "awaiting_initial_payment"
           : (order.moneyModelVersion === 1 ? "awaiting_downpayment" : "awaiting_initial_payment");
         order.paymentStatus = "unpaid";
+        retryBy = reopenExpressPayWindow(store, order, { at: rejectedAt, id });
       } else {
         order.paymentStatus = "initial_payment_confirmed";
       }
@@ -7182,7 +7191,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         detail: { amountMinor: installment.amountMinor, source: "manual_ops" },
         reason,
       });
-      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason });
+      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason, retryBy });
       queueOrderInvalidate(store, order, ["orders"]);
       await save(store);
       return send(res, 200, { order: await publicOrder(order, user, store) });
@@ -7670,7 +7679,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
       }
       if (next === 'rider_assigned' && user.role === 'rider') {
-        if (reconcileDispatchOffers(store, { at: now(), id, audit })) await save(store);
+        if (reconcileDispatchOffers(store, { at: now(), id, audit, allocate: false })) await save(store);
         requireDispatchOffer(store, order, user.id, body.offerId, now());
       }
       if (next === "rider_assigned") {
@@ -9132,9 +9141,16 @@ let dispatchOffersBusy = false;
 async function dispatchOffersDue(includeWaiting = false) {
   return (await database.query(`SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
     AND state = 'ready_for_dispatch' AND rider_id IS NULL AND (
-      ($2::boolean AND (data->'dispatchOffer' IS NULL OR data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')))
+      ($2::boolean AND (data->'dispatchOffer' IS NULL OR (data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')
+        AND NOT data->'dispatchOffer' ? 'retryHeld')))
       OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)) LIMIT 1`,
-  [now(), includeWaiting])).rowCount > 0;
+  [now(), includeWaiting])).rowCount > 0
+    || (await database.query(DISPATCH_RETRY_DUE_SQL, [now()])).rowCount > 0;
+}
+/** A rider's offer read: its own pending re-offers, or an exhausted order from before re-offers. */
+async function riderReofferDue(riderId) {
+  return (await database.query(RIDER_REOFFER_DUE_SQL, [now(), riderId])).rowCount > 0
+    || (await database.query(LEGACY_EXHAUSTED_SQL)).rowCount > 0;
 }
 async function sweepDispatchOffers(includeWaiting = false) {
   if (dispatchOffersBusy) return;

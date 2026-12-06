@@ -770,7 +770,8 @@ test('live dispatch removes refund-paused offers and rejects stale acceptance wi
   assert.match(refused.body.message, /paused.*cannot be accepted/i);
   assert.equal((await loadStore(db)).orders[0].riderId, null);
   assert.equal((await api('other', 'POST', '/dispatch/order/accept', {})).status, 403);
-  await call(db, 'client', 'POST', `/refund-requests/${refund.id}/withdraw`, { expectedVersion: refund.version, reason: 'Continue the order.' });
+  // Through the API, so the save that clears the hold also resumes dispatch.
+  assert.equal((await api('client', 'POST', `/refund-requests/${refund.id}/withdraw`, { expectedVersion: refund.version, reason: 'Continue the order.' })).status, 200);
   assert.equal((await api('rider', 'GET', '/dispatch/offers')).body.offers.length, 1);
   assert.equal((await api('rider', 'POST', '/dispatch/order/accept', {})).status, 200);
 });
