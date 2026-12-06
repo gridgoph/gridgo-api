@@ -21,8 +21,8 @@ import { routeAcceptFirst, commitExpressAcceptance, acceptFirstPickupPayment, re
 import { recordCounterCash } from './shop-money.js';
 import { confirmVoucher } from './vouchers.js';
 import {supplierMatchBlockersFor} from './supplier-eligibility.js';
-import { assertAskPriceOpen, assertDiscussionOpen, discussionActive, priceDiscussion, publicPriceDiscussion, resolvePriceDiscussion,
-  sendPriceOffer, startPriceDiscussion } from './express-price-discussion.js';
+import { assertAskPriceOpen, assertDiscussionOpen, discussionActive, isLowerPrice, lowerPrice, priceDiscussion, publicPriceDiscussion,
+  resolvePriceDiscussion, sendPriceOffer, startPriceDiscussion } from './express-price-discussion.js';
 
 export async function routeExpressOrders({req,url,store,user,readBody,id,now,audit,database}) {
  const replacement = await routeExpressFileReplacement({req,url,store,user,readBody,id,now});
@@ -56,6 +56,11 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    const limit = Number(url.searchParams.get('limit') ?? '50'), offset = Number(url.searchParams.get('offset') ?? '0');
    if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) fail(400, 'invalid_express_price_page');
    const shops = new Map(store.supplierProfiles.map(profile => [profile.userId, profile.shopName]));
+   const lowered = order => (order.removedAt ? [] : order.expressOrder?.priceChanges || []).filter(change => change.direction === 'lowered')
+     .map(change => ({ at: change.at, orderId: order.id, orderNumber: order.orderNumber ?? order.id, supplierId: order.supplierId,
+       shopName: shops.get(order.supplierId) ?? 'Print shop', source: 'shop_lowered', product: priceDiscussion(order)?.product ?? order.expressOrder.product ?? null,
+       listedPrintingMinor: change.oldPrintingMinor, newPrintingMinor: change.newPrintingMinor, reason: change.reason, note: change.note,
+       result: 'lowered', chat: { path: `/orders/${encodeURIComponent(order.id)}/client-shop-chat`, messageId: change.id } }));
    const changes = store.orders.flatMap(order => {
      const discussion = priceDiscussion(order);
      if (!discussion || order.removedAt
@@ -67,7 +72,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
        newPrintingMinor: offer?.newPrice.printingMinor ?? null, reason: offer?.reason ?? null, note: offer?.note ?? null,
        result: discussion.status, chat: { path: `/orders/${encodeURIComponent(order.id)}/client-shop-chat`,
          messageId: offer?.id ?? discussion.messageId ?? null } }];
-   }).sort((a,b) => b.at.localeCompare(a.at) || b.orderId.localeCompare(a.orderId));
+   }).concat(store.orders.flatMap(lowered)).sort((a,b) => b.at.localeCompare(a.at) || b.orderId.localeCompare(a.orderId));
    return { status: 200, body: { priceChanges: changes.slice(offset, offset + limit),
      nextOffset: changes.length > offset + limit ? offset + limit : null } };
  }
@@ -113,7 +118,7 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    if (!shop && !(req.method === 'GET' && client)) fail(403, 'forbidden');
    if (shop && !supplierCanWork(store, user.id)) fail(403, 'supplier_not_approved');
    const response = mutated => ({ status: 200, body: { orderId: order.id, state: order.state,
-     ...(mutated ? { expressOrder: publicExpress(order, user) } : { priceDiscussion: publicPriceDiscussion(order) }) }, mutated });
+     ...(mutated ? { expressOrder: publicExpress(order, user) } : { priceDiscussion: publicPriceDiscussion(order, { workOnly: isShopStaff(user) }) }) }, mutated });
    if (req.method === 'GET') return response(false);
    const body = await readBody(req);
    if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
@@ -125,9 +130,21 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    } else {
      if (Object.keys(body).some(key => !['printingMinor', 'reason', 'note', 'specialInstructionsRead'].includes(key))) fail(400, 'invalid_express_price_offer');
      if (order.fileCheck?.status !== 'passed') fail(409, 'artwork_file_check_required');
-     assertDiscussionOpen(order, ctx.at);
-     acknowledgeInstructions(store, order, user, body, ctx.at, audit);
-     await sendPriceOffer(database, store, order, user, body, ctx);
+     if (isLowerPrice(store, order, body)) {
+       // A lower price in a discussion is the shop's acceptance, so it passes the accept gates.
+       await lowerPrice(database, store, order, user, body, ctx, { beforeAccept: () => {
+         if (supplierMatchBlockersFor(store, ctx.at)(user.id, store.supplierProfiles.find(p => p.userId === user.id))
+           .some(code => ['shop_payment_overdue', 'shop_missed_jobs'].includes(code))) fail(409, 'shop_new_jobs_paused');
+         const home = homeProfile(store, user.id);
+         const homeReason = home && homePrinterStatus(store, home, ctx.at).reason;
+         if (homeReason) fail(409, homeReason);
+         acknowledgeInstructions(store, order, user, body, ctx.at, audit);
+       }, accept: () => commitExpressAcceptance(store, order, { ...ctx, actorId: actorUserId(user) }) });
+     } else {
+       assertDiscussionOpen(order, ctx.at);
+       acknowledgeInstructions(store, order, user, body, ctx.at, audit);
+       await sendPriceOffer(database, store, order, user, body, ctx);
+     }
    }
    return response(true);
  }

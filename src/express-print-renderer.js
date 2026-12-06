@@ -4,7 +4,7 @@ import path from 'node:path';
 import {deflateSync} from 'node:zlib';
 import {runColourCommand as run,readPpm,COLOUR_MAX_SOURCE,COLOUR_MAX_PAGES} from './colour-renderer.js';
 import {measurePrintedColour,printedPlacement} from './colour-pricing.js';
-import {selectedPageNumbers,expressDocumentTier} from './express-print.js';
+import {selectedPageNumbers,expressDocumentTier,TABLE_PLAN_SIZES} from './express-print.js';
 import {parsePaperSize} from './print-layout.js';
 
 const MAX_RASTER=100*1024*1024,MAX_PDF=64*1024*1024;
@@ -13,9 +13,10 @@ const PLAN_STRIP_LOSSLESS_BYTES=6*1024*1024;
 const fail=code=>{throw Object.assign(new Error(code),{code,status:422});};
 const pt=milli=>Number((milli*72/25400).toFixed(5));
 const pixelsAtDpi=(milli,dpi)=>Math.ceil(milli*dpi/25400);
-const a0=parsePaperSize('a0');
-const MAX_PLAN_SHORT_SIDE=pixelsAtDpi(a0.widthMilli,PRINT_DPI);
-const MAX_PLAN_LONG_SIDE=pixelsAtDpi(a0.heightMilli,PRINT_DPI);
+// The largest Express plan sheet on each side: A0's long side, 36x42's short side.
+const planSheets=TABLE_PLAN_SIZES.map(size=>parsePaperSize(size));
+const MAX_PLAN_SHORT_SIDE=pixelsAtDpi(Math.max(...planSheets.map(s=>Math.min(s.widthMilli,s.heightMilli))),PRINT_DPI);
+const MAX_PLAN_LONG_SIDE=pixelsAtDpi(Math.max(...planSheets.map(s=>Math.max(s.widthMilli,s.heightMilli))),PRINT_DPI);
 
 /** Fixed PDF objects only: uploaded bytes are decoded to RGB, never copied as PDF code.
  * PDF rasterization preserves 300 dpi at final placement. Large plans use bounded strips. */
@@ -50,7 +51,8 @@ export async function renderExpressPrint(source,file,request) {
      if(bytesRead===0)fail('colour_raster_invalid');
      offset+=bytesRead;
     }
-    return readPpm(buffer.subarray(0,size),MAX_RASTER_SIDE);
+    // A plan strip spans the sheet's short side, up to 36x42's at 300 dpi.
+    return readPpm(buffer.subarray(0,size),Math.max(MAX_RASTER_SIDE,MAX_PLAN_SHORT_SIDE));
    }finally{await handle.close();}
   };
   const isPlan=request.express.productType==='plans';

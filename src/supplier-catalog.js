@@ -1,3 +1,4 @@
+import { addProductsListingFields } from "./add-products-projection.js";
 import { homePrinterResponse } from './home-printers.js';
 import { standardSignupDocument } from './supplier-onboarding.js';
 import { supplierVerified, verificationSummary } from "./supplier-verification.js";
@@ -384,14 +385,16 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at, expre
     .filter((photo) => photo.catalogItemId === item.id)
     .filter((photo) => readyFile(store, photo.fileId));
   // A quote listing is the shop's price for one client's brief; it has no sample photo.
-  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice) blockers.push("photo");
+  // An Add products listing has no photo step (gridgo-supplier#347), like an Ask price answer.
+  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice && !item.templateData?.addProductsServiceId) blockers.push("photo");
   for (const group of catalogGroupsForItem(store, item.id)) {
     if (group.options.filter((option) => option.active !== false).length === 0) {
       blockers.push(`option_group:${group.id}`);
     }
   }
   if (publicOnly) {
-    if (!express && (item.templateData?.expressAskPrice || service.expressAskPriceOnly)) blockers.push("express_only");
+    // An Add products Documents or Plans table is Express-only (CEO Q7): never a regular order.
+    if (!express && (item.templateData?.expressAskPrice || addProductsExpressOnly(item) || service.expressAskPriceOnly)) blockers.push("express_only");
     if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
@@ -585,6 +588,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     minimumHeightMilli: item.minimumHeightMilli ?? null,
     minimumLengthMilli: item.minimumLengthMilli ?? null,
     minimumOrderQuantity: item.minimumOrderQuantity ?? null,
+    // Add products listings only: unitName, minimumOrderPieces, table.
+    ...addProductsListingFields(item),
     printerMaxWidthFeet: projectedPrinterMaxWidthFeet(item),
     // Layouts the client must choose from; empty means the product asks nothing.
     printLayouts: listingPrintLayouts(item),
@@ -593,7 +598,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     colourPricing: publicColourListing(item.colourPricing),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
     // Express opt-in with the approved layout requirement (docs/EXPRESS_API.md).
-    express: listingExpress(item),
+    express: listingExpress(item, store.settings),
     // "Order a sample first" (docs/SAMPLE_FIRST_API.md).
     ...publicSampleOffer(store, item),
     // Hardbound and binding products ask for a cover choice and the spine text.
@@ -1346,6 +1351,8 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
     minimumHeightMilli: item.minimumHeightMilli ?? null,
     minimumLengthMilli: item.minimumLengthMilli ?? null,
     minimumOrderQuantity: item.minimumOrderQuantity ?? null,
+    // Add products listings only: unitName, minimumOrderPieces, table.
+    ...addProductsListingFields(item),
     printerMaxWidthFeet: projectedPrinterMaxWidthFeet(item),
     printLayouts: listingPrintLayouts(item),
     pricedByColour: item.pricedByColour === true,
@@ -1406,4 +1413,14 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
+}
+
+/**
+ * A table saved from an Express service (Documents, Plans) is Express-only
+ * (CEO Q7). Decided only by the classification stored when the shop saved it,
+ * so every route answers alike and a later staff edit of the service never
+ * changes a listing's sellability; no stored classification means regular.
+ */
+function addProductsExpressOnly(item) {
+  return Boolean(item.templateData?.addProductsServiceId && item.templateData.addProductsExpress);
 }

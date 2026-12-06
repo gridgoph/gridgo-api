@@ -44,13 +44,14 @@ import { routeShopFileAccess, recordShopFileAccess, fileAccessJobs } from './sho
 import { isExpressDocumentOrder } from './express-offers.js';
 import { awardExpressFriendPass } from './express-rewards.js';
 import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmission, expireExpressPayments } from './express-orders.js';
-import { expressAskPriceDefaults, expressCheckoutSettings, nextExpressCheckoutSettings } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
-import { acceptFirstWorkDue, sweepAcceptFirst } from './express-accept-first.js';
+import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
 import { riderPinBlocksPickup } from './pickup-pin.js';
+import { DISPATCH_RETRY_DUE_SQL, RIDER_REOFFER_DUE_SQL, LEGACY_EXHAUSTED_SQL } from './dispatch-probes.js';
 import { reconcileDispatchOffers, declineDispatchOffer, requireDispatchOffer, recordStarterAcceptance, offerTimeoutSeconds } from './dispatch-offers.js';
 import { routeCash, collectCash, cashRequest, settleCashRedelivery } from './cash-routes.js';
 import { hydrateCashWallets, reserveCash } from './cash-ledger.js';
@@ -104,7 +105,7 @@ import { routePromotions } from './promotion-routes.js';
 import { reconcilePromotionInvites } from './promotions.js';
 import { testerBootstrapNeedsWrite } from './client-bootstrap.js';
 import { routeVouchers } from './voucher-routes.js';
-import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund } from './vouchers.js';
+import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
 import { routeOrganizationMembers, needsVerifiedAddresses, sweepMembers } from './organization-members.js';
 import { memberListWorkDue } from './member-list.js';
 import { createMemberInviteWorker } from './member-invite-email.js';
@@ -149,7 +150,7 @@ import { DEFAULT_SAVED_FILES_LIMIT_BYTES, ownLibraryFile, setFileSaved, savedFil
 import { packingPhotoFiles } from "./packing-progress.js";
 import { productionPhotoFiles, signProductionPhotos } from "./production-progress.js";
 import { routeRefunds } from "./refunds.js";
-import { assertRefundWorkAllowed, refundHold, refundSettlementFor } from "./refund-policy.js";
+import { assertRefundWorkAllowed, collectionOnOrder, refundHold, refundSettlementFor } from "./refund-policy.js";
 import { routeArtworkLinkCheck, hasShortArtworkLinks } from "./artwork-links.js";
 import { createRealtimeTransport } from "./realtime-transport.js";
 import { createApnsDelivery, routePushDelivery } from "./apns.js";
@@ -1144,7 +1145,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
-    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
+    ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressPriceLoweringDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
     expressFileReplacementDirectUrlsDrainUntil: settings.expressFileReplacementDirectUrlsDrainUntil ?? null,
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(settings),
@@ -2574,8 +2575,8 @@ function openIssueOnOrder(store, orderId) {
 
 /** Simplified PRD state machine: who may trigger which transition. */
 const TRANSITIONS = {
-  draft: { submitted: ["client"] },
-  submitted: { needs_qa: ["ops_admin", "super_admin"] },
+  draft: { submitted: ["client"], cancelled: ["ops_admin", "super_admin"] },
+  submitted: { needs_qa: ["ops_admin", "super_admin"], cancelled: ["ops_admin", "super_admin"] },
   needs_qa: {
     client_correction: ["ops_admin", "super_admin"],
     proof_approval: ["ops_admin", "super_admin"],
@@ -2603,10 +2604,11 @@ const TRANSITIONS = {
     payment_authorized: ["supplier"],
     cancelled: ["ops_admin", "super_admin"],
   },
-  awaiting_checkout: { awaiting_initial_payment: ["client"], supplier_accepted: ["supplier"] },
-  awaiting_initial_payment: { supplier_accepted: ["supplier"] },
-  awaiting_downpayment: {},
-  downpayment_review: {},
+  awaiting_checkout: { awaiting_initial_payment: ["client"], supplier_accepted: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
+  awaiting_initial_payment: { supplier_accepted: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
+  awaiting_downpayment: { cancelled: ["ops_admin", "super_admin"] },
+  // Always has a receipt waiting, so a cancel is refused until Operations decides it.
+  downpayment_review: { cancelled: ["ops_admin", "super_admin"] },
   payment_authorized: { production: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
   production: {
     ready_for_dispatch: ["supplier", "ops_admin", "super_admin"], // versioned photo/QA readiness; joint pickup inspection still required
@@ -2624,6 +2626,52 @@ const TRANSITIONS = {
   issue_window_open: {}, // expiry or explicit client confirmation; refund/claim holds block both
   completed: { payout_released: ["ops_admin", "super_admin"] },
 };
+
+/** The same bound as other client-visible notes on an order. */
+const CANCELLATION_REASON_MAX = 2000;
+/** Before any money: Operations may cancel these once no receipt waits and nothing is confirmed. */
+const UNPAID_CANCEL_STATES = ['draft', 'submitted', 'awaiting_checkout', 'awaiting_initial_payment', 'awaiting_downpayment', 'downpayment_review'];
+/**
+ * A cancelled order never reopens. A receipt decision that only records money and leaves the state
+ * alone stays allowed on it (a balance, or an Express receipt the shop was already released on), so
+ * its refund path keeps working; the initial (downpayment) decision would move the order, so it is refused.
+ */
+function paymentDecisionMovesCancelledOrder(order, installmentCode) {
+  return order.state === "cancelled" && installmentCode === "initial" && !order.expressOrder?.paymentRelease;
+}
+
+function sendPaymentOrderCancelled(res, order, installment) {
+  return send(res, 409, {
+    error: "payment_order_cancelled",
+    message: "This order is cancelled. This payment step cannot be taken on it; reconcile any transfer by hand.",
+    state: order.state,
+    installment,
+    status: order.payments?.[installment]?.status || null,
+  });
+}
+
+/** The installment whose receipt Operations has still to confirm or reject, if any. */
+function pendingPaymentDecision(order) {
+  return Object.entries(order.payments || {}).find(([, payment]) => payment?.status === 'pending_confirmation')?.[0] || null;
+}
+
+/**
+ * A staff cancel before payment. The transition already releases the voucher and member perk
+ * and writes the audit row; this tells the client why and closes an Express attempt the way
+ * the client's own cancel does, so a shop holding the slot stops.
+ */
+function closeUnpaidOrder(store, order, notified, { at, id }) {
+  if (notified.client && notified.created.includes(notified.client)) {
+    notified.client.body = `${notified.client.body} Reason: ${order.cancellationReason}`;
+  }
+  if (order.orderType !== 'express') return;
+  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
+  if (['pending', 'discussing'].includes(order.shopAcceptance?.status)) order.shopAcceptance.status = 'withdrawn';
+  if (order.shopAcceptance?.status === 'accepted' && !notified.created.some(row => row.userId === order.supplierId)) {
+    store.notifications.push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
+      title: 'Express request cancelled', body: 'GRIDGO cancelled this order before the client paid. Do not print it.', read: false });
+  }
+}
 
 async function custodyAppUpdateRequired(req, pathname) {
   const app = parseGridgoApp(req.headers['x-gridgo-app']);
@@ -3339,13 +3387,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
 
     res.gridgoHomeUser=user;
     if (user && ['rider', 'ops_admin', 'super_admin'].includes(user.role)
-      && (pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      && (req.method === 'GET' && pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      // A rider's own offer read is the only presence the server has: it lifts
+      // the scheduler's re-offer limit for that rider. Accept and decline only
+      // close reservations; they act on one already live and never make one.
+      const reading = req.method === 'GET' && pathname === '/dispatch/offers';
+      const presentRiderIds = reading && user.role === 'rider' ? new Set([user.id]) : undefined;
+      const dispatchCtx = () => ({ at: now(), id, audit, presentRiderIds, ...(reading ? {} : { allocate: false }) });
       if (database.inWriteTransaction()) {
-        if (reconcileDispatchOffers(store, { at: now(), id, audit })) await save(store);
-      } else if (await dispatchOffersDue(true)) {
+        if (reconcileDispatchOffers(store, dispatchCtx())) await save(store);
+      } else if (await dispatchOffersDue(true) || (presentRiderIds && await riderReofferDue(user.id))) {
         store = await enqueueMutation(async () => {
           const latest = await load();
-          if (reconcileDispatchOffers(latest, { at: now(), id, audit })) await save(latest);
+          if (reconcileDispatchOffers(latest, dispatchCtx())) await save(latest);
           return latest;
         });
       } else if (req.method === 'GET' && user.role === 'rider') {
@@ -5056,7 +5110,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
-        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
+        ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressPriceLoweringDefaults, ...expressReplacementDefaults }).map(key => [key, Object.hasOwn(body,key) ? body[key] : store.settings[key] ?? false])),
         expressDeliveryMinimumMinor: Object.hasOwn(body,"expressDeliveryMinimumMinor") ? body.expressDeliveryMinimumMinor : expressDeliveryMinimumMinor(store.settings),
         paymentGatewayDisplayName: Object.hasOwn(body,"paymentGatewayDisplayName") ? body.paymentGatewayDisplayName : paymentGatewayDisplayName(store.settings),
         // Accept-first Express fee and QR confirmation rules; partial patches keep the rest.
@@ -7005,6 +7059,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = await readBody(req);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order || order.clientId !== user.id) return send(res, 404, { error: "order_not_found" });
+      // A receipt sent into a cancelled order would wait forever: nothing reopens it.
+      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       if (body.method !== "qr_manual") {
         return send(res, 400, {
@@ -7117,6 +7173,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
+      if (paymentDecisionMovesCancelledOrder(order, installmentCode)) return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (installment?.status === "confirmed") {
@@ -7144,6 +7201,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
       }
       const rejectedAt = now();
+      let retryBy = null;
       installment.status = "not_submitted";
       installment.reference = null;
       installment.proofFileId = null;
@@ -7163,6 +7221,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? "awaiting_initial_payment"
           : (order.moneyModelVersion === 1 ? "awaiting_downpayment" : "awaiting_initial_payment");
         order.paymentStatus = "unpaid";
+        retryBy = reopenExpressPayWindow(store, order, { at: rejectedAt, id });
       } else {
         order.paymentStatus = "initial_payment_confirmed";
       }
@@ -7182,7 +7241,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         detail: { amountMinor: installment.amountMinor, source: "manual_ops" },
         reason,
       });
-      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason });
+      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason, retryBy });
       queueOrderInvalidate(store, order, ["orders"]);
       await save(store);
       return send(res, 200, { order: await publicOrder(order, user, store) });
@@ -7195,6 +7254,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
+      if (paymentDecisionMovesCancelledOrder(order, installmentCode)) return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (!installment || installment.status !== "pending_confirmation") {
@@ -7670,7 +7730,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
       }
       if (next === 'rider_assigned' && user.role === 'rider') {
-        if (reconcileDispatchOffers(store, { at: now(), id, audit })) await save(store);
+        if (reconcileDispatchOffers(store, { at: now(), id, audit, allocate: false })) await save(store);
         requireDispatchOffer(store, order, user.id, body.offerId, now());
       }
       if (next === "rider_assigned") {
@@ -7691,11 +7751,34 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
       }
       if (next === "cancelled") {
-        const reason = String(body.reason || "").trim();
+        if (body.reason != null && typeof body.reason !== "string" || /\u0000/.test(body.reason || "") || !String(body.reason || "").isWellFormed()
+          || String(body.reason || "").length > CANCELLATION_REASON_MAX) {
+          return send(res, 400, { error: "cancellation_reason_invalid",
+            message: `Write the reason as plain text of at most ${CANCELLATION_REASON_MAX} characters.` });
+        }
+        // C0 and C1 control characters become spaces; the client reads this text in a notice.
+        const reason = String(body.reason || "").replace(/[\u0001-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
+        body.reason = reason;
         if (!reason) {
           return send(res, 400, {
             error: "cancellation_reason_required",
             message: "Say why this order is being cancelled. The client is told, and the record has to explain itself later.",
+          });
+        }
+        // A receipt still waiting would be stranded on a closed order: decide it first.
+        const pendingInstallment = isOps(user) && pendingPaymentDecision(order);
+        if (pendingInstallment) {
+          return send(res, 409, {
+            error: "payment_decision_pending",
+            message: "A payment receipt is waiting. Reject it if no matching transfer arrived, or confirm it and then cancel with a refund.",
+            installment: pendingInstallment,
+            basketId: basketForOrder(store, order.id)?.id || null,
+          });
+        }
+        if (isOps(user) && UNPAID_CANCEL_STATES.includes(order.state) && collectionOnOrder(store, order)) {
+          return send(res, 409, {
+            error: "payment_confirmed_refund_required",
+            message: "This order has a confirmed payment. Cancel it through the refund request route.",
           });
         }
         // Refunding is still a manual transfer. This records the decision, who
@@ -7703,6 +7786,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // has.
         order.cancelledAt = now();
         order.cancelledBy = user.id;
+        // A staff cancel never forfeits the client's voucher, even when the same person is the client.
+        if (isOps(user)) releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }
@@ -8096,7 +8181,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
       }
-      notifyOrderParties(store, order, { createId: id, at: order.updatedAt });
+      const notified = notifyOrderParties(store, order, { createId: id, at: order.updatedAt });
+      if (next === "cancelled" && UNPAID_CANCEL_STATES.includes(previousState)) closeUnpaidOrder(store, order, notified, { at: order.updatedAt, id });
       if (next === "needs_qa") {
         notifyOpsJobNeedsQa(store, order, { createId: id, at: order.updatedAt });
       }
@@ -9132,9 +9218,16 @@ let dispatchOffersBusy = false;
 async function dispatchOffersDue(includeWaiting = false) {
   return (await database.query(`SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
     AND state = 'ready_for_dispatch' AND rider_id IS NULL AND (
-      ($2::boolean AND (data->'dispatchOffer' IS NULL OR data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')))
+      ($2::boolean AND (data->'dispatchOffer' IS NULL OR (data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')
+        AND NOT data->'dispatchOffer' ? 'retryHeld')))
       OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)) LIMIT 1`,
-  [now(), includeWaiting])).rowCount > 0;
+  [now(), includeWaiting])).rowCount > 0
+    || (await database.query(DISPATCH_RETRY_DUE_SQL, [now()])).rowCount > 0;
+}
+/** A rider's offer read: its own pending re-offers, or an exhausted order from before re-offers. */
+async function riderReofferDue(riderId) {
+  return (await database.query(RIDER_REOFFER_DUE_SQL, [now(), riderId])).rowCount > 0
+    || (await database.query(LEGACY_EXHAUSTED_SQL)).rowCount > 0;
 }
 async function sweepDispatchOffers(includeWaiting = false) {
   if (dispatchOffersBusy) return;

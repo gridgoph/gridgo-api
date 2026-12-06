@@ -6,6 +6,10 @@ import { analysisKey, queueColourRequest, COLOUR_TYPES } from './colour-analysis
 
 const fail = code => {throw new PricingError(400,code,code);};
 export const EXPRESS_PLAN_SIZES = ['20x30','24x36','30x40','a2','a1','a0'];
+// 36x42 is the sheet Davao shops call A0 (CEO Q6). Only an Add products table
+// prices it, and only while addProducts.enabled is on is it a Plans paper.
+export const TABLE_PLAN_SIZES = [...EXPRESS_PLAN_SIZES,'36x42'];
+export const expressPlanSizes = settings => settings?.addProducts?.enabled===true?TABLE_PLAN_SIZES:EXPRESS_PLAN_SIZES;
 export const EXPRESS_LIGHT_DEFAULT_BPS = 2500;
 export function expressDocumentTier(bps,lightMaxBps=EXPRESS_LIGHT_DEFAULT_BPS) {
  if(!Number.isSafeInteger(bps)||bps<0||bps>10000||!Number.isSafeInteger(lightMaxBps)||lightMaxBps<0||lightMaxBps>10000)fail('invalid_colour_result');
@@ -17,14 +21,14 @@ export function selectedPageNumbers(total,range) {
  if(!selected.range)return Array.from({length:total},(_,i)=>i+1);
  return selected.range.split(',').flatMap(part=>{const [a,b=a]=part.trim().split('-').map(Number);return Array.from({length:b-a+1},(_,i)=>a+i);});
 }
-export function normalizeExpressPrint(input,productType='documents') {
+export function normalizeExpressPrint(input,productType='documents',settings=null) {
  const orientation=input.orientation??'auto',layout=input.layout;
  if(!['auto','portrait','landscape'].includes(orientation))fail('invalid_express_orientation');
  if(!PRINT_LAYOUTS.includes(layout))fail('invalid_print_layout');
  if(!['one','two'].includes(input.sides))fail('invalid_express_print');
  const common={productType,paper:input.paper,sides:input.sides,orientation,layout,pageRange:selectDocumentPages(Number.MAX_SAFE_INTEGER,input.pageRange??null).range};
  if(productType==='plans') {
-  if(!EXPRESS_PLAN_SIZES.includes(input.paper)||input.sides!=='one')fail('invalid_express_plan');
+  if(!expressPlanSizes(settings).includes(input.paper)||input.sides!=='one')fail('invalid_express_plan');
   if(!['whiteprint','blue_ink','blue_paper'].includes(input.planType))fail('invalid_express_plan');
   if(input.planType==='whiteprint'?!['bw','colour'].includes(input.colour):input.colour!=='blue')fail('invalid_express_plan_colour');
   return {...common,planType:input.planType,colour:input.colour,ink:input.planType==='whiteprint'?input.colour:'blue',paperColour:input.planType==='blue_paper'?'blue':'white'};
@@ -52,7 +56,7 @@ export function priceExpressPages(pages,print,prices,lightMaxBps=EXPRESS_LIGHT_D
  return {pages:rows,subtotalMinor:Number(subtotal),counts:Object.fromEntries(['bw','light','full'].map(tier=>[tier,rows.filter(p=>p.tier===tier).length]))};
 }
 export function expressPrintRequest(settings,input,productType) {
- const print=normalizeExpressPrint(input,productType);
+ const print=normalizeExpressPrint(input,productType,settings);
  const paper=parsePaperSize(print.paper);
  return {version:2,layout:print.layout,paper:{widthMilli:paper.widthMilli,heightMilli:paper.heightMilli},orientation:print.orientation,
   thresholds:colourSettings(settings),express:{...print,lightMaxBps:settings?.expressLightColourMaxBps??EXPRESS_LIGHT_DEFAULT_BPS}};
@@ -65,7 +69,7 @@ export function resolveExpressPrintRequest(settings,file,input,productType) {
   if(typeof input.previewKey!=='string'||!/^[a-f0-9]{64}$/.test(input.previewKey))fail('invalid_express_preview_key');
   const previous=file.colourAnalyses?.find(row=>row.key===input.previewKey&&row.request?.version===2&&row.request?.express);
   if(!previous)throw new PricingError(409,'express_preview_required','Review the prepared print settings.');
-  request=expressPrintRequest({colourDetection:previous.request.thresholds,expressLightColourMaxBps:previous.request.express.lightMaxBps},input,productType);
+  request=expressPrintRequest({colourDetection:previous.request.thresholds,expressLightColourMaxBps:previous.request.express.lightMaxBps,addProducts:settings?.addProducts},input,productType);
   if(analysisKey(request)!==input.previewKey)throw new PricingError(409,'express_preview_required','Review the prepared print settings.');
  }
  return {request,key:analysisKey(request)};

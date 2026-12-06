@@ -84,6 +84,8 @@ test('production prompt, role privacy, same-zone one change, immutable snapshots
   for (const userId of ['ops', 'admin']) assert.ok(stored.notifications.some(n => n.userId === userId && n.type === 'delivery_pin_changed'));
   assert.ok(stored.auditLog.some(a => a.action === 'order.delivery_pin_changed'));
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   const accepted = await api('rider', 'POST', '/dispatch/order/accept', {});
   assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
   assert.deepEqual(accepted.body.order.dropoff, point(2));
@@ -106,6 +108,8 @@ test('higher-zone proof holds dispatch; verified payment atomically applies pin 
   const submitted = await api('client', 'POST', route('payment'), { expectedVersion: proposed.version, proofFileId: 'payment', reference: 'TOPUP-1' });
   assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   assert.equal((await api('rider', 'POST', '/dispatch/order/accept', {})).status, 409);
   const body = { expectedVersion: submitted.body.deliveryPin.version, amountMinor: proposed.change.feeDifferenceMinor, reason: 'Transfer verified' };
   const confirmed = await api('ops', 'POST', route('payment/confirm'), body, { key: 'verify-once' });
@@ -164,6 +168,8 @@ test('lower-zone credit uses reserved manual refund without cancelling work or s
   assert.equal(orderRead.refundHold, false);
   assert.equal(orderRead.refundDisposition, null);
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   assert.equal((await api('rider', 'POST', '/dispatch/order/accept', {})).status, 200);
   const cancellation = await api('client', 'POST', '/orders/order/refund-requests', { kind: 'cancellation', reason: 'Cancel after delivery credit' });
   assert.equal(cancellation.status, 201, JSON.stringify(cancellation.body));
@@ -189,6 +195,8 @@ test('unanswered prompt and unpaid proposal do not prevent dispatch and cannot c
   const { db, api, pin, before } = await setup(t);
   await change(api, pin, 8);
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   const accepted = await api('rider', 'POST', '/dispatch/order/accept', {});
   assert.equal(accepted.status, 200);
   assert.deepEqual(accepted.body.order.dropoff, before.dropoff);
@@ -222,6 +230,8 @@ test('Out of Zone decrease preserves released shop pay, permits remaining stages
     await saveStore(db, store);
   });
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   const accepted = await api('rider', 'POST', '/dispatch/order/accept', {});
   assert.equal(accepted.status, 200);
   assert.equal(accepted.body.order.effectiveTotalMinor, undefined);
@@ -250,6 +260,8 @@ test('preview locks settings, bad proof and stale versions fail; rejection unloc
   const rejected = await api('ops', 'POST', route('payment/reject'), { expectedVersion: submit.body.deliveryPin.version, reason: 'No matching transfer' });
   assert.equal(rejected.status, 200);
   await ready(db);
+  // The rider app reads its offers before accepting; an accept never makes the reservation.
+  await api('rider', 'GET', '/dispatch/offers');
   const accept = await api('rider', 'POST', '/dispatch/order/accept', {});
   assert.equal(accept.status, 200);
   assert.deepEqual(accept.body.order.dropoff, before.dropoff);

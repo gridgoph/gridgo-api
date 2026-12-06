@@ -1,3 +1,4 @@
+import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -108,7 +109,7 @@ const TABLES = [
   { name: "taxonomy_category_aliases", keys: ["code"], columns: ["code", "category_code", "position", "data"] },
   { name: "taxonomy_subcategories", keys: ["id"], columns: ["id", "code", "category_code", "name", "active", "sort_order", "position", "data"] },
   { name: "product_templates", keys: ["id"], columns: ["id", "subcategory_code", "active", "version", "data"] },
-  { name: "add_products_services", keys: ["id"], columns: ["id", "subcategory_code", "active", "version", "data"] },
+  { name: "add_products_services", keys: ["id"], columns: ["id", "subcategory_code", "active", "version", "seeded_version", "data"] },
   { name: "product_setup_requests", keys: ["id"], columns: ["id", "supplier_id", "kind", "status", "version", "created_at", "updated_at", "data"] },
   { name: "product_type_requests", keys: ["id"], columns: ["id", "supplier_id", "category_code", "name", "description", "status", "reason", "product_type_code", "version", "created_at", "updated_at", "reviewed_at", "reviewed_by"] },
   { name: "taxonomy_materials", keys: ["id"], columns: ["id", "code", "name", "category_codes", "active", "position", "data"] },
@@ -120,7 +121,7 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
@@ -529,7 +530,7 @@ function rowsFromStore(store) {
       updated_at: request.updatedAt, reviewed_at: request.reviewedAt ?? null, reviewed_by: request.reviewedBy ?? null });
   }
   for (const template of store.productTemplates || []) rows.product_templates.push({ id: template.id, subcategory_code: template.subcategoryCode, active: template.active !== false, version: template.version, data: without(template, ["id", "subcategoryCode", "active", "version"]) });
-  for (const service of store.addProductsServices || []) rows.add_products_services.push({ id: service.id, subcategory_code: service.subcategoryCode, active: service.active !== false, version: service.version, data: without(service, ["id", "subcategoryCode", "active", "version"]) });
+  for (const service of store.addProductsServices || []) rows.add_products_services.push({ id: service.id, subcategory_code: service.subcategoryCode, active: service.active !== false, version: service.version, seeded_version: service.seededVersion ?? null, data: without(service, ["id", "subcategoryCode", "active", "version", "seededVersion"]) });
   for (const request of store.productSetupRequests || []) rows.product_setup_requests.push({ id: request.id, supplier_id: request.supplierId, kind: request.kind, status: request.status, version: request.version, created_at: request.createdAt, updated_at: request.updatedAt, data: without(request, ["id", "supplierId", "kind", "status", "version", "createdAt", "updatedAt"]) });
   for (const item of (store.catalogItems || [])) {
     rows.supplier_catalog_items.push({
@@ -541,6 +542,7 @@ function rowsFromStore(store) {
       subcategory_code: item.subcategoryCode, name: item.name, description: item.description || "",
       base_price_minor: money(item.basePriceMinor, "catalogItem.basePriceMinor"),
       pricing_unit: item.pricingUnit || "per_unit", package_qty: item.packageQty ?? null,
+      unit_name: item.unitName ?? null,
       measure_unit: item.measureUnit ?? null,
       minimum_width_milli: item.minimumWidthMilli ?? null,
       minimum_height_milli: item.minimumHeightMilli ?? null,
@@ -3591,7 +3593,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     productTypeCode: row.product_type_code, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
     reviewedAt: row.reviewed_at, reviewedBy: row.reviewed_by }));
   store.productTemplates = loaded.product_templates.map(row => ({ ...row.data, id: row.id, subcategoryCode: row.subcategory_code, active: row.active, version: row.version }));
-  store.addProductsServices = loaded.add_products_services.map(row => ({ ...row.data, id: row.id, subcategoryCode: row.subcategory_code, active: row.active, version: row.version }));
+  store.addProductsServices = loaded.add_products_services.map(row => ({ ...row.data, id: row.id, subcategoryCode: row.subcategory_code, active: row.active, version: row.version, seededVersion: row.seeded_version ?? null }));
   store.productSetupRequests = loaded.product_setup_requests.map(row => ({ ...row.data, id: row.id, supplierId: row.supplier_id, kind: row.kind, status: row.status, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at }));
   store.catalogItems = orderedBy(loaded.supplier_catalog_items, "supplier_id", "sort_order", "id").map((row) => {
     const item = {
@@ -3619,6 +3621,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
       version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
     };
     present(item, "templateData", row.template_data);
+    present(item, "unitName", row.unit_name);
     present(item, "suspendReason", row.suspend_reason);
     present(item, "suspendedAt", row.suspended_at);
     present(item, "suspendedBy", row.suspended_by);
@@ -4022,8 +4025,46 @@ async function upsertChanged(database, table, before, current) {
   }
 }
 
-export async function saveStore(database, store) {
+/**
+ * Option labels are unique per group under an immediate expression index, so
+ * relabelled rows first take a placeholder carrying their own ID (a swap of two
+ * labels would otherwise collide row by row). IDs, and so cart references,
+ * stay. A label the database still refuses is the validator's clean 400.
+ */
+async function saveCatalogOptions(database, table, before, current) {
+  try {
+    for (const [key, row] of current) {
+      const prior = before.get(key);
+      if (!prior || prior.label === row.label) continue;
+      await database.query("UPDATE supplier_catalog_options SET label = $2 WHERE id = $1", [row.id, `\u2060relabel\u2060${row.id}`.slice(0, 100)]);
+    }
+    await upsertChanged(database, table, before, current);
+  } catch (error) {
+    const duplicate = error?.code === "23505" && error.constraint === "supplier_catalog_option_label_uidx";
+    const invalid = error?.code === "23514" && error.table === "supplier_catalog_options";
+    if (!duplicate && !invalid) throw error;
+    throw new CatalogError(400, "template_option_label_invalid",
+      duplicate ? "Two options would have the same name. Rename one and save again." : "An option name is empty or longer than 100 characters.",
+      { reason: duplicate ? "duplicate" : "too_long" });
+  }
+}
+
+/**
+ * `tables`, when given, is the complete list of tables this save writes
+ * directly; it issues no INSERT, UPDATE or DELETE against any other table,
+ * whatever the store holds for it. The reference seed uses it so that loading
+ * the whole store (which re-derives listing durations from shop hours) is
+ * never persisted. It is a direct-write boundary only: database triggers and
+ * foreign-key actions still run when an allowed row changes (renaming a
+ * subcategory rewrites its listings' search text, and a code change can
+ * cascade into them), so review those side effects before a reference update
+ * changes existing rows.
+ */
+export async function saveStore(database, store, { tables: only } = {}) {
   if (notificationReadStores.has(store)) throw new Error('Projection stores are read-only');
+  const unknown = only && only.filter((name) => !TABLES.some((table) => table.name === name));
+  if (unknown?.length) throw new Error(`saveStore: unknown tables ${unknown.join(', ')}`);
+  const written = only ? TABLES.filter((table) => only.includes(table.name)) : TABLES;
   if (!database.inWriteTransaction()) throw new Error("saveStore requires an active write transaction");
   for(const order of store.orders||[])order.clientPayment??=clientPaymentSnapshot(order);
   enforceReviewData(store, originalDomainStore(store));
@@ -4052,12 +4093,12 @@ export async function saveStore(database, store) {
       }
     }
   }
-  const maps = new Map(TABLES.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));
-  for (const table of [...TABLES].reverse()) {
+  const maps = new Map(written.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));
+  for (const table of [...written].reverse()) {
     const { before, current } = maps.get(table.name);
     await deleteMissing(database, table, before, current);
   }
-  for (const table of TABLES) {
+  for (const table of written) {
     const { before, current } = maps.get(table.name);
     if (table.name === "order_line_items") {
       // New (or still-open) lines must land with snapshot_finalized=false, then
@@ -4074,11 +4115,15 @@ export async function saveStore(database, store) {
       await upsertChanged(database, table, before, toWrite);
       continue;
     }
+    if (table.name === "supplier_catalog_options") {
+      await saveCatalogOptions(database, table, before, current);
+      continue;
+    }
     await upsertChanged(database, table, before, current);
   }
   // Finalize new snapshots only after their children have been written.
   const lines = maps.get("order_line_items");
-  for (const [key, row] of lines.current) {
+  for (const [key, row] of lines?.current || []) {
     if (row.snapshot_finalized && !lines.before.get(key)?.snapshot_finalized) {
       await database.query("UPDATE order_line_items SET snapshot_finalized = true WHERE id = $1", [row.id]);
     }
@@ -4087,9 +4132,13 @@ export async function saveStore(database, store) {
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (completeTransaction && productionHoursSynchronized(store)) {
+  if (!only && completeTransaction && productionHoursSynchronized(store)) {
     await database.query(`UPDATE store_production_normalization SET dirty=false
       WHERE singleton AND dirty AND pg_current_xact_id()::text=$1`, [completeTransaction]);
+  }
+  if (only) {
+    // What was not written still stands in the database as the baseline has it.
+    for (const table of TABLES) if (!only.includes(table.name)) currentRows[table.name] = baselineRows[table.name] || [];
   }
   if (scope) scope.rawRows = structuredClone(currentRows);
   if (Object.hasOwn(store, BASELINE)) {
@@ -4193,7 +4242,7 @@ function catalogHitsCte() {
              item.file_format_mode, item.active, item.sort_order, item.version,
              item.created_at, item.updated_at, item.search_text, item.search_tsv,
              item.printer_max_width_feet, item.print_layouts, item.express, item.production_time_review_reasons, item.review_status, item.review_reason, item.reviewed_at, item.reviewed_by, item.approved_snapshot,
-             item.suspend_reason, item.suspended_at,
+             item.suspend_reason, item.suspended_at, item.unit_name,
              COALESCE(item.turnaround_minutes / 60.0, item.turnaround_hours, service.standard_turnaround_minutes / 60.0, service.standard_turnaround_hours, service.turnaround_minutes / 60.0, service.turnaround_hours)::double precision
                AS effective_hours
         FROM supplier_catalog_items item
@@ -4271,6 +4320,7 @@ function catalogItemFromListRow(row) {
     basePriceMinor: row.base_price_minor,
     pricingUnit: row.pricing_unit,
     packageQty: row.package_qty,
+    ...(row.unit_name == null ? {} : { unitName: row.unit_name }),
     measureUnit: row.measure_unit ?? null,
     minimumWidthMilli: row.minimum_width_milli ?? null,
     minimumHeightMilli: row.minimum_height_milli ?? null,

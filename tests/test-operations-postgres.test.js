@@ -492,3 +492,20 @@ test('test operations streams deliver only review-data events', { skip: !DATABAS
   clean('support chat stream', chat);
   assert.match(chat, /Review needs help/);
 });
+
+test('test operations cancels an unpaid review order only; a real unpaid order stays for real Operations', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, store => {
+    for (const order of store.orders) {
+      Object.assign(order, { state: 'awaiting_initial_payment', riderId: null });
+      order.payments.initial = { ...order.payments.initial, status: 'not_submitted' };
+    }
+    for (const key of ['claims', 'issues', 'escalations', 'refundRequests']) store[key] = [];
+  });
+  const cancel = (actor, orderId) => api(actor, 'POST', `/orders/${orderId}/transition`, { state: 'cancelled', reason: 'The client never paid' });
+  const real = await cancel('ops', `${REAL}order`);
+  assert.ok([403, 404].includes(real.status), JSON.stringify(real.body));
+  clean('refused real cancel', JSON.stringify(real.body));
+  assert.equal((await loadStore(db)).orders.find(row => row.id === `${REAL}order`).state, 'awaiting_initial_payment');
+  assert.equal(checked(await cancel('ops', 'order')).order.state, 'cancelled');
+  assert.equal(checked(await cancel(`${REAL}ops`, `${REAL}order`)).order.state, 'cancelled');
+});
