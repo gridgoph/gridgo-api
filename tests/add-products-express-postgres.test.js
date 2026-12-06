@@ -425,3 +425,97 @@ test("B5: at night a file-aware quote uses the listing that does the work for th
   assert.deepEqual([(await charged(docInput("doc_bw", "long"))).catalogItemId], ["old_docs_supplier"]);
   assert.equal(await card(docInput("doc_bw", "a4")), null, "the table's two hours do not fit the window");
 });
+
+// Confirmation of https://github.com/gridgoph/gridgo-api/pull/581 at 337e750:
+// each file is priced by exactly one listing; a named listing is only a hint;
+// no borrowing across a table; the switch is a true off switch.
+
+test("B1: naming the table for a file it cannot fully price resolves to the older listing that can", { skip }, async (t) => {
+  const { card, charged, save, approve } = await setup(t, { mutate: (s) => oldListing(s) });
+  const item = await save(documents({ "bw.a4": 3, "full.a4": 15 }));
+  await approve(item.id);
+  const named = { ...docInput("doc_mix", "a4"), catalogItemId: item.id };
+  const plain = await card(docInput("doc_mix", "a4"), "documents", "supplier", { acceptFirst: true });
+  const shown = await card(named, "documents", "supplier", { acceptFirst: true });
+  assert.ok(shown, "the named table does not hide the shop");
+  assert.deepEqual([shown.price, shown.readyAt, shown.quote.totalMinor], [plain.price, plain.readyAt, plain.quote.totalMinor]);
+  const paid = await charged(named);
+  assert.deepEqual([paid.catalogItemId, paid.supplierSubtotalMinor, paid.order.totalMinor], ["old_docs_supplier", 2600, plain.quote.totalMinor]);
+});
+
+// An older listing priced by its options: Colour only, no B&W, no Express rows.
+function colourOnlyListing(s) {
+  oldListing(s);
+  const old = s.catalogItems.find((i) => i.id === "old_docs_supplier");
+  delete old.expressPricing;
+  old.basePriceMinor = 1200;
+  s.catalogOptionGroups.push({ id: "old_colour_supplier", catalogItemId: old.id, name: "Colour", kind: "spec", required: true, selectionMode: "single", sortOrder: 1, createdAt: AT, updatedAt: AT });
+  s.catalogOptions.push({ id: "old_colour_full_supplier", optionGroupId: "old_colour_supplier", label: "Full colour", priceModifierMinor: 0, active: true, sortOrder: 0, createdAt: AT, updatedAt: AT });
+}
+
+test("B3: a table's rows are never lent to an older listing's quote: a mixed file neither can price whole is not offered", { skip }, async (t) => {
+  const { card, charged, save, approve } = await setup(t, { mutate: colourOnlyListing });
+  const before = [await card(docInput("doc_mix", "a4")), (await charged(docInput("doc_mix", "a4"))).status];
+  assert.deepEqual(before, [null, 409], "control: before the table the mixed file is not offered");
+  assert.equal((await charged(docInput("doc_full", "a4"))).supplierSubtotalMinor, 1200, "control: the older listing prints colour");
+  const item = await save(documents({ "bw.a4": 3 }));
+  await approve(item.id);
+  assert.equal(await card(docInput("doc_mix", "a4")), null);
+  assert.equal((await charged(docInput("doc_mix", "a4"))).status, 409);
+  // Each listing still prices the files it can price whole.
+  assert.deepEqual([(await charged(docInput("doc_bw", "a4"))).catalogItemId, (await charged(docInput("doc_full", "a4"))).catalogItemId], [item.id, "old_docs_supplier"]);
+});
+
+async function setSwitch(db, enabled) {
+  await db.transaction(async () => {
+    const st = await loadStore(db);
+    st.settings.addProducts.enabled = enabled;
+    await saveStore(db, st);
+  });
+}
+
+test("B4: switched off after a table was approved, Express answers from the older listing as on dev; switched on, the table returns untouched", { skip }, async (t) => {
+  const { db, api, check, card, charged, save, approve } = await setup(t, { enabled: false, mutate: (s) => { s.settings.expressAskPriceVisible = true; oldListing(s); } });
+  const directory = async () => check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}`), 200)
+    .shops.find((shop) => shop.supplierId === "supplier");
+  const a3Pin = async () => check(await api("client", "POST", "/express/shops", { files: [docInput("doc_bw", "a3")], location, fulfillmentMode: "pickup", productType: "documents", acceptFirst: true }), 200)
+    .shops.some((shop) => shop.supplierId === "supplier" && shop.askPrice === true);
+  const read = async () => {
+    const shop = await card(docInput("doc_bw", "a4"));
+    return { price: shop.price, readyAt: shop.readyAt, ids: (await directory()).catalogItemIds, directoryReady: (await directory()).readyAt, a3Pin: await a3Pin() };
+  };
+  const off = await read();
+  assert.deepEqual([off.price.perPageMinor, off.ids, off.a3Pin], [500, ["old_docs_supplier"], true]);
+
+  await setSwitch(db, true);
+  const item = await save(documents({ "bw.a4": 3 }, { readyTime: 15 }));
+  await approve(item.id);
+  const on = await read();
+  assert.deepEqual([on.price.perPageMinor, on.ids, on.a3Pin], [300, [item.id, "old_docs_supplier"], false]);
+  const row = async () => JSON.stringify((await db.query("SELECT * FROM supplier_catalog_items WHERE id = $1", [item.id])).rows)
+    + JSON.stringify((await db.query("SELECT * FROM supplier_catalog_express_prices WHERE catalog_item_id = $1 ORDER BY 1,2,3,4", [item.id])).rows);
+  const saved = await row();
+
+  await setSwitch(db, false);
+  assert.deepEqual(await read(), off, "switched off: price, ready time, listing order and Ask price as before the table");
+  const paid = await charged(docInput("doc_bw", "a4"));
+  assert.deepEqual([paid.catalogItemId, paid.supplierSubtotalMinor], ["old_docs_supplier", 500]);
+  const named = await api("client", "POST", "/express/drafts", { files: [{ ...docInput("doc_bw", "a4"), catalogItemId: item.id }], location, fulfillmentMode: "pickup", productType: "documents", acceptFirst: true, supplierId: "supplier" });
+  assert.equal(named.status, 409, "the table cannot be named while the switch is off");
+  assert.equal(await row(), saved, "nothing is rewritten while off");
+
+  await setSwitch(db, true);
+  assert.equal((await card(docInput("doc_bw", "a4"))).price.perPageMinor, 300, "switched on again, the table returns");
+  assert.equal(await row(), saved);
+});
+
+test("B4: a shop with only a table listing is off Express while the switch is off", { skip }, async (t) => {
+  const { db, api, check, card, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 3 }));
+  await approve(item.id);
+  assert.equal((await card(docInput("doc_bw", "a4"))).price.perPageMinor, 300);
+  await setSwitch(db, false);
+  assert.equal(await card(docInput("doc_bw", "a4")), null);
+  const shops = check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}`), 200).shops;
+  assert.ok(!shops.some((shop) => shop.supplierId === "supplier" && (shop.catalogItemIds || []).includes(item.id)));
+});

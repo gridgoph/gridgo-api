@@ -11,7 +11,7 @@ import { groupExpressMoved, cancelGroupExpressOrder } from './group-express-reco
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { staffExpressProjection } from './shop-staff-order.js';
 import { assertDocumentRequest } from './document-capabilities.js';
-import { isTableExpressItem, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
+import { isTableExpressItem, tableExpressLive, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -109,7 +109,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     // Table first (option A): the shop's Add products table prices every box it filled.
-    const listings=tableFirstExpressListings((store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item)
+    const listings=tableFirstExpressListings((store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item) && tableExpressLive(store,item)
       && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true})));
     if(!listings.length) continue;
     const jobsAhead=shopJobsAhead(store,supplierId);

@@ -629,8 +629,11 @@ Server part 3 (plan PR S3). A save of a service with `express: "documents"`
 or `"plans"` (Document printing, Plans) also writes **that listing's** Express
 price rows from the same boxes, so the table is the one place a shop enters
 them. Engine side: `docs/EXPRESS_API.md#express-prices-from-an-add-products-table`.
-While `addProducts.enabled` is off the save is refused, so nothing is written
-and Express answers as before.
+While `addProducts.enabled` is off the save is refused, nothing is written,
+and Express answers as before: a table listing (even one approved with Express
+rows while the switch was on) takes no part in Express, so a shop with only a
+table listing is off Express until the switch is on again; nothing is
+rewritten either way.
 
 | Box | Express price row |
 | --- | --- |
@@ -673,7 +676,7 @@ and Express answers as before.
   prices, an Ask price answer or a signup listing) keeps it exactly as it is:
   the first save creates a separate listing and nothing converts, rewrites or
   re-prices the older one. On Express the table comes first (decided 6 Dec
-  2026). One file is priced by ONE listing. The table listing prices a file when its approved table has a filled box for everything that file needs (its paper and every tier actually present in the print; for Plans its type, ink and size). Only when the table cannot price the whole file does the shop's older listing price it, as a whole, if it can. An order never mixes prices from two listings. So a print the table cannot price is still offered at the
+  2026). Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. So a print the table cannot price is still offered at the
   older listing's price if it has one, until the shop hides that listing (or
   the app's Replace step exists).
 - No deploy, migration or seed writes any of this: Express rows appear only

@@ -1,5 +1,5 @@
 import { appendAudit } from './audit.js';
-import { approvedExpressTable, isTableExpressItem } from './add-products-express.js';
+import { approvedExpressTable, isTableExpressItem, tableExpressLive } from './add-products-express.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { declaredDocumentRequestSupported } from './document-capabilities.js';
@@ -54,7 +54,7 @@ function configListing(config, item) {
 }
 
 function hasLivePrice(store, supplierId, config, files, at, clientId) {
-  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
+  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item) && tableExpressLive(store, item)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
   if (!files?.length && config.pricePath) {
     return listings.some(item => Object.keys(item.expressPricing?.[config.type] || {}).length > 0);
@@ -88,7 +88,7 @@ function established(store, supplierId, key, productType) {
     // An Add products table of this product establishes every key of it, priced or left empty.
     && (row.templateData?.expressAskPrice === key
       // An approved Add products table with Express rows (S3) establishes every key of its product.
-      || approvedExpressTable(row) && row.templateData.addProductsExpress === productType));
+      || approvedExpressTable(store, row) && row.templateData.addProductsExpress === productType));
 }
 
 // All or nothing: a request is askable only when no part of it is priced or
@@ -143,7 +143,7 @@ export function directoryOffersPaper(store, supplierId, config, paper, at) {
 }
 
 export function directoryListingOffersPaper(store, item, config, paper, at) {
-  return listingExpress(item) && configListing(config, item)
+  return listingExpress(item) && tableExpressLive(store, item) && configListing(config, item)
     && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
     && listingOffersPaper(store, item, config, paper);
 }

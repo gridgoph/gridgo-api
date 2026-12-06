@@ -30,6 +30,16 @@ export function isTableExpressItem(item) {
   return Boolean(item?.templateData?.addProductsServiceId && item.templateData.addProductsExpress);
 }
 
+/**
+ * Whether a listing may take part in Express at all: every older listing, and
+ * an Add products table only while `addProducts.enabled` is on. With the
+ * switch off a table takes no part in pricing, listing order, ready time or
+ * Ask price, and nothing about it is rewritten; turned on, it returns as saved.
+ */
+export function tableExpressLive(store, item) {
+  return !isTableExpressItem(item) || store?.settings?.addProducts?.enabled === true;
+}
+
 /** Whether a table listing has any Express price row to sell from. */
 export function tableExpressPriced(item) {
   const pricing = item?.expressPricing;
@@ -132,7 +142,8 @@ export function tableExpressOptions(store, item, print, { unpriced = false, tier
  * table saved with Express price rows (S3). A table saved before that (S2:
  * `express` false, no rows) is not, whatever its review state.
  */
-export function approvedExpressTable(item) {
+export function approvedExpressTable(store, item) {
+  if (!tableExpressLive(store, item)) return false;
   const approved = item?.approvedSnapshot ? item.approvedSnapshot.item : (item?.reviewStatus ?? "approved") === "approved" ? item : null;
   return Boolean(approved && isTableExpressItem(approved) && approved.express === true && tableExpressPriced(approved));
 }
@@ -142,17 +153,22 @@ export function approvedExpressTable(item) {
  * 2026, option A, as restated in review): one file is priced by ONE listing.
  * The shop's table listing prices the file when its approved table has a
  * filled box for everything the file needs (its paper and every tier present
- * in the print; for Plans its type, ink and size). Only when the table cannot
- * price the whole file does another listing price it, as a whole: the one the
- * caller named, else the first that can. An order never mixes two listings.
- * `prices(item)` answers whether a listing can price the file.
- * Used by the map card, the quote and the draft (checkout keeps the draft's).
+ * in the print; for Plans its type, ink and size). Otherwise an older listing
+ * prices the whole file if it alone can; otherwise the shop is not offered for
+ * that file. Every page charge of the file comes from that one listing. Each
+ * file of an order is resolved on its own, so two files may use two listings
+ * of one shop. A `named` listing is only a hint: it is preferred among the
+ * older listings that can price the file, never over the rule. `prices(item)`
+ * answers whether a listing can price the file. Used by the map card, the
+ * quote and the draft (checkout keeps the draft's listing).
  */
 export function expressListingForFile(candidates, named, prices) {
+  if (!candidates.some(isTableExpressItem)) return named ?? candidates.find(prices) ?? null; // as before tables
   const table = candidates.find((item) => isTableExpressItem(item) && prices(item));
   if (table) return table;
-  if (named) return named;
-  return candidates.find((item) => !isTableExpressItem(item) && prices(item)) ?? null;
+  if (named && !isTableExpressItem(named) && prices(named)) return named;
+  // None can: the named listing (or the first) answers why.
+  return candidates.find((item) => !isTableExpressItem(item) && prices(item)) ?? named ?? null;
 }
 
 /**

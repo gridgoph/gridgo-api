@@ -45,7 +45,8 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
   if(!prices&&isTableExpressItem(item))expressFail(409,'express_listing_configuration_required');
   if(!prices){
    const priceFor=mode=>{
-    const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&row.express&&row.subcategoryCode==='document_printing')];
+    // Older listings may share tiers as before; an Add products table never lends its rows.
+    const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&!isTableExpressItem(row)&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&row.express&&row.subcategoryCode==='document_printing')];
     for(const candidate of candidates)try{
      if(!publicCatalogItem(store,candidate,{at,express:true})||!candidate.printLayouts?.includes(input.layout))continue;
      const options=expressCatalogOptions(store,candidate,{...choice,colour:mode});

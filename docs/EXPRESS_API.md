@@ -1202,17 +1202,23 @@ the one place the shop enters those prices. Only that listing is written.
   an account hold keeps it off Express as for every listing.
 
 **A shop that also has an older Express listing (table first, decided 6 Dec
-2026).** One file is priced by ONE listing. The table listing prices a file when its approved table has a filled box for everything that file needs (its paper and every tier actually present in the print; for Plans its type, ink and size). Only when the table cannot price the whole file does the shop's older listing price it, as a whole, if it can. An order never mixes prices from two listings. The older listing is never changed.
+2026).** Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. The older listing is never changed.
 
-- This holds whatever `catalogItemId` a file names: a draft naming the older
-  listing for a file the table prices is priced, shown and checked out from the
-  table. One function decides it (`expressListingForFile`), for the map card,
-  the quote and the draft; checkout keeps the draft's listing.
+- A `catalogItemId` sent with a file is only a hint: the rule always applies
+  over the shop's listings. Naming the older listing for a file the table
+  prices gives the table; naming the table for a file it cannot fully price
+  gives the older listing that can (same card, ready time and charge as the
+  unnamed request). One function decides it (`expressListingForFile`), for the
+  map card, the quote and the draft; checkout keeps the draft's listing.
 - A mixed file with a tier the table leaves empty (e.g. a light page with Light
   colour empty) is priced whole by the older listing when it can price every
   page, so the card, the stored page charges and the total all come from that
   one listing. If no listing can price the whole file, the shop is not offered
   for it.
+- No borrowing across a table: a table's rows are never lent to another
+  listing's quote, and a table never borrows a tier from another listing. Older
+  listings of one service may still lend each other B&W or colour rates as
+  before this release.
 - So a paper or tier the shop left empty in its table can still be offered at
   the older listing's price, until the shop hides that listing (or the app's
   Replace step exists).
@@ -1228,10 +1234,15 @@ review) is established for every Ask price key of that product, priced or
 left empty, so it is never an Ask price pin for it. A table saved before this
 release (approved, `express` false, no rows) is not established.
 
-**The switch.** While `addProducts.enabled` is off, no table can be saved and
-every Express route answers as before this release: `36x42` is refused with
-`400 invalid_express_plan` on preview, map, draft and Ask price, and an earlier
-table without Express rows never counts.
+**The switch.** `addProducts.enabled` is a true off switch for all of this.
+While it is off, no table can be saved and every Express route answers as
+before this release: table listings take no part in Express pricing, listing
+order, ready time or Ask price (even an approved table with Express rows saved
+while the switch was on), clients get the older listing's approved price, and
+a shop with only a table listing is off Express; `36x42` is refused with
+`400 invalid_express_plan` on preview, map, draft and Ask price. Nothing is
+rewritten in either direction: turned on again, the table listing returns
+exactly as saved and approved.
 
 ### Plans
 
