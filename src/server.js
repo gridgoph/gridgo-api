@@ -9139,7 +9139,8 @@ let dispatchOffersBusy = false;
 async function dispatchOffersDue(includeWaiting = false) {
   return (await database.query(`SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
     AND state = 'ready_for_dispatch' AND rider_id IS NULL AND (
-      ($2::boolean AND (data->'dispatchOffer' IS NULL OR data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')))
+      ($2::boolean AND (data->'dispatchOffer' IS NULL OR (data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')
+        AND NOT data->'dispatchOffer' ? 'retryHeld')))
       OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)) LIMIT 1`,
   [now(), includeWaiting])).rowCount > 0
     || (await database.query(DISPATCH_RETRY_DUE_SQL, [now()])).rowCount > 0;

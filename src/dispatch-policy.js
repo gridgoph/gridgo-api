@@ -1,6 +1,6 @@
 import { deliveryPinPaymentPending } from './delivery-pin-policy.js';
 import { operatingHours } from './operating-hours.js';
-import { isOpenAt, addOpeningMilliseconds, defaultShopSchedule } from './availability.js';
+import { isOpenAt, weeklyWindows, defaultShopSchedule } from './availability.js';
 import { shopDispatchOpen } from './shop-dispatch-hours.js';
 import { isContainedPickup } from "./operational-model.js";
 import { refundHold, refundSettlementFor } from "./refund-policy.js";
@@ -31,30 +31,45 @@ export function riderOfferVisible(order, riderId, at = new Date().toISOString())
     && Date.parse(offer.expiresAt) > Date.parse(at);
 }
 
+/** Days searched for a shared opening, matching `nextShopDispatchAt`. */
+export const DISPATCH_REOPEN_HORIZON_DAYS = 366;
+/** Re-check after this long when no shared opening is found within the horizon. */
+export const DISPATCH_REOPEN_FALLBACK_MS = 24 * 3600_000;
+
 /**
- * The earliest moment hours alone may let this order dispatch again, or null
- * when something other than shop or platform hours blocks it (a hold, a state
- * change) or no opening is found. It is a wake time: the scheduler re-checks
- * the whole order then, so an early answer costs one check, never an offer.
+ * When an order blocked only by shop or platform hours may dispatch again:
+ * the first shared opening within the horizon, else a re-check 24 hours on.
+ * Null only when hours are not what blocks it (a hold, a state change), which
+ * the save that changes it handles. A shared opening always starts when one
+ * of the two calendars opens, so only those instants are tried, day by day.
  */
 export function dispatchHoursReopenAt(order, store, at) {
   if (!order || order.state !== 'ready_for_dispatch' || order.riderId || isContainedPickup(order)
     || (order.orderType === 'express' && order.fulfillmentMode === 'pickup') || dispatchWorkHeld(store, order)) return null;
-  const platform = order.operatingClock || order.orderType === 'express' ? operatingHours(store.settings).schedule : null;
+  const fallback = new Date(Date.parse(at) + DISPATCH_REOPEN_FALLBACK_MS).toISOString();
+  const calendars = [];
+  if (order.operatingClock || order.orderType === 'express') calendars.push(operatingHours(store.settings).schedule);
   const night = order.orderType === 'express' && order.expressOrder?.nightWindow;
   const shop = night ? order.shopClock?.schedule || defaultShopSchedule() : order.shopClock?.schedule;
-  let t = at;
-  try {
-    for (let step = 0; step < 32; step++) {
-      let next = platform ? addOpeningMilliseconds(platform, t, 0) : t;
-      if (!shopDispatchOpen(order, next)) {
-        const candidates = [addOpeningMilliseconds(shop, next, 0)];
-        if (night && night.startsAt > next) candidates.push(new Date(Date.parse(night.startsAt)).toISOString());
-        next = candidates.sort()[0];
+  if (shop) calendars.push(shop);
+  const candidates = new Set();
+  if (night && night.startsAt > at) candidates.add(new Date(Date.parse(night.startsAt)).toISOString());
+  const atMs = Date.parse(at);
+  for (const calendar of calendars) {
+    const offsetMs = (calendar.utcOffsetMinutes ?? 0) * 60_000;
+    const firstDay = Math.floor((atMs + offsetMs) / 86400_000) * 86400_000;
+    for (let day = 0; day <= DISPATCH_REOPEN_HORIZON_DAYS; day++) {
+      const localDay = firstDay + day * 86400_000;
+      const minutes = weeklyWindows(calendar, new Date(localDay).getUTCDay()).map(w => w.opensMinute);
+      if (calendar.extension?.day === new Date(localDay).toISOString().slice(0, 10)) minutes.push(calendar.extension.opensMinute);
+      for (const minute of minutes) {
+        const instant = localDay + minute * 60_000 - offsetMs;
+        if (instant > atMs) candidates.add(new Date(instant).toISOString());
       }
-      if (availableDispatch(order, store, next)) return next;
-      t = next === t ? new Date(Date.parse(t) + 60_000).toISOString() : next;
     }
-  } catch { /* an invalid or never-open calendar: no wake time */ }
-  return null;
+  }
+  try {
+    for (const candidate of [...candidates].sort()) if (availableDispatch(order, store, candidate)) return candidate;
+  } catch { /* an invalid calendar: fall back to a re-check */ }
+  return fallback;
 }

@@ -284,9 +284,11 @@ async function assertParkedCostsNothing({ api, db }, at = () => new Date().toISO
   await noDomainLockWanted(2500, async () => {
     // Two lifecycle sweeps (one-second test interval) and a rider read.
     await sleep(1200);
-    const read = await Promise.race([api('rider', 'GET', '/dispatch/offers'), sleep(1200).then(() => null)]);
-    assert.ok(read, 'the rider read waited for the domain lock');
+    const [read, board] = await Promise.race([Promise.all([api('rider', 'GET', '/dispatch/offers'), api('ops', 'GET', '/dispatch/offers')]),
+      sleep(1200).then(() => [null, null])]);
+    assert.ok(read && board, 'an offer read waited for the domain lock');
     assert.deepEqual(ok(read).offers, []);
+    ok(board);
   });
   assert.equal(await rowVersion(db), version);
   assert.equal(ok(await api('ops', 'GET', '/orders/order')).order.dispatchOffer.retryAt, undefined, 'no re-offer time for Operations while parked');
@@ -310,6 +312,34 @@ test('a due re-offer under a recovery hold parks at no cost, then runs from the 
   const offered = await until(db, o => o.dispatchOffer.status === 'offered', 'no re-offer after the hold cleared');
   assert.equal(offered.dispatchOffer.riderId, 'rider');
   assert.equal(offered.dispatchOffer.retryHeld, undefined);
+});
+
+test('a client cancellation refund on a live re-offer parks the withdrawal at no cost; withdrawing the refund resumes it', { skip: !DATABASE_URL }, async t => {
+  const ctx = await setup(t, { env: { GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' }, mutate: s => {
+    s.files.push({ fileId: 'qr', ownerId: 'client', purpose: 'refund_qr', state: 'ready', originalFilename: 'qr.png',
+      declaredContentType: 'image/png', detectedContentType: 'image/png', size: 100, objectKey: 'private/qr',
+      createdAt: s.orders[0].createdAt, readyAt: s.orders[0].createdAt, references: [] });
+  } });
+  const { api, edit, db } = ctx;
+  await expireUnseen(ctx);
+  await edit(s => { age(s.orders[0], 60); });
+  const live = ok(await api('rider', 'GET', '/dispatch/offers')).offers[0];
+  assert.equal(live.dispatchOffer.status, 'offered');
+  const refund = ok(await api('client', 'POST', '/orders/order/refund-requests', { kind: 'cancellation', reason: 'Please cancel',
+    evidenceFileIds: [], destination: { qrFileId: 'qr', provider: 'gcash', accountName: 'Client Wallet', ownershipConfirmed: true } }), 201).refund;
+  const parked = (await loadStore(db)).orders[0];
+  assert.equal(parked.dispatchOffer.status, 'withdrawn');
+  assert.equal(parked.dispatchOffer.retryHeld, true);
+  assert.equal(parked.dispatchOffer.retryAt, undefined, 'a hold has no wake time');
+  assert.deepEqual(parked.dispatchOfferAttempts.map(a => a.status), ['expired', 'withdrawn']);
+  await assertParkedCostsNothing(ctx);
+  // Withdrawing the refund clears the hold; its own save offers the order again.
+  ok(await api('client', 'POST', `/refund-requests/${refund.id}/withdraw`, { expectedVersion: refund.version, reason: "Changed my mind" }));
+  const resumed = (await loadStore(db)).orders[0];
+  assert.equal(resumed.dispatchOffer.status, 'offered');
+  assert.equal(resumed.dispatchOffer.riderId, 'rider');
+  assert.equal(resumed.dispatchOffer.retryHeld, undefined);
+  assert.deepEqual(resumed.dispatchOfferAttempts.map(a => a.status), ['expired', 'withdrawn']);
 });
 
 test('Sunday platform closure: a parked re-offer waits for Monday\'s opening at no cost, then is offered', { skip: !DATABASE_URL }, async t => {

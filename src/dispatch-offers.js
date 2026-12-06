@@ -105,12 +105,19 @@ export function reconcileDispatchOffers(store, ctx) {
       // opening as the due time. A hold has none: every order mutation that
       // clears one commits through a full save, whose reconcile (this function)
       // runs in that same transaction and re-offers or restores the due time.
-      if (current?.status === 'exhausted' && (current.retryAt || current.retryRiders || current.retryHeld || legacy)) {
+      // A reservation withdrawn (or a wait interrupted) by the block is parked
+      // the same way, keeping its attempt history.
+      const parkable = current?.status === 'exhausted' ? Boolean(current.retryAt || current.retryRiders || current.retryHeld || legacy)
+        : ['withdrawn', 'waiting'].includes(current?.status) && order.state === 'ready_for_dispatch' && !order.riderId;
+      if (parkable) {
         const reopen = dispatchHoursReopenAt(order, store, ctx.at);
         changed = setMeta({ ...memo, retryHeld: true, ...(reopen ? { retryAt: reopen } : {}) }) || changed;
       }
       continue;
     }
+    // Unparked: the order can be dispatched again, so a withdrawn or waiting
+    // record drops its parked marker and the ordinary sweeps see it again.
+    if (current?.retryHeld && current.status !== 'exhausted') changed = setMeta({ ...memo }) || changed;
     const presenceOnly = Boolean(memo.presenceOnly);
     const attempted = new Set((order.dispatchOfferAttempts || []).filter(a => ['declined', 'expired'].includes(a.status)).map(a => a.riderId));
     // An expired offer is not a decline: the rider may never have seen it (app

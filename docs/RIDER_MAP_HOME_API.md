@@ -37,9 +37,11 @@ method on that path changes nothing). `POST /dispatch/:id/accept` and
 they act only on one already live when the request takes the domain lock (an
 ID-less accept from a released build still takes that live reservation). While
 an order-wide hold or closed shop/platform hours blocks dispatch, a pending
-re-offer is parked and no probe selects it. Closed hours store the next opening
-as its due time; a hold has none, and the full save that clears the hold
-reconciles in the same transaction. Operations sees `retryAt` only while the
+re-offer, a withdrawn reservation or an interrupted wait is parked (attempt
+history kept) and no probe selects it. Closed hours store the first shared shop
+and platform opening within 366 days as its due time, or a re-check 24 hours
+later when none is found; a hold has none, and the full save that clears the
+hold reconciles in the same transaction. Operations sees `retryAt` only while the
 order can be dispatched now. An
 order exhausted before re-offers existed counts as already notified and as
 having used its scheduler re-offers: only the rider's offer read brings it back. Every eligibility, review-data,

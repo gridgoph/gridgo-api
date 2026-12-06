@@ -9,8 +9,11 @@ import { activeOrderSql } from './order-removal.js';
 */
 const EXHAUSTED = `state = 'ready_for_dispatch' AND rider_id IS NULL AND data#>>'{dispatchOffer,status}' = 'exhausted'`;
 
-/** $1 now: the scheduler's own re-offer is due. */
-export const DISPATCH_RETRY_DUE_SQL = `SELECT 1 FROM orders WHERE ${EXHAUSTED}
+/** Records that can carry a due time: an exhausted order, or a parked withdrawal or wait. */
+const DUE_RECORD = `state = 'ready_for_dispatch' AND rider_id IS NULL AND data#>>'{dispatchOffer,status}' IN ('exhausted', 'withdrawn', 'waiting')`;
+
+/** $1 now: the scheduler's own re-offer, or a parked order's reopening, is due. */
+export const DISPATCH_RETRY_DUE_SQL = `SELECT 1 FROM orders WHERE ${DUE_RECORD}
   AND data#>>'{dispatchOffer,retryAt}' <= $1 AND ${activeOrderSql('orders.id')} LIMIT 1`;
 
 /** $1 now, $2 rider: that rider's own re-offer is due on their offer read. */
