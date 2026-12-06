@@ -78,11 +78,21 @@ refund choice remains available.
   settlement is refused. A 75% paid order refunds all collected money, not its
   unpaid balance. If nothing was collected, cancellation completes with no cash
   refund; pending payment proofs require reconciliation first. An accept-first
-  Express receipt that already released the shop (`expressOrder.paymentRelease`)
-  stays decidable during the recovery: Operations confirms or rejects it through
-  `POST /orders/:id/payments/initial/confirm|reject`, which keeps the order state
-  and the recovery; the client's refund then follows that result. Every other work
-  hold still refuses the decision. Ordinary refund intake
+  Express receipt under the instant limit already released the shop
+  (`expressOrder.paymentRelease.kind: "receipt_under_limit"`). Operations decides it
+  with `POST /orders/:id/payments/initial/confirm|reject` while a recovery of any
+  cause (shop cancellation or decline, or one Operations started) is
+  `awaiting_client`, `ops_review` or `refund_requested`, and while an unsettled
+  refund is open. The decision keeps the order state and the recovery; never once
+  the client chose a shop to pay more for (`awaiting_payment`). A group shop
+  decision, deadline request or refund settlement still refuses it. Until it is
+  decided, both `refund` and `accept` return
+  `409 refund_collection_reconciliation_required`. After a rejection with no new
+  receipt the order is unpaid: `accept` returns `409 shop_recovery_not_available`,
+  the client projection offers no replacement or alternatives (`canAccept`,
+  `canPickAlternative` and `canPayDifference` false), and `refund` closes the
+  order, refunding any confirmed change or supplement payment through the refund
+  workflow. Ordinary refund intake
   during recovery records the same full-refund choice. Withdrawal returns the
   order to `awaiting_client`; rejection flags `ops_review`; a recorded transfer
   sets `refunded`. These statuses never release the recovery work hold.

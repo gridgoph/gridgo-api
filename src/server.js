@@ -2694,6 +2694,9 @@ function sendPaymentOrderCancelled(res, order, installment) {
   });
 }
 
+/** Open shop recoveries in which Operations may still decide a receipt that released the shop. */
+const RECEIPT_DECISION_RECOVERY_STATUSES = new Set(["awaiting_client", "ops_review", "refund_requested"]);
+
 /** The installment whose receipt Operations has still to confirm or reject, if any. */
 function pendingPaymentDecision(order) {
   return Object.entries(order.payments || {}).find(([, payment]) => payment?.status === 'pending_confirmation')?.[0] || null;
@@ -4041,13 +4044,15 @@ async function handleAuditedRequest(req, res, expectContinue) {
           && /^(payout-reservations\/(reconcile|cancel)|milestones\/[^/]+\/cancel-reservation)$/.test(refundGuard[2]);
         const replacementRoute = guardedOrder?.expressOrder?.fileReplacementRefund
           && /^express\/(reroute|cancel|file-replacement(?:\/respond)?)$/.test(refundGuard[2]);
-        // A receipt that already released the shop, which then cancelled: the client's refund waits
-        // for this decision, and deciding it keeps the order's state. Every other hold still applies.
-        const reconcileReleasedReceipt = /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
-          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease
-          && guardedOrder.payments?.initial?.status === "pending_confirmation";
+        // A receipt under the instant limit already released the shop. While a shop recovery waits on the
+        // client or Operations, or an unsettled refund is open, the client's refund waits for this decision,
+        // and deciding it keeps the order's state. Never after the client chose a shop to pay more for.
+        const reconcileReleasedReceipt = req.method === "POST" && /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
+          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit"
+          && guardedOrder.payments?.initial?.status === "pending_confirmation"
+          && (!recoveryHeld(guardedOrder) || RECEIPT_DECISION_RECOVERY_STATUSES.has(guardedOrder.shopRecovery.status));
         if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) {
-          assertRefundWorkAllowed(store, reconcileReleasedReceipt ? { ...guardedOrder, shopRecovery: null } : guardedOrder);
+          assertRefundWorkAllowed(store, guardedOrder, { releasedReceipt: Boolean(reconcileReleasedReceipt) });
         }
       }
     }
