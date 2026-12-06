@@ -84,15 +84,28 @@ It still cannot start printing at once. Production may start only after:
 - above the instant QR limit, GRIDGO checks the receipt (`manualQrReviewMinutes`).
 
 The projection therefore starts production after an **accept-and-pay
-allowance**: the same 30 minutes (`operatingHours.sameDayReviewMinutes`;
-`artworkReviewMinutes` for multi-day work) that the reviewed projection already
-used, counted as **elapsed time from the send** rather than on GRIDGO's
-Monday-to-Saturday 08:00-17:00 calendar. No new setting is involved. Production
-plus the shop's queue is then counted in the shop's own open hours with its
-capacity (`shopFinishProjector` with `acceptFirst`;
-`acceptFirstAcceptAndPayAllowanceMs` in `src/operating-hours.js`).
-- **Inside GRIDGO's hours,** every time is what it was before: a two-hour job
-  sent Monday 10:00 is due at the shop 12:30 and promised to the client 14:30.
+allowance**, counted as **elapsed time from the send** rather than on GRIDGO's
+Monday-to-Saturday 08:00-17:00 calendar. The allowance is the larger of:
+- the review duration the reviewed projection already used
+  (`operatingHours.sameDayReviewMinutes`, 30; `artworkReviewMinutes` for
+  multi-day work); and
+- every bounded step at its configured limit: the shop's accept window (the
+  longer of `shopMoney.acceptanceSeconds` and the 60-second Ask price window),
+  a 5-minute price discussion, the 5-minute pay window and
+  `manualQrReviewMinutes`.
+
+At the defaults that is the larger of 30 and 14 minutes, so 30. If shops are
+given longer to accept, the allowance grows with it: at the 3,600-second maximum
+it is 73 minutes. No new setting is involved. Production plus the shop's queue
+is then counted in the shop's own open hours with its capacity
+(`shopFinishProjector` with `acceptFirst`; `acceptFirstAcceptAndPayAllowanceMs`
+in `src/express-checkout-rules.js`).
+- **Inside GRIDGO's hours,** a send whose whole allowance ends before GRIDGO
+  closes keeps the time it had before. For example, a two-hour job sent Monday
+  10:00 is due at the shop 12:30 and promised to the client 14:30.
+- **Near GRIDGO's close or with a longer accept window,** times differ from
+  before. This applies when the allowance runs past GRIDGO's close (after 16:30
+  at the defaults), or when it is longer than the review was.
 - **Outside GRIDGO's hours,** the send no longer waits for the next GRIDGO
   morning. A two-hour job sent Monday 16:45 at a shop open all evening is due at
   the shop at 19:15, not Tuesday 10:15.
@@ -105,9 +118,11 @@ capacity (`shopFinishProjector` with `acceptFirst`;
   Same day on Plans and night windows have their own rules, where the two can
   be the same instant.
 - **Not covered:** the allowance covers accept, a full price discussion, the
-  pay window and the receipt check run to their limits (at most 14 minutes). As
-  before this change, it does not cover a manual receipt check that brings the
-  total past 30 minutes, or a rejected receipt that reopens the pay window.
+  pay window and the receipt check, each run to its configured limit. At the
+  default settings that is 14 minutes; it grows with a longer accept window. As
+  before this change, it does not cover a manual receipt check running past its
+  target so that the total exceeds the allowance, or a rejected receipt that
+  reopens the pay window.
 - **Unchanged:** a read or draft without `acceptFirst` (the manually reviewed
   A3/legacy path) keeps waiting for the review. Night windows and Same day keep
   their rules. Orders already placed keep their stored `readyBy` and `promiseBy`.

@@ -52,8 +52,10 @@ The estimate proceeds in this order:
 **Exceptions.** Three Express paths do not run steps 1–2 on the platform calendar
 ([Express API](EXPRESS_API.md)):
 - **Accept-first Express:** its files pass the automatic check at send. Its
-  production starts after the same review duration counted as elapsed time from
-  the send (the accept-and-pay allowance), then steps 3–4 apply unchanged.
+  production starts after an accept-and-pay allowance counted as elapsed time
+  from the send. The allowance is the larger of the review duration and the
+  bounded accept, discussion, pay and receipt-check windows at their configured
+  limits. Steps 3–4 then apply unchanged.
 - **Night windows:** these count from the send within the night window.
 - **Same day on Plans:** this counts from the send in the shop's hours and
   promises the shop's closing time, with no step 4.

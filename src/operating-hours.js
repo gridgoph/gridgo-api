@@ -54,22 +54,6 @@ export function reviewTiming(settings, at, { sameDay = false } = {}) {
     reviewCompletesAt };
 }
 
-/**
- * The accept-and-pay allowance of an accept-first Express send: elapsed time
- * from the send before production may start, not a file review. Its files pass
- * the automatic check at send, so nothing waits for GRIDGO's review calendar,
- * but the shop must still accept (and may discuss the price), the client must
- * pay, and a QR receipt above the instant limit is checked by hand. That slack
- * reuses the review duration today's projection already allows (no new
- * setting), counted as elapsed minutes from the send instead of on GRIDGO's
- * Mon-Sat 08:00-17:00 calendar, so a send outside GRIDGO's hours no longer
- * waits for the next GRIDGO morning.
- */
-export function acceptFirstAcceptAndPayAllowanceMs(settings, { sameDay = false } = {}) {
-  const policy = operatingHours(settings);
-  return (sameDay ? policy.sameDayReviewMinutes : policy.artworkReviewMinutes) * 60000;
-}
-
 /** Only creation opts in. Never attach this to an existing order on read or migration. */
 export function operatingClockSnapshot(settings, settingsVersion) {
   return { version: 1, settingsVersion, schedule: structuredClone(operatingHours(settings).schedule) };

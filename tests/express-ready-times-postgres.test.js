@@ -14,6 +14,7 @@ import { addOpeningMilliseconds } from "../src/availability.js";
 import { routeOrderMatch } from "../src/order-match-routes.js";
 import { routeExpressOrders } from "../src/express-routes.js";
 import { PRICE_DISCUSSION_MS } from "../src/express-price-discussion.js";
+import { acceptFirstAcceptAndPayAllowanceMs } from "../src/express-checkout-rules.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const skip = !DATABASE_URL;
@@ -35,11 +36,13 @@ async function setup(t, clock, options = {}) {
   return { db, api };
 }
 
-function readyTimeStore({ hours = 2, shopSchedule = allDay(), platformAllDay = false, queue = [], night = null } = {}) {
+function readyTimeStore({ hours = 2, shopSchedule = allDay(), platformAllDay = false, queue = [], night = null, acceptanceSeconds = null } = {}) {
   const s = fixture();
   Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   // Production defaults: the fixture's shortened allowances would hide the gap.
   s.settings = { ...defaultOperationalSettings(), operatingHours: defaultOperationalSettings().operatingHours };
+  // Super Admin may give shops up to an hour to accept.
+  if (acceptanceSeconds) s.settings.shopMoney = { ...s.settings.shopMoney, acceptanceSeconds };
   if (platformAllDay) s.settings.operatingHours = { ...s.settings.operatingHours, schedule: allDay() };
   for (const service of s.supplierServices) Object.assign(service, { categoryCode: "document_publication", turnaroundHours: hours, standardTurnaroundHours: hours });
   for (const item of s.catalogItems) Object.assign(item, { subcategoryCode: "document_printing", express: true, pricingUnit: "per_page", printLayouts: ["fit_to_paper"], basePriceMinor: 300 });
@@ -109,6 +112,7 @@ const RERUN = { hours: 10, platformAllDay: true, queue: [4, 5, 2, 3] };
 // "client" is the card, draft and sent order; "shop" is the shop's due time and the rider's.
 // The client's time still carries GRIDGO's promise allowance and 16:00 dispatch
 // cutoff (held for a product decision), so client and shop still differ by it.
+const EVENING = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 1005, closesMinute: 1156 })) };
 const CLOSING = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 720, closesMinute: 841 })) };
 // [case, Manila clock, mode, setup, before {client, shop}, after {client, shop}].
 // "client" is the card, draft and sent order; "shop" is the shop's due time and the rider's.
@@ -131,6 +135,8 @@ const CASES = [
   ["Sun 10:00 delivery (riders off Sunday)", "2026-12-13 10:00", "delivery", {}, null, null],
   ["Sun 23:30 pickup", "2026-12-13 23:30", "pickup", {}, ["2026-12-14 12:30", "2026-12-14 10:30"], ["2026-12-14 10:00", "2026-12-14 02:00"]],
   ["Sun 23:30 delivery (riders off Sunday)", "2026-12-13 23:30", "delivery", {}, null, null],
+  ["Mon 16:45 pickup, shop open 16:45-19:16, shops get 3600 s to accept", "2026-12-07 16:45", "pickup", { shopSchedule: EVENING, acceptanceSeconds: 3600 }, ["2026-12-09 10:00", "2026-12-08 18:45"], ["2026-12-09 10:00", "2026-12-08 17:27"]],
+  ["Mon 16:45 pickup, shop open 16:45-19:16, shops get 1800 s to accept", "2026-12-07 16:45", "pickup", { shopSchedule: EVENING, acceptanceSeconds: 1800 }, ["2026-12-09 10:00", "2026-12-08 18:45"], ["2026-12-09 09:57", "2026-12-08 16:57"]],
   ["Mon 16:45 pickup, GRIDGO hours all day", "2026-12-07 16:45", "pickup", { platformAllDay: true }, ["2026-12-08 00:00", "2026-12-07 19:15"], ["2026-12-08 00:00", "2026-12-07 19:15"]],
   ["Rerun: Sun 23:53 delivery, all day, 10 h + 14 h queue", "2026-12-06 23:53", "delivery", RERUN, ["2026-12-08 02:23", "2026-12-08 00:23"], ["2026-12-08 02:23", "2026-12-08 00:23"]],
   ["Night window Mon 22:00 pickup (right today)", "2026-12-07 22:00", "pickup", { shopSchedule: NIGHT_SHOP, night: "all_night" }, ["2026-12-08 00:00", "2026-12-08 00:00"], ["2026-12-08 00:00", "2026-12-08 00:00"]],
@@ -174,9 +180,9 @@ test("a draft without acceptFirst still waits for the manual review, as before",
  whole target. The committed shop time must never be earlier than the earliest
  finish that leaves.
 */
-async function committedAgainstLatestStart(t, { clock, shopSchedule, copies, method }) {
+async function committedAgainstLatestStart(t, { clock, shopSchedule, copies, method, acceptanceSeconds = null }) {
   const db = await freshDatabase(t);
-  const store = readyTimeStore({ shopSchedule });
+  const store = readyTimeStore({ shopSchedule, acceptanceSeconds });
   if (method === "cash") {
     store.settings.cash = { ...store.settings.cash, enabled: true };
     store.shopMoneyEvents = [{ id: "policy_cash", key: "policy:supplier:1", kind: "policy", supplierId: "supplier", at: AT, data: { counterCashEnabled: true, version: 1 } }];
@@ -210,7 +216,10 @@ async function committedAgainstLatestStart(t, { clock, shopSchedule, copies, met
   assert.equal(order.state, above ? "initial_payment_review" : "payment_authorized", method);
   const releasedAt = above ? order.expressOrder.paymentReview.dueAt : order.expressOrder.paymentRelease.at;
   const latestStart = new Date(Date.parse(releasedAt) + PRICE_DISCUSSION_MS).toISOString();
-  assert.equal(Date.parse(latestStart) - Date.parse(sendAt), (above ? 14 * 60 - 2 : 11 * 60 - 2) * 1000, "1 + 5 + 5 (+ 3) minutes");
+  const acceptMinutes = (acceptanceSeconds ?? 60) / 60;
+  assert.equal(Date.parse(latestStart) - Date.parse(sendAt), ((acceptMinutes + 10 + (above ? 3 : 0)) * 60 - 2) * 1000, "accept + 5 + 5 (+ 3) minutes");
+  // The allowance always covers every bounded step at its configured limit.
+  assert.ok(acceptFirstAcceptAndPayAllowanceMs(loaded.settings, { sameDay: true }) >= Date.parse(latestStart) - Date.parse(sendAt));
   const earliestFinish = addOpeningMilliseconds(shopSchedule, latestStart, 2 * 3600000);
   assert.ok(Date.parse(committed.readyBy) >= Date.parse(earliestFinish),
     `${method}: committed ${manila(committed.readyBy)} is earlier than the earliest finish ${manila(earliestFinish)}`);
@@ -230,4 +239,16 @@ for (const method of ["qr_under_limit", "qr_above_limit", "cash"]) {
     const row = await committedAgainstLatestStart(t, { clock: "2026-12-07 12:00", shopSchedule: CLOSING, copies, method });
     assert.deepEqual(row, { committed: "2026-12-08 12:29", client: "2026-12-08 14:29", earliestFinish: method === "qr_above_limit" ? "2026-12-08 12:12" : "2026-12-08 12:09" });
   });
+}
+
+for (const [acceptanceSeconds, expected] of [
+  [3600, { committed: "2026-12-08 17:27", client: "2026-12-09 10:00", under: "2026-12-08 17:23", above: "2026-12-08 17:26" }],
+  [1800, { committed: "2026-12-08 16:57", client: "2026-12-09 09:57", under: "2026-12-08 16:53", above: "2026-12-08 16:56" }],
+]) {
+  for (const method of ["qr_under_limit", "qr_above_limit", "cash"]) {
+    test(`${method}: shops get ${acceptanceSeconds} s to accept; Mon 16:45 at a shop open 16:45-19:16, the committed time still covers every step at its limit`, { skip }, async (t) => {
+      const row = await committedAgainstLatestStart(t, { clock: "2026-12-07 16:45", shopSchedule: EVENING, copies: method === "qr_above_limit" ? 100 : 10, method, acceptanceSeconds });
+      assert.deepEqual(row, { committed: expected.committed, client: expected.client, earliestFinish: method === "qr_above_limit" ? expected.above : expected.under });
+    });
+  }
 }
