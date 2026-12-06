@@ -57,27 +57,28 @@ test('a prompt Clerk answer is copied into the sign-in response as before', { sk
   assert.equal(clerk.calls, 1);
 });
 
-test('sign-in does not wait for a Clerk that has not answered; the copy lands when it does', { skip }, async t => {
+test('sign-in does not wait for a Clerk that has not answered, and its late answer is discarded', { skip }, async t => {
   const { clerk, api, storedName } = await setup(t);
   const prompt = await api('client', 'GET', '/auth/me');
   assert.equal(prompt.body.user.name, 'Fresh Person');
-  clerk.firstName = 'Later'; clerk.calls = 0; clerk.hold();
-  // Two app screens sign in at once while Clerk is silent: one lookup, and
+  clerk.firstName = 'Later'; clerk.calls = 0; clerk.answered = 0; clerk.hold();
+  // Two app screens sign in at once while Clerk is silent: one Clerk call, and
   // both answer from the stored identity with the same access as before.
   const [first, second] = await Promise.all([api('client', 'GET', '/auth/me'), api('client', 'GET', '/auth/me')]);
   for (const me of [first, second]) {
     assert.equal(me.status, 200, JSON.stringify(me.body));
     assert.deepEqual(me.body, prompt.body);
-    assert.equal(me.body.user.name, 'Fresh Person');
   }
   assert.equal(clerk.calls, 1);
-  assert.equal(await storedName(), 'Fresh Person');
   clerk.release();
-  let name;
-  for (let n = 0; n < 400 && (name = await storedName()) !== 'Later Person'; n++) await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(name, 'Later Person');
+  for (let n = 0; n < 400 && clerk.answered < 1; n++) await new Promise(resolve => setTimeout(resolve, 25));
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal(await storedName(), 'Fresh Person');
+  // The next sign-in Clerk answers in time makes the copy.
   const next = await api('client', 'GET', '/auth/me');
+  assert.equal(clerk.calls, 2);
   assert.equal(next.body.user.name, 'Later Person');
+  assert.equal(await storedName(), 'Later Person');
 });
 
 test('a Clerk error still signs in with the stored identity and never another account', { skip }, async t => {
@@ -112,40 +113,52 @@ test('a timed-out lookup still answers with the account standing at the moment o
   assert.equal(me.body.user.name, 'Fresh Person');
 });
 
-test('a late Clerk answer is dropped when the row was re-linked to another Clerk subject', { skip }, async t => {
-  const { db, clerk, api, storedName } = await setup(t);
+test('a retry while a lookup is in flight starts no Clerk call and answers with the standing at that moment', { skip }, async t => {
+  const { db, clerk, api } = await setup(t);
   await api('client', 'GET', '/auth/me');
-  const before = (await db.query("SELECT name, email FROM users WHERE id='client'")).rows[0];
-  clerk.firstName = 'Previous'; clerk.hold();
-  const me = await api('client', 'GET', '/auth/me');
-  assert.equal(me.body.user.name, 'Fresh Person');
-  await db.query("UPDATE users SET clerk_user_id='clerk_relinked' WHERE id='client'");
-  clerk.release();
-  await until(() => clerk.answered === 2, 'the late Clerk answer');
-  await pause(1500);
-  assert.deepEqual((await db.query("SELECT name, email, clerk_user_id FROM users WHERE id='client'")).rows[0],
-    { ...before, clerk_user_id: 'clerk_relinked' });
-  assert.equal(await storedName(), 'Fresh Person');
+  clerk.firstName = 'Changed'; clerk.hold();
+  assert.equal((await api('client', 'GET', '/auth/me')).body.user.accountStatus, 'active');
+  assert.equal(clerk.calls, 2);
+  await db.query(`UPDATE users SET account_status='suspended', account_status_reason='Retry check', account_status_at=$1, account_status_by='ops' WHERE id='client'`, [new Date().toISOString()]);
+  const started = Date.now();
+  const retry = await api('client', 'GET', '/auth/me');
+  assert.ok(Date.now() - started < 1000, 'the retry does not wait for the lookup in flight');
+  assert.equal(clerk.calls, 2);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.user.accountStatus, 'suspended');
+  assert.equal(retry.body.user.accountStatusReason, 'Retry check');
+  assert.equal(retry.body.user.name, 'Fresh Person');
 });
 
-test('a stalled Clerk lookup is abandoned after its limit; the next sign-in asks again and the stale answer never lands', { skip }, async t => {
-  const { clerk, api, storedName } = await setup(t);
+test('an old Clerk response released late changes nothing in the row, re-linked or not', { skip }, async t => {
+  const { db, clerk, api } = await setup(t);
   await api('client', 'GET', '/auth/me');
-  const releaseStalled = clerk.holdNext();
+  const row = async () => (await db.query("SELECT name, email, data, clerk_user_id FROM users WHERE id='client'")).rows[0];
+  for (const relink of [false, true]) {
+    clerk.firstName = 'Obsolete'; clerk.hold();
+    const answered = clerk.answered;
+    assert.equal((await api('client', 'GET', '/auth/me')).body.user.name, 'Fresh Person');
+    if (relink) await db.query("UPDATE users SET clerk_user_id='clerk_relinked' WHERE id='client'");
+    const before = await row();
+    clerk.release();
+    await until(() => clerk.answered === answered + 1, 'the late Clerk answer');
+    await pause(1500);
+    assert.deepEqual(await row(), before);
+  }
+});
+
+test('a Clerk call that never settles stops blocking new lookups after the 30 s marker bound', { skip }, async t => {
+  const { clerk, api } = await setup(t);
+  await api('client', 'GET', '/auth/me');
+  clerk.holdNext();
   const started = Date.now();
   assert.equal((await api('client', 'GET', '/auth/me')).body.user.name, 'Fresh Person');
-  // Within the limit, sign-ins share the one lookup.
+  assert.equal(clerk.calls, 2);
   assert.equal((await api('client', 'GET', '/auth/me')).body.user.name, 'Fresh Person');
   assert.equal(clerk.calls, 2);
-  await pause(Math.max(0, started + 5_300 - Date.now()));
-  clerk.firstName = 'New';
-  const fresh = await api('client', 'GET', '/auth/me');
+  await pause(Math.max(0, started + 30_500 - Date.now()));
+  clerk.firstName = 'Recovered';
+  const recovered = await api('client', 'GET', '/auth/me');
   assert.equal(clerk.calls, 3);
-  assert.equal(fresh.body.user.name, 'New Person');
-  assert.equal(await storedName(), 'New Person');
-  clerk.firstName = 'Stale';
-  releaseStalled();
-  await until(() => clerk.answered === 3, 'the stalled Clerk answer');
-  await pause(1500);
-  assert.equal(await storedName(), 'New Person');
+  assert.equal(recovered.body.user.name, 'Recovered Person');
 });

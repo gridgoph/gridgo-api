@@ -424,13 +424,12 @@ const AUTH = authConfiguration(process.env);
 const clerkBackend = createClerkBackend(AUTH);
 // Sign-in (/auth/me) waits this long for the Clerk profile copy; see clerkProfileForSignIn.
 const CLERK_PROFILE_WAIT_MS = 1000;
-// Backend SDK 3.16.5 cannot abort users.getUser, so a lookup still unanswered
-// after this limit is abandoned: its result is ignored and the next sign-in asks again.
-const CLERK_PROFILE_LIMIT_MS = 5000;
+// A Clerk subject's in-flight marker stops counting after this long, so a call
+// that never settles cannot block that subject's lookups or keep the map growing.
+const CLERK_LOOKUP_MARKER_MS = 30_000;
 const CLERK_PROFILE_TIMED_OUT = Symbol('clerk profile timed out');
-// Clerk subject -> its newest lookup, only until that lookup settles or is abandoned.
+// Clerk subject -> { startedAt } while its users.getUser call is in flight. Only a marker: no result is ever read through it.
 const clerkProfileLookups = new Map();
-let clerkProfileLookupSeq = 0;
 const database = createDatabase(process.env);
 // Baked into the image at build time (see Dockerfile). `/health` reports them so
 // a deploy can be *proven* to have taken: a stale container answering `ok` is
@@ -1404,67 +1403,29 @@ function noteLastAuthenticated(user, sessionId) {
 }
 
 /**
- * The Clerk profile for /auth/me's name, email and photo copy. The copy never
- * decides who is let in, their role or any account link: the verified session
- * and GRIDGO's memberships already did. So sign-in waits at most
- * CLERK_PROFILE_WAIT_MS ({ timedOut: true } after that) and then answers with
- * the stored display copy, re-reading everything else (see the /auth/me route).
- * A later answer is still copied after the response, through the same domain
- * transaction; if the process stops first, the next /auth/me (or the Clerk user
- * webhook) makes the same copy. Sign-ins share one lookup per Clerk subject
- * while it is in flight; it is abandoned after CLERK_PROFILE_LIMIT_MS.
+ * The Clerk profile for /auth/me's name, email and photo copy, or null when
+ * there is none to use: Clerk did not answer within CLERK_PROFILE_WAIT_MS, it
+ * failed, or this subject already has a lookup in flight (a retry starts no
+ * second call). A result that arrives after its request answered is discarded,
+ * never saved; the stored copy catches up on the next sign-in Clerk answers in
+ * time, or through the Clerk user webhook. Backend SDK 3.16.5 offers no request
+ * deadline, so the call itself is unbounded, as it was when every sign-in
+ * waited on it; the marker keeps it to one call per subject at a time.
  */
 async function clerkProfileForSignIn(user) {
-  let lookup = clerkProfileLookups.get(user.clerkUserId);
-  if (!lookup) lookup = startClerkProfileLookup(user);
+  const subject = user.clerkUserId, at = performance.now();
+  const inFlight = clerkProfileLookups.get(subject);
+  if (inFlight && at - inFlight.startedAt < CLERK_LOOKUP_MARKER_MS) return null;
+  for (const [key, marker] of clerkProfileLookups) if (at - marker.startedAt >= CLERK_LOOKUP_MARKER_MS) clerkProfileLookups.delete(key);
+  const marker = { startedAt: at };
+  clerkProfileLookups.set(subject, marker);
+  const call = Promise.resolve().then(() => clerkBackend.users.getUser(subject)).catch(() => null);
+  void call.finally(() => { if (clerkProfileLookups.get(subject) === marker) clerkProfileLookups.delete(subject); });
   let timer;
-  const answer = await Promise.race([lookup.answer,
+  const answer = await Promise.race([call,
     new Promise((resolve) => { timer = setTimeout(resolve, CLERK_PROFILE_WAIT_MS, CLERK_PROFILE_TIMED_OUT); })]);
   clearTimeout(timer);
-  if (answer !== CLERK_PROFILE_TIMED_OUT) return { lookup, clerkUser: answer, timedOut: false };
-  lookup.late = true;
-  return { lookup, clerkUser: null, timedOut: true };
-}
-
-function startClerkProfileLookup(user) {
-  const lookup = { userId: user.id, subject: user.clerkUserId, seq: ++clerkProfileLookupSeq, late: false };
-  let limit;
-  // An abandoned lookup answers null; whatever its transport returns later is ignored.
-  lookup.answer = Promise.race([
-    Promise.resolve().then(() => clerkBackend.users.getUser(lookup.subject)).catch(() => null),
-    new Promise((resolve) => { limit = setTimeout(resolve, CLERK_PROFILE_LIMIT_MS, null); }),
-  ]).finally(() => {
-    clearTimeout(limit);
-    if (clerkProfileLookups.get(lookup.subject) === lookup) clerkProfileLookups.delete(lookup.subject);
-  });
-  clerkProfileLookups.set(lookup.subject, lookup);
-  void lookup.answer.then(async (clerkUser) => {
-    if (lookup.late && clerkUser) await copyClerkProfile(lookup, clerkUser);
-  }).catch((error) => console.warn('[gridgo-api] late Clerk profile copy failed:', error?.code || error?.message || error));
-  return lookup;
-}
-
-/**
- * Copy the Clerk name, email and photo onto the row the lookup was made for.
- * Inside the lock the row must still carry both the local id and the Clerk
- * subject the lookup captured, and no newer lookup for that subject may have
- * started; otherwise the answer is dropped and null returned.
- */
-async function copyClerkProfile(lookup, clerkUser, store = null) {
-  if (store) {
-    const identityProbe = { users: store.users.map(candidate => candidate.id === lookup.userId ? structuredClone(candidate) : candidate) };
-    if (!applyClerkIdentityCopy(identityProbe, identityProbe.users.find(candidate => candidate.id === lookup.userId), clerkUser).mutated) return null;
-  }
-  return enqueueMutation(async () => {
-    const latest = await load();
-    const latestUser = (latest.users || []).find((candidate) => candidate.id === lookup.userId);
-    if (!latestUser || latestUser.clerkUserId !== lookup.subject) return null;
-    if ((clerkProfileLookups.get(lookup.subject)?.seq || 0) > lookup.seq) return null;
-    if (applyClerkIdentityCopy(latest, latestUser, clerkUser).mutated) {
-      await save(latest);
-    }
-    return latestUser;
-  });
+  return answer === CLERK_PROFILE_TIMED_OUT ? null : answer;
 }
 
 // Clerk owns sign-in. Record the first authenticated app bootstrap for a session;
@@ -3156,17 +3117,29 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const supplierBootstrap = shopBootstrap(req, store, auth.user, pathname);
       if (supplierBootstrap) { res.setHeader('Cache-Control', 'private, no-store'); return send(res, 200, supplierBootstrap); }
       res.setHeader('Cache-Control', 'private, no-store');
-      const profile = await clerkProfileForSignIn(auth.user);
-      if (profile.timedOut) {
-        // Only the display copy (name, email, photo) may be older than this
-        // answer. Read the identity mapping, standing and memberships again now,
-        // through the same reader, as the locked re-read of a changed copy does.
+      const clerkUser = await clerkProfileForSignIn(auth.user);
+      if (!clerkUser) {
+        // No Clerk profile to copy: keep the stored name, email and photo, and
+        // read the identity mapping, standing and memberships again now, through
+        // the same reader, so the answer is current apart from that display copy.
         store = await timeRequestPhase("load", async () => hydrateCashWallets(database, hotRead ? await readHotStore() : await load()));
         auth = await authenticateRequest(req, store, { recordSignIn: false });
         res.gridgoHomeUser = auth.user;
         if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
       }
-      let user = (profile.clerkUser && await copyClerkProfile(profile.lookup, profile.clerkUser, store)) || auth.user;
+      let user = auth.user;
+      const identityProbe = clerkUser ? { users: store.users.map(candidate => candidate.id === user.id ? structuredClone(candidate) : candidate) } : null;
+      if (clerkUser && applyClerkIdentityCopy(identityProbe, identityProbe.users.find(candidate => candidate.id === user.id), clerkUser).mutated) {
+        user = await enqueueMutation(async () => {
+          const latest = await load();
+          const latestUser = (latest.users || []).find((candidate) => candidate.id === auth.user.id);
+          if (!latestUser) return auth.user;
+          if (applyClerkIdentityCopy(latest, latestUser, clerkUser).mutated) {
+            await save(latest);
+          }
+          return latestUser;
+        });
+      }
       const requestedRole = req.headers['x-gridgo-role'];
       if (requestedRole && !EVENT_ROLES.includes(requestedRole)) return send(res,403,{error:'forbidden'});
       // An unenrolled app still receives the identity probe needed to enroll.
