@@ -250,6 +250,23 @@ export function isOpenAt(schedule, at) {
 }
 
 /**
+ * When the shop last closes on the calendar day of `at` (its own day), or null
+ * when it has no opening time left that day: closed all day, or `at` is at or
+ * after its last closing. Used by Same day on an Add products Plans table
+ * (ready before the shop closes today).
+ */
+export function closingTimeToday(schedule, at) {
+  const timeMs = instantOf(at, "at");
+  validateShopSchedule(schedule);
+  const offset = schedule.utcOffsetMinutes;
+  const { dayKey, weekday } = localOf(timeMs, offset);
+  const last = windowsOn(schedule, dayKey, weekday).at(-1);
+  if (!last) return null;
+  const closesMs = instantAt(dayKey, last.closesMinute, offset);
+  return closesMs > timeMs ? new Date(closesMs).toISOString() : null;
+}
+
+/**
  * When the shop has put in this many working minutes, starting from `from`.
  *
  * Zero minutes still moves the answer to the next moment the shop is open,

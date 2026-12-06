@@ -243,7 +243,7 @@ taxonomy categories (`GET /taxonomy`, flat and tree, and the category
 `GET /settings` carries `addProducts: {enabled, autoApprove}`; both default
 `false` (absent on an older database means off). The shop app shows the new flow
 only when `enabled === true` and keeps the v1 flow otherwise. `autoApprove` is
-read by the later save release. Super Admin writes it through `PATCH /settings`
+read by the save ([Files and save and go live](#files-and-save-and-go-live)). Super Admin writes it through `PATCH /settings`
 (`expectedVersion`, `reason`); a partial object keeps the other switch, and
 anything other than those two booleans is `400 invalid_add_products_settings`.
 A change writes an extra audit row `settings.add_products_update` with
@@ -295,8 +295,8 @@ shows it with `categoryCode: null`).
 }
 ```
 
-`goLive` is the per-service go-live rule (CEO answer Q10), stored for the save
-release to read. A shop's save of an `auto` service goes live at once only while
+`goLive` is the per-service go-live rule (CEO answer Q10), read by the save
+([Go live](#go-live)). A shop's save of an `auto` service goes live at once only while
 the global `addProducts.autoApprove` switch is on; with the switch off (the
 default), or for a `review` service, the save enters the price check. A row
 without `goLive` (one the team saved before this field existed, which the seed
@@ -422,11 +422,11 @@ Supplier membership required (`401`/`403` otherwise).
 ```jsonc
 {
   "categories": [{"code","name","shortName","subtitle","symbol","sortOrder",
-                  "status":"open"|"soon","openCount","soonCount"}],
+                  "status":"open"|"soon","openCount","soonCount","serviceLine"}],
   "services": [{"id","version","subcategoryCode","categoryCode","status","name",
                 "subtitle","symbol","sortOrder","express","tabs","bigOrderLimit",
                 "table","units","minimumOrder","readyChips","expressReadyMinutes",
-                "options","addedItemIds"}],
+                "options","serviceLine","addedItemIds","added"}],
   "readyTimes": [/* READY_TIME_CHIPS */]
 }
 ```
@@ -440,6 +440,19 @@ Supplier membership required (`401`/`403` otherwise).
   (`templateData.addProductsServiceId`, written by the v2 save below),
   merged-away rows excluded. Existing v1 or custom listings are not counted;
   nothing converts them.
+- `added` (server part 4) is the same listings as
+  `{id, version, status, holds, review?}` for the Review result: `status` is `live`,
+  `in_review` or `held`, and `holds` lists why a held table is not on sale
+  ([Holds](#holds)); an `in_review` one says why in `review`
+  ([Go live](#go-live)). It is computed from data the route already loads: no
+  extra query.
+- `serviceLine` (server part 4, review finding F1 on gridgo-supplier#358) says
+  whether the shop can save that card, per service and per category:
+  `{status, supplierServiceIds}` with `status` `ready` (one line in the
+  category: the save uses it), `choose` (several: the save must name one in
+  `supplierServiceId`) or `missing` (none: the save is
+  `400 template_service_required`). `supplierServiceIds` are the shop's lines
+  in the category.
 
 ## Saving a price table (v2 body)
 
@@ -449,9 +462,10 @@ one service's Price step through the existing template-product routes with a
 The table is stored the way template products already are (one required option
 group, one option per filled box, the cheapest box as the base price, every
 other box as its exact difference), so checkout, the catalogue quote, the
-"from" price, the price check and approved snapshots work unchanged. Not in
-this part: accepted files, save-and-go-live and auto-approve (`goLive` is not
-acted on yet), staff edits, the Extras table. Express price rows from a
+"from" price, the price check and approved snapshots work unchanged. Accepted
+files, the all-services save and go live are server part 4
+([Files and save and go live](#files-and-save-and-go-live)). Not here: staff
+edits, the Extras table. Express price rows from a
 Documents or Plans table are server part 3, below
 ([Express from the table](#express-from-the-table)).
 
@@ -659,19 +673,21 @@ rewritten either way.
   The shop's and staff item carry `expressPricing`; the audit
   `template_product.save` detail carries it too.
 - **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
-  30/60/120 or `same_day`, which is the same-day two hours) are the listing's
-  production time, counted from acceptance within the shop's hours. The Express
-  map's `readyAt` shows it.
+  30/60/120) are the listing's production time, counted from acceptance within
+  the shop's hours. The Express map's `readyAt` shows it. Plans `same_day`
+  means ready before the shop closes today (CEO Q3): see
+  [Same day on Plans](#same-day-on-plans).
 - **What goes live, and when.** Express prices follow today's rule for any
   `expressPricing` change: they go live when Operations approves the listing in
   the price check; until then clients get the approved prices (none, for a new
   listing). The ready time is live at save, as for every listing. A suspended
   or draft service line, a hidden or taken-down listing, or an account hold
-  keeps the listing off Express as for every listing. Auto-approve (`goLive`)
-  is part 4. For the Review screen ("Goes live on the Express map"): the
-  listing's `reviewStatus` is `pending` after a save; show the saved boxes
-  (`GET /me/template-products/:id` `prices`), the `template.readyTime`, and that
-  they go live after the price check.
+  keeps the listing off Express as for every listing. With
+  `addProducts.autoApprove` on, Document printing and Plans (`goLive: auto`)
+  are approved at save ([Go live](#go-live)). For the Review screen ("Goes
+  live on the Express map"): show the saved boxes
+  (`GET /me/template-products/:id` `prices`), the `template.readyTime`, and the
+  save's `status` (`live`, `in_review` or `held` with its holds).
 - **A shop with an older Express listing for the same product** (hand-entered
   prices, an Ask price answer or a signup listing) keeps it exactly as it is:
   the first save creates a separate listing and nothing converts, rewrites or
@@ -681,6 +697,155 @@ rewritten either way.
   the app's Replace step exists).
 - No deploy, migration or seed writes any of this: Express rows appear only
   when a shop saves its own table, and only for that shop's listing.
+
+## Files and save and go live
+
+Server part 4 of Add products (gridgo-supplier#347, plan PR S4). Both routes
+below are owner-only (a Manager is `403` as on other unlisted shop routes),
+need a supplier membership, and answer `409 add_products_disabled` before
+reading the body while `addProducts.enabled` is not `true`. Every other route
+answers as before with the switch off.
+
+### Files you accept: `PUT /me/accepted-formats`
+
+"Same for all my services": one set of file types and links for every one of
+the shop's service lines.
+
+```jsonc
+{
+  "formatCodes": ["pdf", "docx", "canva_link"],     // active accepted-file-format codes, 1 or more
+  "expectedVersions": {"<supplierServiceId>": 3},   // every one of the shop's lines, each at its current version
+  "items": [{"id": "<catalogItemId>", "expectedVersion": 4}]   // optional
+}
+```
+
+- Every line gets exactly `formatCodes`, its version is bumped and audited
+  (`supplier_service.formats_update`, detail `addProducts: "same_for_all"`).
+- A listing with its own files (`fileFormatMode: "override"`) keeps them. Only
+  a listing the shop names in `items` (one of its own Add products listings)
+  leaves its own files for the lines' set: `fileFormatMode` becomes
+  `inherit`, `template.filesMode` `same_for_all`, its version is bumped,
+  audited (`catalog_item.formats_update`) and, as on the per-listing route, a
+  change to its checked files reopens its price check. Any other listing named
+  is `404 catalog_item_not_found`; none is ever changed without being named.
+- A missing, extra or out-of-date line version is `409 supplier_services_stale`
+  with `currentVersions`; a stale item `409 catalog_item_stale` with `field`
+  `items[i].expectedVersion` and `currentVersion`. A shop with no line is
+  `409 template_service_required`. An unknown format is
+  `400 invalid_file_format`.
+- `200 {acceptedFormats, services: [{id, categoryCode, state, version,
+  acceptedFormats}], items: [<shop item>]}`.
+
+### Save every service: `POST /me/add-products/save`
+
+```jsonc
+{
+  "acceptedFormats": {"formatCodes": [...], "expectedVersions": {...}},  // optional; no "items"
+  "services": [ /* 1 to 20 v2 bodies (see Calls above), plus: */
+    {"addProductsServiceId": "ap_flyers", "readyTime": "2_3_days", "prices": [...],
+     "expectedVersion": 3,                                   // required when the shop already has this table
+     "files": {"mode": "same_for_all"} | {"mode": "just_this", "formatCodes": ["pdf"]}}  // optional
+  ]
+}
+```
+
+- One transaction: `acceptedFormats` first (so each table is checked with the
+  files it will take), then each service in order through the single-service
+  save (same validation, same writes, same audit and price-check notices).
+  The first refusal fails the whole save and nothing is written. The refusal
+  keeps its usual `error` and adds `serviceIndex`, `addProductsServiceId`,
+  `field` (`services[i].<field>`) and `step`: `services` (no or ambiguous
+  service line, unknown or SOON service), `files`, `ready_time` or `prices`,
+  so the app can send the shop to that step. An `acceptedFormats` refusal has
+  `step: "files"` and `field` `acceptedFormats.<field>`.
+- A service the shop already saved updates that listing (never a second one)
+  and needs its `expectedVersion`: missing is `400 expected_version_required`,
+  stale `409 catalog_item_stale` with `currentVersion`. An `expectedVersion`
+  for a table that does not exist is `409 catalog_item_stale`. The same service
+  twice is `400 invalid_template_request`.
+- `files` sets this listing's files: `same_for_all` takes the lines' set
+  (`fileFormatMode: inherit`), `just_this` stores its own (`override`). It is
+  recorded as `template.filesMode`; omitted, a later save keeps the earlier
+  choice and files.
+- `200 {items: [{addProductsServiceId, status, holds, review?, item}], acceptedFormats}`
+  with `acceptedFormats` `{formatCodes, services}` or `null`.
+
+### Go live
+
+Per report section 3.10 and CEO Q10. With `addProducts.autoApprove` on, a
+save of a `goLive: auto` service (Document printing, Plans) is approved at
+once, on this save route and on the single-service save alike (a preview never
+is): `reviewStatus` `approved`, no approved snapshot left behind,
+`template.priceCheck.autoApproved: true`, audit
+`catalog_item.add_products_auto_live` (actor the shop; detail
+`addProductsServiceId`, `version`, and `expressPricing` for an Express table),
+a `catalog_review_decided` inbox notice to every Operations and Super Admin
+membership, and a `template_product_live` notice to the shop. With the switch
+off, or for a `review` service, the save enters the price check as before.
+
+**Auto-approve covers the saved price table only** (firstmate decision of
+6 December 2026). It covers what the table save writes: prices, unit,
+minimum, its option group, Express rows, and the files when this save sends
+`files`. It never carries an unreviewed ordinary-editor change to approved. A
+listing with such a change pending against its approved version (or, never
+approved, present at all): `photos`, `extras` (option groups other than the
+table's own), `rush` (rush tiers) or `files` (its own files, unless this save
+sends `files`), is not approved at save. The save enters the price check
+exactly as with auto-approve off, and its approved version keeps selling
+until staff decide. The save's item and `GET /me/add-products` `added[]` then
+answer `status: "in_review"` with
+`review: {code: "other_changes_pending", changes, message}`, and the price-check
+notice to the shop, Operations and Super Admin says the new prices wait
+together with those changes. Any other `in_review` answers
+`review: {code: "price_check", message}`. The changes are recorded at the save
+(`template.waitingWith`); the next save records them again.
+
+A save never changes an order already placed: orders keep their frozen lines
+and prices.
+
+### Holds
+
+Existing holds still apply either way. An auto-approved table that is held is
+approved but not on sale; it goes on sale the moment the hold clears, with no
+further check. The save's `status`/`holds` and `GET /me/add-products`
+`added[]` say so, each hold as `{code, message}` the app can show (a take-down
+also carries the staff `reason`):
+
+| `code` | When | Clears when |
+| --- | --- | --- |
+| `service_suspended` | the listing's service line is suspended | the line is restored |
+| `service_not_live` | the line is draft, pending or withdrawn | the line is live |
+| `shop_suspended` | the shop's approval case is suspended or rejected | the shop is restored |
+| `listing_taken_down` | staff took the listing down | restored and turned on by the shop |
+| `item_inactive` | the listing is turned off | the shop turns it on |
+| `supplier_not_approved`, `verification_deadline`, `verification_recovery`, `payout_qr`, … | the shop's verification is not finished (`docs/SUPPLIER_VERIFICATION_API.md`) | verification allows selling |
+
+Any other public blocker of the listing is listed with a general setup
+message. Open hours, missed-job and payment pauses are not holds. An account
+hold refuses every call of the shop (`403 account_suspended`), so it cannot
+save. With a hold the staff notice reads "Prices approved without a check,
+held" and names the holds; the shop's reads "Your prices are approved, on
+hold" with the first hold's message. A taken-down listing still refuses a
+save (`409 listing_suspended`).
+
+### Same day on Plans
+
+`readyTime: "same_day"` on Plans is stored as its own value, distinct from
+2 hours: the listing keeps the two-hour production time and the new
+`readyByClose: true` (column `supplier_catalog_items.ready_by_close`). It means
+ready before the shop closes today (CEO Q3). Express offers the listing only
+when the two-hour same-day finish, counted from now in the shop's hours with
+its queue and file check exactly as 2 hours is, ends by the shop's last
+closing today; the ready time shown (`readyAt`, the draft's `shop.readyAt`)
+and the order's `readyBy`/`promiseBy` are then that closing time. Too near
+closing, closed, or a closed day: the shop is not offered for that file
+(`409 express_same_day_unavailable` if a draft or send is made anyway). A shop
+with no hours of its own uses the default hours (08:00 to 18:00, Monday to
+Saturday). A ready-time change in the ordinary editor or the bulk ready-time
+route ends Same day. Engine side: `docs/EXPRESS_API.md#same-day-on-plans`.
+
+Storage: migration `1796580000000` adds the nullable `ready_by_close` (true or
+null) and writes no row.
 
 ### The ordinary editor and a saved table
 

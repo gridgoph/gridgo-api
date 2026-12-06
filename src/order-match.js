@@ -6,7 +6,7 @@ import { performanceTopPick } from './supplier-performance-policy.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { hasWeekdayOverrides, nextShopDispatchAt } from './shop-dispatch-hours.js';
 import { operatingHours, reviewTiming, schedulingDay, deadlineDayReason, dispatchReadyAt } from './operating-hours.js';
-import { addOpeningMilliseconds } from './availability.js';
+import { addOpeningMilliseconds, closingTimeToday } from './availability.js';
 import { shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { cartGroups, earliestDate } from "./cart-groups.js";
 import { approvedCatalogView } from "./catalog-review-state.js";
@@ -16,6 +16,7 @@ import { distanceMetersBetween, distanceZoneForDistance } from "./operational-mo
 import { itemTurnaroundHours, listingFitsPrinterCap, publicCatalogItem } from "./supplier-catalog.js";
 import { AvailabilityError, defaultShopSchedule, fitsDeadline, projectFinish } from "./availability.js";
 import { listingExpress } from "./express.js";
+import { readyByCloseListing } from "./add-products-express.js";
 import { supplierMatchBlockersFor } from "./supplier-eligibility.js";
 import { nightWindow } from './shop-availability.js';
 import { shopRating, publicShopRating, minimumReviewsForRating } from "./shop-rating.js";
@@ -339,17 +340,40 @@ export function projectExpressNightFinish(store, supplierId, hours, now, units =
       tightDeadline: false, earliestReadyBy: readyBy, securedReadyBy: readyBy, readyBy, rushTier: null } } };
 }
 
+/**
+ * Same day on an Add products Express table (CEO answer of 6 December 2026):
+ * ready before the shop closes today. `projection` is the ordinary finish of
+ * the listing's two-hour same-day time from now (queue and review included),
+ * which is the margin: the shop is offered only when that finish is no later
+ * than its last closing time today, and then the ready time shown and promised
+ * is that closing time. Null when it does not fit: too near closing, already
+ * closed, or closed all day.
+ */
+export function readyByCloseProjection(store, supplierId, projection, now) {
+  const profile = (store.supplierProfiles || []).find(row => row.userId === supplierId);
+  const closesAt = closingTimeToday(scheduleFor(profile), now);
+  if (!closesAt || Date.parse(projection.readyBy) > Date.parse(closesAt)) return null;
+  return { ...projection, readyBy: closesAt, promiseBy: closesAt, scheduling: { ...projection.scheduling, status: 'secured', reason: null,
+    earliestReadyBy: closesAt, securedReadyBy: closesAt, readyBy: closesAt, sameDay: true, tightDeadline: false, label: null, readyByClose: true } };
+}
+
 export function projectListingGroup(store, lines, { now, deadline = null } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
-  if (lines.every(line => line.expressPrint)) {
+  const byClose = lines.every(line => line.expressPrint) && items.some(item => readyByCloseListing(store.settings, item));
+  if (lines.every(line => line.expressPrint) && !byClose) {
     const night = projectExpressNightFinish(store, items[0].supplierId, Math.max(...timing.map(t => t.maximum)), now,
       lines.reduce((sum, line) => sum + line.quantity, 0));
     if (night) return night;
   }
   const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
-    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(listingExpress) });
+    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)) });
+  if (byClose) {
+    const projection = readyByCloseProjection(store, items[0].supplierId, result.projection, now);
+    if (!projection) throw new MatchError(409, 'express_same_day_unavailable', 'This shop cannot finish Same day work before it closes today.');
+    result.projection = projection;
+  }
   const tiers = timing.map(row => row.tier).filter(Boolean);
   if (tiers.length) {
     result.projection.scheduling.rushTier = tiers[0];
