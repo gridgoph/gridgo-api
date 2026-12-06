@@ -11,7 +11,7 @@ import { groupExpressMoved, cancelGroupExpressOrder } from './group-express-reco
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { staffExpressProjection } from './shop-staff-order.js';
 import { assertDocumentRequest } from './document-capabilities.js';
-import { isTableExpressItem, tableExpressLive, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
+import { expressPricingOf, expressTableListing, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -109,12 +109,13 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     // Table first (option A): the shop's Add products table prices every box it filled.
-    const listings=tableFirstExpressListings((store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item) && tableExpressLive(store,item)
+    const listings=tableFirstExpressListings(store.settings,(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item,store.settings)
       && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true})));
     if(!listings.length) continue;
     const jobsAhead=shopJobsAhead(store,supplierId);
     // The card's ready time is the table's Express ready time when the shop has one.
-    const timed=listings.some(isTableExpressItem)?listings.filter(isTableExpressItem):listings;
+    const isTable=item=>expressTableListing(store.settings,item);
+    const timed=listings.some(isTable)?listings.filter(isTable):listings;
     const hoursOf=items=>Math.min(...items.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
     const hours=hoursOf(timed);
     let projection = { promiseBy: null };
@@ -411,7 +412,7 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
    const file=store.files.find(row=>row.fileId===print.fileId);
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
    try { const standard=expressCatalogOptions(store,item,print);if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];return [{item,listing}]; } catch(error) {if(error.status)return [];throw error;}
-  }).sort((a,b)=>Number(isTableExpressItem(b.item))-Number(isTableExpressItem(a.item))||a.listing.turnaroundHours-b.listing.turnaroundHours);
+  }).sort((a,b)=>Number(expressTableListing(store.settings,b.item))-Number(expressTableListing(store.settings,a.item))||a.listing.turnaroundHours-b.listing.turnaroundHours);
   if(!compatible.length)return false;
   lines.push({catalogItemId:compatible[0].item.id,quantity:print.copies||1,expressPrint:print});
  }
@@ -433,7 +434,7 @@ function expressPlanSizeMatches(label, paper) {
 export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null}={}) {
  assertDocumentRequest(store,item,{expressPrint:print});
  // An Add products table prices only from the boxes the shop filled.
- if(isTableExpressItem(item))return tableExpressOptions(store,item,print,{unpriced,tiers});
+ if(expressTableListing(store.settings,item))return tableExpressOptions(store,item,print,{unpriced,tiers});
  const normalize=value=>String(value||'').trim().toLowerCase().replace(/\s+/g,' ');
  const optionIds=[];let paperStock=null,hasA3=false;
  for(const group of catalogGroupsForItem(store,item.id,{includeInactiveOptions:false})) {
@@ -465,7 +466,7 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
  }
  if(print.paper==='a3'&&!hasA3)expressFail(409,'express_listing_configuration_required');
  const priced=selectedCatalogPrice(store,item,optionIds);
- const ownTier=item.expressPricing?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
+ const ownTier=expressPricingOf(store.settings,item)?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
  const rateMinor=unpriced?0:ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
  if(!unpriced&&(!Number.isSafeInteger(rateMinor)||rateMinor<=0))expressFail(409,'express_listing_configuration_required');
  return {optionIds,paperStock,rateMinor};

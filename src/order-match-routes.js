@@ -635,7 +635,7 @@ function publicCartListingStub(store, item, optionIds) {
     printerMaxWidthFeet: projectedPrinterMaxWidthFeet(item),
     printLayouts: listingPrintLayouts(item),
     ...(item.pricedByColour || item.oneColour || item.colourPricing ? {pricedByColour: item.pricedByColour === true, oneColour: item.oneColour === true, colourPricing: publicColourListing(item.colourPricing)} : {}),
-    express: listingExpress(item),
+    express: listingExpress(item, store.settings),
     ...publicSampleOffer(store, item),
     coverSpineForm: coverSpineApplies(item),
     // Artwork opens from this response even when the client's listing cache is empty.
@@ -2985,7 +2985,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    const named=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):null;
    if(input.catalogItemId&&(!named||!shop.catalogItemIds.includes(named.id)))fail(409,'express_listing_unavailable','Choose an Express document listing.');
    // One file, one listing: the shop's table whenever it prices the whole file, whatever ID was named.
-   const item=expressListingForFile(shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).filter(Boolean),named,prices);
+   const item=expressListingForFile(store.settings,shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).filter(Boolean),named,prices);
    if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
    fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');

@@ -598,7 +598,7 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     colourPricing: publicColourListing(item.colourPricing),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
     // Express opt-in with the approved layout requirement (docs/EXPRESS_API.md).
-    express: listingExpress(item),
+    express: listingExpress(item, store.settings),
     // "Order a sample first" (docs/SAMPLE_FIRST_API.md).
     ...publicSampleOffer(store, item),
     // Hardbound and binding products ask for a cover choice and the spine text.

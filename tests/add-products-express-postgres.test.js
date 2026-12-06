@@ -519,3 +519,38 @@ test("B4: a shop with only a table listing is off Express while the switch is of
   const shops = check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}`), 200).shops;
   assert.ok(!shops.some((shop) => shop.supplierId === "supplier" && (shop.catalogItemIds || []).includes(item.id)));
 });
+
+// Second confirmation (5a88226): every Express read learns that a table takes
+// part only through tableListingTakesPartInExpress.
+test("B4 replay: switched off after on, a table-only shop reads exactly as its earlier (S2) form: location row, map pin and Ask price prefill", { skip }, async (t) => {
+  const { db, api, check, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 7 }));
+  await approve(item.id);
+  await setSwitch(db, false);
+  const request = { files: [docInput("doc_bw", "a4")], location, fulfillmentMode: "pickup", productType: "documents", acceptFirst: true };
+  const shopReads = async () => ({
+    row: check(await api("client", "GET", "/express/shops/locations?productType=documents&paper=a4"), 200).shops.find((s) => s.supplierId === "supplier") ?? null,
+    pin: check(await api("client", "POST", "/express/shops", { ...request, includeUnavailable: true }), 200).shops.find((s) => s.supplierId === "supplier") ?? null,
+  });
+  const edit = (change) => db.transaction(async () => {
+    const st = await loadStore(db);
+    const row = st.catalogItems.find((i) => i.id === item.id);
+    const before = structuredClone(row);
+    change(row);
+    await saveStore(db, st);
+    return before;
+  });
+  const off = await shopReads();
+  // The same listing as the earlier piece saved it: no Express flag, rows or boxes.
+  const saved = await edit((row) => { row.express = false; delete row.expressPricing; delete row.templateData.expressBoxes; });
+  const dev = await shopReads();
+  assert.deepEqual(off, dev, "the switched-off table reads as its earlier form");
+  assert.equal(off.row?.availability, "express_off");
+  await edit((row) => Object.assign(row, saved));
+
+  // Ask price (visible) prefills the owner's form as dev does: not from the table.
+  await db.transaction(async () => { const st = await loadStore(db); st.settings.expressAskPriceVisible = true; await saveStore(db, st); });
+  const asked = check(await api("client", "POST", "/express/ask-price", { ...request, looksRight: true, supplierId: "supplier" }), 201).order;
+  const form = check(await api("supplier", "GET", `/orders/${asked.id}/express/ask-price`), 200);
+  assert.deepEqual(form.priceGroups.map((g) => g.valuesMinor), [{ bwMinor: null, colourMinor: null }]);
+});

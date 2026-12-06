@@ -418,7 +418,7 @@ function candidateRows(store, { subcategoryCode, supplierId: onlySupplierId, dro
     const groupHours = groupLines.map(line => draftTiming.get(line).maximum);
     const groupMinimumHours = groupLines.map(line => draftTiming.get(line).minimum);
     // Preserve listing metadata; Express uses the same scheduling calculation.
-    const groupExpress = groupLines.every((line) => listingExpress((store.catalogItems || []).find((row) => row.id === line.catalogItemId)));
+    const groupExpress = groupLines.every((line) => listingExpress((store.catalogItems || []).find((row) => row.id === line.catalogItemId), store.settings));
     const choices = eligibleListings.map((listing) => {
       // Draft lines consume capacity when another product joins their group.
       // Use the same combined quantity and slowest turnaround as checkout.

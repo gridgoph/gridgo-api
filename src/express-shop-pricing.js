@@ -1,6 +1,6 @@
 import {expressCatalogOptions,expressFail} from './express-orders.js';
 import {selectedCatalogPrice,publicCatalogItem} from './supplier-catalog.js';
-import {isTableExpressItem} from './add-products-express.js';
+import {expressFlag,expressPricingOf,expressTableListing} from './add-products-express.js';
 import {priceExpressPages,resolveExpressPrintRequest,validateExpressPageSelection} from './express-print.js';
 
 // Internal capability: JSON requests cannot force a successful preparation to fall back.
@@ -30,23 +30,23 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
  const colour=productType==='plans'?print.colour:requiresColour?'colour':'bw';
  const choice={...input,productType,printVersion:2,colour};
  // An Add products table needs a box for every tier the prepared pages print in, and no other.
- const table=isTableExpressItem(item)&&productType==='documents';
+ const table=expressTableListing(store.settings,item)&&productType==='documents';
  const tiers=table&&ready?[...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]:null;
  const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers});
  let prices,rateMinor;
  if(unpriced){
   rateMinor=0;prices={bw:0,light:0,full:0};
  }else if(productType==='plans'){
-  rateMinor=item.expressPricing?.plans?.[print.planType]?.[print.paper]?.[print.ink];
+  rateMinor=expressPricingOf(store.settings,item)?.plans?.[print.planType]?.[print.paper]?.[print.ink];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }else{
-  prices=item.expressPricing?.[print.paper];
+  prices=expressPricingOf(store.settings,item)?.[print.paper];
   // A paper an Add products table leaves empty is not offered; no fallback.
-  if(!prices&&isTableExpressItem(item))expressFail(409,'express_listing_configuration_required');
+  if(!prices&&expressTableListing(store.settings,item))expressFail(409,'express_listing_configuration_required');
   if(!prices){
    const priceFor=mode=>{
     // Older listings may share tiers as before; an Add products table never lends its rows.
-    const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&!isTableExpressItem(row)&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&row.express&&row.subcategoryCode==='document_printing')];
+    const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&!expressTableListing(store.settings,row)&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&expressFlag(store.settings,row)&&row.subcategoryCode==='document_printing')];
     for(const candidate of candidates)try{
      if(!publicCatalogItem(store,candidate,{at,express:true})||!candidate.printLayouts?.includes(input.layout))continue;
      const options=expressCatalogOptions(store,candidate,{...choice,colour:mode});

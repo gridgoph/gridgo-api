@@ -1240,7 +1240,14 @@ before this release: table listings take no part in Express pricing, listing
 order, ready time or Ask price (even an approved table with Express rows saved
 while the switch was on), clients get the older listing's approved price, and
 a shop with only a table listing is off Express; `36x42` is refused with
-`400 invalid_express_plan` on preview, map, draft and Ask price. Nothing is
+`400 invalid_express_plan` on preview, map, draft and Ask price. A switched-off
+table reads exactly as an earlier table (saved before this release) does: an
+unavailable shop row or pin says `express_off`, and the owner's Ask price form
+is never prefilled from it. One predicate,
+`tableListingTakesPartInExpress(settings, item)` in
+`src/add-products-express.js`, is the only way an Express read learns that a
+table listing is an Express listing (its flag, rows and table branches go
+through `expressFlag`, `expressPricingOf` and `expressTableListing`). Nothing is
 rewritten in either direction: turned on again, the table listing returns
 exactly as saved and approved.
 

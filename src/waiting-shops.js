@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { expressFlag } from './add-products-express.js';
 import { decideApprovalCase, supplierApprovalReadiness } from './approval-cases.js';
 import { listingReviewBlockers, prepareCatalogDecision } from './catalog-review-routes.js';
 import { approvedCatalogView, CATALOG_REVIEW_TABLES } from './catalog-review-state.js';
@@ -20,12 +21,12 @@ const fail = (status, code, details) => { throw Object.assign(new Error(code), {
 const documentConfig = expressPriceSettings('documents');
 
 function documentFacts(view, includeDisabled) {
-  return view.catalogItems.filter(item => (includeDisabled || item.express) && expressProductListing(item, documentConfig.type))
+  return view.catalogItems.filter(item => (includeDisabled || expressFlag(view.settings, item)) && expressProductListing(item, documentConfig.type))
     .map(item => ({ item, priced: listingOffersPaper(view, item, documentConfig), layout: listingPrintLayouts(item).length > 0 }));
 }
 
 function publicationReadiness(view, facts) {
-  const candidates = facts.filter(fact => fact.item.express && fact.priced && fact.layout)
+  const candidates = facts.filter(fact => expressFlag(view.settings, fact.item) && fact.priced && fact.layout)
     .map(({ item }) => catalogItemBlockers(view, item, { publicOnly: true, express: true }));
   if (candidates.some(blockers => !blockers.length)) return {};
   const approved = candidates.filter(blockers => !blockers.includes('listing_not_approved'));
@@ -61,8 +62,8 @@ function documentSetup(store, approval, items, pending, readiness, setupOnly) {
   const printLayoutsSet = saved.some(fact => fact.layout);
 
   const hasPricedLayout = saved.some(fact => fact.priced && fact.layout);
-  const expressOff = facts.length > 0 && (facts.every(fact => !fact.item.express)
-    || (hasPricedLayout && !saved.some(fact => fact.item.express && fact.priced && fact.layout)));
+  const expressOff = facts.length > 0 && (facts.every(fact => !expressFlag(view.settings, fact.item))
+    || (hasPricedLayout && !saved.some(fact => expressFlag(view.settings, fact.item) && fact.priced && fact.layout)));
   return { documentPricesSet, printLayoutsSet, hasPricedLayout, hasDocuments: saved.length > 0, expressOff,
     ...publicationReadiness(view, facts) };
 }

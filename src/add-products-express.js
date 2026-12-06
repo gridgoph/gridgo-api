@@ -31,14 +31,23 @@ export function isTableExpressItem(item) {
 }
 
 /**
- * Whether a listing may take part in Express at all: every older listing, and
- * an Add products table only while `addProducts.enabled` is on. With the
- * switch off a table takes no part in pricing, listing order, ready time or
- * Ask price, and nothing about it is rewritten; turned on, it returns as saved.
+ * THE switch predicate: whether a listing takes part in Express as an Add
+ * products table may. Every older listing does; a table only while
+ * `addProducts.enabled` is on. It is the only place any Express read consults
+ * the switch, through the three readers below. With the switch off a table is
+ * read exactly as dev reads it: an earlier (S2) table as it is, a table with
+ * Express rows as if those rows, its Express flag and its table marker did not
+ * exist. Nothing is rewritten; turned on again, the table returns as saved.
  */
-export function tableExpressLive(store, item) {
-  return !isTableExpressItem(item) || store?.settings?.addProducts?.enabled === true;
+export function tableListingTakesPartInExpress(settings, item) {
+  return !isTableExpressItem(item) || settings?.addProducts?.enabled === true;
 }
+/** A table listing Express prices from its own boxes (table branches). */
+export const expressTableListing = (settings, item) => isTableExpressItem(item) && tableListingTakesPartInExpress(settings, item);
+/** The listing's Express opt-in flag, as Express reads must see it. */
+export const expressFlag = (settings, item) => item?.express === true && tableListingTakesPartInExpress(settings, item);
+/** The listing's Express price rows, as Express reads must see them. */
+export const expressPricingOf = (settings, item) => (tableListingTakesPartInExpress(settings, item) ? item?.expressPricing : undefined);
 
 /** Whether a table listing has any Express price row to sell from. */
 export function tableExpressPriced(item) {
@@ -142,8 +151,8 @@ export function tableExpressOptions(store, item, print, { unpriced = false, tier
  * table saved with Express price rows (S3). A table saved before that (S2:
  * `express` false, no rows) is not, whatever its review state.
  */
-export function approvedExpressTable(store, item) {
-  if (!tableExpressLive(store, item)) return false;
+export function approvedExpressTable(settings, item) {
+  if (!tableListingTakesPartInExpress(settings, item)) return false;
   const approved = item?.approvedSnapshot ? item.approvedSnapshot.item : (item?.reviewStatus ?? "approved") === "approved" ? item : null;
   return Boolean(approved && isTableExpressItem(approved) && approved.express === true && tableExpressPriced(approved));
 }
@@ -162,13 +171,14 @@ export function approvedExpressTable(store, item) {
  * answers whether a listing can price the file. Used by the map card, the
  * quote and the draft (checkout keeps the draft's listing).
  */
-export function expressListingForFile(candidates, named, prices) {
-  if (!candidates.some(isTableExpressItem)) return named ?? candidates.find(prices) ?? null; // as before tables
-  const table = candidates.find((item) => isTableExpressItem(item) && prices(item));
+export function expressListingForFile(settings, candidates, named, prices) {
+  const isTable = (item) => expressTableListing(settings, item);
+  if (!candidates.some(isTable)) return named ?? candidates.find(prices) ?? null; // as before tables
+  const table = candidates.find((item) => isTable(item) && prices(item));
   if (table) return table;
-  if (named && !isTableExpressItem(named) && prices(named)) return named;
+  if (named && !isTable(named) && prices(named)) return named;
   // None can: the named listing (or the first) answers why.
-  return candidates.find((item) => !isTableExpressItem(item) && prices(item)) ?? named ?? null;
+  return candidates.find((item) => !isTable(item) && prices(item)) ?? named ?? null;
 }
 
 /**
@@ -177,6 +187,7 @@ export function expressListingForFile(candidates, named, prices) {
  * quoted card's listing order), stable within each group. Which listing
  * prices a file is decided by expressListingForFile.
  */
-export function tableFirstExpressListings(listings) {
-  return [...listings.filter(isTableExpressItem), ...listings.filter((item) => !isTableExpressItem(item))];
+export function tableFirstExpressListings(settings, listings) {
+  const isTable = (item) => expressTableListing(settings, item);
+  return [...listings.filter(isTable), ...listings.filter((item) => !isTable(item))];
 }

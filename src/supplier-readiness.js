@@ -134,7 +134,7 @@ export function supplierReadinessDetails(store, supplierId, request = null, now 
     try {
       const { projection, queue } = projectShopFinish(store, {
         supplierId, turnaroundHours: itemTurnaroundHours(item, service), units: request.units, now,
-        express: listingExpress(item), deadline: request.deadline ?? null,
+        express: listingExpress(item, store.settings), deadline: request.deadline ?? null,
       });
       if (!fitsDeadline(projection, request.deadline)) missing.push("deadline_not_met");
       // The client promise includes a platform allowance that is private from the shop.
