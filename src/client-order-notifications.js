@@ -3,6 +3,7 @@ import { sameReviewData } from './review-data.js';
 import { riderPackingFlow } from './shop-handover.js';
 import { supplierArtworkReleased } from "./artwork-gates.js";
 import { paymentSettled } from "./operational-model.js";
+import { manilaTimeLabel } from "./shop-money-settings.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 import { privilegedAdminMemberships, eligibleRiderIds, finalPaymentAction } from "./notifications.js";
 
@@ -701,7 +702,7 @@ export function notifyShopPayoutHeld(store, order, { createId, at }) {
   return result.created ? [result.notification] : [];
 }
 
-export function notifyClientPaymentRejected(store, order, { createId, at, reason }) {
+export function notifyClientPaymentRejected(store, order, { createId, at, reason, retryBy = null }) {
   if (!order?.id || !order.clientId) return [];
   const result = writeDraft(
     store,
@@ -712,7 +713,9 @@ export function notifyClientPaymentRejected(store, order, { createId, at, reason
       occurrenceKey: Object.entries(order.payments || {}).filter(([,p]) => p.rejectedAt).map(([code,p]) => `${code}:${p.rejectedAt}`).sort().join("|") || at,
       orderId: order.id,
       title: "Payment was not accepted",
-      body: "Operations could not confirm this payment. Open the order to review and submit again.",
+      body: retryBy
+        ? `Operations could not confirm this payment. Open the order and send a new receipt by ${manilaTimeLabel(retryBy)}.`
+        : "Operations could not confirm this payment. Open the order to review and submit again.",
       read: false,
     },
     { id: createId("ntf"), at },

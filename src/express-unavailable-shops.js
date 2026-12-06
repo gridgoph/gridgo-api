@@ -1,4 +1,5 @@
 import { approvedCatalogView } from './catalog-review-state.js';
+import { expressFlag } from './add-products-express.js';
 import { expressProductListing } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
 import { homePrinterStatus } from './home-printers.js';
@@ -25,7 +26,7 @@ export function outsideNearbyDelivery(options, shop) {
 }
 
 function unavailableReason(store, profile, listings, options, at, candidate, blockers) {
-  if (profile.expressEnabled === false || !listings.some(item => item.express === true)) return 'express_off';
+  if (profile.expressEnabled === false || !listings.some(item => expressFlag(store.settings, item))) return 'express_off';
   const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
   if (home && options.fulfillmentMode !== 'delivery' && !home.allowHomePickup) return 'product_not_offered';
   if (home?.newOrdersPaused || candidate?.selectable === false || !expressAvailability(profile, store.settings, at, options.fulfillmentMode)

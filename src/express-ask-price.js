@@ -1,9 +1,10 @@
 import { appendAudit } from './audit.js';
+import { approvedExpressTable, expressPricingOf, expressTableListing } from './add-products-express.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { declaredDocumentRequestSupported } from './document-capabilities.js';
 import { expressPriceProducts, expressPriceSettings, listingExpress } from './express.js';
-import { EXPRESS_PLAN_SIZES } from './express-print.js';
+import { expressPlanSizes } from './express-print.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
 import { expressV2Selection, isExpressPrintV2 } from './express-shop-pricing.js';
@@ -53,10 +54,10 @@ function configListing(config, item) {
 }
 
 function hasLivePrice(store, supplierId, config, files, at, clientId) {
-  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
+  const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item, store.settings)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
   if (!files?.length && config.pricePath) {
-    return listings.some(item => Object.keys(item.expressPricing?.[config.type] || {}).length > 0);
+    return listings.some(item => Object.keys(expressPricingOf(store.settings, item)?.[config.type] || {}).length > 0);
   }
   const priced = (item, print) => {
     if (print.layout != null && !listingPrintLayouts(item).includes(print.layout)) return false;
@@ -82,8 +83,12 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
 // Express off) is established: its prices change only in the shop's Catalogue.
 const everApproved = item => Boolean(item.approvedSnapshot) || (item.reviewStatus ?? 'approved') === 'approved';
 
-function established(store, supplierId, key) {
-  return store.catalogItems.some(row => row.supplierId === supplierId && row.templateData?.expressAskPrice === key && everApproved(row));
+function established(store, supplierId, key, productType) {
+  return store.catalogItems.some(row => row.supplierId === supplierId && everApproved(row)
+    // An Add products table of this product establishes every key of it, priced or left empty.
+    && (row.templateData?.expressAskPrice === key
+      // An approved Add products table with Express rows (S3) establishes every key of its product.
+      || approvedExpressTable(store.settings, row) && row.templateData.addProductsExpress === productType));
 }
 
 // All or nothing: a request is askable only when no part of it is priced or
@@ -91,7 +96,7 @@ function established(store, supplierId, key) {
 function askPriceKeysOpen(store, supplierId, config, files, productType) {
   const keys = files?.length ? [...askPriceSelections(files.map(file => ({ ...file, productType })), productType).keys()]
     : config.pricePath ? [] : [config.code];
-  return keys.every(key => !established(store, supplierId, key));
+  return keys.every(key => !established(store, supplierId, key, config.type));
 }
 
 // The one Ask price decision for a request at a shop, for the pin list, the
@@ -106,11 +111,16 @@ function requestOpen(view, source, supplierId, config, files, productType, clien
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
 export function listingOffersPaper(store, item, config, paper) {
-  const supported = config.type === 'plans' ? EXPRESS_PLAN_SIZES : [...config.papers, ...Object.keys(config.paperVariants || {})];
+  const supported = config.type === 'plans' ? expressPlanSizes(store.settings) : [...config.papers, ...Object.keys(config.paperVariants || {})];
   const sizes = paper ? supported.filter(size => size === paper) : supported;
+  // A Documents table offers a paper with any filled tier: a light-only file
+  // needs only the Light colour box (the file-aware quote checks its pages).
+  const pricing = expressPricingOf(store.settings, item);
+  if (expressTableListing(store.settings, item) && config.type === 'documents')
+    return sizes.some(size => Object.values(pricing?.[size] || {}).some(positive));
   return sizes.some(size => {
     const choices = config.type === 'plans'
-      ? Object.entries(item.expressPricing?.plans || {}).flatMap(([planType, rates]) =>
+      ? Object.entries(pricing?.plans || {}).flatMap(([planType, rates]) =>
         Object.entries(rates[size] || {}).filter(([, rate]) => positive(rate)).map(([colour]) => ({ planType, colour })))
       : [{ colour: 'bw' }, { colour: 'colour' }];
     return choices.some(choice => {
@@ -118,7 +128,7 @@ export function listingOffersPaper(store, item, config, paper) {
         const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper: size };
         const options = expressCatalogOptions(store, item, print, { ownPrice: true, unpriced: config.type === 'plans' });
         if (config.type === 'plans') return true;
-        const tiers = item.expressPricing?.[size];
+        const tiers = pricing?.[size];
         return positive(tiers ? tiers[choice.colour === 'bw' ? 'bw' : 'full'] : options.rateMinor);
       } catch (error) {
         if (error.status) return false;
@@ -134,7 +144,7 @@ export function directoryOffersPaper(store, supplierId, config, paper, at) {
 }
 
 export function directoryListingOffersPaper(store, item, config, paper, at) {
-  return listingExpress(item) && configListing(config, item)
+  return listingExpress(item, store.settings) && configListing(config, item)
     && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
     && listingOffersPaper(store, item, config, paper);
 }
@@ -225,7 +235,7 @@ function prefill(store, supplierId, config, print, fields) {
     service.documentCapabilities?.a3PricesMinor ? { a3: { bw: service.documentCapabilities.a3PricesMinor.bw, full: service.documentCapabilities.a3PricesMinor.colour } } : null]);
   const signup = (store.supplierSignups || []).find(row => row.supplierId === supplierId);
   const onboarding = signup?.steps?.prints?.[config.type];
-  const stored = [...listings.map(item => item.expressPricing), ...capability, onboarding?.pricesMinor];
+  const stored = [...listings.map(item => expressPricingOf(store.settings, item)), ...capability, onboarding?.pricesMinor];
   return Object.fromEntries(fields.map(field => {
     const fieldPath = field.tiers ? [...path, field.tiers.at(-1)] : path;
     const values = [...new Set(stored.map(prices => atPath(prices, fieldPath)).filter(positive))];

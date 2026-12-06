@@ -105,8 +105,9 @@ review-data pool separation, an unassigned `ready_for_dispatch` order, no
 independent work hold, and a journey to deliver (including hub transport).
 Only the current unexpired reservation recipient receives the alert. There is
 no distance, zone, vehicle, online or active-trip eligibility filter. The server
-rotates least recently offered first, stable user ID ties, and alerts every
-Operations/Super Admin membership once when the pool is exhausted.
+rotates least recently offered first, stable user ID ties, re-offers after an
+unanswered offer with back-off, and alerts every Operations/Super Admin
+membership once per order when the pool is first exhausted.
 
 The inbox occurrence is unique per reservation and rider, including soft-deleted
 rows. Existing device registration and role routing determine which phones enter

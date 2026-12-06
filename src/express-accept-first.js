@@ -8,12 +8,13 @@ import { PICKUP_PIN_VERSION } from './pickup-pin.js';
 import { createExpressDraft, createAskPriceOrder, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { manilaTimeLabel } from './shop-money-settings.js';
 import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
 import { clientPaymentSnapshot } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { distanceMetersBetween, paymentSettled } from './operational-model.js';
-import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion } from './express-price-discussion.js';
+import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion, startExpressPayment } from './express-price-discussion.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
@@ -482,17 +483,93 @@ function cancelRequest(store, user, order, ctx) {
   return order;
 }
 
+/** One QR receipt proves one payment: its file and reference are never reused on another order. */
+function receiptProof(store, user, order, body) {
+  const reference = typeof body.reference === 'string' ? body.reference.trim() : '';
+  if (!reference || reference.length > 100) fail(400, 'payment_reference_required');
+  const proof = (store.files || []).find(file => file.fileId === body.proofFileId && file.ownerId === user.id);
+  if (!proof) fail(404, 'file_not_found');
+  if (proof.purpose !== 'payment_proof') fail(400, 'payment_proof_invalid');
+  if (proof.state !== 'ready') fail(409, 'file_not_ready');
+  if ((proof.references || []).some(ref => ref.type === 'order' && ref.id !== order.id)) fail(409, 'payment_proof_already_used');
+  const same = value => typeof value === 'string' && value.trim().toLowerCase() === reference.toLowerCase();
+  if ((store.orders || []).some(row => row.id !== order.id && (Object.values(row.payments || {}).some(p => p?.method === 'qr_manual' && same(p.reference))
+    || same(row.expressOrder?.lateReceipt?.reference)))) fail(409, 'payment_reference_already_used');
+  const field = 'payment:initial:proof';
+  if (!(proof.references || []).some(ref => ref.type === 'order' && ref.id === order.id && ref.field === field)) {
+    proof.references = [...(proof.references || []), { type: 'order', id: order.id, field }];
+  }
+  return { reference, proof };
+}
+
+/**
+ * A client who started paying may finish the transfer after the attempt stopped being payable
+ * (Pay window expired, the client cancelled, or a new attempt replaced it). The receipt is kept
+ * with the locked amount for Operations to reconcile by hand; nothing settles and nothing prints.
+ */
+function lateReceipt(store, user, order, body, ctx) {
+  const e = order.expressOrder;
+  // Only a QR receipt is reconciled: cash at pickup has nothing to reconcile, even on a replay.
+  if (body.method !== 'qr_ph') fail(409, 'express_payment_not_due');
+  if (e.lateReceipt) {
+    // The same receipt again returns what was kept; another one waits until Operations reconciles the first.
+    const reference = typeof body.reference === 'string' ? body.reference.trim().toLowerCase() : '';
+    if (reference === e.lateReceipt.reference.trim().toLowerCase() && body.proofFileId === e.lateReceipt.proofFileId) return order;
+    fail(409, 'express_late_receipt_pending');
+  }
+  if (body.expectedAmountMinor !== undefined && (!Number.isSafeInteger(body.expectedAmountMinor) || body.expectedAmountMinor < 0)) {
+    fail(400, 'invalid_express_payment_amount');
+  }
+  const { reference, proof } = receiptProof(store, user, order, body);
+  // The expiry sweep cancels the attempt, so its payment_expired event decides the reason.
+  const expired = order.state !== 'cancelled' || (e.events || []).some(event => event.state === 'payment_expired');
+  const reason = order.state !== 'cancelled' && e.paymentRelease?.receiptRejected ? 'order_closed'
+    : expired ? 'expired' : e.reroute?.nextOrderId || e.request?.nextOrderId ? 'replaced' : 'cancelled';
+  // A released receipt may have had no payment start (older clients): its installment holds the amount.
+  const lockedAmountMinor = e.paymentStart?.amountMinor ?? order.payments.initial.amountMinor;
+  e.lateReceipt = { at: ctx.at, reference, proofFileId: proof.fileId, lockedAmountMinor,
+    expectedAmountMinor: body.expectedAmountMinor ?? null, reason, status: 'ops_review' };
+  order.updatedAt = ctx.at;
+  audit(store, order, 'late_payment_receipt', { ...ctx, actorId: user.id, detail: { reason, lockedAmountMinor,
+    expectedAmountMinor: body.expectedAmountMinor ?? null } });
+  for (const { userId, role } of privilegedAdminMemberships(store)) {
+    (store.notifications ||= []).push({ id: ctx.id('ntf'), at: ctx.at, userId, appRole: role, type: 'express_late_payment_receipt', orderId: order.id,
+      title: 'Check a payment receipt', body: `A client sent a receipt for PHP ${(lockedAmountMinor / 100).toFixed(2)} after the order closed. Reconcile it by hand.`, read: false });
+  }
+  queueOrderInvalidate(store, order, ['orders', 'notifications']);
+  return order;
+}
+
+/** Released work not yet handed over: a rejected receipt may be replaced through Pay here. */
+const RESUBMIT_STATES = ['payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection'];
+
 /** After acceptance: cash at the counter, or the GRIDGO QR with a receipt. */
 function pay(store, user, order, body, ctx) {
   const { at, id } = ctx, e = order.expressOrder, installment = order.payments?.initial;
-  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'rejected';
+  // Operations' rejection empties the installment (`not_submitted`, as for every order) and marks the release.
+  const rejected = Boolean(e.paymentRelease?.receiptRejected?.at) && installment?.status === 'not_submitted'
+    && installment.rejectedAt === e.paymentRelease.receiptRejected.at;
+  // A new receipt is a normal installment only while the released work is still open for handover.
+  const resubmit = rejected && RESUBMIT_STATES.includes(order.state) && order.shopAcceptance?.status === 'accepted';
+  if (rejected && !resubmit) return lateReceipt(store, user, order, body, ctx);
+  // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
+  if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
+    && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
   if (!resubmit && (order.state !== 'awaiting_initial_payment' || order.shopAcceptance?.status !== 'accepted' || installment?.status !== 'not_submitted')) fail(409, 'express_payment_not_due');
   if (!resubmit && e.payBy && Date.parse(at) >= Date.parse(e.payBy)) fail(409, 'express_payment_expired');
+  // A client that read the amount before paying sends it back; older clients send nothing.
+  if (body.expectedAmountMinor !== undefined && (!Number.isSafeInteger(body.expectedAmountMinor) || body.expectedAmountMinor < 0)) {
+    fail(400, 'invalid_express_payment_amount');
+  }
+  const mismatch = body.expectedAmountMinor !== undefined && body.expectedAmountMinor !== installment.amountMinor;
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
-    if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    // A replacement for a rejected receipt is another receipt: never cash that would release the shop.
+    if (resubmit || e.receiptReviewRequired || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    // Nothing has been handed over yet, so a stale amount is simply refused.
+    if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';
     Object.assign(installment, { method: 'cash', status: 'not_submitted', submittedAt: at });
     order.clientPayment = clientPaymentSnapshot(order);
@@ -502,31 +579,30 @@ function pay(store, user, order, body, ctx) {
     confirmVoucher(store, [order], { id, at, actorId: user.id });
   } else if (body.method === 'qr_ph') {
     if (!resubmit && option('qr_ph')?.available !== true) fail(409, 'express_qr_unavailable');
-    const reference = typeof body.reference === 'string' ? body.reference.trim() : '';
-    if (!reference || reference.length > 100) fail(400, 'payment_reference_required');
-    const proof = (store.files || []).find(file => file.fileId === body.proofFileId && file.ownerId === user.id);
-    if (!proof) fail(404, 'file_not_found');
-    if (proof.purpose !== 'payment_proof') fail(400, 'payment_proof_invalid');
-    if (proof.state !== 'ready') fail(409, 'file_not_ready');
-    // A receipt proves one payment: its file and its reference cannot be reused on another order.
-    if ((proof.references || []).some(ref => ref.type === 'order' && ref.id !== order.id)) fail(409, 'payment_proof_already_used');
-    if ((store.orders || []).some(row => row.id !== order.id && Object.values(row.payments || {}).some(p => p?.method === 'qr_manual'
-      && typeof p.reference === 'string' && p.reference.trim().toLowerCase() === reference.toLowerCase()))) fail(409, 'payment_reference_already_used');
-    const field = 'payment:initial:proof';
-    if (!(proof.references || []).some(ref => ref.type === 'order' && ref.id === order.id && ref.field === field)) {
-      proof.references = [...(proof.references || []), { type: 'order', id: order.id, field }];
-    }
+    const { reference, proof } = receiptProof(store, user, order, body);
     Object.assign(installment, { method: 'qr_manual', status: 'pending_confirmation', reference, proofFileId: proof.fileId, submittedAt: at,
       confirmedAt: null, confirmedBy: null, confirmationSource: null, rejectedAt: null, rejectedBy: null, rejectionReason: null });
+    // The expected amount belongs to this attempt only, never to a rejected one.
+    if (mismatch) installment.expectedAmountMinor = body.expectedAmountMinor;
+    else delete installment.expectedAmountMinor;
     order.paymentMethod = 'qr_manual';
     order.paymentStatus = 'initial_payment_pending';
     const rules = expressCheckoutSettings(store.settings);
     // A replacement receipt keeps handover blocked until Operations confirms it.
     if (resubmit) e.paymentRelease.receiptRejected.resubmittedAt = at;
-    else if (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor) {
+    else if (mismatch) {
+      // The transfer may already be made for another amount: never settle it silently and never
+      // release the print. Operations reviews both amounts by hand.
+      e.receiptReviewRequired ||= { at };
+      e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
+        expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
+      order.state = 'initial_payment_review';
+    } else if (!e.receiptReviewRequired && (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor)) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };
     } else {
       // GRIDGO checks receipts above the limit by hand; the shop's slot is held meanwhile.
+      // Once checked, every replacement is checked too, whatever the limit is when it is sent.
+      e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000) };
       order.state = 'initial_payment_review';
     }
@@ -537,8 +613,9 @@ function pay(store, user, order, body, ctx) {
   order.timeline.push({ at, state: order.state, by: user.id, note: body.method === 'cash_at_pickup' ? 'Client will pay cash at pickup.' : 'Client sent a QR payment receipt.' });
   audit(store, order, 'payment_chosen', { ...ctx, actorId: user.id, detail: { method: body.method } });
   (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
-    title: e.paymentRelease ? 'Start printing' : 'GRIDGO is checking the payment', body: e.paymentRelease?.method === 'cash_at_pickup'
-      ? 'The client pays cash at pickup.' : e.paymentRelease ? 'The client sent the payment.' : 'Hold the slot; GRIDGO confirms within minutes.', read: false });
+    ...(resubmit ? { title: 'New payment receipt', body: 'GRIDGO is checking the client\'s new receipt. Keep the order until it is confirmed; handover waits.' }
+      : { title: e.paymentRelease ? 'Start printing' : 'GRIDGO is checking the payment', body: e.paymentRelease?.method === 'cash_at_pickup'
+        ? 'The client pays cash at pickup.' : e.paymentRelease ? 'The client sent the payment.' : 'Hold the slot; GRIDGO confirms within minutes.' }), read: false });
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
   return order;
 }
@@ -564,6 +641,34 @@ export function acceptFirstAccepted(store, order, at) {
   if (order.expressOrder.reroute) order.expressOrder.reroute = { ...order.expressOrder.reroute, status: 'accepted', at };
 }
 
+/**
+ * Operations rejected an accept-first receipt that never released the shop (checked by hand):
+ * the order is back to awaiting payment, so the client gets a fresh Pay window to send a new one,
+ * and the shop holding the slot is told until when. Returns the new deadline, or null.
+ */
+export function reopenExpressPayWindow(store, order, { at, id }) {
+  const e = order.expressOrder;
+  if (!isAcceptFirst(order) || e.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return null;
+  e.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
+  // The rejected receipt was checked by hand, so its replacement is too, even for a review stored
+  // before receiptReviewRequired existed: keep that requirement before the review is cleared.
+  e.receiptReviewRequired ||= { at: e.paymentReview?.requestedAt ?? at };
+  delete e.paymentReview;
+  if (e.paymentOptions) {
+    // The retry is QR only and checked by hand: advertise exactly what Pay takes, with the new deadline.
+    const rules = expressCheckoutSettings(store.settings);
+    const methods = (e.paymentOptions.methods || []).map(row => row.method === 'cash_at_pickup'
+      ? { ...row, available: false, reason: 'receipt_review_required' }
+      : row.method === 'qr_ph' ? { ...row, shopStartsOnReceipt: false, reviewMinutes: row.reviewMinutes ?? rules.manualQrReviewMinutes } : row);
+    e.paymentOptions = { ...e.paymentOptions, payBy: e.payBy, methods, defaultMethod: methods.find(row => row.available)?.method ?? null };
+  }
+  // A started payment keeps its amount lock; its deadline follows the reopened window.
+  if (e.paymentStart) e.paymentStart = { ...e.paymentStart, expiresAt: e.payBy };
+  (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
+    title: 'Waiting for a new payment receipt', body: `GRIDGO could not confirm the payment. Hold the slot until ${manilaTimeLabel(e.payBy)}; the client may send a new receipt.`, read: false });
+  return e.payBy;
+}
+
 /** Cash at pickup: the shop's PIN entry confirms the cash and records GRIDGO's share. */
 export function acceptFirstPickupPayment(order, body) {
   const release = order.expressOrder?.paymentRelease;
@@ -579,7 +684,7 @@ export function acceptFirstPickupPayment(order, body) {
 }
 
 export async function routeAcceptFirst({ req, url, store, user, readBody, id, now }) {
-  const match = /^\/orders\/([^/]+)\/express\/(reroute|cancel|pay|price-offer\/respond|reroute\/shops)$/.exec(url.pathname);
+  const match = /^\/orders\/([^/]+)\/express\/(reroute|cancel|pay|pay\/start|price-offer\/respond|reroute\/shops)$/.exec(url.pathname);
   if (!match || req.method !== (match[2] === 'reroute/shops' ? 'GET' : 'POST')) return null;
   const order = heldOrder(store, user, decodeURIComponent(match[1]), match[2]);
   if (match[2] === 'reroute/shops') {
@@ -602,6 +707,11 @@ export async function routeAcceptFirst({ req, url, store, user, readBody, id, no
   const body = await readBody(req);
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');
   const ctx = { at: now(), id };
+  if (match[2] === 'pay/start') {
+    if (Object.keys(body).length) fail(400, 'invalid_request');
+    const paymentStart = startExpressPayment(store, order, user, ctx);
+    return { status: 200, mutated: true, body: { orderId: order.id, state: order.state, paymentStart, expressOrder: publicExpress(order, user) } };
+  }
   if (match[2] === 'price-offer/respond') {
     assertRefundWorkAllowed(store, order);
     assertDiscussionOpen(order, ctx.at);

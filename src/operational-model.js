@@ -1,7 +1,8 @@
+import { availableDispatch } from './dispatch-policy.js';
 import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementAwaitingPayment, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
-import { expressAskPriceDefaults } from './express-checkout-rules.js';
+import { expressAskPriceDefaults, expressPriceLoweringDefaults } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
@@ -297,6 +298,7 @@ export function defaultOperationalSettings() {
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
     ...expressAskPriceDefaults,
+    ...expressPriceLoweringDefaults,
     ...expressReplacementDefaults,
     paymentGatewayDisplayName: paymentGatewayDisplayName(),
     expressLightColourMaxBps: 2500,
@@ -373,6 +375,9 @@ export function validateOperationalSettings(settings) {
   validateExpressDisplaySettings(settings, fail);
   for (const key of Object.keys(expressAskPriceDefaults)) {
     if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_ask_price_settings');
+  }
+  for (const key of Object.keys(expressPriceLoweringDefaults)) {
+    if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_price_lowering_settings');
   }
   for (const key of Object.keys(expressReplacementDefaults)) {
     if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_file_replacement_settings');
@@ -1540,7 +1545,11 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
-    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at']
+    // Operations also sees when an exhausted order is next offered on its own,
+    // only while it can be dispatched now: a parked (held or closed) order's
+    // wake time is not a re-offer time.
+    const retryShown = ops && store && !order.dispatchOffer.retryHeld && availableDispatch(order, store);
+    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at', ...(retryShown ? ['retryAt'] : [])]
       .filter(key => Object.hasOwn(order.dispatchOffer, key)).map(key => [key, order.dispatchOffer[key]]));
   }
   delete publicRecord.acknowledgementSignatureFileIds;

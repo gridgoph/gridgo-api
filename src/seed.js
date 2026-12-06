@@ -2,6 +2,7 @@ import { seedProductTemplatePhotos } from './product-template-media.js';
 import { createObjectStorage } from './object-storage.js';
 import { defaultProductTemplates } from './product-template-data.js';
 import { defaultAddProductsServices, defaultCategoryAddProducts } from './add-products.js';
+import { reviseAddProductsServices } from './add-products-revision.js';
 import { seedLegalDocuments } from './legal.js';
 import { fileURLToPath } from "node:url";
 
@@ -40,8 +41,25 @@ function replaceAll(target, definitions) {
   for (const definition of definitions) target.push(structuredClone(definition));
 }
 
+/**
+ * The only tables the seed writes. It loads the whole store to read what is
+ * already there, and loading re-derives shops' listing durations (and their
+ * approved snapshots) from their current hours; the seed must never persist
+ * that or any other shop, order or account row. Legal documents are written
+ * separately by seedLegalDocuments.
+ */
+export const SEED_TABLES = Object.freeze([
+  "platform_settings", "catalog_products", "taxonomy_categories", "taxonomy_category_aliases", "taxonomy_subcategories",
+  "taxonomy_materials", "taxonomy_finishes", "product_templates", "add_products_services", "zones",
+  "accepted_file_formats", "listing_starters", "listing_starter_groups", "listing_starter_options",
+]);
+
+/**
+ * Returns what the seed did to existing Add products services:
+ * `{addProductsServices: {updated: [{id, fromVersion, toVersion}], skipped: [{id, version}]}}`.
+ */
 export async function seedReferenceData(database) {
-  await database.transaction(async () => {
+  return database.transaction(async () => {
     await seedLegalDocuments(database);
     const store = await loadStore(database);
     const reference = referenceData();
@@ -52,11 +70,20 @@ export async function seedReferenceData(database) {
       appendMissing(store.taxonomy[key], reference.taxonomy[key], "code");
     }
     // Add products services live in their own table, which no v1 code reads.
-    // Missing IDs only, so a team edit (or a switched-off service) is kept.
-    // A service never stores its category; it follows its live subcategory.
+    // Missing IDs are appended as seed-owned. A row the seed provably owns
+    // takes this build's revision; anything staff ever saved (or a
+    // switched-off service) is kept as it is and reported. A service never stores its category; it follows
+    // its live subcategory.
     store.addProductsServices ||= [];
     const subcategoryCodes = new Set(store.taxonomy.subcategories.map((s) => s.code));
-    appendMissing(store.addProductsServices, defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode)), "id");
+    const services = defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode));
+    // Every service a staff save ever touched, read straight from the audit
+    // log rather than from whatever part of it the store holds.
+    const staffSaved = new Set((await database.query(
+      "SELECT DISTINCT entity_id FROM audit_log WHERE action = 'add_products_service.save' AND entity_type = 'add_products_service'",
+    )).rows.map((r) => r.entity_id));
+    const addProductsServices = reviseAddProductsServices(store.addProductsServices, services, { staffSaved });
+    appendMissing(store.addProductsServices, services.map((s) => ({ ...s, seededVersion: s.version })), "id");
     // Category card text for Add products: filled only where a category has
     // none, so a Super Admin edit (including a deliberate null) survives.
     for (const [code, fields] of Object.entries(defaultCategoryAddProducts())) {
@@ -83,7 +110,8 @@ export async function seedReferenceData(database) {
     replaceAll(store.listingStarters, reference.listingStarters);
     replaceAll(store.listingStarterGroups, reference.listingStarterGroups);
     replaceAll(store.listingStarterOptions, reference.listingStarterOptions);
-    await saveStore(database, store);
+    await saveStore(database, store, { tables: SEED_TABLES });
+    return { addProductsServices };
   });
 }
 
@@ -94,7 +122,11 @@ async function main() {
   const database = createDatabase(process.env);
   try {
     await database.assertReady();
-    await seedReferenceData(database);
+    const { addProductsServices } = await seedReferenceData(database);
+    for (const { id, fromVersion, toVersion } of addProductsServices.updated)
+      console.log(`Add products service ${id}: updated to this build's catalogue (version ${fromVersion} -> ${toVersion}).`);
+    for (const { id, version } of addProductsServices.skipped)
+      console.log(`Add products service ${id}: skipped, saved by the team (version ${version} kept as it is).`);
     if (process.env.MINIO_ENDPOINT) await seedProductTemplatePhotos(createObjectStorage(process.env));
     console.log("Seeded GRIDGO platform reference data (no users or operational records).\n");
   } finally {

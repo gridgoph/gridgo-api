@@ -204,3 +204,25 @@ test('migration marks earlier guided home-kind profiles offline until new privac
  const own=ok(await api('supplier','GET','/me/home-printer',null,supplier));assert.equal(own.homePrinter.reason,'home_pin_consent_required');
  privateResponse(ok(await api('client','GET','/catalog/shops/supplier')));
 });
+test('a home printer gives back an Express order on a pending instant receipt: Operations still confirms it on the cancelled order and files the refund',{skip},async t=>{
+ const {db,api,request}=await setup(t);
+ let store=await loadStore(db);store.settings.expressCheckout={...(store.settings.expressCheckout||{}),manualQrInstantMaxMinor:100000};
+ await db.transaction(()=>saveStore(db,store));
+ const draft=ok(await api('client','POST','/express/drafts',{...request,acceptFirst:true}));
+ const placed=ok(await api('client','POST',`/me/carts/${draft.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.confirmation}));
+ const path=`/orders/${placed.order.id}`;
+ ok(await api('supplier','POST',`${path}/express/accept`,{},supplier));
+ ok(await api('client','POST',`${path}/express/pay`,{method:'qr_ph',reference:'HOME-INSTANT',proofFileId:'home_payment'}));
+ store=await loadStore(db);let order=store.orders.find(o=>o.id===placed.order.id);
+ assert.equal(order.state,'payment_authorized');assert.equal(order.payments.initial.status,'pending_confirmation');
+ ok(await api('supplier','POST',`${path}/express/give-back`,{reason:'Printer jammed'},supplier));
+ order=(await loadStore(db)).orders.find(o=>o.id===placed.order.id);
+ assert.equal(order.state,'cancelled');assert.equal(order.payments.initial.status,'pending_confirmation');
+ // Recording the money leaves the order cancelled; the refund path then works as on dev.
+ const confirmed=await api('ops','POST',`${path}/payments/initial/confirm`,{});
+ assert.equal(confirmed.status,200,JSON.stringify(confirmed.body));assert.equal(confirmed.body.order.state,'cancelled');
+ const refund=await api('ops','POST',`${path}/refund-requests`,{kind:'cancellation',reason:'The shop gave the order back'});
+ assert.equal(refund.status,201,JSON.stringify(refund.body));
+ order=(await loadStore(db)).orders.find(o=>o.id===placed.order.id);
+ assert.equal(order.state,'cancelled');assert.equal(order.payments.initial.status,'confirmed');
+});

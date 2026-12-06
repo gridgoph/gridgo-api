@@ -1,6 +1,6 @@
 import { collectedVoucherFundingMinor } from './voucher-funding.js';
 import { isReviewData } from './review-data.js';
-import { supplementTotals, changePayoutsFor } from './order-change-policy.js';
+import { supplementTotals, changePayoutsFor, changePaymentsFor } from './order-change-policy.js';
 import { deliveryPinCollectedMinor } from './delivery-pin-policy.js';
 import { rescheduleHold } from './order-reschedule-policy.js';
 /** Option B: cash already collected, with earned obligations protected. */
@@ -106,6 +106,19 @@ export function collectedRefundComponents(order, store = null) {
   components.principalMinor = sumMinor([components.principalMinor, supplement.principalMinor]);
   components.feeMinor = refundMinor(Number(BigInt(components.feeMinor) + BigInt(supplement.feeMinor)), 'feeMinor');
   return components;
+}
+
+/**
+ * Anything verified as collected on the order, or a refund that already governs it: a confirmed
+ * installment (a zero-cash voucher settlement included), a confirmed change or supplement payment,
+ * a paid delivery adjustment, an open refund or a settlement. Closing such an order unpaid would
+ * strand that money, so it goes through the refund path instead.
+ */
+export function collectionOnOrder(store, order) {
+  return Object.values(order.payments || {}).some((payment) => payment?.status === 'confirmed')
+    || changePaymentsFor(store, order).length > 0
+    || deliveryPinCollectedMinor(order) > 0
+    || refundHold(store, order) || Boolean(refundSettlementFor(store, order));
 }
 
 /** A consumed, settled voucher can need a remedy even when no client cash moved. */

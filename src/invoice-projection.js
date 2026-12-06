@@ -4,10 +4,31 @@ import { splitVoucherMinor } from './voucher-money.js';
 import { clientVoucher } from './voucher-projection.js';
 import { clientPerk } from './member-perk-projection.js';
 import { clientMoneyMinor } from './supplier-catalog.js';
+import { shareMinor } from './express-price-discussion.js';
 
 /** Add client display amounts using only the immutable receipt's fee snapshot. */
+/**
+ * An agreed or lowered Express price changes the invoice total but keeps the original line
+ * snapshots. Payable line amounts follow the charged printing price, split in proportion; the
+ * original amounts stay as listedUnitPriceMinor / listedAmountMinor.
+ */
+function adjustedLines(invoice) {
+  const adjustment = invoice.priceAdjustment;
+  const lines = invoice.lines || [];
+  if (!adjustment || !['discussion', 'shop_lowered'].includes(adjustment.source) || !lines.length
+    || !Number.isSafeInteger(adjustment.newPrintingMinor) || !Number.isSafeInteger(adjustment.oldPrintingMinor) || adjustment.oldPrintingMinor <= 0) return;
+  const amounts = lines.map(line => line.amountMinor);
+  if (!amounts.every(Number.isSafeInteger) || amounts.reduce((sum, amount) => sum + amount, 0) !== adjustment.oldPrintingMinor) return;
+  const shares = shareMinor(adjustment.newPrintingMinor, amounts);
+  const scale = value => Number((2n * BigInt(value) * BigInt(adjustment.newPrintingMinor) + BigInt(adjustment.oldPrintingMinor))
+    / (2n * BigInt(adjustment.oldPrintingMinor)));
+  invoice.lines = lines.map((line, index) => ({ ...line, listedUnitPriceMinor: line.unitPriceMinor, listedAmountMinor: line.amountMinor,
+    unitPriceMinor: Number.isSafeInteger(line.unitPriceMinor) ? scale(line.unitPriceMinor) : line.unitPriceMinor, amountMinor: shares[index] }));
+}
+
 export function clientInvoice(snapshot, { exposeWorking = false, hideSupplierAmounts = snapshot.organizationDiscountRateBps > 0 || groupLevelFee(snapshot.serviceFeeSchedule) || snapshot.groups?.some(group => groupLevelFee(group.serviceFeeSchedule)) } = {}) {
   const invoice = structuredClone(snapshot);
+  adjustedLines(invoice);
   const priceSection = (section) => {
     section.clientItemSubtotalMinor = section.itemSubtotalMinor + (section.grossServiceFeeMinor ?? section.serviceFeeMinor);
     if (!Number.isSafeInteger(section.clientItemSubtotalMinor)) throw new RangeError('Invoice amount exceeds safe integer range');
@@ -25,6 +46,8 @@ export function clientInvoice(snapshot, { exposeWorking = false, hideSupplierAmo
       if (hideSupplierAmounts || (!exposeWorking && source.colourPricing?.pricedByColour)) {
         delete line.unitPriceMinor;
         delete line.amountMinor;
+        delete line.listedUnitPriceMinor;
+        delete line.listedAmountMinor;
       }
       return line;
     });

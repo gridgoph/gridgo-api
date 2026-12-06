@@ -229,9 +229,10 @@ confirmations.
 ## Add products catalogue (template v2)
 
 Server part 1 of the new shop **Add products** flow (gridgo-supplier#347):
-Category → Services → Prices → Files → Review. This release only *describes*
+Category → Services → Prices → Files → Review. This part only *describes*
 the flow. It saves no table and creates or rewrites no listing, price, option,
-order or snapshot. Saving is a later release. Existing responses change only by
+order or snapshot. Saving a table is part 2, below
+([Saving a price table](#saving-a-price-table-v2-body)). Existing responses change only by
 additive fields: the settings projection (`GET`/`PATCH /settings`,
 `POST /settings/payment-qr`) and settings audit snapshots carry `addProducts`;
 taxonomy categories (`GET /taxonomy`, flat and tree, and the category
@@ -282,16 +283,26 @@ shows it with `categoryCode: null`).
     "rows":    [{"key","label","hint","renamable?","express?"}],   // 1–20
     "columns": [{"key","label","hint","express?"}],                // 1–8
     "extraAxis": null | {"key","label","values":[{"key","label","hint"}]}, // 2–6, e.g. sheet size
-    "notes": ["…"], "priceNote": {"title","body"}
+    "notes": ["…"], "priceNote": {"title": "…" | null, "body"}
   },
   "units": null | {"fixed": null | "page"|"sheet"|"pc"|"set"|"shirt",
             "choices": [{"code"}, {"code":"pack"|"box"|"dozen","packQty","editable"}],
             "default", "allowOther"},
   "minimumOrder": null | {"default", "word", "hint"},
   "readyChips": null | {"choices": ["same_day"|"next_day"|"2_3_days"|"4_7_days"], "default"},
-  "expressReadyMinutes": null | {"choices": [15,30,60,120], "sameDay", "default"}
+  "expressReadyMinutes": null | {"choices": [15,30,60,120], "sameDay", "default"},
+  "goLive": "auto" | "review"
 }
 ```
+
+`goLive` is the per-service go-live rule (CEO answer Q10), stored for the save
+release to read. A shop's save of an `auto` service goes live at once only while
+the global `addProducts.autoApprove` switch is on; with the switch off (the
+default), or for a `review` service, the save enters the price check. A row
+without `goLive` (one the team saved before this field existed, which the seed
+leaves as it is) is served as `review` on every read (staff list and
+`GET /me/add-products`); the stored row is not changed. Staff edits from the dashboard go live at
+once, audited (also Q10); that belongs to the staff edit release.
 
 Staff routes (Operations and Super Admin):
 
@@ -300,7 +311,9 @@ Staff routes (Operations and Super Admin):
 - `PUT /ops/add-products/services/:id` with `{expectedVersion, service}` (no
   version for a new ID) saves the whole definition: every field above except
   `id`, `version`, `categoryCode` and `options`, with unused ones sent as
-  `null`. A stale version is `409 add_products_service_stale`. It audits
+  `null`. `goLive`, when sent, must be `auto` or `review`; omitted, it keeps
+  the service's current policy (a row without one stays without one and reads
+  as `review`), and a new service starts at `review`. A stale version is `409 add_products_service_stale`. It audits
   `add_products_service.save` and sends the catalogue-updated inbox notice.
   `active:false` hides a service.
 
@@ -322,15 +335,49 @@ the offending `field`.
   `blueprint_cad_plotting`) and map every row and column to Express price rows:
   Documents rows `{tiers:[bw|light|full]}` and columns `{papers:[a4|short|long|a3]}`;
   Plans rows `{planType, tiers}` (`whiteprint` bw/colour, `blue_ink`/`blue_paper`
-  blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0`. Two boxes
-  may not write the same Express row. An Express table has no extra axis.
+  blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0, 36x42`.
+  Two boxes may not write the same Express row. An Express table has no extra
+  axis. `36x42` is an Express Plans paper since the Express-from-table release
+  (S3, migration `1796570000000`) while `addProducts.enabled` is on; the client
+  size picker is a client change.
+- `priceNote.title` may be `null` (one paragraph, no bold title).
 - Tabs: the first is the open price table; others stay `soon` this release.
 
 ### Seeded services
 
-`npm run seed` appends missing service IDs only, so a team edit (or a
-switched-off service) survives; a deleted one comes back, as with every
-reference row. It never writes `product_templates` beyond the v1 list above.
+`npm run seed` appends missing service IDs; a deleted one comes back, as with
+every reference row. It never writes `product_templates` beyond the v1 list
+above.
+
+**Catalogue revisions** (`src/add-products-revision.js`). The same seed step
+brings a revised definition only to rows the seed provably owns:
+
+- a row with `seeded_version` (migration `1796540000000`, additive) is the
+  seed's while its `version` still equals it. The seed sets it on every row it
+  appends or revises; a staff `PUT` writes a new version and clears it;
+- a row without it (written by the first seed, S1) is the seed's only at
+  version 1 with no `add_products_service.save` entry in `audit_log`;
+- and in both cases the row must still equal, field for field (key order,
+  `version` and `seeded_version` ignored), a definition an earlier seed wrote.
+
+Such a row takes this build's definition, its `version` advances by one, and
+`seeded_version` records it. Anything staff ever saved, even a save that
+restored the seeded content, and anything else unproven is left exactly as it
+is and reported. A seed-owned row already equal to this build's definition is
+left alone, so a second run changes nothing. The seed logs each update and
+each skip:
+
+```
+Add products service ap_plans: updated to this build's catalogue (version 1 -> 2).
+Add products service ap_brochures: skipped, saved by the team (version 2 kept as it is).
+```
+
+Earlier definitions are kept as SHA-256 fingerprints in
+`ADD_PRODUCTS_EARLIER_SEEDS`; revision 1 is S1 (gridgo-api#569), whose exact
+rows are `tests/fixtures/add-products-services-s1.json`. A later revision
+appends the fingerprint of each definition the current build seeds and never
+removes one. Only `add_products_services` rows are written: no listing, price,
+option, snapshot or v1 template.
 
 | Category | Open | SOON |
 | --- | --- | --- |
@@ -340,11 +387,23 @@ reference row. It never writes `product_templates` beyond the v1 list above.
 | Corporate & Event Merchandise | Shirts (`custom_apparel`) | — |
 | Recognition, Awards & Signage | — (category shows SOON) | — |
 
-Choices pending the CEO are data, changed by a service edit, not code: one
-Colour row writing both Express colour tiers; Plans A0 labelled "36×42" with
-only the `a0` Express size; no minimum on Shirts, ID photos, Documents or Plans;
-Stickers per logo SOON; Shirts rows Plain/Sport/Office. Whole pesos is a save
-rule for the later release.
+The CEO's answers of 6 December 2026 (plan questions C1–C12), as seeded in
+catalogue revision 2:
+
+- **Q3:** Document printing has two colour rows, `light` "Light colour" and
+  `full` "Full colour", each writing its own Express tier. Automatic colour
+  detection is kept. Row hints and other copy wait for the updated screen.
+- **Q4:** Documents and Plans carry the note "Clients pay these prices. You can
+  lower a price in chat anytime. Big jobs above the limit can be talked over in
+  chat." (`priceNote.title` `null`). The other services keep the base-price note.
+- **Q6:** the Plans A0 column writes both `a0` and `36x42`.
+- **Q10:** `goLive` is `auto` on Documents and Plans and `review` elsewhere; the
+  global `autoApprove` stays `false`.
+- **Q12:** Shirts has the minimum-order control (`{default: 1, word: "shirts"}`);
+  ID photos, Documents and Plans have none.
+- Unchanged: Stickers per logo SOON (Q11), no PVC service (Q9), Shirts rows
+  Plain/Sport/Office. Whole pesos (Q5) is a save rule (see below). The
+  Extras table (Q8) waits for its screen.
 
 ### Category card fields
 
@@ -378,6 +437,298 @@ Supplier membership required (`401`/`403` otherwise).
   active, ordered by `sortOrder`, each with its live `categoryCode` and derived
   `options` (`[]` for a SOON service). `active` is omitted.
 - `addedItemIds` are the shop's own listings saved from that service
-  (`templateData.addProductsServiceId`, written by the later save release),
+  (`templateData.addProductsServiceId`, written by the v2 save below),
   merged-away rows excluded. Existing v1 or custom listings are not counted;
   nothing converts them.
+
+## Saving a price table (v2 body)
+
+Server part 2 of Add products (gridgo-supplier#347, plan PR S2). A shop saves
+one service's Price step through the existing template-product routes with a
+**v2 body**: one that names `addProductsServiceId` instead of `templateId`.
+The table is stored the way template products already are (one required option
+group, one option per filled box, the cheapest box as the base price, every
+other box as its exact difference), so checkout, the catalogue quote, the
+"from" price, the price check and approved snapshots work unchanged. Not in
+this part: accepted files, save-and-go-live and auto-approve (`goLive` is not
+acted on yet), staff edits, the Extras table. Express price rows from a
+Documents or Plans table are server part 3, below
+([Express from the table](#express-from-the-table)).
+
+### The switch
+
+While `addProducts.enabled` is not `true` (absent counts as off), every v2
+save is `409 add_products_disabled`: a v2 `POST /me/template-products`, a v2
+`POST /me/template-products/preview`, and any `PUT` of a listing saved this
+way. A stale `PUT` answers `409 catalog_item_stale` first. Reads keep working,
+and so does the read-only per-listing `POST /me/template-products/:id/ready-preview`
+with a ready-time chip code: it saves nothing and answers as it does for every
+template listing. v1 bodies and every other route answer exactly as before,
+whether the switch is on or off; `tests/fixtures/add-products-v1-baseline.json`
+holds dev's answers for the v1 calls and the tests compare them byte for byte.
+
+### Calls
+
+| Call | Use |
+| --- | --- |
+| `POST /me/template-products` | First save of a service. `201 {item}`. A second save of the same service is `409 add_products_service_already_added` with `catalogItemId`; edit that listing instead. |
+| `PUT /me/template-products/:id` | Replace the whole table of a listing saved from a service, with `expectedVersion` (stale: `409 catalog_item_stale`). `200 {item}`. A v1 body on such a listing is `409 add_products_body_required`; a v2 body on a v1 listing, or naming another service, is `400 template_change_not_allowed`. |
+| `GET /me/template-products/:id` | `{item, prices}` where `prices` is `[{optionKey, priceMinor}]`, exactly the filled boxes, to redraw the grid. |
+| `POST /me/template-products/preview` | The same v2 body (plus `itemId` when editing) returns `{item, prices, scheduling, calendar, productionTime}` without saving anything. |
+| `POST /ops/shops/:supplierId/template-products` (and its `PUT`) | Staff cannot prepare or edit these listings yet: `409 add_products_staff_edit_unavailable`. |
+
+Flyers (a pack unit with a minimum):
+
+```jsonc
+{
+  "addProductsServiceId": "ap_flyers",
+  "supplierServiceId": "svc_…",          // optional: your one service line for the category
+  "expectedVersion": 3,                   // PUT only
+  "prices": [{ "optionKey": "a5.two_sides", "priceMinor": 65000 }],
+  "unit": { "code": "pack", "packQty": 100 },   // optional: the service default
+  "minimumOrder": { "pieces": 100 },      // optional; only on a service with minimumOrder
+  "readyTime": "2_3_days"
+}
+```
+
+Plans (a fixed unit, a renamed row, Express minutes):
+
+```jsonc
+{
+  "addProductsServiceId": "ap_plans",
+  "prices": [{ "optionKey": "blue_paper.a1_24x36", "priceMinor": 6000 }],
+  "rowNames": { "blue_paper": "Blueprint" },    // optional; renamable rows only
+  "readyTime": 60
+}
+```
+
+No other field is accepted (`400 invalid_template_request` with `field`).
+
+- **`prices`**: only the filled boxes. An empty box is simply not sent and is
+  never created, so it cannot be ordered. `optionKey` is a key from the
+  service's `options` in `GET /me/add-products` (`<row>.<column>[.<extra>]`);
+  each box at most once (`400 invalid_template_options`). 1 to 200 entries:
+  none is `400 template_price_required`, more than 200 is
+  `400 template_price_limit`. `priceMinor` is a positive integer
+  (`template_price_required`) in **whole pesos** (`priceMinor % 100 === 0`,
+  else `400 template_price_whole_pesos`; CEO Q5). Whole pesos is a v2 rule
+  only; v1 saves still take centavos. Errors carry `field`, e.g.
+  `prices[2].priceMinor`.
+- **`unit`**: `{code, packQty?, customName?}`, one for the whole table
+  (`400 invalid_template_unit` with `field` otherwise). `code` is the
+  service's `units.fixed`, one of its `units.choices` codes, or `other` where
+  `units.allowOther`.
+  - `page` is priced per page; `sheet`, `pc`, `set`, `shirt` per unit.
+  - `pack`/`box` are per pack: `packQty` 2–10000 where the choice is
+    `editable` (default: the choice's `packQty`), else exactly the choice's
+    `packQty`. `dozen` is always 12.
+  - `other`: `customName` (1–20 characters after trimming, plain text with no
+    control characters) is the noun;
+    with `packQty` (2–10000) it is a pack of that count ("ream" of 500),
+    without it a single unit ("roll").
+  - The noun is stored as the listing's `unitName` (`pack`, `box`, `ream`, …).
+  Changing the unit keeps the typed numbers and changes what they mean.
+- **`minimumOrder`**: `{pieces}`, counted in single pieces (sheets for
+  Stickers, shirts for Shirts), even when the unit is a pack. It is stored as
+  whole packs, rounded up (`ceil(pieces / packQty)`), because checkout counts
+  ordered units; the stored value reads back as `minimumOrderPieces` (150
+  pieces with packs of 100 is stored as 2 packs and reads back as 200).
+  The limit is on the rounded value: at most 100000 pieces once rounded up to
+  whole packs (100000 with packs of 9999 would be 109989 and is refused;
+  99990 is 10 packs). So every `minimumOrderPieces` the server returns can be
+  sent back unchanged with the same unit and stores the same packs. Step the
+  control by the pack size to avoid the rounding. Omitted or `null`:
+  no minimum. Sending one to a service whose `minimumOrder` is `null` (ID
+  photos, Document printing, Plans) is `400 invalid_template_request`,
+  `field: "minimumOrder"`.
+- **`rowNames`**: what the shop calls a row, only on rows with
+  `renamable: true` (Plans). Up to 30 characters after trimming, plain text
+  with no control characters; `""` or `null` clears it.
+  The option label becomes `"<name> (<type>) / <column>"`, e.g.
+  `"Blueprint (Blue paper) / A1"`; a type whose label repeats keeps its hint
+  (`"Xerox (Whiteprint, B&W lines) / A1"`). A rename changes option labels, so
+  like any table save it goes through the price check before clients see it.
+- **`readyTime`**: required; the server has no default. A regular service
+  takes one of its `readyChips.choices` codes. An Express service (Document
+  printing, Plans) takes one of its `expressReadyMinutes.choices` (a number of
+  minutes, e.g. `15`) or `"same_day"` where `sameDay` is `true`. Anything else
+  is `400 invalid_ready_time`. The app pre-selects `readyChips.default` or
+  `expressReadyMinutes.default`; a screen that draws no ready-time control
+  (Stickers per sheet has one chip, `next_day`) sends that default.
+- **`supplierServiceId`**: optional. The app reads the shop's lines from
+  `GET /me/supplier-services` (each has `categoryCode` and `state`); the
+  eligible ones are those whose category is the service's `categoryCode` in
+  `GET /me/add-products`. Omitted, the server uses the shop's one line in that
+  category. With none, with several (even one live and one draft), or with a
+  line in another category the save is `400 template_service_required`
+  (`field: "supplierServiceId"`); with several the app must send one. Whether
+  the app asks the shop to pick is a screen decision still open.
+  A table can be saved on a draft or suspended line, and even approved, but it
+  is not sold until the line is live (the ordinary `service_not_live` hold).
+
+Other refusals: an unknown or hidden service (or one whose subcategory or
+category is inactive) is `404 add_products_service_not_found`; a SOON service is
+`409 add_products_service_not_open`; a suspended listing is
+`409 listing_suspended`. A box name that a listing could not store (over 100
+characters, or equal to another box's once case and accents are folded, as a
+long row name can make it, e.g. "İpek" and "ipek") is
+`400 template_option_label_invalid` with `optionKey` and `reason`
+(`too_long` | `duplicate`), on preview and on save alike. The fold is at least
+as strict as the database's `lower(label)` index; if the database still refuses
+a label, the save answers the same 400 (with `reason`, without `optionKey`),
+never a 500. Operations cannot define such a table:
+`PUT /ops/add-products/services/:id` checks every composed box name and
+answers `400 invalid_template_table`, `field: "table"`.
+
+### What a save writes
+
+Only the listing being saved; no other listing is converted, rewritten or
+re-snapshotted.
+
+- The listing takes the service's subcategory, name and subtitle (as its
+  description); `fileFormatMode` starts `inherit` (the shop's service-line
+  formats) and a later edit leaves files alone. It has no photo step, so it
+  needs no photo to go live. A regular service leaves `express` as it is
+  (false on a new listing); Document printing and Plans write their Express
+  prices ([Express from the table](#express-from-the-table)).
+- **Documents and Plans are Express-only** (CEO Q7). A table saved from an
+  Express service records `template.addProductsExpress` (`documents` or
+  `plans`) and is never sold as a regular order, however it is approved: the
+  regular catalogue, shop pages, quotes, carts, matching and checkout treat it
+  as not public (blocker `express_only`; checkout answers
+  `409 catalog_item_stale` for a line already in a cart). It sells on Express
+  only, from the price rows its table writes. A table saved before that
+  release has none and stays off the Express map until the shop saves it again.
+  Existing regular Documents and Plans listings are untouched. Only the
+  classification stored at the shop's save counts: a later Operations edit of
+  the service never changes whether a saved listing sells until the shop saves
+  it again, and a listing with no stored classification is regular.
+- One required option group holds one option per filled box, in table order.
+  An option keeps its ID while its box stays filled; a cleared box removes its
+  option, and orders already placed keep their frozen lines. Each option's
+  `specBinding` is `{fieldCode: "add_products_box", value: <optionKey>,
+  axes: {row, column, extra?}}`, so a client can draw row and column controls.
+  When the service's names change (even two boxes swapping names), the shop's
+  next save renames the options in place, in one transaction, keeping their IDs
+  and every cart line that points at them.
+  Extras (addon groups) on the listing are kept.
+- Review follows today's template rule: a new listing is `pending` and enters
+  the price check; every shop save of an existing one reopens it, while an
+  approved version keeps selling until staff decide. `unitName` is
+  review-sensitive like the pricing unit and pack size.
+- `template` (shop and staff) carries `addProductsServiceId`,
+  `addProductsServiceVersion`, `addProductsUnit` (the unit as sent, with its
+  resolved `packQty`), `readyTime`, `rowNames`, the table layout as saved, and
+  the usual `managed`, `priceOnly`, `shopConfirmed` and `priceCheck`.
+- Audit `template_product.save` (detail `addProductsServiceId`, `unitName`,
+  `priceCheck`) and the usual price-check inbox notice.
+
+### Express from the table
+
+Server part 3 (plan PR S3). A save of a service with `express: "documents"`
+or `"plans"` (Document printing, Plans) also writes **that listing's** Express
+price rows from the same boxes, so the table is the one place a shop enters
+them. Engine side: `docs/EXPRESS_API.md#express-prices-from-an-add-products-table`.
+While `addProducts.enabled` is off the save is refused, nothing is written,
+and Express answers as before: a table listing (even one approved with Express
+rows while the switch was on) takes no part in Express, so a shop with only a
+table listing is off Express until the switch is on again; nothing is
+rewritten either way.
+
+| Box | Express price row |
+| --- | --- |
+| Documents B&W / Light colour / Full colour, column A4, Short, Long, A3 | `expressPricing[<paper>].bw / .light / .full` |
+| Plans Whiteprint B&W lines / colour lines | `expressPricing.plans.whiteprint[<size>].bw / .colour` |
+| Plans Blue ink / Blue paper | `expressPricing.plans.blue_ink / blue_paper[<size>].blue` |
+| Plans column A2, A1, 30×40, A0 | sizes `a2`+`20x30`, `a1`+`24x36`, `30x40`, `a0`+`36x42` |
+
+- Only filled boxes are written; every save replaces the listing's rows, so a
+  box cleared on the next save withdraws exactly that Express offer and nothing
+  else. A paper with no filled box (A3 included) is not offered. A prepared
+  document needs a box for each tier its pages print in, and only those (a
+  light-only file needs only Light colour); before its pages are prepared a
+  colour file needs Full colour and a black-and-white one B&W. An empty box is
+  never priced from another tier.
+  A save needs at least one box (`400 template_price_required`), so to stop
+  Express altogether the shop hides the product.
+- The save also sets `express: true` and every print layout (`printLayouts`,
+  as an Ask price listing has), and records `template.expressBoxes`
+  (`{<optionKey>: {papers, tiers} | {planType, sizes, tiers}}`): which Express
+  rows each box writes, as saved, so a later Operations edit of the service
+  never changes what the saved listing sells until the shop saves again.
+  The shop's and staff item carry `expressPricing`; the audit
+  `template_product.save` detail carries it too.
+- **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
+  30/60/120 or `same_day`, which is the same-day two hours) are the listing's
+  production time, counted from acceptance within the shop's hours. The Express
+  map's `readyAt` shows it.
+- **What goes live, and when.** Express prices follow today's rule for any
+  `expressPricing` change: they go live when Operations approves the listing in
+  the price check; until then clients get the approved prices (none, for a new
+  listing). The ready time is live at save, as for every listing. A suspended
+  or draft service line, a hidden or taken-down listing, or an account hold
+  keeps the listing off Express as for every listing. Auto-approve (`goLive`)
+  is part 4. For the Review screen ("Goes live on the Express map"): the
+  listing's `reviewStatus` is `pending` after a save; show the saved boxes
+  (`GET /me/template-products/:id` `prices`), the `template.readyTime`, and that
+  they go live after the price check.
+- **A shop with an older Express listing for the same product** (hand-entered
+  prices, an Ask price answer or a signup listing) keeps it exactly as it is:
+  the first save creates a separate listing and nothing converts, rewrites or
+  re-prices the older one. On Express the table comes first (decided 6 Dec
+  2026). Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. So a print the table cannot price is still offered at the
+  older listing's price if it has one, until the shop hides that listing (or
+  the app's Replace step exists).
+- No deploy, migration or seed writes any of this: Express rows appear only
+  when a shop saves its own table, and only for that shop's listing.
+
+### The ordinary editor and a saved table
+
+Only the v2 save changes a table's grid. On a listing saved from a service the
+ordinary listing routes (Owner and Manager alike, switch on or off) answer
+`409 add_products_table_owned` before any other check when they would change:
+
+- the item's `basePriceMinor`, `pricingUnit`, `packageQty`, `unitName`,
+  `minimumOrderQuantity`, measurement minimums, `printerMaxWidthFeet`,
+  `subcategoryCode`, `supplierServiceId`, colour pricing, `express`,
+  `printLayouts`, `expressPricing` or `priceTiers`. A change is refused, not a
+  presence: the released app's full editor sends all of these on every save
+  (a rename included), so on `PATCH /me/catalog-items/:id` a field equal to the
+  listing's current value (as stored, or as the shop's own item shows it;
+  `null`, absent and an empty list are equal, as are `false` and absent for the
+  switches) is accepted and ignored. Only a value that differs is refused;
+- any option group or option (`/me/catalog-items/:id/option-groups…`,
+  `/me/catalog-option-groups/…`).
+
+The same routes still change the name, description, visibility (`active`),
+photos, accepted files, prep steps, ready time and rush (`speedTiers`).
+
+### New fields on the listing
+
+Present only on listings saved through Add products; every other listing
+answers as before. On the client catalogue item (`publicCatalogItem`: `GET /catalog/items/:id`, the
+shop pages and full cart lines), the shop's own item (`/me/catalog-items`, `/me/template-products/:id`)
+and the staff item (`/ops/catalog/items/:id`, review queue):
+
+```jsonc
+{
+  "unitName": "pack",              // page | sheet | pc | pack | box | set | shirt | dozen | the shop's own word
+  "minimumOrderPieces": 200,       // minimumOrderQuantity × packageQty for a pack, else minimumOrderQuantity; null when none
+  "table": {                        // null on the shop's list rows, which omit the layout
+    "rowHeader": "Size",
+    "rows": [{ "key": "a6", "label": "A6", "hint": "postcard size", "shopName": null }],
+    "columns": [{ "key": "one_side", "label": "One side", "hint": null }],
+    "extraAxis": null               // or {key, label, values:[{key,label,hint}]} (Stickers sheet size)
+  }
+}
+```
+
+The table is the layout saved with the listing (clients see the approved one),
+with the shop's row names in `shopName`. `pricingUnit`, `packageQty`,
+`minimumOrderQuantity` and the "from" price keep their meaning; quotes still
+come from `POST /me/catalog-quotes` with `optionIds`, and a quote's quantity
+is in units (packs for a pack unit). Older clients ignore the new fields.
+
+Storage: migration `1796560000000` adds the nullable
+`supplier_catalog_items.unit_name` (1–20 characters) and writes no row; an
+older binary's upsert does not list it and leaves it as it is.
