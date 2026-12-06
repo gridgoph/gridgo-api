@@ -869,3 +869,32 @@ for (const autoLive of [true, false]) {
     assert.equal(added.find(row => row.userId === 'client' && row.type === 'express_price_declined').title, 'The shop can’t send a price yet');
   });
 }
+
+for (const autoLive of [true, false]) {
+  test(`An ask sent before the server kept its selection expires at answer time without writing (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    const { api, ask, db } = await setup(t, store => { visible(store); withoutListings(store); store.settings.expressAskPriceAutoLive = autoLive; });
+    // A prepared (version 2) Plans selection and a Documents selection, each
+    // stored the way the previous release stored them: without the snapshot.
+    const asks = [check(await ask('supplier', plan, 'client', 'plans'), 201).order, check(await ask('supplier', [document, a3Ask]), 201).order];
+    await db.transaction(async () => {
+      const current = await loadStore(db);
+      for (const order of current.orders) delete order.expressOrder.askPriceRequest;
+      await saveStore(db, current);
+    });
+    for (const [order, pricesMinor] of [[asks[0], { 'whiteprint:20x30:bw': { sheetMinor: 3500 } }],
+      [asks[1], { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices }]]) {
+      const before = await loadStore(db);
+      const rows = await sqlRows(db);
+      const saved = await answer(api, order, pricesMinor);
+      assert.equal(saved.listingStatus, 'unchanged');
+      assert.deepEqual(saved.listings, []);
+      assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+      const after = await loadStore(db);
+      assert.deepEqual(after.catalogItems, before.catalogItems);
+      assert.deepEqual(await sqlRows(db), rows);
+      const added = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+      assert.equal(added.find(row => row.userId === 'client' && row.orderId === order.id && row.type === 'express_price_declined').title,
+        'The shop can’t send a price yet');
+    }
+  });
+}

@@ -361,11 +361,10 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   // or an established listing may have appeared (a race, a private Catalogue
   // edit or a staff approval): replay the send's decision on the selection the
   // send checked, and write nothing and send no card unless it still holds.
+  // An ask sent before the selection was kept cannot be replayed and expires.
   const request = order.expressOrder.askPriceRequest;
-  const requestType = request?.productType ?? order.expressOrder.product.type;
-  const requestFiles = request?.files ?? prints;
-  if (!requestOpen(approvedCatalogView(store), store, order.supplierId, productForFiles(requestType, requestFiles), requestFiles,
-    requestType, order.clientId, at)) {
+  if (!request || !requestOpen(approvedCatalogView(store), store, order.supplierId, productForFiles(request.productType, request.files),
+    request.files, request.productType, order.clientId, at)) {
     return { listingStatus: 'unchanged', listings: [], printingMinor: 0 };
   }
   const listings = [];
