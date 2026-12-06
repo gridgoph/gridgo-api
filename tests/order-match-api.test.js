@@ -3859,3 +3859,47 @@ test("a basket group cannot be cancelled over the basket receipt; an unpaid grou
   assert.deepEqual([first, second].map(id => store.orders.find(row => row.id === id).state), ['cancelled', 'cancelled']);
   assert.equal(store.baskets.find(row => row.id === basket.id).payment.status, 'not_submitted');
 });
+
+// Pinned pending a money decision (PR description): a basket group cancelled under its pending
+// shared receipt before payment_decision_pending existed. New cancels cannot make this shape.
+for (const decision of ['confirm', 'reject']) {
+  test(`a basket ${decision} over a group cancelled before the guard keeps the group cancelled and applies to every group`, { skip: !DATABASE_URL }, async (t) => {
+    const database = createDatabase({ DATABASE_URL });
+    t.after(() => database.close());
+    await fixture(database);
+    const instance = await startApi();
+    t.after(async () => { instance.child.kill('SIGTERM'); await new Promise((resolve) => instance.child.once('exit', resolve)); });
+    const call = (pathname, options = {}) => request(instance.api, pathname, { subject: 'clerk_client', ...options });
+    const post = (pathname, body = {}, subject = 'clerk_ops') => call(pathname, { method: 'POST', subject, body });
+    const created = await post('/me/carts', { deadline: new Date(Date.now() + 90 * 86400000).toISOString(),
+      defaultDropoff: { lat: 7.08, lng: 125.62, label: 'Destination' } }, 'clerk_client');
+    const cartId = created.body.cart.id;
+    for (const suffix of ['a', 'b']) {
+      assert.equal((await post(`/me/carts/${cartId}/lines`, { catalogItemId: `item_supplier_${suffix}`, quantity: 1, optionIds: [], artworkFileId: 'file_art' }, 'clerk_client')).status, 201);
+    }
+    const placed = await post(`/me/carts/${cartId}/checkout`, { payment: { method: 'qr_manual', reference: 'BASKET-LEGACY', proofFileId: 'file_qr' } }, 'clerk_client');
+    assert.equal(placed.status, 201, JSON.stringify(placed.body));
+    const { basket } = placed.body;
+    const [first, second] = basket.groups.map(group => group.orderId);
+    await database.transaction(async () => {
+      const store = await loadStore(database);
+      Object.assign(store.orders.find(row => row.id === first), { state: 'cancelled', cancelledAt: AT, cancelledBy: 'user_ops', cancellationReason: 'Duplicate order' });
+      await saveStore(database, store);
+    });
+    const decided = await post(`/baskets/${basket.id}/payment/${decision}`, { reason: 'No matching transfer arrived' });
+    assert.equal(decided.status, 200, JSON.stringify(decided.body));
+    const store = await loadStore(database);
+    const [cancelled, live] = [first, second].map(id => store.orders.find(row => row.id === id));
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(live.state, decision === 'confirm' ? 'needs_qa' : 'awaiting_initial_payment');
+    // The decision lands on the cancelled group's share too: confirmed means recorded as paid (and owed back).
+    assert.equal(cancelled.payments.initial.status, decision === 'confirm' ? 'confirmed' : 'not_submitted');
+    assert.equal(cancelled.paymentStatus, decision === 'confirm' ? 'paid' : 'unpaid');
+    assert.equal(cancelled.payments.initial.amountMinor, cancelled.totalMinor);
+    if (decision === 'reject') {
+      // After the rejection the client cannot pay the stale total again.
+      const resend = await post(`/baskets/${basket.id}/payment/submit`, { method: 'qr_manual', proofFileId: 'file_qr', reference: 'BASKET-AGAIN' }, 'clerk_client');
+      assert.equal(resend.body.error, 'basket_payment_unavailable');
+    }
+  });
+}
