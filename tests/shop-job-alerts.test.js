@@ -62,6 +62,7 @@ test('owner resumes or stays closed until Manila midnight; unrelated money hold 
 });
 test('demand includes closed shops day or night, limits two per Manila day, deduplicates clients and supports mute',async()=>{
  const s=setup(),p=s.supplierProfiles[0];p.isClosed=true;
+ s.settings.shopMoney.demandAlertsPerDay=2; // An explicit stored budget wins over the default.
  for(const service of s.supplierServices)Object.assign(service,{categoryCode:'document_publication'});
  for(const item of s.catalogItems)Object.assign(item,{express:true,pricingUnit:'per_page',subcategoryCode:'document_printing',printLayouts:['fit_to_paper']});
  const body={location:p.shop};
@@ -70,8 +71,8 @@ test('demand includes closed shops day or night, limits two per Manila day, dedu
  await status(s,{expectedVersion:p.version||1,printerDemandPings:false});
  pingPrinterDemand(s,actors.client,body,{at:'2026-11-23T17:00:00.000Z',id});
  assert.equal(s.notifications.filter(n=>n.type==='printer_demand'&&n.userId==='supplier').length,2);
- await status(s,{expectedVersion:p.version,printerDemandPings:true,openFor:30});
- assert.equal(p.isClosed,false);assert.equal(p.availability.openUntil,at(40));
+ await status(s,{expectedVersion:p.version,printerDemandPings:true,openFor:60});
+ assert.equal(p.isClosed,false);assert.equal(p.availability.openUntil,at(70));
  assert.equal(myShopStatus(s,p,at(20)).isOpenNow,true);
  await status(s,{expectedVersion:p.version,openFor:'midnight'});
  assert.equal(p.availability.openUntil,'2026-11-23T16:00:00.000Z');
@@ -82,9 +83,9 @@ test('temporary opening expires exactly and modern demand delivery survives clos
  const s=setup(),p=s.supplierProfiles[0];p.isClosed=true;
  const n={id:'demand-example',type:'printer_demand',demandVersion:2,userId:'supplier',shopId:'supplier',appRole:'supplier',expiresAt:'2026-11-23T16:00:00.000Z'};
  assert.equal(deviceAcceptsNotification(s,{userId:'supplier',appRole:'supplier'},n,AT),true);
- await status(s,{expectedVersion:p.version||1,openFor:30});
- assert.equal(myShopStatus(s,p,at(39)).isOpenNow,true);
- assert.equal(myShopStatus(s,p,at(40)).isOpenNow,false);
+ await status(s,{expectedVersion:p.version||1,openFor:60});
+ assert.equal(myShopStatus(s,p,at(69)).isOpenNow,true);
+ assert.equal(myShopStatus(s,p,at(70)).isOpenNow,false);
  p.availability.printerDemandPings=false;
  assert.equal(deviceAcceptsNotification(s,{userId:'supplier',appRole:'supplier'},n,AT),false);
 });

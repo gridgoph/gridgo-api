@@ -59,6 +59,7 @@ test('night demand push rechecks expiry, opt-out and owner access after durable 
 test('concurrent client demand commits a durable per-shop daily budget across two API processes',{skip:!DATABASE_URL},async t=>{
   const {db,api}=await setup(t),otherApi=await apiForTest(t,{GRIDGO_FCM_SERVICE_ACCOUNT_FILE:'',GRIDGO_WEB_PUSH_VAPID_PRIVATE_KEY:''});
   const store=await loadStore(db);
+  store.settings.shopMoney={...store.settings.shopMoney,demandAlertsPerDay:2}; // An explicit stored budget wins over the default.
   store.taxonomy.categories.push({id:'document_category',code:'document_publication',name:'Documents',active:true});
   store.taxonomy.subcategories.push({id:'document_family',code:'document_printing',categoryCode:'document_publication',name:'Document printing',active:true});
   for(const service of store.supplierServices)service.categoryCode='document_publication';
@@ -92,6 +93,7 @@ test('persisted daily ping budgets survive hours edits without reset', {skip:!DA
   const {id}=await import('./fixtures/reschedule.js');
   const {db}=await setup(t),at='2026-11-24T02:00:00+08:00';
   const initial=await loadStore(db);
+  initial.settings.shopMoney={...initial.settings.shopMoney,demandAlertsPerDay:2}; // An explicit stored budget wins over the default.
   initial.taxonomy.categories.push({id:'night_documents',code:'document_publication',name:'Documents',active:true});
   initial.taxonomy.subcategories.push({id:'night_document_family',code:'document_printing',categoryCode:'document_publication',name:'Document printing',active:true});
   for(const service of initial.supplierServices)service.categoryCode='document_publication';
