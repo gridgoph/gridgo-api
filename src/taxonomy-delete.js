@@ -70,6 +70,7 @@ function subcategoryUsage(store, codes) {
   return {
     listings: listings.length,
     ...((store.productTemplates || []).some(row => codes.has(row.subcategoryCode)) ? { productTemplates: store.productTemplates.filter(row => codes.has(row.subcategoryCode)).length } : {}),
+    ...((store.addProductsServices || []).some(row => codes.has(row.subcategoryCode)) ? { addProductsServices: store.addProductsServices.filter(row => codes.has(row.subcategoryCode)).length } : {}),
     ...((store.productTypeRequests || []).some(row => codes.has(row.productTypeCode)) ? { productTypeRequests: store.productTypeRequests.filter(row => codes.has(row.productTypeCode)).length } : {}),
     shops: shopIds.map((supplierId) => shopFor(store, supplierId)),
     orders: ordersOnListings(store, listingIds),
@@ -104,6 +105,7 @@ export function taxonomyEntryUsage(store, collection, entry) {
     orders: under.orders,
     starters: under.starters,
     ...(under.productTemplates ? { productTemplates: under.productTemplates } : {}),
+    ...(under.addProductsServices ? { addProductsServices: under.addProductsServices } : {}),
   };
 }
 

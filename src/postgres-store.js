@@ -108,6 +108,7 @@ const TABLES = [
   { name: "taxonomy_category_aliases", keys: ["code"], columns: ["code", "category_code", "position", "data"] },
   { name: "taxonomy_subcategories", keys: ["id"], columns: ["id", "code", "category_code", "name", "active", "sort_order", "position", "data"] },
   { name: "product_templates", keys: ["id"], columns: ["id", "subcategory_code", "active", "version", "data"] },
+  { name: "add_products_services", keys: ["id"], columns: ["id", "subcategory_code", "active", "version", "data"] },
   { name: "product_setup_requests", keys: ["id"], columns: ["id", "supplier_id", "kind", "status", "version", "created_at", "updated_at", "data"] },
   { name: "product_type_requests", keys: ["id"], columns: ["id", "supplier_id", "category_code", "name", "description", "status", "reason", "product_type_code", "version", "created_at", "updated_at", "reviewed_at", "reviewed_by"] },
   { name: "taxonomy_materials", keys: ["id"], columns: ["id", "code", "name", "category_codes", "active", "position", "data"] },
@@ -236,6 +237,7 @@ export function emptyStore() {
     acceptedFileFormats: [],
     supplierServiceFileFormats: [],
     productTemplates: [],
+    addProductsServices: [],
     productSetupRequests: [],
     catalogItems: [],
     productTypeRequests: [],
@@ -527,6 +529,7 @@ function rowsFromStore(store) {
       updated_at: request.updatedAt, reviewed_at: request.reviewedAt ?? null, reviewed_by: request.reviewedBy ?? null });
   }
   for (const template of store.productTemplates || []) rows.product_templates.push({ id: template.id, subcategory_code: template.subcategoryCode, active: template.active !== false, version: template.version, data: without(template, ["id", "subcategoryCode", "active", "version"]) });
+  for (const service of store.addProductsServices || []) rows.add_products_services.push({ id: service.id, subcategory_code: service.subcategoryCode, active: service.active !== false, version: service.version, data: without(service, ["id", "subcategoryCode", "active", "version"]) });
   for (const request of store.productSetupRequests || []) rows.product_setup_requests.push({ id: request.id, supplier_id: request.supplierId, kind: request.kind, status: request.status, version: request.version, created_at: request.createdAt, updated_at: request.updatedAt, data: without(request, ["id", "supplierId", "kind", "status", "version", "createdAt", "updatedAt"]) });
   for (const item of (store.catalogItems || [])) {
     rows.supplier_catalog_items.push({
@@ -3588,6 +3591,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     productTypeCode: row.product_type_code, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
     reviewedAt: row.reviewed_at, reviewedBy: row.reviewed_by }));
   store.productTemplates = loaded.product_templates.map(row => ({ ...row.data, id: row.id, subcategoryCode: row.subcategory_code, active: row.active, version: row.version }));
+  store.addProductsServices = loaded.add_products_services.map(row => ({ ...row.data, id: row.id, subcategoryCode: row.subcategory_code, active: row.active, version: row.version }));
   store.productSetupRequests = loaded.product_setup_requests.map(row => ({ ...row.data, id: row.id, supplierId: row.supplier_id, kind: row.kind, status: row.status, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at }));
   store.catalogItems = orderedBy(loaded.supplier_catalog_items, "supplier_id", "sort_order", "id").map((row) => {
     const item = {

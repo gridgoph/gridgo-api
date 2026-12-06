@@ -5,6 +5,7 @@ import { expressAskPriceDefaults } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpressDisplaySettings } from './express-display-settings.js';
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
+import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
@@ -286,6 +287,7 @@ export function defaultOperationalSettings() {
   return {
     supplierVerification: verificationSettings(),
     supplierOnboarding: supplierOnboardingSettings(),
+    addProducts: addProductsSettings(),
     areaPriceGuides: [],
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(),
     foundingTesterLaunchAt: null,
@@ -376,6 +378,7 @@ export function validateOperationalSettings(settings) {
     if (Object.hasOwn(settings, key) && typeof settings[key] !== 'boolean') fail(400, 'invalid_express_file_replacement_settings');
   }
   validateSupplierOnboardingSettings(settings);
+  validateAddProductsSettings(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
   validateHomeSettings(settings);

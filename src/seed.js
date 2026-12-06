@@ -1,6 +1,7 @@
 import { seedProductTemplatePhotos } from './product-template-media.js';
 import { createObjectStorage } from './object-storage.js';
 import { defaultProductTemplates } from './product-template-data.js';
+import { defaultAddProductsServices, defaultCategoryAddProducts } from './add-products.js';
 import { seedLegalDocuments } from './legal.js';
 import { fileURLToPath } from "node:url";
 
@@ -49,6 +50,21 @@ export async function seedReferenceData(database) {
     appendMissing(store.productTemplates, defaultProductTemplates(), "id");
     for (const key of ["categories", "categoryAliases", "subcategories", "materials", "finishes"]) {
       appendMissing(store.taxonomy[key], reference.taxonomy[key], "code");
+    }
+    // Add products services live in their own table, which no v1 code reads.
+    // Missing IDs only, so a team edit (or a switched-off service) is kept.
+    // A service never stores its category; it follows its live subcategory.
+    store.addProductsServices ||= [];
+    const subcategoryCodes = new Set(store.taxonomy.subcategories.map((s) => s.code));
+    appendMissing(store.addProductsServices, defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode)), "id");
+    // Category card text for Add products: filled only where a category has
+    // none, so a Super Admin edit (including a deliberate null) survives.
+    for (const [code, fields] of Object.entries(defaultCategoryAddProducts())) {
+      const category = store.taxonomy.categories.find((c) => c.code === code);
+      if (!category) continue;
+      for (const [field, value] of Object.entries(fields)) {
+        if (!Object.hasOwn(category, field)) category[field] = value;
+      }
     }
     store.settings ||= {};
     for (const [key, value] of Object.entries(reference.settings)) {
