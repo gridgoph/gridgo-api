@@ -20,19 +20,20 @@
  *
  * Contract: docs/PRODUCT_TEMPLATES_API.md#saving-a-price-table-v2-body.
  */
-import { OPTION_LABEL_MAX, addProductsSettings, derivedOptions, liveCategoryCode, optionLabelProblem } from "./add-products.js";
+import { OPTION_LABEL_MAX, addProductsSettings, derivedOptions, liveCategoryCode, optionLabelProblem, shopServiceLines } from "./add-products.js";
 import { fail, templateNotice } from "./product-template-common.js";
 import { READY_TIME_CHIPS } from "./product-template-data.js";
 import { productionTimeFields } from "./production-time.js";
 import { shopProductionDayMinutes } from "./production-days.js";
-import { resolveCategoryCode } from "./taxonomy.js";
 import { manilaDay } from "./shop-availability.js";
 import { bumpVersion } from "./supplier-catalog.js";
-import { startListingReview, listingSnapshot } from "./catalog-review-state.js";
+import { startListingReview, listingSnapshot, retainApprovedPhotos } from "./catalog-review-state.js";
+import { addProductsHolds, changeName, otherPendingChanges } from "./add-products-holds.js";
+import { privilegedAdminMemberships, queueInvalidate } from "./notifications.js";
 import { expressBoxes, expressPricingFromTable, tableExpressFields } from "./add-products-express.js";
 
 export const ADD_PRODUCTS_MAX_PRICES = 200;
-const BODY_FIELDS = ["addProductsServiceId", "supplierServiceId", "expectedVersion", "prices", "unit", "minimumOrder", "rowNames", "readyTime"];
+const BODY_FIELDS = ["addProductsServiceId", "supplierServiceId", "expectedVersion", "prices", "unit", "minimumOrder", "rowNames", "readyTime", "files"];
 const PACK_CODES = ["pack", "box", "dozen"];
 const MAX_PACK_QTY = 10000;
 const MAX_MINIMUM_PIECES = 100000;
@@ -183,7 +184,12 @@ export function addProductsProductionTime(service, readyTime) {
   if (service.express) {
     const ready = service.expressReadyMinutes;
     if (ready?.choices.includes(readyTime)) return { readyTime, productionTime: { mode: "same_day", hours: readyTime / 60 } };
-    if (ready?.sameDay && readyTime === "same_day") return { readyTime, productionTime: READY_TIME_CHIPS.find((c) => c.code === "same_day").productionTime };
+    // Same day (CEO answer of 6 December 2026): ready before the shop closes
+    // today. The turnaround keeps the two-hour same-day time, which is also
+    // the margin: Express offers the listing only while that finish fits
+    // before closing (readyByClose, src/order-match.js).
+    if (ready?.sameDay && readyTime === "same_day")
+      return { readyTime, productionTime: READY_TIME_CHIPS.find((c) => c.code === "same_day").productionTime, readyByClose: true };
     invalid("invalid_ready_time", "Choose one of this service's ready times.", "readyTime");
   }
   if (!service.readyChips?.choices.includes(readyTime)) invalid("invalid_ready_time", "Choose one of this service's ready times.", "readyTime");
@@ -196,15 +202,13 @@ export function addProductsServiceFor(store, body, item = null) {
 }
 
 function serviceLine(store, supplierId, service, body, item) {
-  const categoryCode = liveCategoryCode(store.taxonomy, service.subcategoryCode);
-  const fits = (s) => s.supplierId === supplierId && resolveCategoryCode(store.taxonomy, s.categoryCode)?.code === categoryCode;
+  const lines = shopServiceLines(store, supplierId, liveCategoryCode(store.taxonomy, service.subcategoryCode));
   const wanted = body.supplierServiceId ?? item?.supplierServiceId;
   if (wanted != null) {
-    const line = (store.supplierServices || []).find((s) => s.id === wanted);
-    if (!line || !fits(line)) invalid("template_service_required", "Choose your service line for this category.", "supplierServiceId");
+    const line = lines.find((s) => s.id === wanted);
+    if (!line) invalid("template_service_required", "Choose your service line for this category.", "supplierServiceId");
     return line;
   }
-  const lines = (store.supplierServices || []).filter(fits);
   if (lines.length !== 1) invalid("template_service_required", "Choose your service line for this category.", "supplierServiceId");
   return lines[0];
 }
@@ -238,7 +242,8 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   const rows = parsePrices(options, body.prices);
   const unit = parseUnit(service, body.unit);
   const minimumOrderQuantity = parseMinimum(service, body.minimumOrder, unit);
-  const { readyTime, productionTime } = addProductsProductionTime(service, body.readyTime);
+  const { readyTime, productionTime, readyByClose } = addProductsProductionTime(service, body.readyTime);
+  const files = parseFiles(store, body.files);
 
   const at = args.now();
   const before = item ? listingSnapshot(store, item) : null;
@@ -283,7 +288,9 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
       ? { expressPricing: expressPricingFromTable(service, rows), ...tableExpressFields(item) }
       : { express: item.express === true }),
     ...productionTimeFields(productionTime, shopProductionDayMinutes(store, supplierId)),
+    readyByClose: readyByClose ? true : null,
   });
+  const filesMode = files?.mode ?? item.templateData?.filesMode ?? null;
   item.templateData = {
     addProductsServiceId: service.id,
     addProductsServiceVersion: service.version,
@@ -297,6 +304,8 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     unit: unit.pricingUnit === "per_page" ? "page" : unit.unitName === "sheet" ? "sheet" : "piece",
     addProductsUnit: unit.choice,
     readyTime,
+    // The Files step's choice: same_for_all (the service line's formats) or just_this.
+    ...(filesMode ? { filesMode } : {}),
     stockPhotos: [],
     clientTips: [],
     rowNames,
@@ -336,6 +345,7 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
       active: true, sortOrder: i, createdAt: at, updatedAt: at,
     });
   }
+  if (files) applyFiles(store, item, files);
   // Today's template rule: every shop save is price-checked again; an
   // approved version keeps selling until staff decide.
   if (before) {
@@ -345,6 +355,17 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     item.reviewStatus = "pending";
     item.reviewReason = null;
   }
+  // Server part 4: a service whose goLive is auto is approved at once while
+  // the addProducts.autoApprove switch is on. A hold (suspended line or shop,
+  // account) still keeps it off sale, as it does any approved listing.
+  // Only the table goes live without a check: a pending change from the
+  // ordinary editor (photos, Extras, rush, files) still waits for staff.
+  // Only a save that would go live at once looks for other pending changes.
+  const atOnce = !args.preview && goesLiveAtOnce(store, service);
+  const others = atOnce ? otherPendingChanges(store, item, Boolean(files)) : [];
+  const live = atOnce && !others.length;
+  // Recorded for the Review result: what else this save waits with.
+  item.templateData.waitingWith = others.length ? others : null;
   args.audit?.(store, {
     actor: args.user,
     action: "template_product.save",
@@ -353,8 +374,95 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     detail: { addProductsServiceId: service.id, unitName: unit.unitName, priceCheck: item.templateData.priceCheck,
       ...(service.express ? { expressPricing: structuredClone(item.expressPricing) } : {}) },
   });
-  templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
+  if (live) autoApprove(store, item, service, args, at);
+  else if (others.length)
+    templateNotice(store, item, args, "template_product_price_check",
+      `New prices saved in Add products wait for a price check together with other changes on this product: ${others.map(changeName).join(", ")}.`);
+  else templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
   return item;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files a listing accepts (server part 4)                             */
+/* ------------------------------------------------------------------ */
+
+/** Active registry codes, unique, in the order sent. */
+export function addProductsFormatCodes(store, codes, field) {
+  if (!Array.isArray(codes) || !codes.length || codes.length > 50) invalid("invalid_file_format", "Tick at least one file type or link.", field);
+  const active = new Set((store.acceptedFileFormats || []).filter((f) => f.active !== false).map((f) => f.code));
+  const unique = [...new Set(codes)];
+  unique.forEach((code, i) => {
+    if (typeof code !== "string" || !active.has(code)) invalid("invalid_file_format", "Choose an active governed file format.", `${field}[${i}]`);
+  });
+  return unique;
+}
+
+/**
+ * `files` on a v2 body: `{mode: "same_for_all"}` (the listing takes its service
+ * line's formats) or `{mode: "just_this", formatCodes}` (this listing only).
+ * Omitted, the listing keeps its current files (a new one inherits).
+ */
+function parseFiles(store, value) {
+  if (value == null) return null;
+  if (!isObject(value) || !["same_for_all", "just_this"].includes(value.mode)) invalid("invalid_template_request", "Send files as {mode: same_for_all} or {mode: just_this, formatCodes}.", "files.mode");
+  if (Object.keys(value).some((k) => !["mode", "formatCodes"].includes(k))) invalid("invalid_template_request", "Send files as {mode, formatCodes?}.", "files");
+  if (value.mode === "same_for_all") {
+    if (value.formatCodes != null) invalid("invalid_template_request", "Same for all my services takes its files from Files you accept.", "files.formatCodes");
+    return { mode: "same_for_all" };
+  }
+  return { mode: "just_this", formatCodes: addProductsFormatCodes(store, value.formatCodes, "files.formatCodes") };
+}
+
+function applyFiles(store, item, files) {
+  store.catalogItemFileFormats = (store.catalogItemFileFormats || []).filter((row) => row.catalogItemId !== item.id);
+  item.fileFormatMode = files.mode === "just_this" ? "override" : "inherit";
+  if (files.mode === "just_this") store.catalogItemFileFormats.push(...files.formatCodes.map((formatCode) => ({ catalogItemId: item.id, formatCode })));
+}
+
+/* ------------------------------------------------------------------ */
+/* Go live (server part 4)                                             */
+/* ------------------------------------------------------------------ */
+
+/** `auto` services go live at once only while the global switch is on (CEO Q10). */
+export function goesLiveAtOnce(store, service) {
+  return (service.goLive ?? "review") === "auto" && addProductsSettings(store.settings).autoApprove === true;
+}
+
+function autoApprove(store, item, service, args, at) {
+  item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: at, autoApproved: true };
+  item.approvedSnapshot = null;
+  item.reviewStatus = "approved";
+  item.reviewReason = null;
+  item.reviewedAt = at;
+  item.reviewedBy = null;
+  retainApprovedPhotos(store, item);
+  args.audit?.(store, {
+    actor: args.user,
+    action: "catalog_item.add_products_auto_live",
+    entityType: "supplier_catalog_item",
+    entityId: item.id,
+    detail: { addProductsServiceId: service.id, version: item.version, ...(service.express ? { expressPricing: structuredClone(item.expressPricing) } : {}) },
+  });
+  // Operations and Super Admin look afterwards; the shop is told it is live.
+  // A hold keeps the approved table off sale until it clears (report 3.10),
+  // and both notices say so and why.
+  const holds = addProductsHolds(store, item, at);
+  const why = holds.map((h) => h.code.replaceAll("_", " ")).join(", ");
+  store.notifications ||= [];
+  const staff = privilegedAdminMemberships(store);
+  for (const r of staff)
+    store.notifications.push({ id: args.id("ntf"), userId: r.userId, appRole: r.role, type: "catalog_review_decided", at, read: false,
+      title: holds.length ? "Prices approved without a check, held" : "Prices went live without a check",
+      body: holds.length
+        ? `A shop's ${service.name} prices were approved at once (Add products) but are not on sale while held: ${why}. Open the listing to look.`
+        : `A shop's ${service.name} prices went live at once (Add products). Open the listing to look.`,
+      catalogItemId: item.id, ...(holds.length ? { holds: holds.map((h) => h.code) } : {}) });
+  store.notifications.push({ id: args.id("ntf"), userId: item.supplierId, appRole: "supplier", type: "template_product_live", at, read: false,
+    catalogItemId: item.id,
+    ...(holds.length
+      ? { title: "Your prices are approved, on hold", body: holds[0].message, holds: holds.map((h) => h.code) }
+      : { title: "Your prices are live", body: "Students can order now. Change prices or times anytime from Home." }) });
+  queueInvalidate(store, { resource: "catalog", id: item.id, supplierId: item.supplierId, userIds: [item.supplierId, ...staff.map((r) => r.userId)] });
 }
 
 // What only the v2 save may change on a listing it saved: money, unit and

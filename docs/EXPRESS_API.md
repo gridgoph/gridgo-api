@@ -1191,15 +1191,51 @@ the one place the shop enters those prices. Only that listing is written.
   its pair: A2 and `20x30`, A1 and `24x36`, `30x40`, A0 and `36x42` (the sheet
   Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
   `36x42` is a new exact paper for Plans requests (see Plans below).
-- **Ready time:** the table's Express ready time (15/30/60/120 minutes, Plans
-  also Same day) is the listing's production time; the map's `readyAt` and the
-  draft's `shop.readyAt` count it from now within the shop's hours.
+- **Ready time:** the table's Express ready time (15/30/60/120 minutes) is the
+  listing's production time; the map's `readyAt` and the draft's
+  `shop.readyAt` count it from now within the shop's hours. Plans Same day is
+  the rule below.
 - **Review:** the prices go live when Operations approves the listing, as any
   `expressPricing` change does; until then the approved prices (or nothing, for
   a new listing) keep quoting. The ready time and `express` switch apply at
   once, but a table listing is on Express only while its approved version has
   price rows. A hidden or suspended listing, a service line that is not live, or
   an account hold keeps it off Express as for every listing.
+
+#### Same day on Plans
+
+Add products server part 4 (CEO Q3: ready before the shop closes today). A
+Plans table saved with Same day has `readyByClose: true` and the two-hour
+production time. Express offers it only when an order accepted now would be
+ready by the shop's last closing today:
+
+- **Margin.** The existing two-hour same-day finish, counted from now in the
+  shop's own schedule (closures and same-day extension included) with its
+  queue and capacity, must end at or before today's closing. This projection
+  (`shopFinishProjector` with `ownHours`) skips GRIDGO's manual review calendar
+  (`reviewTiming`, Monday to Saturday 08:00 to 17:00) and the client promise
+  allowance (`dispatchReadyAt`); 2 hours and every other listing are projected
+  exactly as before. Two hours is the Plans Same-day production time
+  the shops already chose before this release, so the rule needs no new
+  number; a shop that can still finish two hours of work before closing can
+  promise closing time.
+- **Shown and promised.** `readyAt` on the map and card, the draft's
+  `shop.readyAt`, and the order's `readyBy`, `promiseBy` and
+  `scheduling.readyBy` are the closing time; `scheduling.readyByClose` is
+  `true`.
+- **Not offered.** Too near closing, after closing or on a closed day the shop
+  is not offered for that file: no card, and a draft or send answers
+  `409 express_same_day_unavailable` (a draft for a shop already off the map
+  answers `409 express_shop_unavailable`). The file-less directory uses the
+  shop's other listings for its ready time when the Same-day one cannot make
+  it, and drops the shop when none can. Night documents never take a Same-day
+  listing.
+- **Hours.** The shop's own schedule, closures and extension; a shop with no
+  hours of its own uses the default 08:00 to 18:00, Monday to Saturday. A
+  Sunday-open shop is offered on Sunday.
+- **Delivery.** Offered by day exactly as pickup: the map, the file-aware card
+  and the draft agree. Riders' hours bind only a night delivery, as for every
+  daytime Express listing.
 
 **A shop that also has an older Express listing (table first, decided 6 Dec
 2026).** Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. The older listing is never changed.

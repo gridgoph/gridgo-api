@@ -66,6 +66,8 @@ export function prepareCatalogDecision(store, item, body, context) {
   assertExpectedVersion(context.req, body, "catalog_item_stale", item.version);
   if (item.reviewStatus !== "pending") fail(409, "listing_not_pending", "Refresh the review queue.");
   if (!["approved", "needs_revision"].includes(body.status)) fail(400, "invalid_review_status", "Choose approved or needs_revision.");
+  // A decision ends what an Add products save was waiting with.
+  if (item.templateData?.waitingWith) item.templateData = { ...item.templateData, waitingWith: null };
   let reason = null;
   if (body.status === "approved") {
     if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");

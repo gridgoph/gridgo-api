@@ -7,6 +7,8 @@ export const CATALOG_REVIEW_TABLES = [
   "catalogPriceTiers", "catalogSpeedTiers", "catalogItemFileFormats",
 ];
 const LIVE_FIELDS = ["name", "description", "active", "sortOrder", "suspendedAt", "suspendReason", "suspendedBy", "turnaroundMode", "turnaroundDays", "minimumTurnaroundDays", "turnaroundMinutes", "minimumTurnaroundMinutes", "turnaroundHours", "minimumTurnaroundHours", "express",
+  // Same day on an Add products table (ready before the shop closes today) is part of the live ready time.
+  "readyByClose",
   // A sample offer applies at once and never reopens review (docs/SAMPLE_FIRST_API.md).
   "sampleAvailable", "samplePriceMinor"];
 

@@ -49,6 +49,13 @@ export const expressFlag = (settings, item) => item?.express === true && tableLi
 /** The listing's Express price rows, as Express reads must see them. */
 export const expressPricingOf = (settings, item) => (tableListingTakesPartInExpress(settings, item) ? item?.expressPricing : undefined);
 
+/**
+ * Same day on an Add products Express table (CEO answer of 6 December 2026):
+ * ready before the shop closes today, not two hours. Read through the switch,
+ * so a switched-off table is never read as Same day.
+ */
+export const readyByCloseListing = (settings, item) => item?.readyByClose === true && expressTableListing(settings, item);
+
 /** Whether a table listing has any Express price row to sell from. */
 export function tableExpressPriced(item) {
   const pricing = item?.expressPricing;

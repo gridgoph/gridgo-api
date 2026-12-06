@@ -1,6 +1,7 @@
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
@@ -121,7 +122,7 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name", "ready_by_close"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
@@ -543,6 +544,7 @@ function rowsFromStore(store) {
       base_price_minor: money(item.basePriceMinor, "catalogItem.basePriceMinor"),
       pricing_unit: item.pricingUnit || "per_unit", package_qty: item.packageQty ?? null,
       unit_name: item.unitName ?? null,
+      ready_by_close: item.readyByClose === true ? true : null,
       measure_unit: item.measureUnit ?? null,
       minimum_width_milli: item.minimumWidthMilli ?? null,
       minimum_height_milli: item.minimumHeightMilli ?? null,
@@ -1542,6 +1544,13 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
+/** Shops whose night queue the rider map loads: an Express listing as Express
+ * reads see it, so a switched-off Add products table loads no queue. */
+export function riderExpressOwners(rows, settings) {
+  return new Set(rows.filter(row => expressFlag(settings, { express: row.express, templateData: row.template_data }))
+    .map(row => row.supplier_id));
+}
+
 // Page by a persistent random key so even an empty window can advance without
 // disclosing an excluded supplier's ID. Hydrate at most one window per request.
 export async function readRiderPickupPage(database, rider, cursor, at) {
@@ -1567,7 +1576,7 @@ export async function readRiderPickupPage(database, rider, cursor, at) {
     const graph = readGraph(database);
     // An Express listing can depend on document capabilities declared on a sibling service.
     await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, publishedOnly: true });
-    const expressOwners = new Set(graph.loaded.supplier_catalog_items.filter(item => item.express).map(item => item.supplier_id));
+    const expressOwners = riderExpressOwners(graph.loaded.supplier_catalog_items, graph.loaded.platform_settings[0]?.settings);
     const nightShops = graph.loaded.supplier_profiles
       .filter(profile => profile.express_enabled && expressOwners.has(profile.user_id) && nightWindow(profile, at))
       .map(profile => profile.user_id);
@@ -3702,6 +3711,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     };
     present(item, "templateData", row.template_data);
     present(item, "unitName", row.unit_name);
+    present(item, "readyByClose", row.ready_by_close === true ? true : null);
     present(item, "suspendReason", row.suspend_reason);
     present(item, "suspendedAt", row.suspended_at);
     present(item, "suspendedBy", row.suspended_by);
@@ -4322,7 +4332,7 @@ function catalogHitsCte() {
              item.file_format_mode, item.active, item.sort_order, item.version,
              item.created_at, item.updated_at, item.search_text, item.search_tsv,
              item.printer_max_width_feet, item.print_layouts, item.express, item.production_time_review_reasons, item.review_status, item.review_reason, item.reviewed_at, item.reviewed_by, item.approved_snapshot,
-             item.suspend_reason, item.suspended_at, item.unit_name,
+             item.suspend_reason, item.suspended_at, item.unit_name, item.ready_by_close,
              COALESCE(item.turnaround_minutes / 60.0, item.turnaround_hours, service.standard_turnaround_minutes / 60.0, service.standard_turnaround_hours, service.turnaround_minutes / 60.0, service.turnaround_hours)::double precision
                AS effective_hours
         FROM supplier_catalog_items item
@@ -4401,6 +4411,7 @@ function catalogItemFromListRow(row) {
     pricingUnit: row.pricing_unit,
     packageQty: row.package_qty,
     ...(row.unit_name == null ? {} : { unitName: row.unit_name }),
+    ...(row.ready_by_close === true ? { readyByClose: true } : {}),
     measureUnit: row.measure_unit ?? null,
     minimumWidthMilli: row.minimum_width_milli ?? null,
     minimumHeightMilli: row.minimum_height_milli ?? null,
