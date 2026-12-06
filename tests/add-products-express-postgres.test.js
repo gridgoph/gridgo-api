@@ -33,7 +33,9 @@ function prepared(store, fileId, pages, inputs, productType) {
     declaredContentType: "application/pdf", detectedContentType: "application/pdf", originalFilename: `${fileId}.pdf`, size: 100,
     createdAt: AT, detected: { pageCount: pages.length }, artworkCheck: { status: "passed" }, references: [], colourAnalyses: [] };
   for (const input of inputs) {
-    const request = expressPrintRequest(store.settings, input, productType);
+    let request;
+    // 36x42 is a Plans paper only while addProducts.enabled is on.
+    try { request = expressPrintRequest(store.settings, input, productType); } catch { continue; }
     const key = analysisKey(request);
     const outputFileId = `out_${fileId}_${file.colourAnalyses.length}`;
     file.colourAnalyses.push({ key, request, status: "ready", outputFileId, requestedAt: AT, completedAt: AT,
@@ -45,7 +47,7 @@ function prepared(store, fileId, pages, inputs, productType) {
   store.files.push(file);
 }
 
-async function setup(t, { enabled = true, mutate } = {}) {
+async function setup(t, { enabled = true, mutate, clock = AT } = {}) {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
@@ -73,14 +75,14 @@ async function setup(t, { enabled = true, mutate } = {}) {
   }
   mutate?.(s);
   await db.transaction(() => saveStore(db, s));
-  const api = await apiForTest(t, domainClockEnv(AT));
+  const api = await apiForTest(t, domainClockEnv(clock));
   const check = (response, status) => {
     assert.equal(response.status, status, JSON.stringify(response.body));
     return response.body;
   };
   // The shop's card on the file-aware Express map: its quote is the draft builder's.
-  const card = async (input, productType = "documents", supplierId = "supplier") => {
-    const body = check(await api("client", "POST", "/express/shops", { files: [input], location, fulfillmentMode: "pickup", productType }), 200);
+  const card = async (input, productType = "documents", supplierId = "supplier", extra = {}) => {
+    const body = check(await api("client", "POST", "/express/shops", { files: [input], location, fulfillmentMode: "pickup", productType, ...extra }), 200);
     return body.shops.find((shop) => shop.supplierId === supplierId && shop.quote?.status === "priced") ?? null;
   };
   // What the shop is paid per page or sheet for one single-page file, through
@@ -204,10 +206,10 @@ test("the Express ready time is the table's, and Express goes live with approval
 
 // An older, hand-entered Express Documents listing: first in store order.
 const OLD = { a4: { bw: 500, light: 900, full: 1200 }, short: { bw: 500, light: 900, full: 1200 }, long: { bw: 600, light: 1000, full: 1300 } };
-function oldListing(s, supplierId = "supplier", serviceId = "service_documents") {
+function oldListing(s, supplierId = "supplier", serviceId = "service_documents", minutes = 120) {
   s.catalogItems.unshift({ ...structuredClone(s.catalogItems.find((i) => i.supplierId === supplierId)), id: `old_docs_${supplierId}`, supplierServiceId: serviceId,
     subcategoryCode: "document_printing", pricingUnit: "per_page", basePriceMinor: 500, express: true, printLayouts: ["fit_to_paper"], sortOrder: 0,
-    turnaroundMode: "override", turnaroundMinutes: 120, turnaroundHours: 2, minimumTurnaroundMinutes: 120, minimumTurnaroundHours: 2, expressPricing: structuredClone(OLD) });
+    turnaroundMode: "override", turnaroundMinutes: minutes, turnaroundHours: minutes / 60, minimumTurnaroundMinutes: minutes, minimumTurnaroundHours: minutes / 60, expressPricing: structuredClone(OLD) });
   const photo = s.files.find((f) => f.fileId === s.catalogItemPhotos[0].fileId);
   s.files.push({ ...structuredClone(photo), fileId: `photo_old_${supplierId}`, objectKey: `${photo.objectKey}_old_${supplierId}`, references: [] });
   s.catalogItemPhotos.push({ catalogItemId: `old_docs_${supplierId}`, fileId: `photo_old_${supplierId}`, sortOrder: 0, createdAt: AT });
@@ -291,4 +293,135 @@ test("migration: 36x42 joins the plan sizes and nothing else changes", { skip },
   const check = defs.find((d) => d.includes("plan_type"));
   assert.match(check, /'36x42'/);
   assert.doesNotMatch(check.replace(/'36x42'::text,?\s*/g, ""), /36x42/);
+});
+
+// Review of https://github.com/gridgoph/gridgo-api/pull/581 (B1 to B5). The rule:
+// one file is priced by ONE listing; the table when it can price the whole file.
+
+test("B1: naming the older listing for a file the table prices still quotes, shows and checks out the table", { skip }, async (t) => {
+  const { card, charged, save, approve } = await setup(t, { mutate: (s) => oldListing(s) });
+  const item = await save(documents({ "bw.a4": 3 }));
+  await approve(item.id);
+  const named = { ...docInput("doc_bw", "a4"), catalogItemId: "old_docs_supplier" };
+  const plain = await card(docInput("doc_bw", "a4"));
+  const shown = await card(named);
+  assert.equal(shown.price.perPageMinor, 300);
+  assert.deepEqual([shown.price, shown.readyAt, shown.quote.totalMinor], [plain.price, plain.readyAt, plain.quote.totalMinor]);
+  const paid = await charged(named);
+  assert.deepEqual([paid.supplierSubtotalMinor, paid.catalogItemId], [300, item.id]);
+  // A file the table cannot price is still priced by the listing named.
+  const old = await charged({ ...docInput("doc_bw", "long"), catalogItemId: "old_docs_supplier" });
+  assert.deepEqual([old.supplierSubtotalMinor, old.catalogItemId], [600, "old_docs_supplier"]);
+});
+
+test("B2: a prepared document needs only the tiers its pages print in; Light colour alone takes a light-only file", { skip }, async (t) => {
+  const { db, api, check, card, charged, save, approve } = await setup(t);
+  const item = await save(documents({ "light.short": 8, "bw.long": 4, "light.long": 7, "full.long": 12 }));
+  await approve(item.id);
+  assert.equal((await card(docInput("doc_light", "short"))).price.perPageMinor, 800);
+  assert.deepEqual([(await charged(docInput("doc_light", "short"))).supplierSubtotalMinor], [800]);
+  assert.equal(await card(docInput("doc_full", "short")), null, "full colour pages need the Full colour box");
+  assert.equal(await card(docInput("doc_bw", "short")), null, "black-and-white pages need the B&W box");
+  const located = async (paper) => check(await api("client", "GET", `/express/shops/locations?productType=documents&paper=${paper}`), 200)
+    .shops.some((shop) => shop.supplierId === "supplier" && shop.availability === "open");
+  assert.equal(await located("short"), true, "the directory offers a paper with only Light colour filled");
+  assert.equal(await located("a4"), false);
+  // Clearing Full colour leaves the Light colour box selling.
+  const version = (await db.transaction(() => loadStore(db))).catalogItems.find((i) => i.id === item.id).version;
+  await save({ ...documents({ "light.short": 8, "bw.long": 4, "light.long": 7 }), expectedVersion: version }, "PUT", item.id);
+  await approve(item.id);
+  assert.equal((await card(docInput("doc_light", "long"))).price.perPageMinor, 700);
+  assert.equal(await card(docInput("doc_full", "long")), null);
+  // A mix of B&W and Light on Long: both boxes, page by page.
+  assert.equal(await card(docInput("doc_mix", "long")), null, "the mix has a full page, and Full colour is empty");
+});
+
+test("B3: a mixed file with a tier the table leaves empty is priced whole by the older listing, and only by it", { skip }, async (t) => {
+  const { card, charged, save, approve } = await setup(t, { mutate: (s) => oldListing(s) });
+  const item = await save(documents({ "bw.a4": 3, "full.a4": 15 }));
+  await approve(item.id);
+  const shown = await card(docInput("doc_mix", "a4"), "documents", "supplier", { acceptFirst: true });
+  const paid = await charged(docInput("doc_mix", "a4"));
+  assert.equal(paid.catalogItemId, "old_docs_supplier");
+  assert.deepEqual(paid.order.expressOrder.printSettings[0].pagePricing.pages.map((p) => p.priceMinor), [500, 900, 1200]);
+  assert.equal(paid.supplierSubtotalMinor, 2600);
+  assert.deepEqual([shown.quote.totalMinor, shown.price.perPageMinor], [paid.order.totalMinor, Math.ceil(2600 / 3)]);
+  // The pages the table can price alone stay with the table.
+  assert.equal((await charged(docInput("doc_full", "a4"))).catalogItemId, item.id);
+});
+
+test("B3: with no listing able to price the whole file, the shop is not offered for it", { skip }, async (t) => {
+  const { card, charged, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 3, "full.a4": 15 }));
+  await approve(item.id);
+  assert.equal(await card(docInput("doc_mix", "a4")), null);
+  assert.equal((await charged(docInput("doc_mix", "a4"))).status, 409);
+});
+
+// A table saved under the previous piece (S2): approved, express false, no rows.
+async function s2Table(db, save, approve) {
+  const item = await save(documents({ "bw.a4": 3 }));
+  await approve(item.id);
+  await db.transaction(async () => {
+    const st = await loadStore(db);
+    const row = st.catalogItems.find((i) => i.id === item.id);
+    row.express = false;
+    row.printLayouts = [];
+    delete row.expressPricing;
+    delete row.templateData.expressBoxes;
+    st.settings.addProducts.enabled = false;
+    await saveStore(db, st);
+  });
+  return item;
+}
+
+test("B4: with the switch off a table saved under S2 is not established, and Ask price answers as on dev", { skip }, async (t) => {
+  const { db, api, check, save, approve } = await setup(t, { mutate: (s) => { s.settings.expressAskPriceVisible = true; } });
+  await s2Table(db, save, approve);
+  const request = { files: [docInput("doc_bw", "long")], location, fulfillmentMode: "pickup", acceptFirst: true, productType: "documents" };
+  const pins = async () => check(await api("client", "POST", "/express/shops", request), 200).shops.filter((shop) => shop.askPrice === true).map((shop) => shop.supplierId);
+  const fileless = async () => check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}&acceptFirst=true`), 200)
+    .shops.filter((shop) => shop.askPrice === true).map((shop) => shop.supplierId);
+  // Dev's answers for this replay (reviewer's capture): the shop keeps its Ask price pin and the ask is sent.
+  assert.ok((await pins()).includes("supplier"));
+  assert.ok((await fileless()).includes("supplier"));
+  const asked = await api("client", "POST", "/express/ask-price", { ...request, looksRight: true, supplierId: "supplier" });
+  assert.equal(asked.status, 201, JSON.stringify(asked.body));
+});
+
+test("B4: with the switch off 36x42 is refused as on dev: preview, map, draft and Ask price", { skip }, async (t) => {
+  const { api } = await setup(t, { enabled: false, mutate: (s) => {
+    s.settings.expressAskPriceVisible = true;
+    // A shop that sells Express Plans today, so the map quotes the request.
+    oldListing(s);
+    Object.assign(s.catalogItems.find((i) => i.id === "old_docs_supplier"), { supplierServiceId: "service_plans", subcategoryCode: "blueprint_cad_plotting",
+      pricingUnit: "per_unit", expressPricing: { plans: { whiteprint: { a0: { bw: 6000 } } } } });
+    s.catalogOptionGroups.find((g) => g.id === "old_size_supplier").name = "Size";
+    s.catalogOptions.push({ id: "old_A0_supplier", optionGroupId: "old_size_supplier", label: "A0", priceModifierMinor: 0, specBinding: { fieldCode: "size", value: "A0" }, active: true, sortOrder: 3, createdAt: AT, updatedAt: AT });
+  } });
+  const input = planInput("plan_whiteprint_bw", "36x42", "whiteprint", "bw");
+  const body = { files: [input], location, fulfillmentMode: "pickup", productType: "plans", acceptFirst: true };
+  for (const [path, extra] of [["/express/preview", {}], ["/express/shops", {}], ["/express/drafts", { supplierId: "supplier" }], ["/express/ask-price", { supplierId: "supplier", looksRight: true }]]) {
+    const answer = await api("client", "POST", path, { ...body, ...extra });
+    assert.deepEqual([answer.status, answer.body.error], [400, "invalid_express_plan"], path);
+  }
+  // The six existing sizes answer as before.
+  assert.notEqual((await api("client", "POST", "/express/preview", { ...body, files: [planInput("plan_whiteprint_bw", "a0", "whiteprint", "bw")] })).status, 400);
+});
+
+test("B5: at night a file-aware quote uses the listing that does the work for the file's window", { skip }, async (t) => {
+  // 20:30 in Manila, night jobs until 21:00; the older listing takes 15 minutes, the table two hours.
+  const night = "2026-10-05T12:30:00.000Z";
+  const { card, charged, save, approve } = await setup(t, { clock: night, mutate: (s) => {
+    oldListing(s, "supplier", "service_documents", 15);
+    s.supplierProfiles.find((p) => p.userId === "supplier").availability = { nightJobs: "until_21" };
+  } });
+  const item = await save(documents({ "bw.a4": 3 }, { readyTime: 120 }));
+  await approve(item.id);
+  const shown = await card(docInput("doc_bw", "long"));
+  assert.ok(shown, "the older 15-minute Long offer still fits the window");
+  assert.equal(shown.price.perPageMinor, 600);
+  assert.ok(Date.parse(shown.readyAt) <= Date.parse("2026-10-05T13:00:00.000Z"), shown.readyAt);
+  assert.deepEqual([(await charged(docInput("doc_bw", "long"))).catalogItemId], ["old_docs_supplier"]);
+  assert.equal(await card(docInput("doc_bw", "a4")), null, "the table's two hours do not fit the window");
 });

@@ -1,10 +1,10 @@
 import { appendAudit } from './audit.js';
-import { isTableExpressItem } from './add-products-express.js';
+import { approvedExpressTable, isTableExpressItem } from './add-products-express.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { declaredDocumentRequestSupported } from './document-capabilities.js';
 import { expressPriceProducts, expressPriceSettings, listingExpress } from './express.js';
-import { EXPRESS_PLAN_SIZES } from './express-print.js';
+import { expressPlanSizes } from './express-print.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
 import { expressV2Selection, isExpressPrintV2 } from './express-shop-pricing.js';
@@ -86,7 +86,9 @@ const everApproved = item => Boolean(item.approvedSnapshot) || (item.reviewStatu
 function established(store, supplierId, key, productType) {
   return store.catalogItems.some(row => row.supplierId === supplierId && everApproved(row)
     // An Add products table of this product establishes every key of it, priced or left empty.
-    && (row.templateData?.expressAskPrice === key || isTableExpressItem(row) && row.templateData.addProductsExpress === productType));
+    && (row.templateData?.expressAskPrice === key
+      // An approved Add products table with Express rows (S3) establishes every key of its product.
+      || approvedExpressTable(row) && row.templateData.addProductsExpress === productType));
 }
 
 // All or nothing: a request is askable only when no part of it is priced or
@@ -109,8 +111,12 @@ function requestOpen(view, source, supplierId, config, files, productType, clien
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
 export function listingOffersPaper(store, item, config, paper) {
-  const supported = config.type === 'plans' ? EXPRESS_PLAN_SIZES : [...config.papers, ...Object.keys(config.paperVariants || {})];
+  const supported = config.type === 'plans' ? expressPlanSizes(store.settings) : [...config.papers, ...Object.keys(config.paperVariants || {})];
   const sizes = paper ? supported.filter(size => size === paper) : supported;
+  // A Documents table offers a paper with any filled tier: a light-only file
+  // needs only the Light colour box (the file-aware quote checks its pages).
+  if (isTableExpressItem(item) && config.type === 'documents')
+    return sizes.some(size => Object.values(item.expressPricing?.[size] || {}).some(positive));
   return sizes.some(size => {
     const choices = config.type === 'plans'
       ? Object.entries(item.expressPricing?.plans || {}).flatMap(([planType, rates]) =>

@@ -4,7 +4,7 @@ import path from 'node:path';
 import {deflateSync} from 'node:zlib';
 import {runColourCommand as run,readPpm,COLOUR_MAX_SOURCE,COLOUR_MAX_PAGES} from './colour-renderer.js';
 import {measurePrintedColour,printedPlacement} from './colour-pricing.js';
-import {selectedPageNumbers,expressDocumentTier,EXPRESS_PLAN_SIZES} from './express-print.js';
+import {selectedPageNumbers,expressDocumentTier,TABLE_PLAN_SIZES} from './express-print.js';
 import {parsePaperSize} from './print-layout.js';
 
 const MAX_RASTER=100*1024*1024,MAX_PDF=64*1024*1024;
@@ -14,7 +14,7 @@ const fail=code=>{throw Object.assign(new Error(code),{code,status:422});};
 const pt=milli=>Number((milli*72/25400).toFixed(5));
 const pixelsAtDpi=(milli,dpi)=>Math.ceil(milli*dpi/25400);
 // The largest Express plan sheet on each side: A0's long side, 36x42's short side.
-const planSheets=EXPRESS_PLAN_SIZES.map(size=>parsePaperSize(size));
+const planSheets=TABLE_PLAN_SIZES.map(size=>parsePaperSize(size));
 const MAX_PLAN_SHORT_SIDE=pixelsAtDpi(Math.max(...planSheets.map(s=>Math.min(s.widthMilli,s.heightMilli))),PRINT_DPI);
 const MAX_PLAN_LONG_SIDE=pixelsAtDpi(Math.max(...planSheets.map(s=>Math.max(s.widthMilli,s.heightMilli))),PRINT_DPI);
 

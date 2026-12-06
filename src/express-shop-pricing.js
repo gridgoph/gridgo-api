@@ -29,7 +29,10 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
  const requiresColour=pages?.some(p=>p.printColour==='colour')??fallbackColour==='colour';
  const colour=productType==='plans'?print.colour:requiresColour?'colour':'bw';
  const choice={...input,productType,printVersion:2,colour};
- const standard=expressCatalogOptions(store,item,choice,{unpriced});
+ // An Add products table needs a box for every tier the prepared pages print in, and no other.
+ const table=isTableExpressItem(item)&&productType==='documents';
+ const tiers=table&&ready?[...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]:null;
+ const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers});
  let prices,rateMinor;
  if(unpriced){
   rateMinor=0;prices={bw:0,light:0,full:0};
@@ -53,7 +56,7 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
    };
    const bw=priceFor('bw'),full=priceFor('colour');prices={bw,light:full,full};
   }
-  rateMinor=prices[colour==='bw'?'bw':'full'];
+  rateMinor=table?standard.rateMinor:prices[colour==='bw'?'bw':'full'];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }
  let pagePricing=null;

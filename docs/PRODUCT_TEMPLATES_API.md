@@ -338,7 +338,8 @@ the offending `field`.
   blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0, 36x42`.
   Two boxes may not write the same Express row. An Express table has no extra
   axis. `36x42` is an Express Plans paper since the Express-from-table release
-  (S3, migration `1796570000000`); the client size picker is a client change.
+  (S3, migration `1796570000000`) while `addProducts.enabled` is on; the client
+  size picker is a client change.
 - `priceNote.title` may be `null` (one paragraph, no bold title).
 - Tabs: the first is the open price table; others stay `soon` this release.
 
@@ -640,9 +641,11 @@ and Express answers as before.
 
 - Only filled boxes are written; every save replaces the listing's rows, so a
   box cleared on the next save withdraws exactly that Express offer and nothing
-  else. A paper with no filled box (A3 included) is not offered. A colour
-  document needs the Full colour box of its paper, and each light-colour page
-  the Light colour box; an empty box is never priced from another tier.
+  else. A paper with no filled box (A3 included) is not offered. A prepared
+  document needs a box for each tier its pages print in, and only those (a
+  light-only file needs only Light colour); before its pages are prepared a
+  colour file needs Full colour and a black-and-white one B&W. An empty box is
+  never priced from another tier.
   A save needs at least one box (`400 template_price_required`), so to stop
   Express altogether the shop hides the product.
 - The save also sets `express: true` and every print layout (`printLayouts`,
@@ -670,9 +673,9 @@ and Express answers as before.
   prices, an Ask price answer or a signup listing) keeps it exactly as it is:
   the first save creates a separate listing and nothing converts, rewrites or
   re-prices the older one. On Express the table comes first (decided 6 Dec
-  2026): a print whose box is filled is priced from the table; a print the
-  table leaves empty is still offered at the older listing's price if it has
-  one, until the shop hides that listing (or the app's Replace step exists).
+  2026). One file is priced by ONE listing. The table listing prices a file when its approved table has a filled box for everything that file needs (its paper and every tier actually present in the print; for Plans its type, ink and size). Only when the table cannot price the whole file does the shop's older listing price it, as a whole, if it can. An order never mixes prices from two listings. So a print the table cannot price is still offered at the
+  older listing's price if it has one, until the shop hides that listing (or
+  the app's Replace step exists).
 - No deploy, migration or seed writes any of this: Express rows appear only
   when a shop saves its own table, and only for that shop's listing.
 

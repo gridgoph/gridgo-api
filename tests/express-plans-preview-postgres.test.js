@@ -36,6 +36,8 @@ test('Express prepares real PDF pages at all supported plan sizes', {skip:!proce
       declaredContentType:'application/pdf', detectedContentType:'application/pdf', originalFilename:`${paper}.pdf`,
       size:bytes.length, detected:{pageCount}, artworkCheck:{status:'passed'}, createdAt:AT, references:[]});
   }
+  // 36x42 is an Express Plans paper only while Add products is on.
+  store.settings.addProducts = {...store.settings.addProducts, enabled:true};
   await db.transaction(() => saveStore(db, store));
   const api = await apiForTest(t, {}, {storageHandler:async (req,res) => {
     const [, bucket, ...parts] = new URL(req.url, 'http://storage').pathname.split('/');

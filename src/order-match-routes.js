@@ -3,6 +3,7 @@ import { supplementTotals } from './order-change-policy.js';
 import { normalizeExpressPrint, ensureExpressPreview, priceExpressPages, resolveExpressPrintRequest } from './express-print.js';
 import { publicArtworkPreviewPage, expressPreviewPageCount } from './artwork-preview.js';
 import { expressV2Selection, expressPreviewState, isExpressPrintV2, publicExpressPrint, EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
+import { expressListingForFile } from "./add-products-express.js";
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
 import { shopPaused } from './shop-availability.js';
@@ -2978,9 +2979,13 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    record(input,'file');
    const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    if(isExpressPrintV2(input))expressPreviewState(store,source,input,productType);
-   const item=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).find(i=>{
+   const prices=i=>{
      try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop)});else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});return true;}catch(error){if(error.status)return false;throw error;}
-   });
+   };
+   const named=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):null;
+   if(input.catalogItemId&&(!named||!shop.catalogItemIds.includes(named.id)))fail(409,'express_listing_unavailable','Choose an Express document listing.');
+   // One file, one listing: the shop's table whenever it prices the whole file, whatever ID was named.
+   const item=expressListingForFile(shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).filter(Boolean),named,prices);
    if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
    fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
@@ -3171,7 +3176,7 @@ export function createAskPriceOrder(store, user, body, id, at, req) {
   const prints = body.files.map(input => {
     record(input, 'file');
     if (input.catalogItemId != null || settings.pricePath && !isExpressPrintV2(input)) fail(400, 'invalid_express_ask_price');
-    return { ...input, ...(isExpressPrintV2(input) ? normalizeExpressPrint(input, productType) : {}), productType };
+    return { ...input, ...(isExpressPrintV2(input) ? normalizeExpressPrint(input, productType, store.settings) : {}), productType };
   });
   const shop = askPriceShops(store, user, { ...body, files: prints, productType, location }, at).find(row => row.supplierId === body.supplierId);
   if (!shop) fail(409, 'express_ask_price_unavailable');

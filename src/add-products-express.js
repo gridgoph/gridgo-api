@@ -87,13 +87,15 @@ export function tableExpressFields(item) {
 }
 
 /**
- * The box a print sells from on a table listing, and its rate. Documents take
- * the B&W box for a black-and-white print and the Full colour box for colour
- * (per-page tiers come from the rows in express-shop-pricing.js). Plans take
+ * The box a print sells from on a table listing, and its rate. Documents need
+ * a filled box for every tier the prepared pages print in (`tiers`), and only
+ * those; before pages are known, the B&W box for a black-and-white print and
+ * the Full colour box for colour (the whole-file rate it is then charged).
+ * Per-page prices come from the rows in express-shop-pricing.js. Plans take
  * the box of the plan type, ink and size. A cell the shop left empty is not
  * offered: 409 express_listing_configuration_required, never a fallback.
  */
-export function tableExpressOptions(store, item, print, { unpriced = false } = {}) {
+export function tableExpressOptions(store, item, print, { unpriced = false, tiers: pageTiers = null } = {}) {
   const kind = item.templateData.addProductsExpress;
   // Released prints name only Plans; anything else is Documents.
   const productType = print.productType ?? "documents";
@@ -106,8 +108,14 @@ export function tableExpressOptions(store, item, print, { unpriced = false } = {
     rateMinor = item.expressPricing?.plans?.[print.planType]?.[print.paper]?.[ink];
     fits = (box) => box?.planType === print.planType && box.tiers.includes(ink) && box.sizes.includes(print.paper);
   } else {
-    tier = print.colour === "bw" ? "bw" : "full";
-    rateMinor = item.expressPricing?.[print.paper]?.[tier];
+    // The tiers the print actually needs: those of its prepared pages, or,
+    // before pages are known, B&W or Full colour (the whole-file fallback rate).
+    const tiers = pageTiers?.length ? pageTiers : [print.colour === "bw" ? "bw" : "full"];
+    const rates = item.expressPricing?.[print.paper] || {};
+    if (!unpriced && !tiers.every((t) => positive(rates[t]))) configurationRequired();
+    // The box of the dearest tier present stands for the print on the order line.
+    tier = ["full", "light", "bw"].find((t) => tiers.includes(t));
+    rateMinor = rates[tier];
     fits = (box) => Boolean(box?.papers) && box.tiers.includes(tier) && box.papers.includes(print.paper);
   }
   if (!unpriced && !positive(rateMinor)) configurationRequired();
@@ -120,12 +128,38 @@ export function tableExpressOptions(store, item, print, { unpriced = false } = {
 }
 
 /**
- * Table first (decision of 6 Dec 2026, option A): order one shop's Express
- * listings so its Add products table listings come before every other
- * listing. The Express draft prices each file from the first listing that can
- * price it, so every filled box of the table wins, and a print the table
- * leaves empty falls to an older listing only if that listing prices it. The
- * older listing itself is never changed. Stable within each group.
+ * The approved version of a table listing that genuinely sells on Express: a
+ * table saved with Express price rows (S3). A table saved before that (S2:
+ * `express` false, no rows) is not, whatever its review state.
+ */
+export function approvedExpressTable(item) {
+  const approved = item?.approvedSnapshot ? item.approvedSnapshot.item : (item?.reviewStatus ?? "approved") === "approved" ? item : null;
+  return Boolean(approved && isTableExpressItem(approved) && approved.express === true && tableExpressPriced(approved));
+}
+
+/**
+ * The one rule for which listing prices a file at a shop (decision of 6 Dec
+ * 2026, option A, as restated in review): one file is priced by ONE listing.
+ * The shop's table listing prices the file when its approved table has a
+ * filled box for everything the file needs (its paper and every tier present
+ * in the print; for Plans its type, ink and size). Only when the table cannot
+ * price the whole file does another listing price it, as a whole: the one the
+ * caller named, else the first that can. An order never mixes two listings.
+ * `prices(item)` answers whether a listing can price the file.
+ * Used by the map card, the quote and the draft (checkout keeps the draft's).
+ */
+export function expressListingForFile(candidates, named, prices) {
+  const table = candidates.find((item) => isTableExpressItem(item) && prices(item));
+  if (table) return table;
+  if (named) return named;
+  return candidates.find((item) => !isTableExpressItem(item) && prices(item)) ?? null;
+}
+
+/**
+ * Table first: order one shop's Express listings so its Add products table
+ * listings come before every other listing (map `catalogItemIds` and the
+ * quoted card's listing order), stable within each group. Which listing
+ * prices a file is decided by expressListingForFile.
  */
 export function tableFirstExpressListings(listings) {
   return [...listings.filter(isTableExpressItem), ...listings.filter((item) => !isTableExpressItem(item))];

@@ -115,10 +115,14 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const jobsAhead=shopJobsAhead(store,supplierId);
     // The card's ready time is the table's Express ready time when the shop has one.
     const timed=listings.some(isTableExpressItem)?listings.filter(isTableExpressItem):listings;
-    const hours=Math.min(...timed.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
+    const hoursOf=items=>Math.min(...items.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
+    const hours=hoursOf(timed);
     let projection = { promiseBy: null };
     if (availability?.nightWindow) {
-      projection = expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at);
+      // The shop stays while any listing could finish in the window; a file's
+      // own listing is checked by the draft (assertExpressNightJob).
+      projection = expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at)
+        ?? (timed === listings ? null : expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hoursOf(listings), at));
       if (!projection) continue;
     } else if (availability) {
       projection = projectShopFinish(store, { supplierId, turnaroundHours: hours, units: 1, now: at }).projection;
@@ -426,10 +430,10 @@ function expressPlanSizeMatches(label, paper) {
 }
 
 /** Express offers only its standard print controls, never custom paid add-ons. */
-export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false}={}) {
+export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null}={}) {
  assertDocumentRequest(store,item,{expressPrint:print});
  // An Add products table prices only from the boxes the shop filled.
- if(isTableExpressItem(item))return tableExpressOptions(store,item,print,{unpriced});
+ if(isTableExpressItem(item))return tableExpressOptions(store,item,print,{unpriced,tiers});
  const normalize=value=>String(value||'').trim().toLowerCase().replace(/\s+/g,' ');
  const optionIds=[];let paperStock=null,hasA3=false;
  for(const group of catalogGroupsForItem(store,item.id,{includeInactiveOptions:false})) {
