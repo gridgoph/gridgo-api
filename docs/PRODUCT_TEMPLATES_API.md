@@ -568,11 +568,15 @@ Other refusals: an unknown or hidden service (or one whose subcategory or
 category is inactive) is `404 add_products_service_not_found`; a SOON service is
 `409 add_products_service_not_open`; a suspended listing is
 `409 listing_suspended`. A box name that a listing could not store (over 100
-characters, or equal to another box's ignoring case, as a long row name can
-make it) is `400 template_option_label_invalid` with `optionKey` and `reason`
-(`too_long` | `duplicate`), on preview and on save alike. Operations cannot
-define such a table: `PUT /ops/add-products/services/:id` checks every composed
-box name and answers `400 invalid_template_table`, `field: "table"`.
+characters, or equal to another box's once case and accents are folded, as a
+long row name can make it, e.g. "İpek" and "ipek") is
+`400 template_option_label_invalid` with `optionKey` and `reason`
+(`too_long` | `duplicate`), on preview and on save alike. The fold is at least
+as strict as the database's `lower(label)` index; if the database still refuses
+a label, the save answers the same 400 (with `reason`, without `optionKey`),
+never a 500. Operations cannot define such a table:
+`PUT /ops/add-products/services/:id` checks every composed box name and
+answers `400 invalid_template_table`, `field: "table"`.
 
 ### What a save writes
 
@@ -591,12 +595,18 @@ re-snapshotted.
   as not public (blocker `express_only`; checkout answers
   `409 catalog_item_stale` for a line already in a cart). Until the Express
   release writes its Express price rows it is not on the Express map either.
-  Existing regular Documents and Plans listings are untouched.
+  Existing regular Documents and Plans listings are untouched. Only the
+  classification stored at the shop's save counts: a later Operations edit of
+  the service never changes whether a saved listing sells until the shop saves
+  it again, and a listing with no stored classification is regular.
 - One required option group holds one option per filled box, in table order.
   An option keeps its ID while its box stays filled; a cleared box removes its
   option, and orders already placed keep their frozen lines. Each option's
   `specBinding` is `{fieldCode: "add_products_box", value: <optionKey>,
   axes: {row, column, extra?}}`, so a client can draw row and column controls.
+  When the service's names change (even two boxes swapping names), the shop's
+  next save renames the options in place, in one transaction, keeping their IDs
+  and every cart line that points at them.
   Extras (addon groups) on the listing are kept.
 - Review follows today's template rule: a new listing is `pending` and enters
   the price check; every shop save of an existing one reopens it, while an
@@ -618,8 +628,12 @@ ordinary listing routes (Owner and Manager alike, switch on or off) answer
 - the item's `basePriceMinor`, `pricingUnit`, `packageQty`, `unitName`,
   `minimumOrderQuantity`, measurement minimums, `printerMaxWidthFeet`,
   `subcategoryCode`, `supplierServiceId`, colour pricing, `express`,
-  `printLayouts`, `expressPricing` or `priceTiers` (`PATCH /me/catalog-items/:id`
-  with any of these fields is refused, even with an unchanged value);
+  `printLayouts`, `expressPricing` or `priceTiers`. A change is refused, not a
+  presence: the released app's full editor sends all of these on every save
+  (a rename included), so on `PATCH /me/catalog-items/:id` a field equal to the
+  listing's current value (as stored, or as the shop's own item shows it;
+  `null`, absent and an empty list are equal, as are `false` and absent for the
+  switches) is accepted and ignored. Only a value that differs is refused;
 - any option group or option (`/me/catalog-items/:id/option-groups…`,
   `/me/catalog-option-groups/…`).
 

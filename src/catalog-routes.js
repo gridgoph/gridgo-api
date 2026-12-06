@@ -3,7 +3,7 @@ import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
 import { routeAddProducts } from './add-products.js';
-import { GRID_BODY_FIELDS, assertGridUnchanged, gridFingerprint, isAddProductsItem, refuseGridWrite } from './add-products-save.js';
+import { assertGridUnchanged, gridFingerprint, isAddProductsItem, refuseGridWrite, withoutEchoedGrid } from './add-products-save.js';
 import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit } from './production-time.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { previewProductionTime } from './production-time-preview.js';
@@ -706,8 +706,8 @@ export async function routeSupplierCatalog(args) {
     if (parts[2] === "catalog-option-groups" || parts[4] === "option-groups") refuseGridWrite();
     if (req.method === "PATCH" && parts.length === 4) {
       const body = await args.readBody(req);
-      if (body && typeof body === "object" && GRID_BODY_FIELDS.some((key) => Object.hasOwn(body, key))) refuseGridWrite();
-      args = { ...args, readBody: async () => body };
+      const rest = withoutEchoedGrid(store, before, privateCatalogItem(store, before), body);
+      args = { ...args, readBody: async () => rest };
     }
   }
   const catalogRead = req.method === 'GET' && (isPublicSupplierCatalogRoute(req.method, url.pathname) || url.pathname.startsWith('/ops/catalog/') || url.pathname === '/me/catalog-preview');

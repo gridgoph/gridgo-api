@@ -10,6 +10,7 @@ import { defaultAcceptedFileFormats } from "../src/reference-data.js";
 import { defaultProductTemplates } from "../src/product-template-data.js";
 import { defaultAddProductsServices, defaultCategoryAddProducts, derivedOptions } from "../src/add-products.js";
 import { clientMoneyMinor } from "../src/supplier-catalog.js";
+import { releasedEditorPatch } from "./helpers/released-editor-patch.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const LINES = {
@@ -244,4 +245,111 @@ test("HTTP: the largest minimum a pack unit returns is accepted back unchanged",
     { ...flyers, unit, minimumOrder: { pieces: saved.body.item.minimumOrderPieces }, expectedVersion: saved.body.item.version });
   assert.equal(again.status, 200, JSON.stringify(again.body));
   assert.deepEqual([again.body.item.minimumOrderQuantity, again.body.item.minimumOrderPieces], [10, 99990]);
+});
+
+test("HTTP: the released full editor's rename saves for Owner and Manager, switch on and off; a changed grid field is refused", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t);
+  const created = await api("supplier", "POST", "/me/template-products", flyers);
+  const id = created.body.item.id;
+  const grid = async () => (await db.query(`SELECT i.base_price_minor, i.pricing_unit, i.package_qty, i.minimum_order_quantity, i.unit_name,
+    (SELECT json_agg(json_build_object('id', o.id, 'label', o.label, 'p', o.price_modifier_minor) ORDER BY o.id) FROM supplier_catalog_options o
+      JOIN supplier_catalog_option_groups g ON g.id = o.option_group_id WHERE g.catalog_item_id = i.id) AS options
+    FROM supplier_catalog_items i WHERE i.id = $1`, [id])).rows[0];
+  const before = await grid();
+  let n = 0;
+  for (const enabled of [true, false]) {
+    await db.transaction(async () => { const s = await loadStore(db); s.settings.addProducts = { enabled, autoApprove: false }; await saveStore(db, s); });
+    for (const [actor, opts] of [["supplier", {}], ["shopmanager", asShop]]) {
+      const shown = (await api(actor, "GET", `/me/catalog-items/${id}`, undefined, opts)).body.item;
+      const name = `Flyers ${++n}`;
+      const renamed = await api(actor, "PATCH", `/me/catalog-items/${id}`, { expectedVersion: shown.version, ...releasedEditorPatch(shown, { name }, { onTheBoard: true }) }, opts);
+      assert.equal(renamed.status, 200, `${enabled} ${actor} ${JSON.stringify(renamed.body)}`);
+      assert.equal(renamed.body.item.name, name);
+      for (const edit of [{ basePriceMinor: shown.basePriceMinor + 100 }, { packageQty: 50 }, { minimumOrderQuantity: 9 }]) {
+        const refused = await api(actor, "PATCH", `/me/catalog-items/${id}`, { expectedVersion: renamed.body.item.version, ...releasedEditorPatch(shown, { name: "x", ...edit }) }, opts);
+        assert.deepEqual([refused.status, refused.body.error], [409, "add_products_table_owned"], `${enabled} ${actor} ${JSON.stringify(edit)}`);
+      }
+    }
+  }
+  assert.deepEqual(await grid(), before, "the grid never moved");
+});
+
+test("HTTP: labels the database folds alike are a clean 400, and the database's own refusal maps to the same 400", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t, {
+    mutate: (s) => {
+      const brochures = s.addProductsServices.find((x) => x.id === "ap_brochures");
+      brochures.table.columns[0].label = "İpek";
+      brochures.table.columns[1].label = "ipek";
+    },
+  });
+  const keys = (await api("supplier", "GET", "/me/add-products")).body.services.find((x) => x.id === "ap_brochures").options.map((o) => o.key);
+  const body = { addProductsServiceId: "ap_brochures", readyTime: "2_3_days", prices: keys.slice(0, 2).map((optionKey) => ({ optionKey, priceMinor: 10000 })) };
+  for (const path of ["/me/template-products/preview", "/me/template-products"]) {
+    const refused = await api("supplier", "POST", path, body);
+    assert.deepEqual([refused.status, refused.body.error, refused.body.reason], [400, "template_option_label_invalid", "duplicate"], `${path} ${JSON.stringify(refused.body)}`);
+  }
+  // Any pair the validator might still miss is the same 400, never a 500.
+  assert.equal((await api("supplier", "POST", "/me/template-products", flyers)).status, 201);
+  const s = await loadStore(db);
+  const option = s.catalogOptions[0];
+  s.catalogOptions.push({ ...structuredClone(option), id: "opt_dupe", label: option.label.toUpperCase(), sortOrder: 19 });
+  await assert.rejects(db.transaction(() => saveStore(db, s)), (error) => error.status === 400 && error.code === "template_option_label_invalid" && error.details.reason === "duplicate");
+  const t2 = await loadStore(db);
+  t2.catalogOptions[0].label = "L".repeat(101);
+  await assert.rejects(db.transaction(() => saveStore(db, t2)), (error) => error.status === 400 && error.code === "template_option_label_invalid");
+});
+
+test("HTTP: Operations swaps two labels and the shop's save keeps option IDs and the cart line", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t);
+  const body = { addProductsServiceId: "ap_flyers", readyTime: "2_3_days", prices: [{ optionKey: "a6.one_side", priceMinor: 30000 }, { optionKey: "a6.two_sides", priceMinor: 40000 }] };
+  const created = await api("supplier", "POST", "/me/template-products", body);
+  assert.equal(created.status, 201);
+  const id = created.body.item.id;
+  await api("ops", "POST", `/ops/catalog-reviews/${id}/decision`, { expectedVersion: created.body.item.version, status: "approved" });
+  const ids = created.body.item.optionGroups[0].options.map((o) => [o.id, o.label]);
+  const cart = await api("client", "POST", "/me/carts", { fulfillmentMode: "delivery", defaultDropoff: { lat: 7.07, lng: 125.61, label: "Home" } });
+  const line = await api("client", "POST", `/me/carts/${cart.body.cart.id}/lines`, { catalogItemId: id, quantity: 1, optionIds: [ids[0][0]] });
+  assert.equal(line.status, 201, JSON.stringify(line.body));
+  const staff = (await api("ops", "GET", "/ops/add-products/services")).body.services.find((x) => x.id === "ap_flyers");
+  const { id: _id, version, categoryCode: _c, options: _o, ...definition } = staff;
+  const [one, two] = [definition.table.columns[0].label, definition.table.columns[1].label];
+  definition.table.columns[0].label = two;
+  definition.table.columns[1].label = one;
+  assert.equal((await api("ops", "PUT", "/ops/add-products/services/ap_flyers", { expectedVersion: version, service: definition })).status, 200);
+  const current = (await api("supplier", "GET", `/me/template-products/${id}`)).body.item;
+  const saved = await api("supplier", "PUT", `/me/template-products/${id}`, { ...body, expectedVersion: current.version });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  const after = saved.body.item.optionGroups[0].options.map((o) => [o.id, o.label]);
+  assert.deepEqual(after.map(([optionId]) => optionId).sort(), ids.map(([optionId]) => optionId).sort(), "option IDs kept");
+  assert.deepEqual(after.find(([optionId]) => optionId === ids[0][0])[1], ids[1][1], "labels swapped");
+  const rows = (await db.query("SELECT id, label FROM supplier_catalog_options WHERE id = ANY($1) ORDER BY id", [ids.map(([optionId]) => optionId)])).rows;
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.id, r.label])), Object.fromEntries(after));
+  const cartRead = await api("client", "GET", `/me/carts/${cart.body.cart.id}`);
+  assert.deepEqual(cartRead.body.cart.lines[0].optionIds, [ids[0][0]]);
+});
+
+test("HTTP: a regular table stays sellable on every route after Operations makes its service Express", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t);
+  const services = (await api("supplier", "GET", "/me/add-products")).body.services;
+  const saved = await api("supplier", "POST", "/me/template-products", fullBody(services.find((x) => x.id === "ap_flyers")));
+  const id = saved.body.item.id;
+  await api("ops", "POST", `/ops/catalog-reviews/${id}/decision`, { expectedVersion: saved.body.item.version, status: "approved" });
+  const optionIds = [saved.body.item.optionGroups[0].options[0].id];
+  const check = async (label) => {
+    assert.equal((await api("client", "GET", `/catalog/items/${id}`)).status, 200, label);
+    const quote = await api("client", "POST", "/me/catalog-quotes", { catalogItemId: id, quantity: 1, optionIds });
+    assert.equal(quote.status, 200, `${label} quote ${JSON.stringify(quote.body)}`);
+    assert.ok(JSON.stringify((await api("client", "GET", "/catalog/shops/supplier")).body).includes(id), `${label} shop board`);
+    const cart = await api("client", "POST", "/me/carts", { fulfillmentMode: "delivery", defaultDropoff: { lat: 7.07, lng: 125.61, label: "Home" } });
+    assert.equal((await api("client", "POST", `/me/carts/${cart.body.cart.id}/lines`, { catalogItemId: id, quantity: 1, optionIds })).status, 201, `${label} cart`);
+  };
+  await check("before");
+  // Operations later classifies the service as Express (stored as such edits leave it).
+  await db.transaction(async () => {
+    const s = await loadStore(db);
+    s.addProductsServices.find((x) => x.id === "ap_flyers").express = "documents";
+    await saveStore(db, s);
+  });
+  assert.equal((await db.query("SELECT data->>'express' AS e FROM add_products_services WHERE id = 'ap_flyers'")).rows[0].e, "documents");
+  await check("after the service became Express");
 });

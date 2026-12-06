@@ -383,6 +383,46 @@ export function gridFingerprint(store, item) {
 /** Item PATCH fields the ordinary editor may not send for a v2 listing. */
 export const GRID_BODY_FIELDS = [...GRID_ITEM_FIELDS, "priceTiers"];
 
+const BOOLEAN_GRID_FIELDS = new Set(["express", "pricedByColour", "oneColour"]);
+
+function canonical(key, value) {
+  if (BOOLEAN_GRID_FIELDS.has(key) && (value == null || value === false)) return false;
+  if (value == null || (Array.isArray(value) && !value.length)) return null;
+  if (key === "priceTiers" && Array.isArray(value))
+    value = value.map((tier) => ({ minQuantity: tier?.minQuantity ?? null, unitPriceMinor: tier?.unitPriceMinor ?? null }))
+      .sort((x, y) => (x.minQuantity ?? 0) - (y.minQuantity ?? 0));
+  return value;
+}
+
+function stable(value) {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stable(value[k])}`).join(",")}}`;
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * The released full editor echoes every grid field on any save (a rename
+ * included). A grid field equal to the listing's current value, as stored or
+ * as the shop's own item shows it, is accepted and dropped; only a value that
+ * differs is refused. Returns the body without the echoed grid fields.
+ */
+export function withoutEchoedGrid(store, item, shown, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const current = {
+    ...Object.fromEntries(GRID_ITEM_FIELDS.map((key) => [key, item[key]])),
+    priceTiers: (store.catalogPriceTiers || []).filter((tier) => tier.catalogItemId === item.id),
+  };
+  const rest = { ...body };
+  for (const key of GRID_BODY_FIELDS) {
+    if (!Object.hasOwn(body, key)) continue;
+    const sent = stable(canonical(key, body[key]));
+    if (sent !== stable(canonical(key, current[key])) && sent !== stable(canonical(key, shown?.[key]))) refuseGridWrite();
+    delete rest[key];
+  }
+  return rest;
+}
+
 export function refuseGridWrite() {
   fail("add_products_table_owned", "Change this product's prices, unit, minimum and options in Add products.", 409);
 }

@@ -12,6 +12,7 @@ import { catalogItemBlockers } from "../src/supplier-catalog.js";
 import { readFileSync } from "node:fs";
 import { routeOrderMatch } from "../src/order-match-routes.js";
 import { v1Answers } from "./fixtures/add-products-v1-calls.js";
+import { releasedEditorPatch } from "./helpers/released-editor-patch.js";
 
 const LINES = {
   marketing_collateral: "service_supplier",
@@ -550,11 +551,40 @@ test("an encoded listing or group ID meets the same grid refusal", async () => {
   }
 });
 
-test("the Express-only hold follows the service even without the copied flag", async () => {
+test("the Express-only hold is the classification stored at save, never the current service", async () => {
   const s = setup();
-  const listing = item(s, await call(s, "supplier", "POST", "/me/template-products", fullBody(s, "ap_plans")));
-  await approve(s, listing);
-  delete listing.templateData.addProductsExpress;
-  assert.ok(catalogItemBlockers(s, listing, { publicOnly: true }).includes("express_only"));
-  assert.equal(publicCatalogItem(s, listing), null);
+  const plans = item(s, await call(s, "supplier", "POST", "/me/template-products", fullBody(s, "ap_plans")));
+  await approve(s, plans);
+  // No stored classification: regular, whatever the service says now.
+  delete plans.templateData.addProductsExpress;
+  assert.equal(catalogItemBlockers(s, plans, { publicOnly: true }).includes("express_only"), false);
+  // A regular table stays sellable after Operations makes its service Express.
+  const flyer = item(s, await call(s, "supplier", "POST", "/me/template-products", flyers()));
+  await approve(s, flyer);
+  s.addProductsServices.find((x) => x.id === "ap_flyers").express = "documents";
+  assert.ok(publicCatalogItem(s, flyer));
+  assert.equal(catalogItemBlockers(s, flyer, { publicOnly: true }).length, 0);
+});
+
+test("the released full editor's rename saves on a table; one changed grid field is refused", async () => {
+  for (const enabled of [true, false]) {
+    const s = setup();
+    const listing = item(s, await call(s, "supplier", "POST", "/me/template-products", flyers({ minimumOrder: { pieces: 200 } })));
+    await approve(s, listing);
+    s.settings.addProducts.enabled = enabled;
+    const shown = (await call(s, "supplier", "GET", `/me/catalog-items/${listing.id}`)).body.item;
+    const grid = JSON.stringify([listing.basePriceMinor, listing.pricingUnit, listing.packageQty, listing.minimumOrderQuantity, optionsOf(s, listing)]);
+    const renamed = await call(s, "supplier", "PATCH", `/me/catalog-items/${listing.id}`,
+      { expectedVersion: listing.version, ...releasedEditorPatch(shown, { name: "Flyers, fast" }, { onTheBoard: true }) });
+    assert.equal(renamed.status, 200, `${enabled} ${JSON.stringify(renamed.body)}`);
+    assert.equal(listing.name, "Flyers, fast");
+    assert.equal(JSON.stringify([listing.basePriceMinor, listing.pricingUnit, listing.packageQty, listing.minimumOrderQuantity, optionsOf(s, listing)]), grid);
+    assert.equal(listing.reviewStatus, "approved", "a rename alone reopens no review");
+    for (const edit of [{ basePriceMinor: shown.basePriceMinor + 100 }, { packageQty: 50 }, { minimumOrderQuantity: 7 }, { pricingUnit: "per_unit" },
+      { priceTiers: [{ minQuantity: 10, unitPriceMinor: 100 }] }, { printLayouts: ["fit_to_paper"] }]) {
+      const refused = await refusal(call(structuredClone(s), "supplier", "PATCH", `/me/catalog-items/${listing.id}`,
+        { expectedVersion: listing.version, ...releasedEditorPatch(shown, { name: "Renamed", ...edit }) }));
+      assert.deepEqual([refused.status, refused.code], [409, "add_products_table_owned"], `${enabled} ${JSON.stringify(edit)}`);
+    }
+  }
 });

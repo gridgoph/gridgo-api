@@ -1,3 +1,4 @@
+import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -4024,6 +4025,30 @@ async function upsertChanged(database, table, before, current) {
   }
 }
 
+/**
+ * Option labels are unique per group under an immediate expression index, so
+ * relabelled rows first take a placeholder carrying their own ID (a swap of two
+ * labels would otherwise collide row by row). IDs, and so cart references,
+ * stay. A label the database still refuses is the validator's clean 400.
+ */
+async function saveCatalogOptions(database, table, before, current) {
+  try {
+    for (const [key, row] of current) {
+      const prior = before.get(key);
+      if (!prior || prior.label === row.label) continue;
+      await database.query("UPDATE supplier_catalog_options SET label = $2 WHERE id = $1", [row.id, `\u2060relabel\u2060${row.id}`.slice(0, 100)]);
+    }
+    await upsertChanged(database, table, before, current);
+  } catch (error) {
+    const duplicate = error?.code === "23505" && error.constraint === "supplier_catalog_option_label_uidx";
+    const invalid = error?.code === "23514" && error.table === "supplier_catalog_options";
+    if (!duplicate && !invalid) throw error;
+    throw new CatalogError(400, "template_option_label_invalid",
+      duplicate ? "Two options would have the same name. Rename one and save again." : "An option name is empty or longer than 100 characters.",
+      { reason: duplicate ? "duplicate" : "too_long" });
+  }
+}
+
 export async function saveStore(database, store) {
   if (notificationReadStores.has(store)) throw new Error('Projection stores are read-only');
   if (!database.inWriteTransaction()) throw new Error("saveStore requires an active write transaction");
@@ -4074,6 +4099,10 @@ export async function saveStore(database, store) {
         toWrite.set(key, { ...row, snapshot_finalized: false });
       }
       await upsertChanged(database, table, before, toWrite);
+      continue;
+    }
+    if (table.name === "supplier_catalog_options") {
+      await saveCatalogOptions(database, table, before, current);
       continue;
     }
     await upsertChanged(database, table, before, current);

@@ -330,11 +330,21 @@ export function optionLabelProblem(options) {
   const seen = new Set();
   for (const option of options) {
     if (option.label.length > OPTION_LABEL_MAX) return { optionKey: option.key, reason: "too_long" };
-    const folded = option.label.toLowerCase();
+    const folded = foldedLabel(option.label);
     if (seen.has(folded)) return { optionKey: option.key, reason: "duplicate" };
     seen.add(folded);
   }
   return null;
+}
+
+/**
+ * Label equality at least as strict as the database's `lower(label)` unique
+ * index under any collation it may run: compatibility-decomposed, accents
+ * dropped, then case-folded through upper and lower case ("İpek" = "ipek",
+ * "ſ" = "s"). Stricter than the index is safe; looser would be a 500.
+ */
+export function foldedLabel(label) {
+  return String(label).normalize("NFKD").replace(/\p{M}/gu, "").toUpperCase().toLowerCase().normalize("NFKC");
 }
 
 /** Stable option keys: `<row>.<column>[.<extra>]`, one per box. */
