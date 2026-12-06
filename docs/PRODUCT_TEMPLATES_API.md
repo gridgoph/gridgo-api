@@ -8,9 +8,9 @@ All money below is integer PHP minor units.
 ## Recommended first catalogue
 
 `npm run seed` appends 25 recommended templates in eight groups and preserves
-team edits. It also appends the Add products services (see
-[Add products catalogue](#add-products-catalogue-template-v2)) under their own
-`ap_*` IDs; those never appear in the lists or routes below. This is a **first list the team can edit**, not a fixed final list.
+team edits. Add products services are separate records in their own table
+(see [Add products catalogue](#add-products-catalogue-template-v2)); nothing
+below reads them. This is a **first list the team can edit**, not a fixed final list.
 `src/product-template-data.js` derives complete option combinations from the
 existing product starters; A3 document choices are included. A shop selects the
 combinations it actually offers and prices each selected combination in full.
@@ -230,8 +230,12 @@ confirmations.
 
 Server part 1 of the new shop **Add products** flow (gridgo-supplier#347):
 Category → Services → Prices → Files → Review. This release only *describes*
-the flow. It saves no table, creates or rewrites no listing, price, option,
-order or snapshot, and changes no existing response. Saving is a later release.
+the flow. It saves no table and creates or rewrites no listing, price, option,
+order or snapshot. Saving is a later release. Existing responses change only by
+additive fields: the settings projection (`GET`/`PATCH /settings`,
+`POST /settings/payment-qr`) and settings audit snapshots carry `addProducts`;
+taxonomy categories (`GET /taxonomy`, flat and tree, and the category
+`POST`/`PATCH` echo) carry `shortName` and `addProducts` once set.
 
 ### The switch
 
@@ -246,39 +250,36 @@ A change writes an extra audit row `settings.add_products_update` with
 The server routes below answer whatever the switch says, so the server ships
 first.
 
-### Template v2
+### Services (template v2)
 
-An Add products **service** is a product template that carries an `addProducts`
-block. It is still a complete v1 template (name, stock photo, file types,
-machines, price-range hint, options), but it has its own `ap_*` ID, so a v1
-template a shop already priced is never rewritten. v1 lists
-(`GET /me/product-templates`, `GET /ops/product-templates`), the v1
-template-product routes and the migration planner ignore v2 templates. A v1
-create/preview/request decision naming one returns
-`409 add_products_save_not_open`, or `409 add_products_service_soon` for a SOON
-service. A template never changes kind: a PUT that adds or removes
-`addProducts` on an existing ID is `409 template_kind_immutable`.
+An Add products **service** is one card of the Services step plus its Price
+step. Services live in their own table, `add_products_services` (migration
+`1796530000000`, additive), not in `product_templates`. No v1 code reads that
+table: the v1 template lists, template-product saves, request decisions and the
+migration planner behave exactly as before, on this binary and on an older one
+after a rollback, and whatever a v1 template row contains (an `addProducts`
+field, an `ap_*` ID) it stays a v1 template. A service stores its subcategory
+only; its `categoryCode` is always the live taxonomy parent, so a subcategory
+Super Admin moves takes its service along.
 
 ```jsonc
 {
-  "id": "ap_flyers", "subcategoryCode": "flyers", "categoryCode": "marketing_collateral",
-  "express": false,                      // must equal Boolean(addProducts.express)
-  "addProducts": {
-    "status": "open" | "soon",
-    "serviceName": "Flyers", "subtitle": "A6 to A4, one or two sides",
-    "symbol": "flyer", "sortOrder": 110,
-    "express": null | "documents" | "plans",
-    "tabs": null | [{"key","label","hint","status","minimumOrder?","choices?"}],
-    "bigOrderLimit": null | {"quantity", "unit"}   // room for api#562
-  },
-  "table": {                              // null only on a SOON service
+  "id": "ap_flyers", "version": 1,
+  "subcategoryCode": "flyers", "active": true,
+  "status": "open" | "soon",
+  "name": "Flyers", "subtitle": "A6 to A4, one or two sides",
+  "symbol": "flyer", "sortOrder": 110,
+  "express": null | "documents" | "plans",
+  "tabs": null | [{"key","label","hint","status","minimumOrder?","choices?"}],
+  "bigOrderLimit": null | {"quantity", "unit"},   // room for api#562
+  "table": null | {                                // null only on a SOON service
     "title", "subtitle", "rowHeader",
     "rows":    [{"key","label","hint","renamable?","express?"}],   // 1–20
     "columns": [{"key","label","hint","express?"}],                // 1–8
-    "extraAxis": null | {"key","label","values":[{"key","label"}]},// 2–6, e.g. sheet size
+    "extraAxis": null | {"key","label","values":[{"key","label","hint"}]}, // 2–6, e.g. sheet size
     "notes": ["…"], "priceNote": {"title","body"}
   },
-  "units": {"fixed": null | "page"|"sheet"|"pc"|"set"|"shirt",
+  "units": null | {"fixed": null | "page"|"sheet"|"pc"|"set"|"shirt",
             "choices": [{"code"}, {"code":"pack"|"box"|"dozen","packQty","editable"}],
             "default", "allowOther"},
   "minimumOrder": null | {"default", "word", "hint"},
@@ -287,13 +288,26 @@ service. A template never changes kind: a PUT that adds or removes
 }
 ```
 
-Rules (`src/add-products.js`, enforced by `PUT /ops/product-templates/:id`,
-errors `400 invalid_template_table` with `field`):
+Staff routes (Operations and Super Admin):
 
-- Keys are lowercase `[a-z0-9_]`, unique per axis. At most 200 boxes.
-- Options are **derived** from the table and replace whatever was sent: one per
-  box, key `<row>.<column>[.<extra>]`, label `[extra /] row / column` (a row
-  label used twice adds its hint), `axes: {row, column, extra?}`.
+- `GET /ops/add-products/services` returns `{services}`, each with its live
+  `categoryCode` and derived `options`.
+- `PUT /ops/add-products/services/:id` with `{expectedVersion, service}` (no
+  version for a new ID) saves the whole definition: every field above except
+  `id`, `version`, `categoryCode` and `options`, with unused ones sent as
+  `null`. A stale version is `409 add_products_service_stale`. It audits
+  `add_products_service.save` and sends the catalogue-updated inbox notice.
+  `active:false` hides a service.
+
+Validation (`src/add-products.js`): every refusal, including a wrong shape
+such as `null` where an object belongs, is `400 invalid_template_table` with
+the offending `field`.
+
+- The subcategory and its parent category must be active. Keys are lowercase
+  `[a-z0-9_]`, unique per axis. At most 200 boxes.
+- Options are derived, never stored: one per box, key
+  `<row>.<column>[.<extra>]`, label `[extra /] row / column` (a row label used
+  twice adds its hint), `axes: {row, column, extra?}`.
 - Units: a fixed unit has no choices and no Other. `pack`/`box` carry
   `packQty` 2–10000 and `editable`; `dozen` is a fixed 12.
 - An open regular service needs `readyChips` and no `expressReadyMinutes`; an
@@ -305,13 +319,12 @@ errors `400 invalid_template_table` with `field`):
   blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0`. Two boxes
   may not write the same Express row. An Express table has no extra axis.
 - Tabs: the first is the open price table; others stay `soon` this release.
-- Staff list and edit v2 templates with `GET /ops/product-templates?kind=add_products`
-  and the existing PUT. Setting `active:false` hides a service.
 
 ### Seeded services
 
-`npm run seed` appends missing `ap_*` IDs only, so a team edit (or a switched-off
-service) survives; a deleted one comes back, as with every template.
+`npm run seed` appends missing service IDs only, so a team edit (or a
+switched-off service) survives; a deleted one comes back, as with every
+reference row. It never writes `product_templates` beyond the v1 list above.
 
 | Category | Open | SOON |
 | --- | --- | --- |
@@ -321,7 +334,7 @@ service) survives; a deleted one comes back, as with every template.
 | Corporate & Event Merchandise | Shirts (`custom_apparel`) | — |
 | Recognition, Awards & Signage | — (category shows SOON) | — |
 
-Choices pending the CEO are data, changed by a template edit, not code: one
+Choices pending the CEO are data, changed by a service edit, not code: one
 Colour row writing both Express colour tiers; Plans A0 labelled "36×42" with
 only the `a0` Express size; no minimum on Shirts, ID photos, Documents or Plans;
 Stickers per logo SOON; Shirts rows Plain/Sport/Office. Whole pesos is a save
@@ -345,18 +358,20 @@ Supplier membership required (`401`/`403` otherwise).
 {
   "categories": [{"code","name","shortName","subtitle","symbol","sortOrder",
                   "status":"open"|"soon","openCount","soonCount"}],
-  "services": [{"templateId","templateVersion","categoryCode","subcategoryCode",
-                "name","subtitle","symbol","status","express","sortOrder","tabs",
-                "bigOrderLimit","table","units","minimumOrder","readyChips",
-                "expressReadyMinutes","options","addedItemIds"}],
+  "services": [{"id","version","subcategoryCode","categoryCode","status","name",
+                "subtitle","symbol","sortOrder","express","tabs","bigOrderLimit",
+                "table","units","minimumOrder","readyChips","expressReadyMinutes",
+                "options","addedItemIds"}],
   "readyTimes": [/* READY_TIME_CHIPS */]
 }
 ```
 
 - Active categories, ordered by `addProducts.sortOrder` (then taxonomy order);
   `shortName` falls back to `name`. A category with no open service is `soon`.
-- Services are active v2 templates under an active category and subcategory,
-  ordered by `addProducts.sortOrder`. A SOON service returns `options: []`.
-- `addedItemIds` are the shop's own listings whose `template.templateId` is the
-  service, merged-away rows excluded, the same rule as the v1 picker. Existing
-  v1 or custom listings are not counted; nothing converts them.
+- Services are active services whose subcategory and live parent category are
+  active, ordered by `sortOrder`, each with its live `categoryCode` and derived
+  `options` (`[]` for a SOON service). `active` is omitted.
+- `addedItemIds` are the shop's own listings saved from that service
+  (`templateData.addProductsServiceId`, written by the later save release),
+  merged-away rows excluded. Existing v1 or custom listings are not counted;
+  nothing converts them.

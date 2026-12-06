@@ -57,15 +57,5 @@ export function templateFor(store, id, { allowInactive = false } = {}) {
   );
   if (!t)
     fail("product_template_not_found", "Choose an available template.", 404);
-  // Add products (v2) services are saved by their own flow, never as v1
-  // template products; a SOON one cannot be saved at all.
-  if (Object.hasOwn(t, "addProducts"))
-    t.addProducts?.status === "soon"
-      ? fail("add_products_service_soon", "This service is not open yet.", 409)
-      : fail(
-          "add_products_save_not_open",
-          "Add this service from Add products.",
-          409,
-        );
   return t;
 }

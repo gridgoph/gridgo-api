@@ -9,7 +9,7 @@ import { apiForTest } from "./fixtures/reschedule-http.js";
 import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultAcceptedFileFormats } from "../src/reference-data.js";
 import { defaultProductTemplates } from "../src/product-template-data.js";
-import { defaultAddProductsTemplates, defaultCategoryAddProducts } from "../src/add-products.js";
+import { defaultAddProductsServices, defaultCategoryAddProducts } from "../src/add-products.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const REFERENCE_TABLES = `TRUNCATE
@@ -21,36 +21,46 @@ const REFERENCE_TABLES = `TRUNCATE
   supplier_service_file_formats, supplier_service_price_tiers, supplier_services,
   listing_starter_options, listing_starter_groups, listing_starters, accepted_file_formats,
   zones, taxonomy_finishes, taxonomy_materials, taxonomy_subcategories,
-  taxonomy_category_aliases, taxonomy_categories, catalog_products, product_templates, users,
+  taxonomy_category_aliases, taxonomy_categories, catalog_products, add_products_services, product_templates, users,
   platform_settings RESTART IDENTITY CASCADE`;
 // Signed photo reads carry a fresh signature and expiry on every request.
 const stable = (body) => JSON.parse(JSON.stringify(body, (k, v) => (["downloadUrl", "downloadUrlExpiresAt"].includes(k) ? undefined : v)));
-const v2Ids = defaultAddProductsTemplates().map((t) => t.id);
+const v2Ids = defaultAddProductsServices().map((t) => t.id);
 
-test("seed adds the Add products catalogue once, keeps team edits and never touches v1 templates", { skip: !DATABASE_URL }, async (t) => {
+test("seed adds the Add products catalogue in its own table, keeps team edits and leaves product_templates byte-identical", { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, REFERENCE_TABLES);
+  const templateRows = async () => (await db.query("SELECT id, subcategory_code, active, version, data FROM product_templates ORDER BY id")).rows;
 
-  // A database seeded before this release: v1 templates (one edited by the
-  // team), categories without card text, settings without the switch.
+  // A database seeded before this release, with what an older binary could
+  // have written: a v1 template carrying an extra addProducts field, a v1
+  // template whose ID starts with ap_, and a subcategory moved by Super Admin.
   await seedReferenceData(db);
   await db.transaction(async () => {
     const old = await loadStore(db);
-    old.productTemplates = old.productTemplates.filter((x) => !x.id.startsWith("ap_"));
-    old.productTemplates.find((x) => x.id === "tpl_flyers").name = "Flyers (team edit)";
+    old.addProductsServices = [];
+    const flyers = old.productTemplates.find((x) => x.id === "tpl_flyers");
+    flyers.addProducts = null;
+    old.productTemplates.push({ ...structuredClone(flyers), id: "ap_shirts", name: "AP shirts" });
+    old.taxonomy.subcategories.find((x) => x.code === "brochures").categoryCode = "specialized_prototyping";
     for (const c of old.taxonomy.categories) { delete c.shortName; delete c.addProducts; }
     delete old.settings.addProducts;
     await saveStore(db, old);
   });
   const before = await db.transaction(() => loadStore(db));
-  assert.equal(before.productTemplates.length, defaultProductTemplates().length);
+  const beforeRows = await templateRows();
 
   await seedReferenceData(db);
   const first = await db.transaction(() => loadStore(db));
-  assert.deepEqual(first.productTemplates.filter((x) => !x.id.startsWith("ap_")), before.productTemplates, "v1 templates unchanged");
-  assert.deepEqual(first.productTemplates.filter((x) => x.id.startsWith("ap_")).map((x) => x.id).sort(), [...v2Ids].sort());
-  assert.deepEqual(first.productTemplates.find((x) => x.id === "ap_plans"), defaultAddProductsTemplates().find((x) => x.id === "ap_plans"));
+  // Every query a released binary can make for templates reads only this
+  // table, so a rollback after this seed sees exactly what it saw before.
+  assert.deepEqual(await templateRows(), beforeRows, "product_templates untouched");
+  assert.deepEqual(first.productTemplates, before.productTemplates);
+  assert.deepEqual(first.addProductsServices.map((x) => x.id).sort(), [...v2Ids].sort());
+  assert.deepEqual(first.addProductsServices.find((x) => x.id === "ap_plans"), defaultAddProductsServices().find((x) => x.id === "ap_plans"));
+  assert.equal(first.addProductsServices.some((x) => "categoryCode" in x), false, "no stored parent");
+  assert.equal(first.taxonomy.subcategories.find((x) => x.code === "brochures").categoryCode, "specialized_prototyping");
   for (const c of first.taxonomy.categories) {
     const { shortName, addProducts } = defaultCategoryAddProducts()[c.code];
     assert.deepEqual([c.shortName, c.addProducts], [shortName, addProducts], c.code);
@@ -61,13 +71,13 @@ test("seed adds the Add products catalogue once, keeps team edits and never touc
   assert.deepEqual(await db.transaction(() => loadStore(db)), first, "idempotent");
 
   // Team edits to a service, a category and the switch survive the next seed;
-  // a service the team removed is restored, like every other template.
+  // a service the team removed is restored, like every other reference row.
   await db.transaction(async () => {
     const edited = await loadStore(db);
-    const flyers = edited.productTemplates.find((x) => x.id === "ap_flyers");
-    flyers.addProducts.subtitle = "A6 to A3";
+    const flyers = edited.addProductsServices.find((x) => x.id === "ap_flyers");
+    flyers.subtitle = "A6 to A3";
     flyers.active = false;
-    edited.productTemplates = edited.productTemplates.filter((x) => x.id !== "ap_shirts");
+    edited.addProductsServices = edited.addProductsServices.filter((x) => x.id !== "ap_shirts");
     const docs = edited.taxonomy.categories.find((c) => c.code === "document_publication");
     docs.shortName = "Documents";
     docs.addProducts = null;
@@ -76,21 +86,21 @@ test("seed adds the Add products catalogue once, keeps team edits and never touc
   });
   await seedReferenceData(db);
   const after = await db.transaction(() => loadStore(db));
-  const flyers = after.productTemplates.find((x) => x.id === "ap_flyers");
-  assert.equal(flyers.addProducts.subtitle, "A6 to A3");
+  const flyers = after.addProductsServices.find((x) => x.id === "ap_flyers");
+  assert.equal(flyers.subtitle, "A6 to A3");
   assert.equal(flyers.active, false);
-  assert.ok(after.productTemplates.some((x) => x.id === "ap_shirts"));
+  assert.ok(after.addProductsServices.some((x) => x.id === "ap_shirts"));
   const docs = after.taxonomy.categories.find((c) => c.code === "document_publication");
   assert.equal(docs.shortName, "Documents");
   assert.equal(docs.addProducts, null);
   assert.deepEqual(after.settings.addProducts, { enabled: true, autoApprove: false });
-  assert.deepEqual(after.productTemplates.filter((x) => !x.id.startsWith("ap_")), before.productTemplates);
+  assert.deepEqual(await templateRows(), beforeRows);
 });
 
 test("switch off: existing template and catalogue routes answer as before; new read, settings and category fields work", { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates RESTART IDENTITY CASCADE");
+  await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
   const s = fixture();
   s.productTemplates = defaultProductTemplates();
   s.taxonomy = defaultTaxonomy();
@@ -118,7 +128,7 @@ test("switch off: existing template and catalogue routes answer as before; new r
 
   await db.transaction(async () => {
     const store = await loadStore(db);
-    store.productTemplates.push(...defaultAddProductsTemplates());
+    store.addProductsServices = defaultAddProductsServices();
     await saveStore(db, store);
   });
   for (const [i, [actor, path]] of reads.entries()) {
@@ -141,7 +151,21 @@ test("switch off: existing template and catalogue routes answer as before; new r
   const marketing = read.body.categories.find((c) => c.code === "marketing_collateral");
   assert.deepEqual([marketing.shortName, marketing.subtitle, marketing.openCount, marketing.soonCount], ["Marketing & Promotional", "Flyers, Brochures, Stickers, Business cards", 4, 2]);
   assert.equal(read.body.categories.find((c) => c.code === "recognition_awards_signage").status, "soon");
-  assert.deepEqual(read.body.services.find((x) => x.templateId === "ap_flyers").addedItemIds, []);
+  assert.deepEqual(read.body.services.find((x) => x.id === "ap_flyers").addedItemIds, []);
+
+  // Staff read and edit services through their own routes.
+  const staff = await api("ops", "GET", "/ops/add-products/services");
+  assert.equal(staff.status, 200);
+  const plans = staff.body.services.find((x) => x.id === "ap_plans");
+  assert.equal(plans.categoryCode, "specialized_prototyping");
+  const { id: _id, version: serviceVersion, categoryCode: _c, options: _o, ...definition } = plans;
+  const saved = await api("ops", "PUT", "/ops/add-products/services/ap_plans", { expectedVersion: serviceVersion, service: { ...definition, subtitle: "Whiteprint, Blueprint, Blue ink" } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal((await api("ops", "PUT", "/ops/add-products/services/ap_plans", { expectedVersion: serviceVersion, service: definition })).status, 409);
+  assert.equal((await api("supplier", "GET", "/ops/add-products/services")).status, 403);
+  const stored = await db.transaction(() => loadStore(db));
+  assert.equal(stored.addProductsServices.find((x) => x.id === "ap_plans").subtitle, "Whiteprint, Blueprint, Blue ink");
+  assert.ok(stored.auditLog.some((a) => a.action === "add_products_service.save" && a.entityId === "ap_plans"));
   assert.equal((await api("client", "GET", "/me/add-products")).status, 403);
 
   // The switch: visible to shops, default off, Super Admin writes with audit.

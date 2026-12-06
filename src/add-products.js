@@ -1,20 +1,22 @@
 /**
  * The shop "Add products" catalogue (gridgo-supplier#347, server PR S1).
  *
- * An Add products service is a product template that carries an `addProducts`
- * block (template v2). The block, plus `table`, `units`, `minimumOrder`,
- * `readyChips` and `expressReadyMinutes`, is everything the shop app needs to
- * draw the Category, Services and Price steps, so a new service is a template
- * row, not a new screen. v2 templates use their own IDs (`ap_*`): the v1
- * templates shops already priced are never rewritten, and the v1 picker and
- * the v1 template-product routes never see a v2 template.
+ * An Add products service describes one card of the Services step and its
+ * Price step: status (open or SOON), name, table, units, minimum order and
+ * ready times. Services live in their own table, `add_products_services`,
+ * which no v1 code reads: the v1 template picker, its saves and the migration
+ * planner never see one, on this binary or on an older one after a rollback,
+ * and nothing stored in a v1 template can turn it into a service.
  *
- * Saving a v2 table is a later release. Nothing here writes a listing, a
- * price, an order or a snapshot.
+ * A service stores only its subcategory. Its category is always the live
+ * taxonomy parent, so a subcategory moved by Super Admin takes its service
+ * along. Saving a table is a later release; nothing here writes a listing,
+ * price, option, order or snapshot.
  */
-import { defaultProductTemplates, READY_TIME_CHIPS } from "./product-template-data.js";
-import { fail, object } from "./product-template-common.js";
-import { defaultTaxonomy } from "./taxonomy.js";
+import { READY_TIME_CHIPS } from "./product-template-data.js";
+import { fail, templateNotice } from "./product-template-common.js";
+import { assertExpectedVersion } from "./supplier-catalog.js";
+import { identityHasMembership } from "./authorization-context.js";
 export { addProductsSettings, validateAddProductsSettings } from "./add-products-settings.js";
 
 export const ADD_PRODUCTS_STATUSES = ["open", "soon"];
@@ -23,8 +25,9 @@ const PACK_UNITS = ["pack", "box", "dozen"];
 const MAX_TABLE_CELLS = 200;
 const KEY = /^[a-z0-9][a-z0-9_]{0,39}$/;
 const SYMBOL = /^[a-z][a-z0-9_]{0,39}$/;
+const SERVICE_ID = /^[a-z][a-z0-9_]{0,99}$/;
 
-// The Express price rows the table maps onto (supplier_catalog_express_prices).
+// The Express price rows a table maps onto (supplier_catalog_express_prices).
 const EXPRESS = {
   documents: { subcategoryCode: "document_printing", columns: { papers: ["a4", "short", "long", "a3"] }, rowTiers: ["bw", "light", "full"] },
   plans: {
@@ -34,13 +37,17 @@ const EXPRESS = {
   },
 };
 
-export const isAddProductsTemplate = (template) => Boolean(template && Object.hasOwn(template, "addProducts"));
+const SERVICE_FIELDS = [
+  "subcategoryCode", "active", "status", "name", "subtitle", "symbol", "sortOrder", "express", "tabs", "bigOrderLimit",
+  "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes",
+];
 
 /* ------------------------------------------------------------------ */
-/* Validation                                                          */
+/* Validation: every refusal is 400 invalid_template_table with field   */
 /* ------------------------------------------------------------------ */
 
 const bad = (message, field) => fail("invalid_template_table", message, 400, field ? { field } : {});
+const isObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 
 function words(value, max, field, { optional = false } = {}) {
   if (optional && value == null) return null;
@@ -54,7 +61,7 @@ function key(value, field) {
 }
 
 function only(value, allowed, field) {
-  object(value);
+  if (!isObject(value)) bad("Send an object.", field);
   const extra = Object.keys(value).find((k) => !allowed.includes(k));
   if (extra) bad(`Unknown field ${extra}.`, `${field}.${extra}`);
 }
@@ -100,7 +107,7 @@ function expressMapping(kind, side, value, field) {
     return tiers;
   }
   only(value, ["planType", "tiers"], field);
-  const allowed = spec.planTiers[value.planType];
+  const allowed = Object.hasOwn(spec.planTiers, value.planType) ? spec.planTiers[value.planType] : null;
   if (!allowed) bad("Use whiteprint, blue_ink or blue_paper.", `${field}.planType`);
   const tiers = list(value.tiers, 1, allowed.length, `${field}.tiers`);
   if (tiers.some((t) => !allowed.includes(t)) || new Set(tiers).size !== tiers.length) bad(`Use ${allowed.join(" or ")}.`, `${field}.tiers`);
@@ -212,9 +219,9 @@ function validateExpressReady(ready) {
 }
 
 function validateTabs(tabs) {
-  const rows = list(tabs, 2, 4, "addProducts.tabs");
+  const rows = list(tabs, 2, 4, "tabs");
   rows.forEach((tab, i) => {
-    const field = `addProducts.tabs[${i}]`;
+    const field = `tabs[${i}]`;
     only(tab, ["key", "label", "hint", "status", "minimumOrder", "choices"], field);
     words(tab.label, 40, `${field}.label`);
     words(tab.hint, 40, `${field}.hint`, { optional: true });
@@ -232,68 +239,75 @@ function validateTabs(tabs) {
       uniqueKeys(groups, `${field}.choices`);
     }
   });
-  uniqueKeys(rows, "addProducts.tabs");
+  uniqueKeys(rows, "tabs");
   // The table is the first tab; a tab without a table (Stickers per logo) is
   // only a placeholder until its own release opens it.
-  if (rows[0].status !== "open" || rows[0].choices != null) bad("The first tab is the open price table.", "addProducts.tabs[0]");
-  if (rows.slice(1).some((t) => t.status === "open")) bad("Only the price-table tab can be open in this release.", "addProducts.tabs");
+  if (rows[0].status !== "open" || rows[0].choices != null) bad("The first tab is the open price table.", "tabs[0]");
+  if (rows.slice(1).some((t) => t.status === "open")) bad("Only the price-table tab can be open in this release.", "tabs");
+}
+
+/** The live parent of a subcategory, or null when either is missing or inactive. */
+export function liveCategoryCode(taxonomy, subcategoryCode) {
+  const sub = (taxonomy?.subcategories || []).find((s) => s.code === subcategoryCode);
+  if (!sub || sub.active === false) return null;
+  const parent = (taxonomy?.categories || []).find((c) => c.code === sub.categoryCode);
+  return parent && parent.active !== false ? parent.code : null;
 }
 
 /**
- * Validate the v2 keys of a template and return the options and option lists
- * derived from its table. Called by `PUT /ops/product-templates/:id` before the
- * v1 checks; the derived options replace whatever the caller sent, so a table
- * and its option keys can never disagree.
+ * Validate a service definition as sent to `PUT /ops/add-products/services/:id`.
+ * Every refusal is `400 invalid_template_table` with the offending `field`.
  */
-export function validateAddProductsTemplate(store, template) {
-  const ap = template.addProducts;
-  only(ap, ["status", "serviceName", "subtitle", "symbol", "sortOrder", "express", "tabs", "bigOrderLimit"], "addProducts");
-  if (!ADD_PRODUCTS_STATUSES.includes(ap.status)) bad("Use open or soon.", "addProducts.status");
-  words(ap.serviceName, 60, "addProducts.serviceName");
-  words(ap.subtitle, 120, "addProducts.subtitle");
-  if (typeof ap.symbol !== "string" || !SYMBOL.test(ap.symbol)) bad("Use a lowercase symbol name.", "addProducts.symbol");
-  integer(ap.sortOrder, 0, 999, "addProducts.sortOrder");
-  if (ap.express != null) {
-    if (!EXPRESS[ap.express]) bad("Use documents, plans or null.", "addProducts.express");
-    if (template.subcategoryCode !== EXPRESS[ap.express].subcategoryCode) bad("Express services keep the subcategory the Express engine reads.", "addProducts.express");
+export function validateAddProductsService(store, service) {
+  only(service, SERVICE_FIELDS, "service");
+  if (typeof service.subcategoryCode !== "string" || !liveCategoryCode(store.taxonomy, service.subcategoryCode))
+    bad("Choose an active subcategory under an active category.", "service.subcategoryCode");
+  if (typeof service.active !== "boolean") bad("Set active to true or false.", "service.active");
+  if (!ADD_PRODUCTS_STATUSES.includes(service.status)) bad("Use open or soon.", "service.status");
+  words(service.name, 60, "service.name");
+  words(service.subtitle, 120, "service.subtitle");
+  if (typeof service.symbol !== "string" || !SYMBOL.test(service.symbol)) bad("Use a lowercase symbol name.", "service.symbol");
+  integer(service.sortOrder, 0, 999, "service.sortOrder");
+  for (const k of ["express", "tabs", "bigOrderLimit", "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes"])
+    if (!Object.hasOwn(service, k)) bad(`Send ${k} (null when unused).`, k);
+  const express = service.express;
+  if (express != null) {
+    if (!Object.hasOwn(EXPRESS, express)) bad("Use documents, plans or null.", "service.express");
+    if (service.subcategoryCode !== EXPRESS[express].subcategoryCode) bad("Express services keep the subcategory the Express engine reads.", "service.express");
   }
-  if (ap.tabs != null) validateTabs(ap.tabs);
-  if (ap.bigOrderLimit != null) {
-    only(ap.bigOrderLimit, ["quantity", "unit"], "addProducts.bigOrderLimit");
-    integer(ap.bigOrderLimit.quantity, 1, 1_000_000, "addProducts.bigOrderLimit.quantity");
-    words(ap.bigOrderLimit.unit, 20, "addProducts.bigOrderLimit.unit");
+  if (service.tabs != null) validateTabs(service.tabs);
+  if (service.bigOrderLimit != null) {
+    only(service.bigOrderLimit, ["quantity", "unit"], "bigOrderLimit");
+    integer(service.bigOrderLimit.quantity, 1, 1_000_000, "bigOrderLimit.quantity");
+    words(service.bigOrderLimit.unit, 20, "bigOrderLimit.unit");
   }
-  const express = ap.express || null;
-  const v2Keys = ["table", "units", "minimumOrder", "readyChips", "expressReadyMinutes"];
-  if (ap.status === "soon") {
-    // A SOON card needs no table yet; a table drawn early is still checked.
-    if (template.table != null) validateTable(template.table, express);
-    if (template.units != null) validateUnits(template.units);
-    if (template.minimumOrder != null) validateMinimum(template.minimumOrder, "minimumOrder");
-    if (template.readyChips != null) validateReadyChips(template.readyChips);
-    if (template.expressReadyMinutes != null) validateExpressReady(template.expressReadyMinutes);
+  if (service.status === "soon") {
+    // A SOON card needs no table yet; anything drawn early is still checked.
+    if (service.table != null) validateTable(service.table, express);
+    if (service.units != null) validateUnits(service.units);
+    if (service.minimumOrder != null) validateMinimum(service.minimumOrder, "minimumOrder");
+    if (service.readyChips != null) validateReadyChips(service.readyChips);
+    if (service.expressReadyMinutes != null) validateExpressReady(service.expressReadyMinutes);
+    return;
+  }
+  for (const k of ["table", "units"]) if (service[k] == null) bad(`An open service needs ${k}.`, k);
+  validateTable(service.table, express);
+  validateUnits(service.units);
+  if (service.minimumOrder != null) validateMinimum(service.minimumOrder, "minimumOrder");
+  if (express) {
+    if (service.readyChips != null) bad("Express services use Express ready times.", "readyChips");
+    if (service.expressReadyMinutes == null) bad("An Express service needs Express ready times.", "expressReadyMinutes");
+    validateExpressReady(service.expressReadyMinutes);
   } else {
-    for (const k of ["table", "units"]) if (template[k] == null) bad(`An open service needs ${k}.`, k);
-    validateTable(template.table, express);
-    validateUnits(template.units);
-    if (template.minimumOrder != null) validateMinimum(template.minimumOrder, "minimumOrder");
-    if (express) {
-      if (template.readyChips != null) bad("Express services use Express ready times.", "readyChips");
-      if (template.expressReadyMinutes == null) bad("An Express service needs Express ready times.", "expressReadyMinutes");
-      validateExpressReady(template.expressReadyMinutes);
-    } else {
-      if (template.expressReadyMinutes != null) bad("Only Express services use Express ready times.", "expressReadyMinutes");
-      if (template.readyChips == null) bad("An open service needs ready-time chips.", "readyChips");
-      validateReadyChips(template.readyChips);
-    }
+    if (service.expressReadyMinutes != null) bad("Only Express services use Express ready times.", "expressReadyMinutes");
+    if (service.readyChips == null) bad("An open service needs ready-time chips.", "readyChips");
+    validateReadyChips(service.readyChips);
   }
-  for (const k of v2Keys) if (!Object.hasOwn(template, k)) bad(`Send ${k} (null when unused).`, k);
-  if (template.express !== Boolean(express)) bad("The template express switch must match addProducts.express.", "express");
-  return template.table ? derivedOptions(template.table) : { options: template.options, optionLists: template.optionLists };
 }
 
 /** Stable option keys: `<row>.<column>[.<extra>]`, one per box. */
 export function derivedOptions(table) {
+  if (!table) return [];
   const extras = table.extraAxis?.values || [null];
   const repeated = new Set(table.rows.filter((r, i) => table.rows.findIndex((o) => o.label === r.label) !== i).map((r) => r.label));
   const rowLabel = (row) => (repeated.has(row.label) && row.hint ? `${row.label} (${row.hint})` : row.label);
@@ -304,67 +318,54 @@ export function derivedOptions(table) {
         options.push({
           key: [row.key, column.key, ...(extra ? [extra.key] : [])].join("."),
           label: [extra?.label, rowLabel(row), column.label].filter(Boolean).join(" / "),
-          specBinding: null,
           axes: { row: row.key, column: column.key, ...(extra ? { extra: extra.key } : {}) },
         });
-  const optionLists = [
-    ...(table.extraAxis ? [{ name: table.extraAxis.label, options: table.extraAxis.values.map((v) => v.label) }] : []),
-    { name: table.rowHeader, options: table.rows.map(rowLabel) },
-    { name: "Column", options: table.columns.map((c) => c.label) },
-  ];
-  return { options, optionLists };
+  return options;
 }
 
 /* ------------------------------------------------------------------ */
-/* Read route                                                          */
+/* Projections and routes                                              */
 /* ------------------------------------------------------------------ */
 
-const bySort = (a, b) => a.sortOrder - b.sortOrder || String(a.code || a.templateId).localeCompare(String(b.code || b.templateId));
+const bySort = (a, b) => a.sortOrder - b.sortOrder || String(a.code || a.id).localeCompare(String(b.code || b.id));
+
+/** A service as served: its live category and derived options added. */
+export function serviceProjection(store, service) {
+  return {
+    ...structuredClone(service),
+    categoryCode: liveCategoryCode(store.taxonomy, service.subcategoryCode),
+    options: service.status === "open" ? derivedOptions(service.table) : [],
+  };
+}
 
 /** `GET /me/add-products`: the Category and Services steps for the signed-in shop. */
 export function addProductsCatalogue(store, supplierId) {
   const categories = (store.taxonomy?.categories || []).filter((c) => c.active !== false);
-  const subcategories = new Map((store.taxonomy?.subcategories || []).map((s) => [s.code, s]));
-  const services = (store.productTemplates || [])
-    .filter((t) => isAddProductsTemplate(t) && t.active !== false
-      && categories.some((c) => c.code === t.categoryCode)
-      && subcategories.get(t.subcategoryCode)?.active !== false)
-    .map((t) => ({
-      templateId: t.id,
-      templateVersion: t.version,
-      categoryCode: t.categoryCode,
-      subcategoryCode: t.subcategoryCode,
-      name: t.addProducts.serviceName,
-      subtitle: t.addProducts.subtitle,
-      symbol: t.addProducts.symbol,
-      status: t.addProducts.status,
-      express: t.addProducts.express || null,
-      sortOrder: t.addProducts.sortOrder,
-      tabs: t.addProducts.tabs || null,
-      bigOrderLimit: t.addProducts.bigOrderLimit || null,
-      table: t.table ?? null,
-      units: t.units ?? null,
-      minimumOrder: t.minimumOrder ?? null,
-      readyChips: t.readyChips ?? null,
-      expressReadyMinutes: t.expressReadyMinutes ?? null,
-      options: t.addProducts.status === "open" ? t.options : [],
-      addedItemIds: (store.catalogItems || [])
-        .filter((i) => i.supplierId === supplierId && i.templateData?.templateId === t.id && !i.templateData?.mergedInto)
-        .map((i) => i.id),
-    }))
+  const services = (store.addProductsServices || [])
+    .filter((s) => s.active !== false && liveCategoryCode(store.taxonomy, s.subcategoryCode))
+    .map((s) => {
+      const { active: _active, ...served } = serviceProjection(store, s);
+      return {
+        ...served,
+        addedItemIds: (store.catalogItems || [])
+          .filter((i) => i.supplierId === supplierId && i.templateData?.addProductsServiceId === s.id && !i.templateData?.mergedInto)
+          .map((i) => i.id),
+      };
+    })
     .sort(bySort);
   return {
     categories: categories
       .map((c) => {
         const own = services.filter((s) => s.categoryCode === c.code);
         const openCount = own.filter((s) => s.status === "open").length;
+        const card = isObject(c.addProducts) ? c.addProducts : {};
         return {
           code: c.code,
           name: c.name,
           shortName: c.shortName || c.name,
-          subtitle: c.addProducts?.subtitle ?? null,
-          symbol: c.addProducts?.symbol ?? null,
-          sortOrder: c.addProducts?.sortOrder ?? 1000 + (c.sortOrder ?? 0),
+          subtitle: card.subtitle ?? null,
+          symbol: card.symbol ?? null,
+          sortOrder: card.sortOrder ?? 1000 + (c.sortOrder ?? 0),
           status: openCount ? "open" : "soon",
           openCount,
           soonCount: own.length - openCount,
@@ -374,6 +375,47 @@ export function addProductsCatalogue(store, supplierId) {
     services,
     readyTimes: READY_TIME_CHIPS,
   };
+}
+
+/**
+ * `GET /me/add-products` (shops), `GET /ops/add-products/services` and
+ * `PUT /ops/add-products/services/:id` (Operations and Super Admin).
+ */
+export async function routeAddProducts(args) {
+  const { req, url, store, user } = args;
+  const path = url.pathname;
+  const own = path === "/me/add-products";
+  const staffList = path === "/ops/add-products/services";
+  const staffOne = path.match(/^\/ops\/add-products\/services\/([^/]+)$/);
+  if (!own && !staffList && !staffOne) return null;
+  if (!user) fail("unauthorized", "Sign in first.", 401);
+  if (!(own ? ["supplier"] : ["ops_admin", "super_admin"]).some((r) => identityHasMembership(user, r)))
+    fail("forbidden", "This role cannot read the Add products catalogue.", 403);
+  store.addProductsServices ||= [];
+  if (own && req.method === "GET") return { status: 200, body: addProductsCatalogue(store, user.id) };
+  if (staffList && req.method === "GET")
+    return { status: 200, body: { services: [...store.addProductsServices].sort(bySort).map((s) => serviceProjection(store, s)) } };
+  if (staffOne && req.method === "PUT") {
+    const serviceId = decodeURIComponent(staffOne[1]);
+    if (!SERVICE_ID.test(serviceId)) bad("Use a lowercase service ID.", "id");
+    const body = await args.readBody(req);
+    if (!isObject(body)) bad("Send a JSON object.", "body");
+    const current = store.addProductsServices.find((s) => s.id === serviceId);
+    if (current) assertExpectedVersion(req, body, "add_products_service_stale", current.version);
+    validateAddProductsService(store, body.service);
+    const next = { ...structuredClone(body.service), id: serviceId, version: (current?.version || 0) + 1 };
+    store.addProductsServices = [...store.addProductsServices.filter((s) => s.id !== serviceId), next];
+    args.audit?.(store, {
+      actor: user,
+      action: "add_products_service.save",
+      entityType: "add_products_service",
+      entityId: serviceId,
+      detail: { version: next.version, status: next.status, active: next.active },
+    });
+    templateNotice(store, {}, args, "product_template_updated", "The Add products catalogue was updated.");
+    return { status: 200, body: { service: serviceProjection(store, next) }, mutated: true };
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -396,7 +438,7 @@ export function categoryAddProductsFields(body) {
   if (Object.hasOwn(body, "addProducts")) {
     const v = body.addProducts;
     if (v !== null) {
-      if (!v || typeof v !== "object" || Array.isArray(v) || Object.keys(v).some((k) => !["subtitle", "symbol", "sortOrder"].includes(k))) invalid("addProducts");
+      if (!isObject(v) || Object.keys(v).some((k) => !["subtitle", "symbol", "sortOrder"].includes(k))) invalid("addProducts");
       if (typeof v.subtitle !== "string" || !v.subtitle.trim() || v.subtitle.trim().length > 120) invalid("addProducts.subtitle");
       if (typeof v.symbol !== "string" || !SYMBOL.test(v.symbol)) invalid("addProducts.symbol");
       if (!Number.isSafeInteger(v.sortOrder) || v.sortOrder < 0 || v.sortOrder > 999) invalid("addProducts.sortOrder");
@@ -430,11 +472,17 @@ const PRICE_NOTE = {
 const row = (k, label, hint = null, extra = {}) => ({ key: k, label, hint, ...extra });
 const PIECE = { code: "pc" };
 const pack = (code, qty, editable = true) => ({ code, packQty: qty, editable });
+const soon = (id, subcategoryCode, sortOrder, name, subtitle, symbol) => ({
+  id, subcategoryCode, sortOrder, status: "soon", name, subtitle, symbol,
+  express: null, tabs: null, bigOrderLimit: null,
+  table: null, units: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null,
+});
+const open = (fields) => ({ status: "open", express: null, tabs: null, bigOrderLimit: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null, ...fields });
 
 const SERVICES = [
-  {
-    id: "ap_document_printing", source: "document_printing", sortOrder: 10,
-    addProducts: { serviceName: "Document printing", subtitle: "A4, Short, Long, A3 · B&W or colour", symbol: "document", express: "documents" },
+  open({
+    id: "ap_document_printing", subcategoryCode: "document_printing", sortOrder: 10,
+    name: "Document printing", subtitle: "A4, Short, Long, A3 · B&W or colour", symbol: "document", express: "documents",
     table: {
       title: "Your base prices",
       subtitle: "Price per page, whole pesos. Leave a box empty if you don't print it.",
@@ -444,7 +492,12 @@ const SERVICES = [
         // One Colour box writes both Express colour tiers (pending CEO C3).
         row("colour", "Colour", "any colour on page", { express: { tiers: ["light", "full"] } }),
       ],
-      columns: ["a4", "short", "long", "a3"].map((p) => ({ key: p, label: p === "a4" || p === "a3" ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1), hint: null, express: { papers: [p] } })),
+      columns: [
+        row("a4", "A4", null, { express: { papers: ["a4"] } }),
+        row("short", "Short", null, { express: { papers: ["short"] } }),
+        row("long", "Long", null, { express: { papers: ["long"] } }),
+        row("a3", "A3", null, { express: { papers: ["a3"] } }),
+      ],
       extraAxis: null,
       notes: [
         "Two-sided prints cost two pages.",
@@ -454,12 +507,11 @@ const SERVICES = [
       priceNote: PRICE_NOTE,
     },
     units: { fixed: "page", choices: [], default: "page", allowOther: false },
-    minimumOrder: null, readyChips: null,
     expressReadyMinutes: { choices: [15, 30, 60, 120], sameDay: false, default: 15 },
-  },
-  {
-    id: "ap_id_photos", source: "id_photos", sortOrder: 20,
-    addProducts: { serviceName: "ID photos", subtitle: "1×1, 2×2, passport", symbol: "id_photo", express: null },
+  }),
+  open({
+    id: "ap_id_photos", subcategoryCode: "id_photos", sortOrder: 20,
+    name: "ID photos", subtitle: "1×1, 2×2, passport", symbol: "id_photo",
     table: {
       title: "Your base prices",
       subtitle: "Whole pesos. Leave a box empty if you don't offer it.",
@@ -471,25 +523,14 @@ const SERVICES = [
       priceNote: PRICE_NOTE,
     },
     units: { fixed: null, choices: [{ code: "set" }, PIECE], default: "set", allowOther: true },
-    minimumOrder: null,
     readyChips: { choices: ["same_day", "next_day"], default: "same_day" },
-    expressReadyMinutes: null,
-  },
-  {
-    id: "ap_booklets", source: "booklets", sortOrder: 30, soon: true,
-    addProducts: { serviceName: "Booklets", subtitle: "Saddle, ring, soft bound", symbol: "booklet", express: null },
-  },
-  {
-    id: "ap_risograph", source: "risograph", sortOrder: 40, soon: true,
-    addProducts: { serviceName: "Risograph printing", subtitle: "Bulk copies", symbol: "printer", express: null },
-  },
-  {
-    id: "ap_binding_hardbound", source: "binding_hardbound", sortOrder: 50, soon: true,
-    addProducts: { serviceName: "Binding & hardbound", subtitle: "Thesis, hardbound", symbol: "binding", express: null },
-  },
-  {
-    id: "ap_flyers", source: "flyers", sortOrder: 110,
-    addProducts: { serviceName: "Flyers", subtitle: "A6 to A4, one or two sides", symbol: "flyer", express: null },
+  }),
+  soon("ap_booklets", "booklets", 30, "Booklets", "Saddle, ring, soft bound", "booklet"),
+  soon("ap_risograph", "risograph", 40, "Risograph printing", "Bulk copies", "printer"),
+  soon("ap_binding_hardbound", "binding_hardbound", 50, "Binding & hardbound", "Thesis, hardbound", "binding"),
+  open({
+    id: "ap_flyers", subcategoryCode: "flyers", sortOrder: 110,
+    name: "Flyers", subtitle: "A6 to A4, one or two sides", symbol: "flyer",
     table: {
       title: "Your base prices",
       subtitle: "Full colour, whole pesos. Leave a box empty if you don't make it.",
@@ -501,11 +542,10 @@ const SERVICES = [
     units: { fixed: null, choices: [PIECE, pack("pack", 100)], default: "pack", allowOther: true },
     minimumOrder: { default: 100, word: "pcs", hint: "Smallest order you take" },
     readyChips: { choices: ["next_day", "2_3_days", "4_7_days"], default: "2_3_days" },
-    expressReadyMinutes: null,
-  },
-  {
-    id: "ap_brochures", source: "brochures", sortOrder: 120,
-    addProducts: { serviceName: "Brochures", subtitle: "Bi-fold, tri-fold, company profile", symbol: "brochure", express: null },
+  }),
+  open({
+    id: "ap_brochures", subcategoryCode: "brochures", sortOrder: 120,
+    name: "Brochures", subtitle: "Bi-fold, tri-fold, company profile", symbol: "brochure",
     table: {
       title: "Your base prices",
       subtitle: "A4, full colour both sides. Folding included. Leave a box empty if you don't make it.",
@@ -517,25 +557,22 @@ const SERVICES = [
     units: { fixed: null, choices: [PIECE, pack("pack", 100)], default: "pack", allowOther: true },
     minimumOrder: { default: 100, word: "pcs", hint: "Smallest order you take" },
     readyChips: { choices: ["next_day", "2_3_days", "4_7_days"], default: "2_3_days" },
-    expressReadyMinutes: null,
-  },
-  {
-    id: "ap_stickers", source: "stickers_packaging_labels", sortOrder: 130,
-    addProducts: {
-      serviceName: "Stickers & labels", subtitle: "Sheets, vinyl, die-cut", symbol: "sticker", express: null,
-      tabs: [
-        { key: "per_sheet", label: "Per sheet", hint: "fixed price", status: "open" },
-        {
-          // Needs Ask price for regular orders (plan S6); "not available yet" (pending CEO C11).
-          key: "per_logo", label: "Per logo", hint: "ask price", status: "soon",
-          minimumOrder: { default: 100, word: "logos", hint: "You can change this any time" },
-          choices: [
-            { key: "cuts", label: "Cuts you offer", values: [row("kiss_cut", "Kiss cut"), row("die_cut", "Die cut"), row("print_only", "Print only")] },
-            { key: "materials", label: "Materials", values: [row("vinyl", "Vinyl"), row("matte_paper", "Matte paper"), row("glossy_paper", "Glossy paper"), row("clear", "Clear"), row("holographic", "Holographic")] },
-          ],
-        },
-      ],
-    },
+  }),
+  open({
+    id: "ap_stickers", subcategoryCode: "stickers_packaging_labels", sortOrder: 130,
+    name: "Stickers & labels", subtitle: "Sheets, vinyl, die-cut", symbol: "sticker",
+    tabs: [
+      { key: "per_sheet", label: "Per sheet", hint: "fixed price", status: "open" },
+      {
+        // Needs Ask price for regular orders (plan S6); "not available yet" (pending CEO C11).
+        key: "per_logo", label: "Per logo", hint: "ask price", status: "soon",
+        minimumOrder: { default: 100, word: "logos", hint: "You can change this any time" },
+        choices: [
+          { key: "cuts", label: "Cuts you offer", values: [row("kiss_cut", "Kiss cut"), row("die_cut", "Die cut"), row("print_only", "Print only")] },
+          { key: "materials", label: "Materials", values: [row("vinyl", "Vinyl"), row("matte_paper", "Matte paper"), row("glossy_paper", "Glossy paper"), row("clear", "Clear"), row("holographic", "Holographic")] },
+        ],
+      },
+    ],
     table: {
       title: "Stickers",
       subtitle: "Set one or both ways to sell.",
@@ -550,11 +587,10 @@ const SERVICES = [
     minimumOrder: { default: 1, word: "sheets", hint: "Per order" },
     // The drawn screen shows no Ready in chips but "Clients see … next day".
     readyChips: { choices: ["next_day"], default: "next_day" },
-    expressReadyMinutes: null,
-  },
-  {
-    id: "ap_business_cards", source: "business_cards", sortOrder: 140,
-    addProducts: { serviceName: "Business cards", subtitle: "Standard, matte, glossy, textured", symbol: "business_card", express: null },
+  }),
+  open({
+    id: "ap_business_cards", subcategoryCode: "business_cards", sortOrder: 140,
+    name: "Business cards", subtitle: "Standard, matte, glossy, textured", symbol: "business_card",
     table: {
       title: "Your base prices",
       subtitle: "Whole pesos. Leave a box empty if you don't make it.",
@@ -566,21 +602,14 @@ const SERVICES = [
     units: { fixed: null, choices: [PIECE, pack("box", 100)], default: "box", allowOther: true },
     minimumOrder: { default: 100, word: "pcs", hint: "Smallest order you take" },
     readyChips: { choices: ["same_day", "next_day", "2_3_days"], default: "2_3_days" },
-    expressReadyMinutes: null,
-  },
-  {
-    id: "ap_posters_standees", source: "posters_standees", sortOrder: 150, soon: true,
-    addProducts: { serviceName: "Posters & standees", subtitle: "Large prints, roll-up stands", symbol: "standee", express: null },
-  },
-  {
-    id: "ap_tarpaulins_banners", source: "tarpaulins_outdoor_banners", sortOrder: 160, soon: true,
-    addProducts: { serviceName: "Tarpaulins & banners", subtitle: "Eco-solvent, UV", symbol: "banner", express: null },
-  },
-  {
+  }),
+  soon("ap_posters_standees", "posters_standees", 150, "Posters & standees", "Large prints, roll-up stands", "standee"),
+  soon("ap_tarpaulins_banners", "tarpaulins_outdoor_banners", 160, "Tarpaulins & banners", "Eco-solvent, UV", "banner"),
+  open({
     // One service across three plotting subcategories; it keeps the one the
     // Express engine reads (plan B13).
-    id: "ap_plans", source: "blueprint_cad_plotting", sortOrder: 210,
-    addProducts: { serviceName: "Plans", subtitle: "Whiteprint, Blueprint", symbol: "plans", express: "plans" },
+    id: "ap_plans", subcategoryCode: "blueprint_cad_plotting", sortOrder: 210,
+    name: "Plans", subtitle: "Whiteprint, Blueprint", symbol: "plans", express: "plans",
     table: {
       title: "Your base prices",
       subtitle: "Price per sheet, whole pesos. Leave a box empty if you don't make it.",
@@ -592,11 +621,11 @@ const SERVICES = [
         row("blue_paper", "Blue paper", null, { renamable: true, express: { planType: "blue_paper", tiers: ["blue"] } }),
       ],
       columns: [
-        { key: "a2_20x30", label: "A2", hint: "20×30", express: { sizes: ["a2", "20x30"] } },
-        { key: "a1_24x36", label: "A1", hint: "24×36", express: { sizes: ["a1", "24x36"] } },
-        { key: "30x40", label: "30×40", hint: "in", express: { sizes: ["30x40"] } },
+        row("a2_20x30", "A2", "20×30", { express: { sizes: ["a2", "20x30"] } }),
+        row("a1_24x36", "A1", "24×36", { express: { sizes: ["a1", "24x36"] } }),
+        row("30x40", "30×40", "in", { express: { sizes: ["30x40"] } }),
         // Labelled as drawn; no 36×42 Express size exists (pending CEO C6).
-        { key: "a0", label: "A0", hint: "36×42", express: { sizes: ["a0"] } },
+        row("a0", "A0", "36×42", { express: { sizes: ["a0"] } }),
       ],
       extraAxis: null,
       notes: [
@@ -607,13 +636,12 @@ const SERVICES = [
       priceNote: PRICE_NOTE,
     },
     units: { fixed: "sheet", choices: [], default: "sheet", allowOther: false },
-    minimumOrder: null, readyChips: null,
     expressReadyMinutes: { choices: [30, 60, 120], sameDay: true, default: 60 },
-  },
-  {
+  }),
+  open({
     // Rows from report 7C573DCD's later screen (plan B14).
-    id: "ap_shirts", source: "custom_apparel", sortOrder: 310,
-    addProducts: { serviceName: "Shirts", subtitle: "Plain, sport, office", symbol: "shirt", express: null },
+    id: "ap_shirts", subcategoryCode: "custom_apparel", sortOrder: 310,
+    name: "Shirts", subtitle: "Plain, sport, office", symbol: "shirt",
     table: {
       title: "Your base prices",
       subtitle: "Price per shirt, shirt and full colour print included. Leave a box empty if you don't make it.",
@@ -626,44 +654,11 @@ const SERVICES = [
     },
     units: { fixed: null, choices: [{ code: "shirt" }, pack("dozen", 12, false)], default: "shirt", allowOther: true },
     // No minimum drawn (pending CEO C12).
-    minimumOrder: null,
     readyChips: { choices: ["next_day", "2_3_days", "4_7_days"], default: "4_7_days" },
-    expressReadyMinutes: null,
-  },
+  }),
 ];
 
-/**
- * The seeded Add products services. Each is a complete product template so it
- * also satisfies the v1 template rules; v1 facts the new flow does not show
- * (stock photo, machines, file types, price-range hint) come from the v1
- * template for the same subcategory. The seed appends missing IDs only.
- */
-export function defaultAddProductsTemplates() {
-  const v1 = defaultProductTemplates();
-  const subcategories = defaultTaxonomy().subcategories;
-  return SERVICES.map(({ id, source, sortOrder, soon, addProducts, table = null, units = null, minimumOrder = null, readyChips = null, expressReadyMinutes = null }) => {
-    const base = v1.find((t) => t.subcategoryCode === source);
-    const derived = table ? derivedOptions(table) : { options: [], optionLists: [] };
-    return {
-      id,
-      name: addProducts.serviceName,
-      description: `${addProducts.serviceName}: ${addProducts.subtitle}.`,
-      categoryCode: subcategories.find((s) => s.code === source).categoryCode,
-      subcategoryCode: source,
-      group: "add_products",
-      unit: units?.fixed === "page" ? "page" : units?.fixed === "sheet" ? "sheet" : "piece",
-      options: derived.options,
-      optionLists: derived.optionLists,
-      stockPhotos: structuredClone(base.stockPhotos),
-      fileTypes: [...base.fileTypes],
-      clientTips: [...base.clientTips],
-      express: Boolean(addProducts.express),
-      machinesNeeded: [...base.machinesNeeded],
-      priceRange: { ...base.priceRange },
-      addProducts: { status: soon ? "soon" : "open", ...addProducts, sortOrder },
-      table, units, minimumOrder, readyChips, expressReadyMinutes,
-      active: true,
-      version: 1,
-    };
-  });
+/** The seeded Add products services. The seed appends missing IDs only. */
+export function defaultAddProductsServices() {
+  return SERVICES.map((service) => ({ ...structuredClone(service), active: true, version: 1 }));
 }
