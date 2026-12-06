@@ -1008,11 +1008,16 @@ client has a job:
 
 The route writes one row in `express_demand_events` under its own advisory lock
 (`gridgo-express-demand`), never the domain lock or the domain store, and
-answers. One client has at most one live row: a repeat look refreshes it (new
-facts or point are matched again), so a client never counts twice.
+answers. One client has at most one live row, so a client never counts twice.
+A repeat look within `shopMoney.knockWaitMinutes` (15) of the last one changes
+nothing: no update, no new match, no alert. A later look updates the job (new
+facts or point are matched again; a shop's distance is kept while the point is
+unchanged) but never moves the end of the wait. Past 30 looks in 10 minutes
+from one client, per API process, a look is answered the same way and writes
+nothing.
 
 **How long a client waits** (CEO question Q10, built as the plan recommends):
-until the client sends any order, or 60 minutes after their last look
+until the client sends any order, or 60 minutes after their first look
 (`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
 after they end.
 
@@ -1021,16 +1026,22 @@ matches the new rows to shops and writes the alerts through `save()`, so the
 push leaves at commit like every other notice. The lifecycle tick is the
 backstop for rows a failed pass left pending. A shop is matched when it could
 take the job on Express (the Express shop list's own eligibility for the product
-and fulfilment, closed or not) and is within `shopMoney.demandRadiusMeters`
-(5 km). Documents and Plans are both covered. A product whose Add products
-services are all shown as SOON is never matched.
+and fulfilment, closed or not, and shown to clients on the map) and is within
+`shopMoney.demandRadiusMeters` (5 km). Documents and Plans are both covered. A
+product whose Add products services (by Express product or its subcategory) are
+all shown as SOON is never matched.
 
 A matched shop gets a push only when all of these hold: it is closed for Express
-(not open, not in its night window), it has not muted `printerDemandPings`, this
-client has not already alerted it today, and it has budget left from
-`shopMoney.demandAlertsPerDay` (default 3) for the Manila day. The budget is
-the same per-shop history the previous demand alert used. Every push counts
-all of the shop's waiting clients, including those beyond the budget.
+(`shopOpenForExpress`: not open for pickup or delivery, not in its night
+window, and for a home printer not online), it has not muted
+`printerDemandPings`, at least one matched client has not already alerted it
+today, and it has budget left from `shopMoney.demandAlertsPerDay` (default 3)
+for the Manila day. One pass makes at most one push per shop, however many
+clients it matched: one budget unit, one Operations event, and every newly
+alerted client is recorded (`clientIds` on the history entry) so none of them
+alerts that shop again that day. The budget is the same per-shop history the
+previous demand alert used. Every push counts all of the shop's waiting
+clients, including those beyond the budget.
 
 The push is a `printer_demand` inbox row with `demandVersion: 3`, to the shop's
 active Owners only (CEO question Q1 is open; `clientsWaitingRecipients` is the
@@ -1054,7 +1065,10 @@ membership and expiry, and drops the push once the shop is open. Operations and
 Super Admin get their `ops_printer_demand` inbox row as before.
 
 **`GET /me/clients-waiting`** (shop app, screen 6). Owner and staff of the
-selected shop (`x-gridgo-shop-id`); staff read only. Returns:
+selected shop (`x-gridgo-shop-id`); staff read only. The shop must be able to
+work (`supplierCanWork`: active account, supplier membership, approval pending
+or approved), the same standing the push needs; otherwise `403 forbidden`.
+`closed` uses the same `shopOpenForExpress` as the push. Returns:
 
 ```json
 {"count":3,"closed":true,"clients":[

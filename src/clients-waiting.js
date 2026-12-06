@@ -14,8 +14,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { expressPoint, expressShopList } from './express-orders.js';
-import { expressAvailability, manilaDay } from './shop-availability.js';
-import { expressPlanSizes } from './express-print.js';
+import { expressPriceSettings } from './express.js';
+import { supplierCanWork } from './supplier-verification.js';
+import { manilaDay, shopOpenForExpress } from './shop-availability.js';
+import { expressPlanSizes, planSizeLabel } from './express-print.js';
 import { distanceMetersBetween } from './operational-model.js';
 import { shopMoneySettings } from './shop-money-settings.js';
 import { releaseSwitch } from './release-switches.js';
@@ -34,6 +36,9 @@ export const CLIENTS_WAITING_ROWS = 50;
 /** Ended rows (and the point the client searched from) are deleted after this. */
 export const DEMAND_EVENT_RETENTION_HOURS = 48;
 export const DEMAND_LOCK = 'gridgo-express-demand';
+/** Per client, per API process: looks past this are answered but write nothing. */
+export const DEMAND_RATE_LIMIT = 30;
+export const DEMAND_RATE_WINDOW_MS = 10 * 60 * 1000;
 
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 export const clientsWaitingEnabled = settings => releaseSwitch(settings, 'clientsWaiting').enabled === true;
@@ -74,14 +79,19 @@ export function demandFromBody(body, settings) {
 /**
  * One statement: refresh the client's live row, or start a new one. A repeat
  * look never adds a second row, so one client counts once. A row ends when its
- * time is up or the client has sent any order since it started. The row needs
- * a new look by the alert job only when the job, mode or point changed.
+ * time is up or the client has sent any order since it started.
+ *
+ * A repeat look inside `waitMinutes` (the knock wait) changes nothing: no
+ * update, no new matching pass, no alert. A later look may update the job, but
+ * never moves the end of the wait, which stays CLIENT_WAITING_MINUTES after the
+ * first look. A row needs a new matching pass only when the job, mode or point
+ * changed, and keeps its matched distances unless the point changed.
  * Callers hold DEMAND_LOCK, which serializes two looks by the same client.
  */
-export async function recordDemand(database, { client, demand, at }) {
+export async function recordDemand(database, { client, demand, at, waitMinutes }) {
   const expiresAt = new Date(Date.parse(at) + CLIENT_WAITING_MINUTES * 60000).toISOString();
   const { rows } = await database.query(`WITH live AS (
-      SELECT e.id FROM express_demand_events e
+      SELECT e.id, e.last_seen_at FROM express_demand_events e
       WHERE e.client_id = $1 AND e.expires_at > $2::timestamptz
         AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.client_id = e.client_id AND o.created_at >= e.created_at)
       ORDER BY e.expires_at DESC LIMIT 1
@@ -89,9 +99,10 @@ export async function recordDemand(database, { client, demand, at }) {
       UPDATE express_demand_events e SET
         evaluated_at = CASE WHEN e.product_type = $5 AND e.fulfillment_mode = $6 AND e.facts = $7::jsonb
           AND e.lat = $8 AND e.lng = $9 THEN e.evaluated_at ELSE NULL END,
+        matched_distances = CASE WHEN e.lat = $8 AND e.lng = $9 THEN e.matched_distances ELSE '{}'::jsonb END,
         product_type = $5, fulfillment_mode = $6, facts = $7::jsonb, lat = $8, lng = $9,
-        last_seen_at = $2::timestamptz, expires_at = $3::timestamptz
-      FROM live WHERE e.id = live.id
+        last_seen_at = $2::timestamptz
+      FROM live WHERE e.id = live.id AND live.last_seen_at <= $2::timestamptz - make_interval(mins => $11)
       RETURNING e.evaluated_at IS NULL AS pending
     ), started AS (
       INSERT INTO express_demand_events (id, client_id, review_data, product_type, fulfillment_mode, facts, lat, lng,
@@ -102,7 +113,7 @@ export async function recordDemand(database, { client, demand, at }) {
     )
     SELECT pending FROM refreshed UNION ALL SELECT pending FROM started`,
   [client.id, at, expiresAt, `dem_${randomUUID()}`, demand.productType, demand.fulfillmentMode,
-    JSON.stringify(demand.facts), demand.location.lat, demand.location.lng, client.reviewData === true]);
+    JSON.stringify(demand.facts), demand.location.lat, demand.location.lng, client.reviewData === true, waitMinutes]);
   return { pending: rows[0]?.pending === true };
 }
 
@@ -151,7 +162,7 @@ export async function purgeDemandEvents(database, at) {
 /* ------------------------------------------------------------------ */
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const planSize = paper => paper.toUpperCase();
+const planSize = planSizeLabel;
 /** Count form, one job: "12 pages B&W", "1 page colour", "2 A1 plans". */
 export function jobWords(event) {
   const { facts } = event;
@@ -205,7 +216,9 @@ export function clientsWaitingRecipients(store, shopId) {
 
 /** A product whose Add products services are all shown as SOON gets no alert. */
 export function productShownSoon(store, productType) {
-  const services = (store.addProductsServices || []).filter(s => s.active !== false && s.express === productType);
+  const subcategoryCode = expressPriceSettings(productType)?.subcategoryCode;
+  const services = (store.addProductsServices || []).filter(s => s.active !== false
+    && (s.express === productType || (subcategoryCode && s.subcategoryCode === subcategoryCode)));
   return services.length > 0 && services.every(s => s.status === 'soon');
 }
 
@@ -227,13 +240,17 @@ function matchingShops(store, event, rules, at) {
   let shops;
   try {
     shops = expressShopList(targetStore, client, { location: event.location, fulfillmentMode: event.fulfillmentMode,
-      includeClosed: true, productType: event.productType }, at);
+      includeClosed: true, productType: event.productType, forMap: true }, at);
   } catch { return {}; }
   const matched = {};
   for (const { supplierId: shopId } of shops) {
     const profile = store.supplierProfiles.find(p => p.userId === shopId);
     if (profile?.shop && distanceMetersBetween(event.location, profile.shop) <= rules.demandRadiusMeters
-      && !isShopMember(store, shopId, event.clientId)) matched[shopId] = shopDistance(profile, event.location);
+      && !isShopMember(store, shopId, event.clientId)) {
+      // Kept from the last match while the client's point is unchanged (the
+      // look clears them when it moves), so a shop's later move never re-measures.
+      matched[shopId] = Number.isSafeInteger(event.matchedDistances?.[shopId]) ? event.matchedDistances[shopId] : shopDistance(profile, event.location);
+    }
   }
   return matched;
 }
@@ -250,32 +267,39 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
   for (const event of live) if (pending.has(event.id)) matches[event.id] = matchingShops(store, event, rules, at);
   // Distances are fixed when a row is matched; a shop's later move never re-measures a client.
   const distancesOf = event => matches[event.id] ?? event.matchedDistances;
-  let changed = false;
+  // One pass, one alert per shop: every pending look matched to a shop is
+  // grouped into a single counted push that spends one unit of its budget.
+  const byShop = new Map();
   for (const event of live.filter(e => pending.has(e.id))) {
-    for (const shopId of Object.keys(matches[event.id])) {
-      const profile = store.supplierProfiles.find(p => p.userId === shopId);
-      if (profile.availability?.printerDemandPings === false) continue;
-      // A shop that is open (or in its night window) gets nothing: it can already take the job.
-      if (expressAvailability(profile, store.settings, at, 'pickup')) continue;
-      const history = (profile.availability?.demandPings || []).filter(p => manilaDay(p.at) === day);
-      if (history.length >= rules.demandAlertsPerDay || history.some(p => p.clientId === event.clientId)) continue;
-      const seen = new Set();
-      const waiting = live.filter(e => Number.isSafeInteger(distancesOf(e)[shopId]) && !seen.has(e.clientId) && seen.add(e.clientId))
-        .map(e => ({ ...e, distanceMeters: distancesOf(e)[shopId] }))
-        .sort((a, b) => a.distanceMeters - b.distanceMeters || a.createdAt.localeCompare(b.createdAt));
-      history.push({ day, night: day, clientId: event.clientId, at, demandVersion: 3 });
-      profile.availability = { ...profile.availability, demandPings: history };
-      const occurrenceKey = `printer-demand:${shopId}:${day}:${history.length}`;
-      const recipients = clientsWaitingRecipients(store, shopId);
-      const expiresAt = waiting.reduce((latest, e) => e.expiresAt > latest ? e.expiresAt : latest, at);
-      const copy = clientsWaitingCopy(waiting);
-      for (const userId of recipients) (store.notifications ||= []).push({ id: id('ntf'), userId, appRole: 'supplier', shopId,
-        type: 'printer_demand', title: copy.title, body: copy.body, at, read: false, occurrenceKey,
-        demandVersion: 3, night: day, expiresAt });
-      notifyAdmins(store, 'ops_printer_demand', 'Nearby printing demand', null, occurrenceKey, { createId: id, at });
-      queueInvalidate(store, { resource: 'notifications', userIds: recipients });
-      changed = true;
-    }
+    for (const shopId of Object.keys(matches[event.id])) byShop.set(shopId, [...(byShop.get(shopId) || []), event]);
+  }
+  let changed = false;
+  for (const [shopId, events] of byShop) {
+    const profile = store.supplierProfiles.find(p => p.userId === shopId);
+    if (profile.availability?.printerDemandPings === false) continue;
+    // A shop that is open (or in its night window, or an online home printer) gets nothing.
+    if (shopOpenForExpress(profile, store.settings, at)) continue;
+    const history = (profile.availability?.demandPings || []).filter(p => manilaDay(p.at) === day);
+    const alerted = new Set(history.flatMap(p => [p.clientId, ...(p.clientIds || [])]));
+    const fresh = [...new Set(events.map(e => e.clientId))].filter(clientId => !alerted.has(clientId));
+    if (!fresh.length || history.length >= rules.demandAlertsPerDay) continue;
+    const seen = new Set();
+    const waiting = live.filter(e => Number.isSafeInteger(distancesOf(e)[shopId]) && !seen.has(e.clientId) && seen.add(e.clientId))
+      .map(e => ({ ...e, distanceMeters: distancesOf(e)[shopId] }))
+      .sort((a, b) => a.distanceMeters - b.distanceMeters || a.createdAt.localeCompare(b.createdAt));
+    // One budget entry per alert; `clientIds` records every client it covered.
+    history.push({ day, night: day, clientId: fresh[0], clientIds: fresh, at, demandVersion: 3 });
+    profile.availability = { ...profile.availability, demandPings: history };
+    const occurrenceKey = `printer-demand:${shopId}:${day}:${history.length}`;
+    const recipients = clientsWaitingRecipients(store, shopId);
+    const expiresAt = waiting.reduce((latest, e) => e.expiresAt > latest ? e.expiresAt : latest, at);
+    const copy = clientsWaitingCopy(waiting);
+    for (const userId of recipients) (store.notifications ||= []).push({ id: id('ntf'), userId, appRole: 'supplier', shopId,
+      type: 'printer_demand', title: copy.title, body: copy.body, at, read: false, occurrenceKey,
+      demandVersion: 3, night: day, expiresAt });
+    notifyAdmins(store, 'ops_printer_demand', 'Nearby printing demand', null, occurrenceKey, { createId: id, at });
+    queueInvalidate(store, { resource: 'notifications', userIds: recipients });
+    changed = true;
   }
   return { matches, changed };
 }
@@ -307,11 +331,12 @@ export async function routeClientsWaiting({ req, url, store, user, database, now
   if (url.pathname !== '/me/clients-waiting') return null;
   if (!clientsWaitingEnabled(store.settings)) fail(404, 'not_found');
   if (!user) fail(401, 'unauthorized');
-  if (user.role !== 'supplier') fail(403, 'forbidden');
+  // The same standing the push needs: an active, approved (or pending) supplier.
+  if (user.role !== 'supplier' || !supplierCanWork(store, user.id)) fail(403, 'forbidden');
   if (req.method !== 'GET') fail(405, 'method_not_allowed');
   const profile = store.supplierProfiles.find(p => p.userId === user.id);
   if (!profile?.shop) fail(404, 'shop_not_found');
   const at = now();
   return { status: 200, body: { ...(await clientsWaitingFor(database, store, profile, at)),
-    closed: !expressAvailability(profile, store.settings, at, 'pickup') } };
+    closed: !shopOpenForExpress(profile, store.settings, at) } };
 }

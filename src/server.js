@@ -33,7 +33,7 @@ import { enforceShopWorkerBoundary } from './shop-worker-boundary.js';
 import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRouteAllowed } from './shop-team-work.js';
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
-import { DEMAND_LOCK, clientsWaitingEnabled, demandFromBody, recordDemand, pendingDemands, liveDemandEvents,
+import { DEMAND_LOCK, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS, clientsWaitingEnabled, demandFromBody, recordDemand, pendingDemands, liveDemandEvents,
   markDemandEvaluated, purgeDemandEvents, clientsWaitingAlerts, routeClientsWaiting } from './clients-waiting.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
 import { routeWaitingShops } from "./waiting-shops.js";
@@ -3016,7 +3016,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         return send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
       }
       const demand = demandFromBody(await readBody(req), req.gridgoClientsWaitingSettings);
-      const { pending } = await database.transaction(() => recordDemand(database, { client: auth.user, demand, at: now() }), { lockKey: DEMAND_LOCK });
+      // A flooding client is answered the same way but writes nothing.
+      if (tooManyRequests(`express-demand:${auth.user.id}`, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS)) return send(res, 200, { ok: true });
+      const waitMinutes = shopMoneySettings(req.gridgoClientsWaitingSettings).knockWaitMinutes;
+      const { pending } = await database.transaction(() => recordDemand(database, { client: auth.user, demand, at: now(), waitMinutes }), { lockKey: DEMAND_LOCK });
       if (pending) kickClientsWaitingAlerts();
       return send(res, 200, { ok: true });
     }

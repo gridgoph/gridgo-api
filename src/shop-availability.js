@@ -50,3 +50,9 @@ export function expressAvailability(profile, settings, at, fulfillmentMode = 'pi
   if (fulfillmentMode === 'delivery' && !deliveryAvailable) return null;
   return { nightWindow: night, deliveryAvailable };
 }
+
+/** Open for Express by either way of getting the job: a delivery-only home
+ * printer is open when online even though it takes no pickups. */
+export function shopOpenForExpress(profile, settings, at) {
+  return Boolean(profile && (expressAvailability(profile, settings, at, 'pickup') || expressAvailability(profile, settings, at, 'delivery')));
+}
