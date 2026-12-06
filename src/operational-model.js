@@ -7,6 +7,7 @@ import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpress
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
+import { releaseSwitches, validateReleaseSwitches } from './release-switches.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
@@ -289,6 +290,8 @@ export function defaultOperationalSettings() {
     supplierVerification: verificationSettings(),
     supplierOnboarding: supplierOnboardingSettings(),
     addProducts: addProductsSettings(),
+    /** Knock, Clients waiting and shop profile release switches (api#583), all off. */
+    ...releaseSwitches(),
     areaPriceGuides: [],
     riderPacksMinimumBuilds: riderPacksMinimumBuilds(),
     foundingTesterLaunchAt: null,
@@ -384,6 +387,7 @@ export function validateOperationalSettings(settings) {
   }
   validateSupplierOnboardingSettings(settings);
   validateAddProductsSettings(settings);
+  validateReleaseSwitches(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
   validateHomeSettings(settings);

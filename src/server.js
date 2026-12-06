@@ -37,6 +37,7 @@ import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup 
 import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
+import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import { categoryAddProductsFields } from './add-products.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
@@ -1156,6 +1157,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     operatingHours: operatingHours(settings),
     homePrinter: homeSettings(settings),
     shopMoney: shopMoneySettings(settings),
+    ...releaseSwitches(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
     riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
     riderOfferTimeoutSeconds: offerTimeoutSeconds(rest),
@@ -5107,6 +5109,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? (body.addProducts && typeof body.addProducts === "object" && !Array.isArray(body.addProducts)
             ? { ...addProductsSettings(store.settings), ...body.addProducts } : body.addProducts)
           : addProductsSettings(store.settings),
+        // Knock, Clients waiting and shop profile switches; a partial object keeps the stored value.
+        ...nextReleaseSwitches(store.settings, body),
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
