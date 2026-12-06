@@ -535,3 +535,26 @@ test("cart and checkout refuse an approved Documents or Plans table; a regular t
   assert.equal(placed.status, 201, JSON.stringify(placed.body));
   assert.equal(placed.body.order.itemSubtotalMinor, 30000);
 });
+
+test("an encoded listing or group ID meets the same grid refusal", async () => {
+  const s = setup();
+  const listing = item(s, await call(s, "supplier", "POST", "/me/template-products", flyers()));
+  const encode = (value) => [...value].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0")}`).join("");
+  const groupId = listing.templateData.groupId;
+  for (const [method, path, body] of [
+    ["PATCH", `/me/catalog-items/${encode(listing.id)}`, { basePriceMinor: 1 }],
+    ["POST", `/me/catalog-option-groups/${encode(groupId)}/options`, { label: "Sneaky", priceModifierMinor: 100, sortOrder: 150 }],
+  ]) {
+    const refused = await refusal(call(s, "supplier", method, path, { expectedVersion: listing.version, ...body }));
+    assert.equal(refused.code, "add_products_table_owned", path);
+  }
+});
+
+test("the Express-only hold follows the service even without the copied flag", async () => {
+  const s = setup();
+  const listing = item(s, await call(s, "supplier", "POST", "/me/template-products", fullBody(s, "ap_plans")));
+  await approve(s, listing);
+  delete listing.templateData.addProductsExpress;
+  assert.ok(catalogItemBlockers(s, listing, { publicOnly: true }).includes("express_only"));
+  assert.equal(publicCatalogItem(s, listing), null);
+});

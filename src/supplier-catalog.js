@@ -394,7 +394,7 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at, expre
   }
   if (publicOnly) {
     // An Add products Documents or Plans table is Express-only (CEO Q7): never a regular order.
-    if (!express && (item.templateData?.expressAskPrice || item.templateData?.addProductsExpress || service.expressAskPriceOnly)) blockers.push("express_only");
+    if (!express && (item.templateData?.expressAskPrice || addProductsExpressOnly(store, item) || service.expressAskPriceOnly)) blockers.push("express_only");
     if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
@@ -1413,4 +1413,12 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
+}
+
+/** A table saved from an Express service (Documents, Plans) is Express-only (CEO Q7): the flag copied at save, or the service as defined now. */
+function addProductsExpressOnly(store, item) {
+  const serviceId = item.templateData?.addProductsServiceId;
+  if (!serviceId) return false;
+  return Boolean(item.templateData.addProductsExpress
+    || (store.addProductsServices || []).find((service) => service.id === serviceId)?.express);
 }

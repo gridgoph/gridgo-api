@@ -691,8 +691,10 @@ export async function routeSupplierCatalog(args) {
   }
   const parts = url.pathname.split("/");
   const listingWrite = req.method !== "GET" && parts[1] === "me" && ["catalog-items", "catalog-option-groups"].includes(parts[2]);
+  // Decode exactly as the handlers do, so an encoded ID resolves to the same listing.
+  const pathId = listingWrite && parts[3] != null ? pathIdentifier(parts[3]) : parts[3];
   const itemId = parts[2] === "catalog-option-groups"
-    ? (store.catalogOptionGroups || []).find(group => group.id === parts[3])?.catalogItemId : parts[3];
+    ? (store.catalogOptionGroups || []).find(group => group.id === pathId)?.catalogItemId : pathId;
   const before = listingWrite && (store.catalogItems || []).find(item => item.id === itemId);
   const snapshot = before ? listingSnapshot(store, before) : null;
   const priorStatus = before?.reviewStatus || "approved";
