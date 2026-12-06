@@ -11,6 +11,10 @@ export async function resetDatabase(database, sql) {
     }
   }
   if (/\busers\b/.test(sql) && !/\baudit_log\b/.test(sql)) sql = sql.replace(/TRUNCATE\s+/i, 'TRUNCATE audit_log, ');
+  // Add products services have no foreign key to the taxonomy (an older binary
+  // must be able to delete taxonomy rows), so CASCADE no longer clears them.
+  if ((/\b(taxonomy_subcategories|taxonomy_categories|product_templates)\b/.test(sql) || (/\busers\b/.test(sql) && /\bplatform_settings\b/.test(sql)))
+      && !/\badd_products_services\b/.test(sql)) sql = sql.replace(/TRUNCATE\s+/i, 'TRUNCATE add_products_services, ');
   await database.transaction(async () => {
     for (const table of ['cash_journals','cash_entries','cash_accounts','cash_requests','cash_reservations','cash_incidents','cash_incident_resolutions']) await database.query(`ALTER TABLE ${table} DISABLE TRIGGER cash_no_truncate`);
     await database.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate');

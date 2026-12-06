@@ -260,7 +260,12 @@ migration planner behave exactly as before, on this binary and on an older one
 after a rollback, and whatever a v1 template row contains (an `addProducts`
 field, an `ap_*` ID) it stays a v1 template. A service stores its subcategory
 only; its `categoryCode` is always the live taxonomy parent, so a subcategory
-Super Admin moves takes its service along.
+Super Admin moves takes its service along. The table has no foreign key to the
+taxonomy, so an older binary's taxonomy delete is never refused by a service
+it cannot see. This binary refuses that delete itself (`409
+catalog_entry_in_use` with `usage.addProductsServices`), and every read hides a
+service whose subcategory or category is missing or inactive (the staff list
+shows it with `categoryCode: null`).
 
 ```jsonc
 {
@@ -303,7 +308,8 @@ Validation (`src/add-products.js`): every refusal, including a wrong shape
 such as `null` where an object belongs, is `400 invalid_template_table` with
 the offending `field`.
 
-- The subcategory and its parent category must be active. Keys are lowercase
+- The subcategory and its parent category must be active. `express` and every
+  Express `planType` must be strings from their lists before any lookup. Keys are lowercase
   `[a-z0-9_]`, unique per axis. At most 200 boxes.
 - Options are derived, never stored: one per box, key
   `<row>.<column>[.<extra>]`, label `[extra /] row / column` (a row label used

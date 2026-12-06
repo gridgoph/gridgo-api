@@ -107,7 +107,7 @@ function expressMapping(kind, side, value, field) {
     return tiers;
   }
   only(value, ["planType", "tiers"], field);
-  const allowed = Object.hasOwn(spec.planTiers, value.planType) ? spec.planTiers[value.planType] : null;
+  const allowed = typeof value.planType === "string" && Object.hasOwn(spec.planTiers, value.planType) ? spec.planTiers[value.planType] : null;
   if (!allowed) bad("Use whiteprint, blue_ink or blue_paper.", `${field}.planType`);
   const tiers = list(value.tiers, 1, allowed.length, `${field}.tiers`);
   if (tiers.some((t) => !allowed.includes(t)) || new Set(tiers).size !== tiers.length) bad(`Use ${allowed.join(" or ")}.`, `${field}.tiers`);
@@ -272,7 +272,7 @@ export function validateAddProductsService(store, service) {
     if (!Object.hasOwn(service, k)) bad(`Send ${k} (null when unused).`, k);
   const express = service.express;
   if (express != null) {
-    if (!Object.hasOwn(EXPRESS, express)) bad("Use documents, plans or null.", "service.express");
+    if (typeof express !== "string" || !Object.hasOwn(EXPRESS, express)) bad("Use documents, plans or null.", "service.express");
     if (service.subcategoryCode !== EXPRESS[express].subcategoryCode) bad("Express services keep the subcategory the Express engine reads.", "service.express");
   }
   if (service.tabs != null) validateTabs(service.tabs);

@@ -193,3 +193,45 @@ test("switch off: existing template and catalogue routes answer as before; new r
   assert.deepEqual(audit[0].detail, { previous: { enabled: false, autoApprove: false }, current: { enabled: true, autoApprove: false } });
   assert.equal(audit[0].reason, "Add products rollout");
 });
+
+test("a service never blocks an older binary's taxonomy delete, and a missing subcategory only hides it", { skip: !DATABASE_URL }, async (t) => {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
+  const s = fixture();
+  s.productTemplates = defaultProductTemplates();
+  s.taxonomy = defaultTaxonomy();
+  s.taxonomy.subcategories.push({ id: "taxs_custom_job", code: "custom_job", name: "Custom job", categoryCode: "marketing_collateral", examples: [], sortOrder: 99, active: true });
+  s.acceptedFileFormats = defaultAcceptedFileFormats();
+  s.addProductsServices = defaultAddProductsServices();
+  await db.transaction(() => saveStore(db, s));
+  const api = await apiForTest(t);
+  const staffService = {
+    subcategoryCode: "custom_job", active: false, status: "soon", name: "Custom job", subtitle: "Made to order", symbol: "custom", sortOrder: 500,
+    express: null, tabs: null, bigOrderLimit: null, table: null, units: null, minimumOrder: null, readyChips: null, expressReadyMinutes: null,
+  };
+  assert.equal((await api("ops", "PUT", "/ops/add-products/services/ops_custom", { service: staffService })).status, 200);
+
+  // This binary refuses the delete itself and names the reference.
+  const refused = await api("admin", "DELETE", "/taxonomy/subcategories/custom_job");
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error, "catalog_entry_in_use");
+  assert.equal(refused.body.usage.addProductsServices, 1);
+
+  // An older binary knows nothing of the service and deletes the row; the
+  // database must accept that, exactly as before this release.
+  const deleted = await db.query("DELETE FROM taxonomy_subcategories WHERE code = 'custom_job'");
+  assert.equal(deleted.rowCount, 1);
+  const shop = await api("supplier", "GET", "/me/add-products");
+  assert.equal(shop.status, 200);
+  assert.equal(shop.body.services.some((x) => x.id === "ops_custom"), false);
+  assert.equal(shop.body.services.length, defaultAddProductsServices().length);
+  const staff = await api("ops", "GET", "/ops/add-products/services");
+  assert.equal(staff.status, 200);
+  assert.equal(staff.body.services.find((x) => x.id === "ops_custom").categoryCode, null);
+  // A category switched off hides its services without failing the read.
+  assert.equal((await api("admin", "PATCH", "/taxonomy/categories/marketing_collateral", { active: false })).status, 200);
+  const hidden = await api("supplier", "GET", "/me/add-products");
+  assert.equal(hidden.status, 200);
+  assert.equal(hidden.body.services.some((x) => x.subcategoryCode === "flyers"), false);
+});
