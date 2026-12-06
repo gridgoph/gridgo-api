@@ -58,7 +58,12 @@ jobs:
       - run: npm ci
       - run: npm run migrate
       - run: npm run seed
+      # scripts/run-tests.mjs stops a file after 15 minutes and the run after
+      # 90, naming the file; a normal run takes 35-68 minutes and the slowest
+      # file about 5. The step limit is only the backstop if the watchdog
+      # itself cannot stop the runner.
       - run: npm test -- --maxWorkers=2
+        timeout-minutes: 95
       # Production dependencies, high/critical gate. Only the two approved IDs
       # in audit-check.js are exempt through 2026-11-14 UTC; see issue #330.
       - run: node scripts/audit-check.js

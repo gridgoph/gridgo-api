@@ -137,6 +137,11 @@ DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm run 
 DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm test
 ```
 
+`npm test` stops a test file that runs longer than `TEST_FILE_TIMEOUT_MINUTES`
+(default 15) and the whole run after `TEST_RUN_TIMEOUT_MINUTES` (default 90). It
+names the file and its last finished test, so a file held open by a timer, pool
+or server fails with its name instead of hanging.
+
 `npm run seed` creates only catalog, taxonomy, zones, file-format registry, listing starters, and global operational settings. It never creates users or operational records and has no destructive reset mode.
 
 Development seeding requires explicit `NODE_ENV=development` (or `test`) and a
