@@ -6,6 +6,7 @@ import { routeOrderMatch } from '../src/order-match-routes.js';
 import { acceptFirstPickupPayment } from '../src/express-accept-first.js';
 import { expireExpressPayments } from '../src/express-orders.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
+import { issueVoucher } from '../src/vouchers.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
@@ -21,7 +22,7 @@ test.after(async () => {
 });
 
 /** One accept-first Express order placed and saved; `instantMaxMinor` picks the receipt mode. */
-async function placeOrder(t, { fulfillmentMode, instantMaxMinor, cash = false }) {
+async function placeOrder(t, { fulfillmentMode, instantMaxMinor, cash = false, voucherMinor = 0, clientIsOps = false }) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -42,12 +43,24 @@ async function placeOrder(t, { fulfillmentMode, instantMaxMinor, cash = false })
   for (const name of ['rr_proof_1', 'rr_proof_2', 'rr_proof_3']) {
     store.files.push({ ...file, fileId: name, purpose: 'payment_proof', objectKey: `client/${name}.jpg`, declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: `${name}.jpg` });
   }
+  // Its own references array: the files above share one, and the artwork attaches into it.
+  store.files.push({ ...file, references: [], fileId: 'rr_change_proof', purpose: 'payment_proof', objectKey: 'client/rr_change_proof.jpg',
+    declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: 'rr_change_proof.jpg' });
+  if (clientIsOps) store.userRoleMemberships.push({ userId: 'client', role: 'ops_admin', createdAt: AT });
+  let voucherId = null;
+  if (voucherMinor) {
+    const campaign = { id: 'CANCELV', code: 'CANCELV', name: 'Cancel voucher', mode: 'assigned', status: 'active', valueMinor: voucherMinor,
+      totalLimit: 10, perAccountLimit: 1, validityDays: 7, createdAt: AT, updatedAt: AT };
+    store.voucherCampaigns.push(campaign);
+    voucherId = issueVoucher(store, campaign, 'client', { id, at: AT }).voucher.id;
+  }
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
     user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => AT });
   const draft = await call('/express/drafts', { acceptFirst: true, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode,
     ...(fulfillmentMode === 'delivery' ? { dropoff: { lat: 7.07, lng: 125.61, label: 'Delivery counter' } } : {}),
     files: [{ fileId: 'rr_art', copies: fulfillmentMode === 'delivery' ? 2 : 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
   assert.equal(draft.status, 201, JSON.stringify(draft.body));
+  if (voucherId) assert.equal((await call(`/me/carts/${draft.body.cartId}/voucher`, { voucherId })).status, 200);
   const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation });
   assert.equal(placed.status, 201, JSON.stringify(placed.body));
   await db.transaction(() => saveStore(db, store));
@@ -362,3 +375,45 @@ for (const shape of ['never paid', 'receipt rejected']) {
     assert.notEqual(order.payments.initial.status, 'pending_confirmation');
   });
 }
+
+test('a priced change confirmed before the shop accepts blocks the unpaid cancel; the refund path applies', { skip }, async t => {
+  const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 100 });
+  const path = `/orders/${orderId}`;
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  const check = (response, status = 200) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+  const lineItemId = (await loadStore(db)).orderLineItems.find(row => row.orderId === orderId).id;
+  const proposed = check(await api('supplier', 'POST', `${path}/change-requests`, { lineItemId, proposedSpec: 'Add a cover sheet', extraPrincipalMinor: 1000, reason: 'Client asked for a cover' }), 201);
+  const changePath = `${path}/change-requests/${proposed.changeRequest.id}`;
+  check(await api('client', 'POST', `${changePath}/answer`, { expectedVersion: 1, answer: 'accept' }));
+  const paid = check(await api('client', 'POST', `${changePath}/payment`, { expectedVersion: 2, reference: 'CHANGE-PAID', proofFileId: 'rr_change_proof' }));
+  check(await api('ops', 'POST', `${changePath}/payment/confirm`, { expectedVersion: paid.changeRequest.version, amountMinor: paid.changeRequest.totalMinor, reason: 'Transfer matched' }));
+  check(await api('supplier', 'POST', `${path}/express/accept`, {}));
+  let order = (await loadStore(db)).orders.find(row => row.id === orderId);
+  assert.equal(order.state, 'awaiting_initial_payment');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  const refused = check(await api('ops', 'POST', `${path}/transition`, { state: 'cancelled', reason: 'The client never paid' }), 409);
+  assert.equal(refused.error, 'payment_confirmed_refund_required');
+  order = (await loadStore(db)).orders.find(row => row.id === orderId);
+  assert.equal(order.state, 'awaiting_initial_payment');
+});
+
+test('an identity that is also the client cancelling as Operations never forfeits the client voucher', { skip }, async t => {
+  const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 100, voucherMinor: 500, clientIsOps: true });
+  const path = `/orders/${orderId}`;
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  assert.equal((await api('supplier', 'POST', `${path}/express/accept`, {})).status, 200);
+  let store = await loadStore(db);
+  assert.equal(store.voucherReservations.filter(row => row.status === 'reserved' && row.data?.orderIds?.includes(orderId)).length, 1);
+  const cancelled = await api('client', 'POST', `${path}/transition`, { state: 'cancelled', reason: 'Placed by mistake' }, { headers: { 'X-GRIDGO-Role': 'ops_admin' } });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  store = await loadStore(db);
+  const order = store.orders.find(row => row.id === orderId);
+  assert.equal(order.cancelledBy, 'client');
+  const reservation = store.voucherReservations.find(row => row.data?.orderIds?.includes(orderId));
+  assert.equal(reservation.status, 'released');
+  const voucher = store.vouchers.find(row => row.id === reservation.voucherId);
+  assert.notEqual(voucher.status, 'used');
+  assert.equal(store.voucherLedger.some(row => row.voucherId === voucher.id && row.kind === 'client_fault'), false);
+  const audit = store.auditLog.find(row => row.entityId === orderId && row.action === 'order.transition' && row.after?.state === 'cancelled');
+  assert.equal(audit.actorRole, 'ops_admin');
+});

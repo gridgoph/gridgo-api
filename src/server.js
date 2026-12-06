@@ -105,7 +105,7 @@ import { routePromotions } from './promotion-routes.js';
 import { reconcilePromotionInvites } from './promotions.js';
 import { testerBootstrapNeedsWrite } from './client-bootstrap.js';
 import { routeVouchers } from './voucher-routes.js';
-import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund } from './vouchers.js';
+import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
 import { routeOrganizationMembers, needsVerifiedAddresses, sweepMembers } from './organization-members.js';
 import { memberListWorkDue } from './member-list.js';
 import { createMemberInviteWorker } from './member-invite-email.js';
@@ -150,7 +150,7 @@ import { DEFAULT_SAVED_FILES_LIMIT_BYTES, ownLibraryFile, setFileSaved, savedFil
 import { packingPhotoFiles } from "./packing-progress.js";
 import { productionPhotoFiles, signProductionPhotos } from "./production-progress.js";
 import { routeRefunds } from "./refunds.js";
-import { assertRefundWorkAllowed, refundHold, refundSettlementFor } from "./refund-policy.js";
+import { assertRefundWorkAllowed, collectionOnOrder, refundHold, refundSettlementFor } from "./refund-policy.js";
 import { routeArtworkLinkCheck, hasShortArtworkLinks } from "./artwork-links.js";
 import { createRealtimeTransport } from "./realtime-transport.js";
 import { createApnsDelivery, routePushDelivery } from "./apns.js";
@@ -2627,16 +2627,23 @@ const TRANSITIONS = {
   completed: { payout_released: ["ops_admin", "super_admin"] },
 };
 
+/** The same bound as other client-visible notes on an order. */
+const CANCELLATION_REASON_MAX = 2000;
 /** Before any money: Operations may cancel these once no receipt waits and nothing is confirmed. */
 const UNPAID_CANCEL_STATES = ['draft', 'submitted', 'awaiting_checkout', 'awaiting_initial_payment', 'awaiting_downpayment', 'downpayment_review'];
 /**
- * Confirming or rejecting a receipt on a cancelled order would reopen it (or decide money on it): refuse.
- * A completed Express order may still carry the instant receipt it was handed over on, so only a cancel closes payment.
+ * A cancelled order never reopens. A receipt decision that only records money and leaves the state
+ * alone stays allowed on it (a balance, or an Express receipt the shop was already released on), so
+ * its refund path keeps working; the initial (downpayment) decision would move the order, so it is refused.
  */
+function paymentDecisionMovesCancelledOrder(order, installmentCode) {
+  return order.state === "cancelled" && installmentCode === "initial" && !order.expressOrder?.paymentRelease;
+}
+
 function sendPaymentOrderCancelled(res, order, installment) {
   return send(res, 409, {
     error: "payment_order_cancelled",
-    message: "This order is cancelled, so its payment receipt cannot be confirmed or rejected here. Reconcile the transfer by hand.",
+    message: "This order is cancelled. This payment step cannot be taken on it; reconcile any transfer by hand.",
     state: order.state,
     installment,
     status: order.payments?.[installment]?.status || null,
@@ -7052,6 +7059,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = await readBody(req);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order || order.clientId !== user.id) return send(res, 404, { error: "order_not_found" });
+      // A receipt sent into a cancelled order would wait forever: nothing reopens it.
+      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       if (body.method !== "qr_manual") {
         return send(res, 400, {
@@ -7164,7 +7173,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
-      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
+      if (paymentDecisionMovesCancelledOrder(order, installmentCode)) return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (installment?.status === "confirmed") {
@@ -7245,7 +7254,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
-      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
+      if (paymentDecisionMovesCancelledOrder(order, installmentCode)) return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (!installment || installment.status !== "pending_confirmation") {
@@ -7742,7 +7751,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
       }
       if (next === "cancelled") {
-        const reason = String(body.reason || "").trim();
+        if (body.reason != null && typeof body.reason !== "string" || /\u0000/.test(body.reason || "")
+          || String(body.reason || "").length > CANCELLATION_REASON_MAX) {
+          return send(res, 400, { error: "cancellation_reason_invalid",
+            message: `Write the reason as plain text of at most ${CANCELLATION_REASON_MAX} characters.` });
+        }
+        // Control characters become spaces; the client reads this text in a notice.
+        const reason = String(body.reason || "").replace(/[\u0001-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+        body.reason = reason;
         if (!reason) {
           return send(res, 400, {
             error: "cancellation_reason_required",
@@ -7759,7 +7775,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             basketId: basketForOrder(store, order.id)?.id || null,
           });
         }
-        if (isOps(user) && UNPAID_CANCEL_STATES.includes(order.state) && Object.values(order.payments || {}).some(payment => payment?.status === "confirmed")) {
+        if (isOps(user) && UNPAID_CANCEL_STATES.includes(order.state) && collectionOnOrder(store, order)) {
           return send(res, 409, {
             error: "payment_confirmed_refund_required",
             message: "This order has a confirmed payment. Cancel it through the refund request route.",
@@ -7770,6 +7786,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // has.
         order.cancelledAt = now();
         order.cancelledBy = user.id;
+        // A staff cancel never forfeits the client's voucher, even when the same person is the client.
+        if (isOps(user)) releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }

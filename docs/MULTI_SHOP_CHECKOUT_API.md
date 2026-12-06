@@ -198,7 +198,14 @@ After a rejection Operations may cancel an unpaid group ([Staff cancel before
 payment](OPERATIONAL_MODEL_V2_API.md#staff-cancel-before-payment)). One transfer
 still covers every group, so a basket with a cancelled group no longer accepts a
 new receipt (`409 basket_payment_unavailable`); Operations cancels the other
-unpaid groups too, and the client checks out again. Repeated
+unpaid groups too, and the client checks out again. Submit checks in order: an
+already submitted payment (`payment_already_submitted`), then the cancelled group.
+A shared member perk stays reserved until every unpaid group is cancelled. A
+basket with a group cancelled before the pending-receipt guard keeps the
+existing confirm branch: `confirmVoucher` runs first and can refuse (a cancelled
+voucher group or an already released reservation); when it passes, confirm
+records every share, the cancelled group's included, as paid, and Operations
+files a refund for that group. Repeated
 confirm/reject without a pending payment returns `409 payment_not_pending`;
 repeated submission returns `409 payment_already_submitted`. Every action commits
 all group allocations, audit and notifications in one locked transaction.
