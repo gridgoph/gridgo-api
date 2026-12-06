@@ -839,3 +839,33 @@ test('The file-aware map groups files under the request\'s product type, as the 
   assert.equal(pins.find(row => row.supplierId === 'supplier')?.askPrice, true);
   check(await ask('supplier', files), 201);
 });
+
+for (const autoLive of [true, false]) {
+  test(`An answer writes nothing when staff approve a regular listing that quotes part of the request after the send (auto-live ${autoLive ? 'on' : 'off'})`, { skip }, async t => {
+    // The shop's regular, untagged Documents listing waits for its first review.
+    const { api, ask, db } = await setup(t, store => {
+      visible(store);
+      const regular = Object.assign(pricedDocuments(autoLive)(store), { templateData: null, reviewStatus: 'pending' });
+      store.catalogItemPhotos.push({ catalogItemId: regular.id, fileId: 'photo_supplier', sortOrder: 0, createdAt: AT });
+    });
+    const asked = check(await ask('supplier', [document, a3Ask]), 201).order;
+    const [regular] = documentListings(await loadStore(db));
+    check(await api('ops', 'POST', `/ops/catalog-reviews/${regular.id}/decision`,
+      { expectedVersion: regular.version, status: 'approved', photosUnbranded: true }), 200);
+    assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+    assert.equal(check(await ask('supplier', [document, a3Ask]), 409).error, 'express_ask_price_unavailable');
+    const before = await loadStore(db);
+    const rows = await sqlRows(db);
+    const saved = await answer(api, asked, { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices });
+    assert.equal(saved.listingStatus, 'unchanged');
+    assert.deepEqual(saved.listings, []);
+    assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+    const after = await loadStore(db);
+    assert.deepEqual(after.catalogItems, before.catalogItems);
+    assert.deepEqual(await sqlRows(db), rows);
+    assert.equal((await quoteFor(api, document)).quote.printingMinor, 1800);
+    const added = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+    assert.deepEqual(added.filter(row => ['express_ask_price_missed', 'catalog_review_pending', 'catalog_review_decided'].includes(row.type)), []);
+    assert.equal(added.find(row => row.userId === 'client' && row.type === 'express_price_declined').title, 'The shop can’t send a price yet');
+  });
+}

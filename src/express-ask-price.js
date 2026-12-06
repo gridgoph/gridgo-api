@@ -94,6 +94,15 @@ function askPriceKeysOpen(store, supplierId, config, files, productType) {
   return keys.every(key => !established(store, supplierId, key));
 }
 
+// The one Ask price decision for a request at a shop, for the pin list, the
+// send and the answer: no file is quoted by one of the shop's approved public
+// listings (view) and no product key is established (source).
+function requestOpen(view, source, supplierId, config, files, productType, clientId, at) {
+  const quoted = files?.length ? files.some(print => hasLivePrice(view, supplierId, config, [print], at, clientId))
+    : hasLivePrice(view, supplierId, config, files, at, clientId);
+  return !quoted && askPriceKeysOpen(source, supplierId, config, files, productType);
+}
+
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
 export function listingOffersPaper(store, item, config, paper) {
@@ -180,9 +189,7 @@ export function askPriceShops(source, client, options, at) {
   return store.supplierProfiles.flatMap(profile => {
     const supplierId = profile.userId;
     if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers)
-      || (files?.length ? files.some(print => hasLivePrice(store, supplierId, config, [print], at, client.id))
-        : hasLivePrice(store, supplierId, config, files, at, client.id))
-      || !askPriceKeysOpen(source, supplierId, config, files, productType)) return [];
+      || !requestOpen(store, source, supplierId, config, files, productType, client.id, at)) return [];
     const verified = supplierVerified(store, supplierId);
     if (verifiedOnly && !verified) return [];
     const distanceMeters = distanceMetersBetween(location, profile.shop);
@@ -350,9 +357,15 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
     prints, order.fulfillmentMode, at, supplierMatchBlockersFor(store, at))) fail(409, 'express_shop_unavailable');
   const autoLive = store.settings.expressAskPriceAutoLive === true && (isReviewData(order) || store.settings.expressAskPriceVisible === true);
   const groups = [...askPriceSelections(prints, order.expressOrder.product.type)];
-  // An established listing may have appeared since the ask (a race or a private
-  // Catalogue edit): write nothing and send no card.
-  if (groups.some(([key]) => established(store, order.supplierId, key))) {
+  // Since the send, one of the shop's listings may have come to quote a file,
+  // or an established listing may have appeared (a race, a private Catalogue
+  // edit or a staff approval): replay the send's decision on the selection the
+  // send checked, and write nothing and send no card unless it still holds.
+  const request = order.expressOrder.askPriceRequest;
+  const requestType = request?.productType ?? order.expressOrder.product.type;
+  const requestFiles = request?.files ?? prints;
+  if (!requestOpen(approvedCatalogView(store), store, order.supplierId, productForFiles(requestType, requestFiles), requestFiles,
+    requestType, order.clientId, at)) {
     return { listingStatus: 'unchanged', listings: [], printingMinor: 0 };
   }
   const listings = [];

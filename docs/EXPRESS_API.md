@@ -1733,10 +1733,12 @@ the shop's own earlier answer that was never approved (only the asked papers,
 or the asked type, size and ink, change); that update stays in staff review
 whatever `expressAskPriceAutoLive` says. It never writes to an established
 listing: those prices change only in the shop's Catalogue through listing
-review. If an established listing appeared for one of the request's products
-after the send (a race or a private Catalogue edit), the answer writes
-nothing, sends no card and returns `listingStatus: "unchanged"` with no
-listings. The resulting rates are for Express; existing general
+review. The answer replays the send's eligibility decision, both legs, on
+the selection the send checked (kept with the request). If since the send one
+of the shop's approved public listings has come to quote a file, or an
+established listing appeared for one of the request's products (a race, a
+private Catalogue edit or a staff approval), the answer writes nothing, sends
+no card and returns `listingStatus: "unchanged"` with no listings. The resulting rates are for Express; existing general
 catalogue prices and colour tiers stay intact. For a shop without a matching
 service line, the saved listing has an Express-only service parent.
 Document offers, quotes and checkout use the shop's declared paper, colour

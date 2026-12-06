@@ -3195,6 +3195,8 @@ export function createAskPriceOrder(store, user, body, id, at, req) {
   }
   const order = store.orders.find(row => row.id === placed.id);
   if (keyHash) order.expressOrder.askPriceSend = { keyHash, fingerprint };
+  // The selection the eligibility check saw; the shop's answer replays it.
+  order.expressOrder.askPriceRequest = { productType, files: structuredClone(prints) };
   beginAcceptFirst(store, order, { at, createId: id });
   return { status: 201, body: expressClientProjection({ order: publicMatchedOrder(store, order) }), mutated: true };
 }
