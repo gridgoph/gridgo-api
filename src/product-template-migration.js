@@ -3,6 +3,10 @@ import {
   minimumCatalogPrice,
 } from "./supplier-catalog.js";
 import { fail, object } from "./product-template-common.js";
+// Add products (v2) services are never a migration target here; the new flow
+// owns any conversion (plan S4/A4), so v1 suggestions stay exactly as before.
+const v1Templates = (store) =>
+  (store.productTemplates || []).filter((t) => !Object.hasOwn(t, "addProducts"));
 function openOrderItem(store, item) {
   const terminal = ["completed", "cancelled", "closed"];
   if (
@@ -151,13 +155,13 @@ export function migrationPlan(store, supplierId, choices = {}) {
       continue;
     }
     const candidate =
-      (store.productTemplates || []).find(
+      v1Templates(store).find(
         (t) =>
           t.id === choices.templateMatches?.[group.keepId] &&
           t.active !== false &&
           t.subcategoryCode === rows[0].subcategoryCode,
       ) ||
-      (store.productTemplates || [])
+      v1Templates(store)
         .filter(
           (t) =>
             t.active !== false && t.subcategoryCode === rows[0].subcategoryCode,
@@ -253,7 +257,7 @@ export function migrationPlan(store, supplierId, choices = {}) {
       continue;
     }
     const chosen = choices.templateMatches?.[item.id];
-    const candidates = (store.productTemplates || []).filter(
+    const candidates = v1Templates(store).filter(
       (t) =>
         t.active !== false &&
         t.subcategoryCode === item.subcategoryCode &&

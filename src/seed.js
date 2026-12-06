@@ -1,6 +1,7 @@
 import { seedProductTemplatePhotos } from './product-template-media.js';
 import { createObjectStorage } from './object-storage.js';
 import { defaultProductTemplates } from './product-template-data.js';
+import { defaultAddProductsTemplates, defaultCategoryAddProducts } from './add-products.js';
 import { seedLegalDocuments } from './legal.js';
 import { fileURLToPath } from "node:url";
 
@@ -47,8 +48,20 @@ export async function seedReferenceData(database) {
     appendMissing(store.catalog, reference.catalog, "id");
     store.productTemplates ||= [];
     appendMissing(store.productTemplates, defaultProductTemplates(), "id");
+    // Add products services use their own IDs, so v1 templates shops already
+    // priced are never touched, and a team edit to a service is kept.
+    appendMissing(store.productTemplates, defaultAddProductsTemplates(), "id");
     for (const key of ["categories", "categoryAliases", "subcategories", "materials", "finishes"]) {
       appendMissing(store.taxonomy[key], reference.taxonomy[key], "code");
+    }
+    // Category card text for Add products: filled only where a category has
+    // none, so a Super Admin edit (including a deliberate null) survives.
+    for (const [code, fields] of Object.entries(defaultCategoryAddProducts())) {
+      const category = store.taxonomy.categories.find((c) => c.code === code);
+      if (!category) continue;
+      for (const [field, value] of Object.entries(fields)) {
+        if (!Object.hasOwn(category, field)) category[field] = value;
+      }
     }
     store.settings ||= {};
     for (const [key, value] of Object.entries(reference.settings)) {

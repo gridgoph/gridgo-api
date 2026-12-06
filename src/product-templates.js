@@ -18,6 +18,11 @@ import {
 } from "./product-template-common.js";
 import { createProduct, priceRows } from "./product-template-products.js";
 import { migrationPlan } from "./product-template-migration.js";
+import {
+  addProductsCatalogue,
+  isAddProductsTemplate,
+  validateAddProductsTemplate,
+} from "./add-products.js";
 export { templateNotice } from "./product-template-common.js";
 export { convertPriceTable } from "./product-template-products.js";
 export { migrationPlan } from "./product-template-migration.js";
@@ -25,7 +30,7 @@ export async function routeProductTemplates(args) {
   const { req, url, store, user } = args,
     path = url.pathname;
   const own =
-    /^\/me\/(?:product-templates|template-products|product-setup-requests)(?:\/|$)/.test(
+    /^\/me\/(?:product-templates|template-products|product-setup-requests|add-products)(?:\/|$)/.test(
       path,
     );
   const staff =
@@ -42,6 +47,8 @@ export async function routeProductTemplates(args) {
     fail("forbidden", "This role cannot manage template products.", 403);
   store.productTemplates ||= [];
   store.productSetupRequests ||= [];
+  if (path === "/me/add-products" && req.method === "GET")
+    return { status: 200, body: addProductsCatalogue(store, user.id) };
   if (
     (path === "/me/product-templates" || path === "/ops/product-templates") &&
     req.method === "GET"
@@ -49,12 +56,16 @@ export async function routeProductTemplates(args) {
     const q = (url.searchParams.get("q") || "").trim().toLowerCase();
     if (q.length > 120)
       fail("invalid_query", "Search is limited to 120 characters.");
+    // Add products (v2) templates belong to the new flow; the v1 picker and
+    // editor list never change. Staff open them with ?kind=add_products.
+    const addProductsKind = staff && url.searchParams.get("kind") === "add_products";
     const machines = (url.searchParams.get("machines") || "")
       .split(",")
       .filter(Boolean);
     const templates = store.productTemplates
       .filter(
         (t) =>
+          isAddProductsTemplate(t) === addProductsKind &&
           (staff || t.active !== false) &&
           (!q ||
             `${t.name} ${t.group} ${t.options.map((o) => o.label).join(" ")}`
@@ -114,9 +125,19 @@ export async function routeProductTemplates(args) {
         "product_template_stale",
         current.version,
       );
-    validateTemplate(store, { ...template, id: key });
+    if (current && isAddProductsTemplate(current) !== isAddProductsTemplate(template))
+      fail(
+        "template_kind_immutable",
+        "A template stays a v1 or an Add products template; save a new ID instead.",
+        409,
+      );
+    const derived = isAddProductsTemplate(template)
+      ? validateAddProductsTemplate(store, template)
+      : null;
+    validateTemplate(store, { ...template, ...derived, id: key });
     const next = {
       ...structuredClone(template),
+      ...structuredClone(derived || {}),
       id: key,
       version: (current?.version || 0) + 1,
     };
@@ -139,6 +160,7 @@ export async function routeProductTemplates(args) {
     for (const r of store.productSetupRequests.filter(
       (r) =>
         next.active !== false &&
+        !isAddProductsTemplate(next) &&
         r.kind === "template" &&
         r.status === "pending" &&
         r.requestedName.toLowerCase() === next.name.toLowerCase(),
@@ -582,7 +604,9 @@ function validateTemplate(store, t) {
     typeof t.express !== "boolean"
   )
     fail("invalid_template_request", "Set unit and switches.");
-  if (!Array.isArray(t.options) || !t.options.length || t.options.length > 200)
+  const soonWithoutTable =
+    t.addProducts?.status === "soon" && t.table == null && Array.isArray(t.options) && !t.options.length;
+  if (!Array.isArray(t.options) || (!t.options.length && !soonWithoutTable) || t.options.length > 200)
     fail("invalid_template_options", "Use one to two hundred options.");
   const keys = new Set(),
     labels = new Set();
