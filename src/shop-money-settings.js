@@ -2,7 +2,7 @@ const defaults={payoutTime:'16:00',minimumMinor:10000,payDeadline:'18:00',remind
   businessWeekdays:[1,2,3,4,5],holidays:[],extraBusinessDates:[],launchedAt:null,
   weeklyNettingEnabled:false,overduePauseEnabled:false,missedJobPauseEnabled:false,weeklyDueWeekday:1,weeklyDueTime:'23:59',
   reviewMinutes:3,reviewOpens:'08:00',reviewCloses:'17:00',missedJobLimit:3,acceptanceSeconds:60,
-  demandAlertsPerDay:2,demandRadiusMeters:5000,openMinutes:[30,60]};
+  demandAlertsPerDay:3,demandRadiusMeters:5000,openMinutes:[60,180],knockWaitMinutes:15,knocksPerClientPerDay:3};
 export const shopMoneySettings=(settings,env=process.env)=>{
   const enabled=['development','test'].includes(env.NODE_ENV);
   return {...defaults,weeklyNettingEnabled:enabled,overduePauseEnabled:enabled,...settings?.shopMoney};
@@ -15,7 +15,7 @@ export function validateShopMoneySettings(settings) {
   if(p.bonusRateBps>10000||p.bonusDays>365||p.minimumMinor<1)fail();
   for(const k of ['weeklyNettingEnabled','overduePauseEnabled','missedJobPauseEnabled'])if(typeof p[k]!=='boolean')fail();
   if(!Number.isInteger(p.weeklyDueWeekday)||p.weeklyDueWeekday<0||p.weeklyDueWeekday>6)fail();
-  for(const [k,max] of [['reviewMinutes',60],['missedJobLimit',100],['acceptanceSeconds',3600],['demandAlertsPerDay',100],['demandRadiusMeters',100000]])
+  for(const [k,max] of [['reviewMinutes',60],['missedJobLimit',100],['acceptanceSeconds',3600],['demandAlertsPerDay',100],['demandRadiusMeters',100000],['knockWaitMinutes',120],['knocksPerClientPerDay',20]])
     if(!Number.isSafeInteger(p[k])||p[k]<1||p[k]>max)fail();
   for(const k of ['weeklyDueTime','reviewOpens','reviewCloses'])if(typeof p[k]!=='string'||!/^([01]\d|2[0-3]):[0-5]\d$/.test(p[k]))fail();
   if(p.reviewOpens>=p.reviewCloses||!Array.isArray(p.openMinutes)||!p.openMinutes.length||p.openMinutes.length>10||p.openMinutes.some(n=>!Number.isInteger(n)||n<1||n>1440))fail();

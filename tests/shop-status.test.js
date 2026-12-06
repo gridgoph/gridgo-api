@@ -78,6 +78,7 @@ test('pause expires at the exact hour or Manila midnight and preserves independe
 });
 test('printer demand uses a Manila daily budget, includes daytime and closed shops, and respects mute',()=>{
   const {store,client,profile}=setup();let serial=0;
+  store.settings.shopMoney={...store.settings.shopMoney,demandAlertsPerDay:2}; // An explicit stored budget wins over the default.
   const ping=(user=client,time=at('19:00'),location=profile.shop)=>pingPrinterDemand(store,user,{location},{at:time,id:p=>`${p}_${++serial}`});
   profile.availability.printerDemandPings=false;store.supplierProfiles[1].availability.printerDemandPings=false;
   assert.equal(ping(),false);profile.availability.printerDemandPings=true;
