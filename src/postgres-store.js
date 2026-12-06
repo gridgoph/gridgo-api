@@ -998,6 +998,21 @@ function orderedBy(rows, ...columns) {
 
 export async function loadStore(database) {
   if (!database.inTransaction()) return database.snapshot(() => loadStore(database));
+  return loadCompleteStore(database, false);
+}
+
+/**
+ * The same complete graph as loadStore without the write baseline (two deep
+ * copies of the whole store) that only save() consumes. saveStore refuses such
+ * a store, so a read that later tries to write fails loudly.
+ */
+export async function loadReadOnlyStore(database) {
+  if (!database.inTransaction()) return database.snapshot(() => loadReadOnlyStore(database));
+  return loadCompleteStore(database, true);
+}
+
+/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
+async function loadCompleteStore(database, readOnly) {
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
@@ -1006,7 +1021,9 @@ export async function loadStore(database) {
     legalPenaltyGate: await loadLegalPenaltyGate(database),
     supplierPerformanceLaunchedAt: (await database.query("SELECT launched_at FROM supplier_performance_launch WHERE singleton")).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query("SELECT launched_at FROM survey_launch WHERE singleton")).rows[0]?.launched_at || null,
+    writable: !readOnly,
   });
+  if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
   Object.defineProperty(store, "listOwnCatalogItems", {
     value: (params) => listOwnCatalogItems(database, params),
@@ -1833,12 +1850,14 @@ const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|resc
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
 // Team home/stats retain the full adapter: their first duplicate acceptance
 // currently depends on unsorted action iteration, which an index can change.
+// The shop app's Home polls. Their targeted graph is readShopHomeGraph.
+export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
 export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
+export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2970,6 +2989,55 @@ async function readOrderSubresource(database, graph, ids, pathname, { searchPara
  * Shared-device binding needs all sessions for this identity before selecting
  * a shop. No team action or PIN mutation is admitted to this read-only graph.
  */
+/**
+ * Shop app Home: /me/shop-status, /me/home-printer and /me/shop-chats for a
+ * shop owner on their own device. server.js sends team members and bound
+ * devices to the complete (read-only) graph instead, before this runs.
+ *
+ * Rows are read with the complete loader's own query and shape, filtered to:
+ * the shop's profile, service stop, settings and memberships; its money
+ * requests and whatever closes them (shopMoneyPaused); its ready verification
+ * documents (homeVerified); and the orders those handlers count or list:
+ * offers made to the shop (shopJobPerformance), orders it accepted
+ * (homePrinterStatus's weekly jobs) and its sent Express orders (the chat
+ * inbox), with those orders' clients and the chat attachments' files.
+ */
+async function readShopHomeGraph(database, graph, ids) {
+  const { loaded, read } = graph;
+  const rows = async (name, where, values) => {
+    const table = TABLES.find(row => row.name === name);
+    loaded[name] = (await database.query(orderReadQuery(table, where), values)).rows;
+  };
+  await read('platform_settings', 'WHERE singleton');
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($1::text[])', [ids]);
+  // Not read(): its profile projection adds facts the complete graph derives itself.
+  await rows('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
+  await rows('supplier_service_stops', 'WHERE supplier_id = ANY($1::text[])', [ids]);
+  await rows('shop_money_events', `WHERE supplier_id = ANY($1::text[]) OR (kind IN ('pay_confirmed','pay_offset')
+    AND data->>'requestId' IN (SELECT id FROM shop_money_events WHERE kind = 'pay_request' AND supplier_id = ANY($1::text[])))`, [ids]);
+  await rows('files', "WHERE owner_id = ANY($1::text[]) AND purpose = 'verification_document'", [ids]);
+  const accepted = ids.map(supplierId => JSON.stringify([{ state: 'accepted', supplierId }]));
+  // One branch per index: orders_shop_acceptance_supplier_idx,
+  // orders_express_events_checkout_idx and orders_supplier_state_idx.
+  await rows('orders', `WHERE id IN (
+    SELECT id FROM orders WHERE data ? 'shopAcceptance' AND data #>> '{shopAcceptance,supplierId}' = ANY($1::text[])
+    UNION ALL SELECT id FROM orders WHERE data #> '{expressOrder,events}' IS NOT NULL
+      AND data #> '{expressOrder,events}' @> ANY($2::jsonb[])
+    UNION ALL SELECT id FROM orders WHERE supplier_id = ANY($1::text[]) AND data->>'orderType' = 'express'
+      AND data #> '{expressOrder,events}' @> '[{"state":"sending"}]'::jsonb)`, [ids, accepted]);
+  await read('users', 'WHERE id = ANY($1::text[])', [[...new Set([...ids, ...loaded.orders.map(row => row.client_id)])]]);
+  const attachments = (await database.query(`SELECT DISTINCT unnest(attachment_file_ids) AS file_id
+    FROM client_shop_chat_messages WHERE supplier_id = ANY($1::text[])`, [ids])).rows.map(row => row.file_id);
+  if (attachments.length) {
+    const verification = loaded.files;
+    await rows('files', 'WHERE file_id = ANY($1::text[])', [attachments]);
+    const seen = new Set(loaded.files.map(row => row.file_id));
+    loaded.files = [...verification.filter(row => !seen.has(row.file_id)), ...loaded.files];
+  }
+  await rows('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+  return graph.finish();
+}
+
 async function readTeamRoute(graph, ids, pathname) {
   const { loaded, read } = graph;
   await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3030,6 +3098,18 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (SHOP_HOME_READ_PATHS.has(pathname)) {
+      // The server chose this owner graph from a team/worker preflight taken
+      // before this snapshot. Recheck both here: a device bound or a team
+      // membership added since then needs the complete graph, as before.
+      const { rows: [team] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id = ANY($1::text[]) AND session_hash = $2 AND expires_at IS NOT NULL) AS bound,
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+          AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked`, [ids, sessionHash || '']);
+      if (team.bound || team.linked) return loadReadOnlyStore(database);
+      return readShopHomeGraph(database, graph, ids);
+    }
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {
       if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
       // Legacy approved shops may have no signup or listings at all.

@@ -67,12 +67,14 @@ export function syncSupplierPerformance(store, { at, id, clockStore = store, ord
   let changed = false;
   const pending = [];
   const scope = orderIds && new Set(orderIds);
+  // Events are appended only after this scan, so one index answers every order.
+  const finished = new Set((store.supplierPerformanceEvents || []).filter(row => row.sourceKey === 'finish')
+    .map(row => JSON.stringify([row.orderId, row.supplierId])));
   const collect = (event) => { if (Date.parse(event.at) >= start && Date.parse(event.at) <= Date.parse(at)) pending.push(event); };
   for (const order of store.orders || []) {
     if (scope && !scope.has(order.id)) continue;
     if (order.supplierId && order.commercialCommittedAt && order.readyBy && order.state !== 'cancelled') {
-      const existing = (store.supplierPerformanceEvents || []).some(row => row.orderId === order.id
-        && row.supplierId === order.supplierId && row.sourceKey === 'finish');
+      const existing = finished.has(JSON.stringify([order.id, order.supplierId]));
       if (!existing && (!order.readyAt || Date.parse(order.readyAt) >= start)) {
         // Separate adoption clock for older active work; original dates and legacy clocks stay immutable.
         if (order.performanceClock?.supplierId !== order.supplierId) {
