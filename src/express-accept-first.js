@@ -8,6 +8,7 @@ import { PICKUP_PIN_VERSION } from './pickup-pin.js';
 import { createExpressDraft, createAskPriceOrder, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { manilaTimeLabel } from './shop-money-settings.js';
 import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
 import { clientPaymentSnapshot } from './shop-payment-method.js';
@@ -551,7 +552,8 @@ function pay(store, user, order, body, ctx) {
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
-    if (resubmit || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    // A replacement for a rejected receipt is another receipt: never cash that would release the shop.
+    if (resubmit || e.receiptReviewRequired || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     // Nothing has been handed over yet, so a stale amount is simply refused.
     if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';
@@ -575,13 +577,16 @@ function pay(store, user, order, body, ctx) {
       // The transfer may already be made for another amount: never settle it silently and never
       // release the print. Operations reviews both amounts by hand.
       installment.expectedAmountMinor = body.expectedAmountMinor;
+      e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
         expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
       order.state = 'initial_payment_review';
-    } else if (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor) {
+    } else if (!e.receiptReviewRequired && (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor)) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };
     } else {
       // GRIDGO checks receipts above the limit by hand; the shop's slot is held meanwhile.
+      // Once checked, every replacement is checked too, whatever the limit is when it is sent.
+      e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000) };
       order.state = 'initial_payment_review';
     }
@@ -592,8 +597,9 @@ function pay(store, user, order, body, ctx) {
   order.timeline.push({ at, state: order.state, by: user.id, note: body.method === 'cash_at_pickup' ? 'Client will pay cash at pickup.' : 'Client sent a QR payment receipt.' });
   audit(store, order, 'payment_chosen', { ...ctx, actorId: user.id, detail: { method: body.method } });
   (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
-    title: e.paymentRelease ? 'Start printing' : 'GRIDGO is checking the payment', body: e.paymentRelease?.method === 'cash_at_pickup'
-      ? 'The client pays cash at pickup.' : e.paymentRelease ? 'The client sent the payment.' : 'Hold the slot; GRIDGO confirms within minutes.', read: false });
+    ...(resubmit ? { title: 'New payment receipt', body: 'GRIDGO is checking the client\'s new receipt. Keep the order until it is confirmed; handover waits.' }
+      : { title: e.paymentRelease ? 'Start printing' : 'GRIDGO is checking the payment', body: e.paymentRelease?.method === 'cash_at_pickup'
+        ? 'The client pays cash at pickup.' : e.paymentRelease ? 'The client sent the payment.' : 'Hold the slot; GRIDGO confirms within minutes.' }), read: false });
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
   return order;
 }
@@ -620,14 +626,18 @@ export function acceptFirstAccepted(store, order, at) {
 }
 
 /**
- * Operations rejected a receipt that never released the shop (checked by hand, over the limit):
- * the order is back to awaiting payment, so the client gets a fresh Pay window to send a new one.
+ * Operations rejected an accept-first receipt that never released the shop (checked by hand):
+ * the order is back to awaiting payment, so the client gets a fresh Pay window to send a new one,
+ * and the shop holding the slot is told until when. Returns the new deadline, or null.
  */
-export function reopenExpressPayWindow(order, at) {
+export function reopenExpressPayWindow(store, order, { at, id }) {
   const e = order.expressOrder;
-  if (e?.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return;
+  if (!isAcceptFirst(order) || e.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return null;
   e.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
   delete e.paymentReview;
+  (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
+    title: 'Waiting for a new payment receipt', body: `GRIDGO could not confirm the payment. Hold the slot until ${manilaTimeLabel(e.payBy)}; the client may send a new receipt.`, read: false });
+  return e.payBy;
 }
 
 /** Cash at pickup: the shop's PIN entry confirms the cash and records GRIDGO's share. */

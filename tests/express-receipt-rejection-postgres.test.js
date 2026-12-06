@@ -97,6 +97,13 @@ for (const mode of ['instant', 'manual']) {
         assert.equal(expireExpressPayments(structuredClone(loaded), { at: at(600 + 299), id }), false);
         // The usual rule still applies: no new receipt by then and the attempt is cancelled.
         assert.equal(expireExpressPayments(structuredClone(loaded), { at: at(600 + 300), id }), true);
+        // The shop holding the slot and the client both learn the new deadline (08:15 in Manila).
+        const waiting = loaded.notifications.filter(row => row.userId === 'supplier' && row.orderId === orderId && row.at === rejectedAt);
+        assert.deepEqual(waiting.map(row => row.title), ['Waiting for a new payment receipt']);
+        assert.match(waiting[0].body, /8:15 AM/);
+        const told = loaded.notifications.filter(row => row.userId === 'client' && row.orderId === orderId && row.type === 'order_payment_rejected');
+        assert.equal(told.length, 1);
+        assert.match(told[0].body, /8:15 AM/);
       }
       const clientView = check(await late('client', 'GET', path), 200).order;
       assert.equal(clientView.payments.initial.status, 'not_submitted');
@@ -116,6 +123,10 @@ for (const mode of ['instant', 'manual']) {
         assert.equal(order.state, 'payment_authorized');
         assert.equal(order.expressOrder.paymentRelease.receiptRejected.resubmittedAt, rejectedAt);
         assert.equal(acceptFirstPickupPayment(order, {}), null);
+        // The shop hears about a replacement being checked, not a second "Start printing".
+        const shopNotes = loaded.notifications.filter(row => row.userId === 'supplier' && row.orderId === orderId).map(row => row.title);
+        assert.equal(shopNotes.filter(title => title === 'Start printing').length, 1, JSON.stringify(shopNotes));
+        assert.ok(shopNotes.includes('New payment receipt'), JSON.stringify(shopNotes));
       } else {
         // Over the limit the new receipt goes back to review; the shop is not told to print.
         assert.equal(order.state, 'initial_payment_review');
@@ -151,4 +162,35 @@ for (const mode of ['instant', 'manual']) {
       assert.deepEqual(after.shopLedger, before.shopLedger);
     });
   }
+}
+
+for (const fulfillmentMode of ['pickup', 'delivery']) {
+  test(`a checked ${fulfillmentMode} receipt stays checked when the instant limit rises before the resend`, { skip }, async t => {
+    const { db, orderId } = await placeOrder(t, { fulfillmentMode, instantMaxMinor: 100 });
+    const path = `/orders/${orderId}`;
+    const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+    const early = await apiForTest(t, domainClockEnv(at(30)));
+    check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
+    check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1' }), 200);
+    const late = await apiForTest(t, domainClockEnv(at(600)));
+    check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'Unreadable screenshot' }), 200);
+    // Super Admin raises the instant limit above this order's total before the client resends.
+    const settings = check(await late('admin', 'GET', '/settings'), 200);
+    check(await late('admin', 'PATCH', '/settings', { expectedVersion: settings.version, reason: 'Raise the instant limit',
+      expressCheckout: { manualQrInstantMaxMinor: 30000 } }), 200);
+    check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-SECOND', proofFileId: 'rr_proof_2' }), 200);
+    let loaded = await loadStore(db);
+    let order = loaded.orders.find(row => row.id === orderId);
+    assert.ok(order.totalMinor <= 30000);
+    // The replacement is still checked by hand: no release, no start notice, handover and dispatch wait.
+    assert.equal(order.state, 'initial_payment_review');
+    assert.equal(order.expressOrder.paymentRelease ?? null, null);
+    assert.equal(acceptFirstPickupPayment(order, {}), null);
+    const shopNotes = loaded.notifications.filter(row => row.userId === 'supplier' && row.orderId === orderId).map(row => row.title);
+    assert.equal(shopNotes.includes('Start printing'), false, JSON.stringify(shopNotes));
+    check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 200);
+    order = (await loadStore(db)).orders.find(row => row.id === orderId);
+    assert.equal(order.state, 'payment_authorized');
+    assert.equal(order.paymentStatus, 'paid');
+  });
 }

@@ -7144,6 +7144,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
       }
       const rejectedAt = now();
+      let retryBy = null;
       installment.status = "not_submitted";
       installment.reference = null;
       installment.proofFileId = null;
@@ -7163,7 +7164,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? "awaiting_initial_payment"
           : (order.moneyModelVersion === 1 ? "awaiting_downpayment" : "awaiting_initial_payment");
         order.paymentStatus = "unpaid";
-        reopenExpressPayWindow(order, rejectedAt);
+        retryBy = reopenExpressPayWindow(store, order, { at: rejectedAt, id });
       } else {
         order.paymentStatus = "initial_payment_confirmed";
       }
@@ -7183,7 +7184,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         detail: { amountMinor: installment.amountMinor, source: "manual_ops" },
         reason,
       });
-      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason });
+      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason, retryBy });
       queueOrderInvalidate(store, order, ["orders"]);
       await save(store);
       return send(res, 200, { order: await publicOrder(order, user, store) });

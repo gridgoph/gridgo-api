@@ -2076,15 +2076,21 @@ If Operations rejects a receipt that already released the shop, work continues,
 `paymentRelease.receiptRejected` is set, and handover waits. The installment is
 emptied to `not_submitted` with its `rejectedAt` and `rejectionReason`, as for any
 order. The client sends a new receipt to `/express/pay`: QR only, with no Pay
-window, and again after each rejection, one receipt pending at a time. Handover
-still waits until Operations confirms that new receipt, which clears
-`receiptRejected`.
+window, and again after each rejection, one receipt pending at a time. The shop
+is told "New payment receipt", not "Start printing" again. Handover still waits
+until Operations confirms that new receipt, which clears `receiptRejected`.
 
 If Operations rejects a receipt over the limit, the shop was never released. The
 order returns to `awaiting_initial_payment`, `paymentReview` is cleared, and a
-fresh five-minute `payBy` starts at the rejection. The client pays again through
-`/express/pay` with the order's payment options. If nothing is sent by then, the
-attempt is cancelled as above.
+fresh five-minute `payBy` starts at the rejection. The shop is told to hold the
+slot until then and the client's rejection notice names the same time. The
+client pays again through `/express/pay`. A receipt that went to review once
+records `expressOrder.receiptReviewRequired`, so every replacement is checked by
+hand too, whatever the instant limit or confirmation setting is when it is sent,
+and cash at pickup is refused (`409 express_cash_unavailable`). If nothing is
+sent by `payBy`, the attempt is cancelled as above. Only accept-first orders get
+the fresh window; a legacy after-acceptance Express order (A3, Plans) keeps its
+original `payBy`.
 
 An accept-first **delivery** moves to `ready_for_dispatch` or any rider state
 only once the payment is confirmed (`409 payment_required`). A receipt under the

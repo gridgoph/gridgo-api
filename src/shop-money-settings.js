@@ -49,6 +49,11 @@ export function manilaClock(at) {
   const local=new Date(Date.parse(at)+8*3600000).toISOString();
   return {date:local.slice(0,10),time:local.slice(11,16),weekday:new Date(local).getUTCDay()};
 }
+/** "8:15 AM" in Manila, for notices. */
+export function manilaTimeLabel(at) {
+  const [hour,minute]=manilaClock(at).time.split(':').map(Number);
+  return `${hour%12||12}:${String(minute).padStart(2,'0')} ${hour<12?'AM':'PM'}`;
+}
 export function businessDate(date,p) {
   return p.extraBusinessDates.includes(date)||(!p.holidays.includes(date)&&p.businessWeekdays.includes(new Date(date).getUTCDay()));
 }
