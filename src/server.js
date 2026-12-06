@@ -2575,8 +2575,8 @@ function openIssueOnOrder(store, orderId) {
 
 /** Simplified PRD state machine: who may trigger which transition. */
 const TRANSITIONS = {
-  draft: { submitted: ["client"] },
-  submitted: { needs_qa: ["ops_admin", "super_admin"] },
+  draft: { submitted: ["client"], cancelled: ["ops_admin", "super_admin"] },
+  submitted: { needs_qa: ["ops_admin", "super_admin"], cancelled: ["ops_admin", "super_admin"] },
   needs_qa: {
     client_correction: ["ops_admin", "super_admin"],
     proof_approval: ["ops_admin", "super_admin"],
@@ -2604,10 +2604,11 @@ const TRANSITIONS = {
     payment_authorized: ["supplier"],
     cancelled: ["ops_admin", "super_admin"],
   },
-  awaiting_checkout: { awaiting_initial_payment: ["client"], supplier_accepted: ["supplier"] },
-  awaiting_initial_payment: { supplier_accepted: ["supplier"] },
-  awaiting_downpayment: {},
-  downpayment_review: {},
+  awaiting_checkout: { awaiting_initial_payment: ["client"], supplier_accepted: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
+  awaiting_initial_payment: { supplier_accepted: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
+  awaiting_downpayment: { cancelled: ["ops_admin", "super_admin"] },
+  // Always has a receipt waiting, so a cancel is refused until Operations decides it.
+  downpayment_review: { cancelled: ["ops_admin", "super_admin"] },
   payment_authorized: { production: ["supplier"], cancelled: ["ops_admin", "super_admin"] },
   production: {
     ready_for_dispatch: ["supplier", "ops_admin", "super_admin"], // versioned photo/QA readiness; joint pickup inspection still required
@@ -2625,6 +2626,45 @@ const TRANSITIONS = {
   issue_window_open: {}, // expiry or explicit client confirmation; refund/claim holds block both
   completed: { payout_released: ["ops_admin", "super_admin"] },
 };
+
+/** Before any money: Operations may cancel these once no receipt waits and nothing is confirmed. */
+const UNPAID_CANCEL_STATES = ['draft', 'submitted', 'awaiting_checkout', 'awaiting_initial_payment', 'awaiting_downpayment', 'downpayment_review'];
+/**
+ * Confirming or rejecting a receipt on a cancelled order would reopen it (or decide money on it): refuse.
+ * A completed Express order may still carry the instant receipt it was handed over on, so only a cancel closes payment.
+ */
+function sendPaymentOrderCancelled(res, order, installment) {
+  return send(res, 409, {
+    error: "payment_order_cancelled",
+    message: "This order is cancelled, so its payment receipt cannot be confirmed or rejected here. Reconcile the transfer by hand.",
+    state: order.state,
+    installment,
+    status: order.payments?.[installment]?.status || null,
+  });
+}
+
+/** The installment whose receipt Operations has still to confirm or reject, if any. */
+function pendingPaymentDecision(order) {
+  return Object.entries(order.payments || {}).find(([, payment]) => payment?.status === 'pending_confirmation')?.[0] || null;
+}
+
+/**
+ * A staff cancel before payment. The transition already releases the voucher and member perk
+ * and writes the audit row; this tells the client why and closes an Express attempt the way
+ * the client's own cancel does, so a shop holding the slot stops.
+ */
+function closeUnpaidOrder(store, order, notified, { at, id }) {
+  if (notified.client && notified.created.includes(notified.client)) {
+    notified.client.body = `${notified.client.body} Reason: ${order.cancellationReason}`;
+  }
+  if (order.orderType !== 'express') return;
+  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
+  if (['pending', 'discussing'].includes(order.shopAcceptance?.status)) order.shopAcceptance.status = 'withdrawn';
+  if (order.shopAcceptance?.status === 'accepted' && !notified.created.some(row => row.userId === order.supplierId)) {
+    store.notifications.push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
+      title: 'Express request cancelled', body: 'GRIDGO cancelled this order before the client paid. Do not print it.', read: false });
+  }
+}
 
 async function custodyAppUpdateRequired(req, pathname) {
   const app = parseGridgoApp(req.headers['x-gridgo-app']);
@@ -7124,6 +7164,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
+      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (installment?.status === "confirmed") {
@@ -7204,6 +7245,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const installmentCode = paymentCodeForRoute(parts[4]);
       const order = store.orders.find((candidate) => candidate.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
+      if (order.state === "cancelled") return sendPaymentOrderCancelled(res, order, installmentCode);
       if (balanceNotRequired(res, order, installmentCode)) return;
       const installment = order.payments?.[installmentCode];
       if (!installment || installment.status !== "pending_confirmation") {
@@ -7707,6 +7749,22 @@ async function handleAuditedRequest(req, res, expectContinue) {
             message: "Say why this order is being cancelled. The client is told, and the record has to explain itself later.",
           });
         }
+        // A receipt still waiting would be stranded on a closed order: decide it first.
+        const pendingInstallment = isOps(user) && pendingPaymentDecision(order);
+        if (pendingInstallment) {
+          return send(res, 409, {
+            error: "payment_decision_pending",
+            message: "A payment receipt is waiting. Reject it if no matching transfer arrived, or confirm it and then cancel with a refund.",
+            installment: pendingInstallment,
+            basketId: basketForOrder(store, order.id)?.id || null,
+          });
+        }
+        if (isOps(user) && UNPAID_CANCEL_STATES.includes(order.state) && Object.values(order.payments || {}).some(payment => payment?.status === "confirmed")) {
+          return send(res, 409, {
+            error: "payment_confirmed_refund_required",
+            message: "This order has a confirmed payment. Cancel it through the refund request route.",
+          });
+        }
         // Refunding is still a manual transfer. This records the decision, who
         // made it and why -- it does not move money, and must not read as if it
         // has.
@@ -8105,7 +8163,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
       }
-      notifyOrderParties(store, order, { createId: id, at: order.updatedAt });
+      const notified = notifyOrderParties(store, order, { createId: id, at: order.updatedAt });
+      if (next === "cancelled" && UNPAID_CANCEL_STATES.includes(previousState)) closeUnpaidOrder(store, order, notified, { at: order.updatedAt, id });
       if (next === "needs_qa") {
         notifyOpsJobNeedsQa(store, order, { createId: id, at: order.updatedAt });
       }

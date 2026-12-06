@@ -191,7 +191,14 @@ suppliers/riders receive `403 forbidden` on basket routes.
 Payment mutation responses are `{basket}`. Confirmation moves active groups to
 `needs_qa` and marks their payment paid. Rejection moves them to
 `awaiting_initial_payment`; resubmission moves them to `initial_payment_review`.
-Payment reconciliation never restarts an already-cancelled group. Repeated
+Payment reconciliation never restarts an already-cancelled group. While the
+basket transfer waits for review, Operations cannot cancel a group (`409
+payment_decision_pending` with `basketId`); reject or confirm the basket first.
+After a rejection Operations may cancel an unpaid group ([Staff cancel before
+payment](OPERATIONAL_MODEL_V2_API.md#staff-cancel-before-payment)). One transfer
+still covers every group, so a basket with a cancelled group no longer accepts a
+new receipt (`409 basket_payment_unavailable`); Operations cancels the other
+unpaid groups too, and the client checks out again. Repeated
 confirm/reject without a pending payment returns `409 payment_not_pending`;
 repeated submission returns `409 payment_already_submitted`. Every action commits
 all group allocations, audit and notifications in one locked transaction.

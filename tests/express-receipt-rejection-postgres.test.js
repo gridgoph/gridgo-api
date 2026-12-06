@@ -302,3 +302,63 @@ test('a reopened Pay window offers only QR, with the current deadline and the re
   check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-SECOND', proofFileId: 'rr_proof_2' }), 200);
   assert.equal((await loadStore(db)).orders.find(row => row.id === orderId).state, 'initial_payment_review');
 });
+
+// Operations cancels an Express order the client never paid, but never over a receipt still waiting.
+for (const mode of ['instant', 'manual']) {
+  test(`Operations cannot cancel an Express order over a pending ${mode} receipt`, { skip }, async t => {
+    const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: mode === 'instant' ? 30000 : 100 });
+    const path = `/orders/${orderId}`;
+    const api = await apiForTest(t, domainClockEnv(at(30)));
+    assert.equal((await api('supplier', 'POST', `${path}/express/accept`, {})).status, 200);
+    assert.equal((await api('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-CANCEL', proofFileId: 'rr_proof_1' })).status, 200);
+    const refused = await api('ops', 'POST', `${path}/transition`, { state: 'cancelled', reason: 'Duplicate order' });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'payment_decision_pending');
+    const order = (await loadStore(db)).orders.find(row => row.id === orderId);
+    assert.equal(order.state, mode === 'instant' ? 'payment_authorized' : 'initial_payment_review');
+    assert.equal(order.payments.initial.status, 'pending_confirmation');
+  });
+}
+
+for (const shape of ['never paid', 'receipt rejected']) {
+  test(`Operations cancels an accepted Express order whose payment never came (${shape}); the shop holding the slot is told`, { skip }, async t => {
+    const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 100 });
+    const path = `/orders/${orderId}`;
+    const api = await apiForTest(t, domainClockEnv(at(30)));
+    assert.equal((await api('supplier', 'POST', `${path}/express/accept`, {})).status, 200);
+    if (shape === 'receipt rejected') {
+      assert.equal((await api('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-NONE', proofFileId: 'rr_proof_1' })).status, 200);
+      assert.equal((await api('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'No matching transfer arrived' })).status, 200);
+    }
+    let loaded = await loadStore(db);
+    let order = loaded.orders.find(row => row.id === orderId);
+    assert.equal(order.state, 'awaiting_initial_payment');
+    assert.equal(order.shopAcceptance.status, 'accepted');
+    const before = await money(db, orderId);
+
+    const cancelled = await api('admin', 'POST', `${path}/transition`, { state: 'cancelled', reason: 'The client stopped answering' });
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+    loaded = await loadStore(db);
+    order = loaded.orders.find(row => row.id === orderId);
+    assert.equal(order.state, 'cancelled');
+    assert.equal(order.cancelledBy, 'admin');
+    assert.ok(loaded.orderJobs.filter(job => job.orderId === orderId).every(job => job.state === 'cancelled'));
+    // No money moves: the payment rows stand, and the shop's unreleased entitlement nets to zero as on any cancel.
+    const after = await money(db, orderId);
+    assert.deepEqual({ payments: after.payments, allocations: after.allocations }, { payments: before.payments, allocations: before.allocations });
+    assert.equal(after.shopLedger.filter(row => row.kind === 'entitlement').reduce((sum, row) => sum + Number(row.owed), 0), 0);
+    const shopNotes = loaded.notifications.filter(row => row.userId === 'supplier' && row.orderId === orderId && row.at === at(30));
+    assert.ok(shopNotes.some(row => ['shop_job_cancelled', 'express_order'].includes(row.type) && /cancelled/i.test(row.title)), JSON.stringify(shopNotes));
+    const told = loaded.notifications.filter(row => row.userId === 'client' && row.orderId === orderId && row.type === 'order_cancelled');
+    assert.equal(told.length, 1);
+    assert.match(told[0].body, /Reason: The client stopped answering$/);
+
+    // The client cannot pay into the closed attempt, and a second cancel changes nothing.
+    const pay = await api('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-AFTER', proofFileId: 'rr_proof_2' });
+    assert.ok(pay.status === 409 || (await loadStore(db)).orders.find(row => row.id === orderId).expressOrder.lateReceipt, JSON.stringify(pay.body));
+    assert.equal((await api('ops', 'POST', `${path}/transition`, { state: 'cancelled', reason: 'Again' })).body.error, 'transition_not_allowed');
+    order = (await loadStore(db)).orders.find(row => row.id === orderId);
+    assert.equal(order.state, 'cancelled');
+    assert.notEqual(order.payments.initial.status, 'pending_confirmation');
+  });
+}

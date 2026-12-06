@@ -1105,7 +1105,7 @@ POST /orders/:id/payments/final_online/confirm
 { "note": "Reference matched Operations wallet" }
 ```
 
-Only Operations/Super Admin. Confirmation sets `status: "confirmed"`, actor/timestamp, and `confirmationSource: "manual_ops"`. Initial confirmation changes the order to `payment_authorized`; final-online confirmation marks online collection paid. Delivery is blocked until final online payment is confirmed or `not_required`.
+Only Operations/Super Admin. Confirm and reject refuse a `cancelled` order with `409 payment_order_cancelled` (`{state, installment, status}`) before looking at the receipt: deciding it would reopen the order or move money on it, so a receipt left on a cancelled order is reconciled by hand. A completed order keeps both routes, because an Express order can be handed over on an instant receipt that Operations has not yet decided. Confirmation sets `status: "confirmed"`, actor/timestamp, and `confirmationSource: "manual_ops"`. Initial confirmation changes the order to `payment_authorized`; final-online confirmation marks online collection paid. Delivery is blocked until final online payment is confirmed or `not_required`.
 
 Manual rejection:
 
@@ -1129,6 +1129,7 @@ Exact rejection errors:
 | 400 | `payment_rejection_reason_required` | `reason` is blank or missing; state the concrete payment problem and what the client must correct. |
 | 403 | `forbidden` | caller is not Operations or Super Admin. |
 | 404 | `order_not_found` | no order has that ID. |
+| 409 | `payment_order_cancelled` | the order is `cancelled`; the receipt cannot be decided here. Show it read-only and reconcile the transfer by hand. Also returned by confirm. |
 | 409 | `payment_not_pending` | installment has no submitted payment awaiting review; refresh before acting. |
 | 409 | `payment_already_confirmed` | installment is `confirmed`; accepted money cannot be reversed through this route and needs manual reconciliation. |
 | 409 | `balance_not_required` | the order was paid in full up front; its balance has nothing to pay. Also returned by submit and confirm. |
@@ -1571,6 +1572,20 @@ Fresh seed creates only reference data: taxonomy, catalog, zones, and settings. 
 ## Client refunds
 
 The [Client refunds contract](REFUNDS_API.md) defines the durable request/review/settlement/manual-payment ledger, exact route shapes, privacy, available-funds ceilings, filing deadline, reconciliation and screen follow-ups. `POST /orders/:id/refund-requests` immediately stops work and payouts; accepted-but-unstarted and no-replacement orders are eligible for full verified-collection refunds. Operations can also cancel `payment_authorized` and `approved_for_matching` orders with a reason through the ordinary transition route; cancellation itself sends no money.
+
+### Staff cancel before payment
+
+`POST /orders/:id/transition` with `{ "state": "cancelled", "reason": "Client-visible reason" }`, Operations or Super Admin only.
+
+| Order | Result |
+|---|---|
+| A receipt waits on any installment (`payments.*.status: "pending_confirmation"`, including a basket transfer) in any state | `409 payment_decision_pending` `{installment, basketId}`. Reject the receipt if no matching transfer arrived, or confirm it and cancel from quality check, where a refund can be filed. |
+| `draft`, `submitted`, `awaiting_checkout`, `awaiting_initial_payment` (never paid, or due again after a rejected receipt), `awaiting_downpayment`, `downpayment_review` with no receipt waiting, and no confirmed payment | `200 {order}`, state `cancelled` |
+| The same states with a confirmed payment | `409 payment_confirmed_refund_required`; use the refund request route. |
+| Blank reason | `400 cancellation_reason_required` |
+| Already `cancelled`, or a client, shop or rider | `409 transition_not_allowed` (or `403`) |
+
+The cancel records `cancelledAt`, `cancelledBy` and `cancellationReason`, writes the `order.transition` audit row with the actor and reason, and moves no money. Save upkeep releases a reserved voucher (no forfeit) and member perk as for every cancel. The client's "Your job was cancelled" notice ends with `Reason: <reason>`. A shop is told only if it had the job: an Express shop that accepted and was holding the slot gets the cancellation notice, the Express jobs are cancelled, and a pending acceptance is withdrawn. A later client receipt on the closed order is refused (`initial_payment_not_available`), or kept as an Express late receipt for Operations. Test Operations can cancel review orders only.
 
 Settlements supersede unpaid original milestones without changing their amounts or marking them paid. The separate `supplierSettlementPayouts` array appears alongside milestones for the owning supplier and Operations, with a manual exact-amount release using shop QR, reference and receipt. Refunds never recover an already released stage or rider earnings, never redeem Pilot Credits as cash, and never clear independent claims.
 

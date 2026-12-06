@@ -777,6 +777,9 @@ test("cancelling an order records who ended it and why, and refuses to do so sil
     const bare = await cancel({});
     assert.equal(bare.status, 400, JSON.stringify(bare.body));
     assert.equal(bare.body.error, "cancellation_reason_required");
+    // The checkout receipt is decided first; a cancel never strands it.
+    const rejected = await call(`/orders/${orderId}/payments/initial/reject`, { method: "POST", subject: "clerk_ops", body: { reason: "No matching transfer arrived" } });
+    assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
 
     const done = await cancel({ reason: "Client cannot supply print-ready artwork" });
     assert.equal(done.status, 200, JSON.stringify(done.body));
@@ -3628,4 +3631,231 @@ test('separate shop deliveries persist through PostgreSQL, read back on the targ
   const combined = await call(split, { method: 'PUT', body: { split: 'none' } });
   assert.equal(combined.body.cart.groups.length, 1);
   assert.equal((await database.query('SELECT count(*)::int AS n FROM client_cart_lines WHERE cart_id = $1 AND delivery_key IS NOT NULL', [cart.id])).rows[0].n, 0);
+});
+
+// Operations cancels an order whose payment never came; a receipt waiting on a decision is
+// never stranded on a closed order (docs/OPERATIONAL_MODEL_V2_API.md#staff-cancel-before-payment).
+async function withSuperAdmin(database) {
+  await database.transaction(async () => {
+    const store = await loadStore(database);
+    store.users.push({ id: "user_admin", clerkUserId: "clerk_admin", email: "admin@gridgo.test", name: "Admin", role: "super_admin", createdAt: AT });
+    store.userRoleMemberships.push({ userId: "user_admin", role: "super_admin", createdAt: AT });
+    await saveStore(database, store);
+  });
+}
+const moneyRows = async (database, orderId) => (await database.query(
+  "SELECT code, amount_minor::bigint AS amount, status FROM order_payments WHERE order_id=$1 ORDER BY code", [orderId])).rows;
+
+test("Operations cannot cancel over a pending receipt, and can cancel once the receipt is rejected", { skip: !DATABASE_URL }, async (t) => {
+  const { call, database, orderId } = await placedOrder(t);
+  const as = (subject) => (path, body = {}) => call(path, { method: "POST", subject, body });
+  const ops = as("clerk_ops");
+  const cancel = (subject, body = { state: "cancelled", reason: "The client never paid" }) => as(subject)(`/orders/${orderId}/transition`, body);
+
+  // The receipt from checkout is still waiting: decide it first.
+  const waiting = await cancel("clerk_ops");
+  assert.equal(waiting.status, 409, JSON.stringify(waiting.body));
+  assert.equal(waiting.body.error, "payment_decision_pending");
+  assert.equal(waiting.body.installment, "initial");
+  assert.equal(waiting.body.basketId, null);
+  assert.equal((await loadStore(database)).orders.find(row => row.id === orderId).state, "initial_payment_review");
+
+  assert.equal((await ops(`/orders/${orderId}/payments/initial/reject`, { reason: "No matching transfer arrived" })).status, 200);
+  const before = await moneyRows(database, orderId);
+  assert.equal((await loadStore(database)).orders.find(row => row.id === orderId).state, "awaiting_initial_payment");
+
+  // A reason is required; the client and the shop cannot use this cancel.
+  const blank = await cancel("clerk_ops", { state: "cancelled", reason: "  " });
+  assert.equal(blank.status, 400);
+  assert.equal(blank.body.error, "cancellation_reason_required");
+  for (const subject of ["clerk_client", "clerk_supplier_a", "clerk_rider"]) {
+    const refused = await cancel(subject);
+    assert.ok([403, 409].includes(refused.status), `${subject} ${JSON.stringify(refused.body)}`);
+    assert.notEqual(refused.body.error, "payment_decision_pending");
+  }
+
+  const cancelled = await cancel("clerk_ops");
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.order.state, "cancelled");
+  assert.equal(cancelled.body.order.cancellationReason, "The client never paid");
+  const store = await loadStore(database);
+  const order = store.orders.find(row => row.id === orderId);
+  assert.equal(order.cancelledBy, "user_ops");
+  // No money moves: the payment rows are exactly as the rejection left them.
+  assert.deepEqual(await moneyRows(database, orderId), before);
+  assert.equal(order.payments.initial.status, "not_submitted");
+  const told = store.notifications.filter(row => row.userId === "user_client" && row.orderId === orderId && row.type === "order_cancelled");
+  assert.equal(told.length, 1);
+  assert.match(told[0].body, /Reason: The client never paid$/);
+  // The shop never saw this unpaid order, so it is not told.
+  assert.equal(store.notifications.some(row => row.userId === "supplier_a" && row.orderId === orderId && row.type === "shop_job_cancelled"), false);
+  const audit = store.auditLog.filter(row => row.entityId === orderId && row.action === "order.transition" && row.after?.state === "cancelled");
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].actorId, "user_ops");
+  assert.equal(audit[0].reason, "The client never paid");
+
+  // Idempotent: a second cancel changes nothing.
+  const again = await cancel("clerk_ops");
+  assert.equal(again.status, 409);
+  assert.equal(again.body.error, "transition_not_allowed");
+  // The closed order takes no new receipt and no decision.
+  const late = await as("clerk_client")(`/orders/${orderId}/payments/initial/submit`, { method: "qr_manual", reference: "QR-LATE", proofFileId: "file_qr" });
+  assert.equal(late.status, 409);
+  assert.equal(late.body.error, "initial_payment_not_available");
+  for (const decision of ["confirm", "reject"]) {
+    const closed = await ops(`/orders/${orderId}/payments/initial/${decision}`, { reason: "Too late" });
+    assert.equal(closed.status, 409, JSON.stringify(closed.body));
+    assert.equal(closed.body.error, "payment_order_cancelled");
+    assert.equal(closed.body.state, "cancelled");
+  }
+  assert.equal((await loadStore(database)).orders.find(row => row.id === orderId).state, "cancelled");
+});
+
+test("a receipt left pending on an already-cancelled order is refused with a code, not a server error", { skip: !DATABASE_URL }, async (t) => {
+  // The shape a cancel from initial_payment_review left behind before this guard.
+  const { call, database, orderId } = await placedOrder(t);
+  await database.transaction(async () => {
+    const store = await loadStore(database);
+    Object.assign(store.orders.find(row => row.id === orderId), { state: "cancelled", cancelledAt: AT, cancelledBy: "user_ops", cancellationReason: "Duplicate order" });
+    await saveStore(database, store);
+  });
+  for (const decision of ["confirm", "reject"]) {
+    const closed = await call(`/orders/${orderId}/payments/initial/${decision}`, { method: "POST", subject: "clerk_ops", body: { reason: "No transfer" } });
+    assert.equal(closed.status, 409, JSON.stringify(closed.body));
+    assert.equal(closed.body.error, "payment_order_cancelled");
+    assert.equal(closed.body.status, "pending_confirmation");
+  }
+  const order = (await loadStore(database)).orders.find(row => row.id === orderId);
+  assert.equal(order.state, "cancelled");
+  assert.equal(order.payments.initial.status, "pending_confirmation");
+});
+
+test("Operations and Super Admin cancel every unpaid state; a pending or confirmed payment refuses", { skip: !DATABASE_URL }, async (t) => {
+  const { call, database, orderId } = await placedOrder(t);
+  await withSuperAdmin(database);
+  assert.equal((await call(`/orders/${orderId}/payments/initial/reject`, { method: "POST", subject: "clerk_ops", body: { reason: "No transfer" } })).status, 200);
+  const baseline = await loadStore(database);
+  const original = structuredClone(baseline.orders.find(row => row.id === orderId));
+  const reset = async (patch, payments) => database.transaction(async () => {
+    const store = await loadStore(database);
+    const index = store.orders.findIndex(row => row.id === orderId);
+    store.orders[index] = { ...structuredClone(original), ...patch };
+    if (payments) store.orders[index].payments.initial = { ...store.orders[index].payments.initial, ...payments };
+    await saveStore(database, store);
+  });
+  const cases = [
+    ["draft", "clerk_ops"], ["submitted", "clerk_admin"], ["awaiting_checkout", "clerk_ops"],
+    ["awaiting_initial_payment", "clerk_admin"], ["awaiting_downpayment", "clerk_ops"], ["downpayment_review", "clerk_admin"],
+  ];
+  for (const [state, subject] of cases) {
+    await reset({ state });
+    const done = await call(`/orders/${orderId}/transition`, { method: "POST", subject, body: { state: "cancelled", reason: `Unpaid at ${state}` } });
+    assert.equal(done.status, 200, `${state} ${JSON.stringify(done.body)}`);
+    const order = (await loadStore(database)).orders.find(row => row.id === orderId);
+    assert.equal(order.state, "cancelled");
+    assert.equal(order.cancelledBy, subject === "clerk_ops" ? "user_ops" : "user_admin");
+  }
+  await reset({ state: "downpayment_review" }, { status: "pending_confirmation", reference: "DP-1", submittedAt: AT });
+  const pending = await call(`/orders/${orderId}/transition`, { method: "POST", subject: "clerk_ops", body: { state: "cancelled", reason: "Unpaid" } });
+  assert.equal(pending.status, 409);
+  assert.equal(pending.body.error, "payment_decision_pending");
+  await reset({ state: "awaiting_initial_payment" }, { status: "confirmed", confirmedAt: AT, confirmedBy: "user_ops", confirmationSource: "manual_ops" });
+  const paid = await call(`/orders/${orderId}/transition`, { method: "POST", subject: "clerk_ops", body: { state: "cancelled", reason: "Unpaid" } });
+  assert.equal(paid.status, 409, JSON.stringify(paid.body));
+  assert.equal(paid.body.error, "payment_confirmed_refund_required");
+});
+
+test("a cancel racing a receipt or a confirmation never leaves a receipt pending on a cancelled order", { skip: !DATABASE_URL }, async (t) => {
+  const { call, database, orderId } = await placedOrder(t);
+  const post = (subject, path, body) => call(path, { method: "POST", subject, body });
+  const cancel = () => post("clerk_ops", `/orders/${orderId}/transition`, { state: "cancelled", reason: "The client never paid" });
+  const consistent = async () => {
+    const order = (await loadStore(database)).orders.find(row => row.id === orderId);
+    assert.ok(!(order.state === "cancelled" && order.payments.initial.status === "pending_confirmation"), JSON.stringify(order.payments.initial));
+    return order;
+  };
+  // Cancel against a confirmation of the pending receipt.
+  const [cancelled, confirmed] = await Promise.all([cancel(), post("clerk_ops", `/orders/${orderId}/payments/initial/confirm`, {})]);
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  // Either the cancel saw the pending receipt, or it ran after the confirm through the paid-order cancel.
+  assert.ok((cancelled.status === 409 && cancelled.body.error === "payment_decision_pending") || cancelled.status === 200, JSON.stringify(cancelled.body));
+  await consistent();
+
+  // Cancel against the client sending a receipt again after a rejection.
+  const second = await placedOrder(t);
+  const post2 = (subject, path, body) => second.call(path, { method: "POST", subject, body });
+  assert.equal((await post2("clerk_ops", `/orders/${second.orderId}/payments/initial/reject`, { reason: "No transfer" })).status, 200);
+  const [stop, resend] = await Promise.all([
+    post2("clerk_ops", `/orders/${second.orderId}/transition`, { state: "cancelled", reason: "The client never paid" }),
+    post2("clerk_client", `/orders/${second.orderId}/payments/initial/submit`, { method: "qr_manual", reference: "QR-AGAIN", proofFileId: "file_qr" }),
+  ]);
+  const order = (await loadStore(second.database)).orders.find(row => row.id === second.orderId);
+  if (stop.status === 200) {
+    assert.equal(resend.body.error, "initial_payment_not_available");
+    assert.equal(order.state, "cancelled");
+    assert.equal(order.payments.initial.status, "not_submitted");
+  } else {
+    assert.equal(stop.body.error, "payment_decision_pending");
+    assert.equal(resend.status, 200, JSON.stringify(resend.body));
+    assert.equal(order.state, "initial_payment_review");
+  }
+});
+
+test("a pending balance receipt blocks the paid-order cancel until Operations decides it", { skip: !DATABASE_URL }, async (t) => {
+  const { call, database, orderId } = await placedOrder(t, { downpaymentPercent: 75 });
+  const post = (subject, path, body = {}) => call(path, { method: "POST", subject, body });
+  assert.equal((await post("clerk_ops", `/orders/${orderId}/payments/initial/confirm`)).status, 200);
+  assert.equal((await post("clerk_client", `/orders/${orderId}/payments/final_online/submit`, { method: "qr_manual", reference: "QR-BAL", proofFileId: "file_qr" })).status, 200);
+  const cancel = () => post("clerk_ops", `/orders/${orderId}/transition`, { state: "cancelled", reason: "Client asked to stop" });
+  const waiting = await cancel();
+  assert.equal(waiting.status, 409);
+  assert.equal(waiting.body.error, "payment_decision_pending");
+  assert.equal(waiting.body.installment, "final_online");
+  assert.equal((await post("clerk_ops", `/orders/${orderId}/payments/final_online/reject`, { reason: "No transfer" })).status, 200);
+  // The existing paid-order cancel from quality check still works; a refund is filed separately.
+  const cancelled = await cancel();
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  assert.equal(cancelled.body.order.payments.initial.status, "confirmed");
+  const closed = await post("clerk_ops", `/orders/${orderId}/payments/final_online/confirm`);
+  assert.equal(closed.status, 409);
+  assert.equal(closed.body.error, "payment_order_cancelled");
+  assert.equal((await loadStore(database)).orders.find(row => row.id === orderId).state, "cancelled");
+});
+
+test("a basket group cannot be cancelled over the basket receipt; an unpaid group cancel closes the basket payment", { skip: !DATABASE_URL }, async (t) => {
+  const database = createDatabase({ DATABASE_URL });
+  t.after(() => database.close());
+  await fixture(database);
+  const instance = await startApi();
+  t.after(async () => { instance.child.kill('SIGTERM'); await new Promise((resolve) => instance.child.once('exit', resolve)); });
+  const call = (pathname, options = {}) => request(instance.api, pathname, { subject: 'clerk_client', ...options });
+  const post = (pathname, body = {}, subject = 'clerk_ops') => call(pathname, { method: 'POST', subject, body });
+  const created = await post('/me/carts', { deadline: new Date(Date.now() + 90 * 86400000).toISOString(),
+    defaultDropoff: { lat: 7.08, lng: 125.62, label: 'Destination' } }, 'clerk_client');
+  const cartId = created.body.cart.id;
+  for (const suffix of ['a', 'b']) {
+    const added = await post(`/me/carts/${cartId}/lines`, { catalogItemId: `item_supplier_${suffix}`, quantity: 1, optionIds: [], artworkFileId: 'file_art' }, 'clerk_client');
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+  }
+  const placed = await post(`/me/carts/${cartId}/checkout`, { payment: { method: 'qr_manual', reference: 'BASKET-CANCEL', proofFileId: 'file_qr' } }, 'clerk_client');
+  assert.equal(placed.status, 201, JSON.stringify(placed.body));
+  const { basket } = placed.body;
+  const [first, second] = basket.groups.map(group => group.orderId);
+  const cancel = (orderId) => post(`/orders/${orderId}/transition`, { state: 'cancelled', reason: 'The client never paid' });
+
+  const waiting = await cancel(first);
+  assert.equal(waiting.status, 409, JSON.stringify(waiting.body));
+  assert.equal(waiting.body.error, 'payment_decision_pending');
+  assert.equal(waiting.body.basketId, basket.id);
+  assert.equal((await post(`/baskets/${basket.id}/payment/reject`, { reason: 'No matching transfer arrived' })).status, 200);
+
+  assert.equal((await cancel(first)).status, 200);
+  // One transfer still covers both groups, so it is no longer accepted.
+  const resend = await post(`/baskets/${basket.id}/payment/submit`, { method: 'qr_manual', proofFileId: 'file_qr', reference: 'BASKET-AGAIN' }, 'clerk_client');
+  assert.equal(resend.status, 409, JSON.stringify(resend.body));
+  assert.equal(resend.body.error, 'basket_payment_unavailable');
+  assert.equal((await cancel(second)).status, 200);
+  const store = await loadStore(database);
+  assert.deepEqual([first, second].map(id => store.orders.find(row => row.id === id).state), ['cancelled', 'cancelled']);
+  assert.equal(store.baskets.find(row => row.id === basket.id).payment.status, 'not_submitted');
 });
