@@ -318,7 +318,11 @@ test("a renamed row shows in the client label; only renamable rows take a name",
     ["Xerox (Whiteprint, B&W lines) / A1", "Whiteprint (colour lines) / A1", "Blueprint (Blue paper) / A1"]);
   assert.deepEqual(pub.table.rows.map((r) => [r.key, r.shopName]), [["whiteprint_bw", "Xerox"], ["whiteprint_colour", null], ["blue_ink", null], ["blue_paper", "Blueprint"]]);
   assert.equal(pub.unitName, "sheet");
-  assert.equal(pub.express.enabled ?? pub.express, false, "Express price rows come with the Express release");
+  assert.equal(pub.express.enabled ?? pub.express, true, "a Plans table sells on Express (S3)");
+  assert.deepEqual(listing.expressPricing, { plans: {
+    whiteprint: { a1: { bw: 3000, colour: 4000 }, "24x36": { bw: 3000, colour: 4000 } },
+    blue_paper: { a1: { blue: 6000 }, "24x36": { blue: 6000 } },
+  } });
   assert.equal(listing.turnaroundMinutes, 60);
 
   for (const rowNames of [{ a6: "Small" }, { nope: "x" }, { blue_paper: "x".repeat(31) }, { blue_paper: 5 }, ["Blueprint"]]) {
@@ -390,7 +394,7 @@ test("an approved Documents or Plans table is Express-only: never a regular orde
     assert.equal(listing.reviewStatus, "approved");
     assert.equal(publicCatalogItem(s, listing), null, serviceId);
     assert.ok(catalogItemBlockers(s, listing, { publicOnly: true }).includes("express_only"), serviceId);
-    assert.equal(listing.express, false, "and not Express either until the Express release");
+    assert.equal(listing.express, true, "its boxes are its Express prices (S3)");
     held.push(listing);
   }
   assert.ok(publicCatalogItem(s, s.catalogItems.find((i) => i.id === "item_docs")), "existing regular Documents untouched");

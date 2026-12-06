@@ -12,9 +12,11 @@
  * Only the listing being saved is written. Nothing converts, rewrites or
  * re-snapshots another listing. The save goes through today's template review
  * rules: a new listing starts pending, and every shop save of an existing one
- * reopens the price check while its approved version keeps selling. Acting on
- * a service's `goLive` (auto-approve) is a later release, and so are Express
- * price rows, accepted files and staff edits.
+ * reopens the price check while its approved version keeps selling. A
+ * Documents or Plans table also writes the listing's Express price rows from
+ * the same boxes (S3, src/add-products-express.js); they go live with the
+ * listing's approval. Acting on a service's `goLive` (auto-approve), accepted
+ * files and staff edits are later releases.
  *
  * Contract: docs/PRODUCT_TEMPLATES_API.md#saving-a-price-table-v2-body.
  */
@@ -27,6 +29,7 @@ import { resolveCategoryCode } from "./taxonomy.js";
 import { manilaDay } from "./shop-availability.js";
 import { bumpVersion } from "./supplier-catalog.js";
 import { startListingReview, listingSnapshot } from "./catalog-review-state.js";
+import { expressBoxes, expressPricingFromTable, tableExpressFields } from "./add-products-express.js";
 
 export const ADD_PRODUCTS_MAX_PRICES = 200;
 const BODY_FIELDS = ["addProductsServiceId", "supplierServiceId", "expectedVersion", "prices", "unit", "minimumOrder", "rowNames", "readyTime"];
@@ -275,8 +278,10 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     minimumLengthMilli: null,
     printerMaxWidthFeet: null,
     minimumOrderQuantity,
-    // Express price rows from the table are a later release.
-    express: item.express === true,
+    // Documents and Plans: the table's boxes are the listing's Express prices (S3).
+    ...(service.express
+      ? { expressPricing: expressPricingFromTable(service, rows), ...tableExpressFields(item) }
+      : { express: item.express === true }),
     ...productionTimeFields(productionTime, shopProductionDayMinutes(store, supplierId)),
   });
   item.templateData = {
@@ -284,6 +289,8 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     addProductsServiceVersion: service.version,
     // Documents and Plans tables are Express-only (CEO Q7); a regular order never sells them.
     addProductsExpress: service.express ?? null,
+    // Which Express rows each box writes, as saved (src/add-products-express.js).
+    ...(service.express ? { expressBoxes: expressBoxes(service, rows) } : {}),
     managed: true,
     priceOnly: !store.catalogOptionGroups.some((g) => g.catalogItemId === item.id && g.kind === "addon"),
     // The v1 unit word older clients read as templateUnit.
@@ -343,7 +350,8 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     action: "template_product.save",
     entityType: "supplier_catalog_item",
     entityId: item.id,
-    detail: { addProductsServiceId: service.id, unitName: unit.unitName, priceCheck: item.templateData.priceCheck },
+    detail: { addProductsServiceId: service.id, unitName: unit.unitName, priceCheck: item.templateData.priceCheck,
+      ...(service.express ? { expressPricing: structuredClone(item.expressPricing) } : {}) },
   });
   templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
   return item;

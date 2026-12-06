@@ -1167,10 +1167,98 @@ subsequent checkout total for unchanged inputs. Mixed page rates set
 Never rebuild the total from that display rate. Legacy GET without files retains
 its released response and cannot quote a cheapest total.
 
+### Express prices from an Add products table
+
+Server part 3 of Add products (gridgo-supplier#347). A shop's v2 table save
+of Document printing or Plans (`docs/PRODUCT_TEMPLATES_API.md#express-from-the-table`)
+writes that listing's `expressPricing` from the boxes it filled, so the table is
+the one place the shop enters those prices. Only that listing is written.
+
+- **Documents:** B&W, Light colour and Full colour write `bw`, `light` and
+  `full` for the paper of their column. Each tier is stored only where its box
+  is filled; a paper with no filled box has no row and is not offered (A3 only
+  when filled). A prepared file needs a box for each tier its pages print in,
+  and only those: a light-only file needs only the Light colour box, Full
+  colour is needed only for full-colour pages and B&W only for black-and-white
+  pages. Before the pages are prepared (no ready preview: the card's pending
+  read, or a failed preparation that charges the whole file at one rate) a
+  colour file needs the Full colour box and a black-and-white one the B&W box,
+  because that whole-file rate is what it is charged; the card and the later
+  quote use the same rule. The file-less location directory offers a paper
+  where any of its tiers is filled. An empty box is never priced from another
+  tier, the listing's options or the platform rates.
+- **Plans:** each row writes its plan type and ink, each column every size of
+  its pair: A2 and `20x30`, A1 and `24x36`, `30x40`, A0 and `36x42` (the sheet
+  Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
+  `36x42` is a new exact paper for Plans requests (see Plans below).
+- **Ready time:** the table's Express ready time (15/30/60/120 minutes, Plans
+  also Same day) is the listing's production time; the map's `readyAt` and the
+  draft's `shop.readyAt` count it from now within the shop's hours.
+- **Review:** the prices go live when Operations approves the listing, as any
+  `expressPricing` change does; until then the approved prices (or nothing, for
+  a new listing) keep quoting. The ready time and `express` switch apply at
+  once, but a table listing is on Express only while its approved version has
+  price rows. A hidden or suspended listing, a service line that is not live, or
+  an account hold keeps it off Express as for every listing.
+
+**A shop that also has an older Express listing (table first, decided 6 Dec
+2026).** Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. The older listing is never changed.
+
+- A `catalogItemId` sent with a file is only a hint: the rule always applies
+  over the shop's listings. Naming the older listing for a file the table
+  prices gives the table; naming the table for a file it cannot fully price
+  gives the older listing that can (same card, ready time and charge as the
+  unnamed request). One function decides it (`expressListingForFile`), for the
+  map card, the quote and the draft; checkout keeps the draft's listing.
+- A mixed file with a tier the table leaves empty (e.g. a light page with Light
+  colour empty) is priced whole by the older listing when it can price every
+  page, so the card, the stored page charges and the total all come from that
+  one listing. If no listing can price the whole file, the shop is not offered
+  for it.
+- No borrowing across a table: a table's rows are never lent to another
+  listing's quote, and a table never borrows a tier from another listing. Older
+  listings of one service may still lend each other B&W or colour rates as
+  before this release.
+- So a paper or tier the shop left empty in its table can still be offered at
+  the older listing's price, until the shop hides that listing (or the app's
+  Replace step exists).
+- The map lists the table listing first in `catalogItemIds`. The file-less
+  map's `readyAt` uses the table's ready time; each quoted card's `readyAt`,
+  night-window check and `price` are those of the listing that does the work
+  for that file, which checkout then charges. A shop with only older listings
+  answers exactly as before.
+
+**Ask price.** A shop whose table for a product is genuinely approved with
+Express price rows (its approved version, also while a revision is under
+review) is established for every Ask price key of that product, priced or
+left empty, so it is never an Ask price pin for it. A table saved before this
+release (approved, `express` false, no rows) is not established.
+
+**The switch.** `addProducts.enabled` is a true off switch for all of this.
+While it is off, no table can be saved and every Express route answers as
+before this release: table listings take no part in Express pricing, listing
+order, ready time or Ask price (even an approved table with Express rows saved
+while the switch was on), clients get the older listing's approved price, and
+a shop with only a table listing is off Express; `36x42` is refused with
+`400 invalid_express_plan` on preview, map, draft and Ask price. A switched-off
+table reads exactly as an earlier table (saved before this release) does: an
+unavailable shop row or pin says `express_off`, and the owner's Ask price form
+is never prefilled from it. One predicate,
+`tableListingTakesPartInExpress(settings, item)` in
+`src/add-products-express.js`, is the only way an Express read learns that a
+table listing is an Express listing (its flag, rows and table branches go
+through `expressFlag`, `expressPricingOf` and `expressTableListing`). Nothing is
+rewritten in either direction: turned on again, the table listing returns
+exactly as saved and approved.
+
 ### Plans
 
 New Plans requests use `productType:"plans"`, `planType:"whiteprint"|"blue_ink"|
-"blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0`.
+"blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0 | 36x42`
+(`36x42` inches, only while `addProducts.enabled` is on, and priced only by
+shops whose Add products table fills its A0 box; migration `1796570000000`
+widens the price-row check, and print preparation covers a full 36x42 sheet).
+The catalogue's `expressPricing` field does not take `36x42`.
 Orientation defaults to Auto, and sides must be One. Whiteprint accepts
 `colour:"bw"|"colour"`; Blue ink and Blue paper require `colour:"blue"` and convert
 all marks to blue ink. Blue paper uses a blue viewer backdrop; unmarked areas in
@@ -1911,7 +1999,9 @@ is all or nothing: a shop is an Ask price pin for a request only when none of
 its files is quoted by one of the shop's approved public listings and none of
 its products (Documents A4/Short/Long, A3, or one Plans type, size and ink) has
 an established Ask price listing at the shop, in any review state (approved, a
-revision waiting for review or sent back, Express off). A mixed request, partly
+revision waiting for review or sent back, Express off). An ever-approved Add
+products table of the product (Document printing or Plans) establishes all of
+that product's keys, including papers and sizes it left empty. A mixed request, partly
 priced at the shop, has no Ask price pin there and its send is refused; the
 client sends the unpriced part on its own. The map groups the files under the
 request's product type, as the send does. Review-data clients and shops match only each
