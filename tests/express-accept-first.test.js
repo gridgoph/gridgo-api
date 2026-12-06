@@ -248,6 +248,10 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   Object.assign(order.payments.initial, { status: 'not_submitted', reference: null, proofFileId: null, submittedAt: null, rejectedAt: later(90) });
   order.expressOrder.paymentRelease.receiptRejected = { at: later(90), reason: 'Amount does not match' };
   ctx.store.files.push({ fileId: 'file_qr3', ownerId: ctx.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
+  // A cancelled order takes no new receipt, even with the rejection still marked.
+  order.state = 'cancelled';
+  await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(95)), e => e.code === 'express_payment_not_due');
+  order.state = 'ready_for_dispatch';
   await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(100));
   assert.equal(order.payments.initial.status, 'pending_confirmation');
   await assert.rejects(ctx.express('pickup', ctx.shop('shop_a'), order.id, { code: order.expressOrder.pickupCode }, later(120)), e => e.code === 'payment_required');

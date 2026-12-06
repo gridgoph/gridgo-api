@@ -535,7 +535,8 @@ function lateReceipt(store, user, order, body, ctx) {
 function pay(store, user, order, body, ctx) {
   const { at, id } = ctx, e = order.expressOrder, installment = order.payments?.initial;
   // Operations' rejection empties the installment (`not_submitted`, as for every order) and marks the release.
-  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'not_submitted' && installment.rejectedAt === e.paymentRelease.receiptRejected.at;
+  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'not_submitted' && installment.rejectedAt === e.paymentRelease.receiptRejected.at
+    && order.state !== 'cancelled' && order.shopAcceptance?.status === 'accepted';
   // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
   if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
     && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
