@@ -52,58 +52,46 @@ function configListing(config, item) {
   return !isQuoteListing(item) && item.subcategoryCode === config.subcategoryCode && config.pricingUnits.includes(item.pricingUnit);
 }
 
-// Whether this listing quotes the print the way the client's quote does.
-function quotesPrint(store, item, config, print, clientId, at) {
-  if (print.layout != null && !listingPrintLayouts(item).includes(print.layout)) return false;
-  try {
-    if (isExpressPrintV2(print)) {
-      const file = (store.files || []).find(row => row.fileId === print.fileId && row.ownerId === clientId && row.state === 'ready');
-      return Boolean(file && expressV2Selection(store, item, print, config.type, file, at));
-    }
-    return positive(expressCatalogOptions(store, item, { ...print, productType: config.type }, { ownPrice: true }).rateMinor);
-  } catch (error) {
-    if (error.status) return false;
-    throw error;
-  }
-}
-
 function hasLivePrice(store, supplierId, config, files, at, clientId) {
   const listings = store.catalogItems.filter(item => item.supplierId === supplierId && listingExpress(item)
     && configListing(config, item) && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
   if (!files?.length && config.pricePath) {
     return listings.some(item => Object.keys(item.expressPricing?.[config.type] || {}).length > 0);
   }
-  const priced = (item, print) => quotesPrint(store, item, config, print, clientId, at);
+  const priced = (item, print) => {
+    if (print.layout != null && !listingPrintLayouts(item).includes(print.layout)) return false;
+    try {
+      if (isExpressPrintV2(print)) {
+        const file = (store.files || []).find(row => row.fileId === print.fileId && row.ownerId === clientId && row.state === 'ready');
+        return Boolean(file && expressV2Selection(store, item, print, config.type, file, at));
+      }
+      return positive(expressCatalogOptions(store, item, { ...print, productType: config.type }, { ownPrice: true }).rateMinor);
+    } catch (error) {
+      if (error.status) return false;
+      throw error;
+    }
+  };
   if (files?.length) return files.every(print => listings.some(item => priced(item, print)));
   return config.papers.some(paper => config.priceFields.some(({ colour }) =>
     listings.some(item => priced(item, { paper, colour, sides: 'one' }))));
 }
 
-// An Ask price answer never writes to a listing that is live or was ever
-// approved: those prices change only through the shop's Catalogue and staff
-// review. An answer may create a listing or update one never approved.
+// An Ask price answer may only create a product's listing or update the
+// shop's own earlier answer that was never approved. Any other listing under
+// the product's Ask price key (approved, a revision of an approved listing,
+// Express off) is established: its prices change only in the shop's Catalogue.
 const everApproved = item => Boolean(item.approvedSnapshot) || (item.reviewStatus ?? 'approved') === 'approved';
 
-function askPriceListingFor(store, supplierId, config, key) {
-  return store.catalogItems.find(row => row.supplierId === supplierId && row.templateData?.expressAskPrice === key && configListing(config, row));
+function established(store, supplierId, key) {
+  return store.catalogItems.some(row => row.supplierId === supplierId && row.templateData?.expressAskPrice === key && everApproved(row));
 }
 
-// On the approved view: an ever-approved Ask price listing must already quote
-// every print of its group, so the answer leaves it alone and the live price
-// stands. A group it cannot quote can never be answered.
-function groupAnswerable(view, item, config, prints, clientId, at) {
-  if (!item || !everApproved(item)) return true;
-  return listingExpress(item) && !catalogItemBlockers(view, item, { publicOnly: true, at, express: true }).length
-    && prints.every(print => quotesPrint(view, item, config, print, clientId, at));
-}
-
-function askPriceAnswerable(view, supplierId, config, files, productType, clientId, at) {
-  if (!files?.length) {
-    const item = !config.pricePath && askPriceListingFor(view, supplierId, config, config.code);
-    return !item || !everApproved(item);
-  }
-  return [...askPriceSelections(files, productType)].every(([key, { config: group, prints }]) =>
-    groupAnswerable(view, askPriceListingFor(view, supplierId, group, key), group, prints, clientId, at));
+// All or nothing: a request is askable only when no part of it is priced or
+// keyed at the shop. The client sends an unpriced part on its own.
+function askPriceKeysOpen(store, supplierId, config, files, productType) {
+  const keys = files?.length ? [...askPriceSelections(files.map(file => ({ ...file, productType })), productType).keys()]
+    : config.pricePath ? [] : [config.code];
+  return keys.every(key => !established(store, supplierId, key));
 }
 
 // The directory has no artwork. Check the shop's public options and prices
@@ -192,8 +180,9 @@ export function askPriceShops(source, client, options, at) {
   return store.supplierProfiles.flatMap(profile => {
     const supplierId = profile.userId;
     if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers)
-      || hasLivePrice(store, supplierId, config, files, at, client.id)
-      || !askPriceAnswerable(store, supplierId, config, files, productType, client.id, at)) return [];
+      || (files?.length ? files.some(print => hasLivePrice(store, supplierId, config, [print], at, client.id))
+        : hasLivePrice(store, supplierId, config, files, at, client.id))
+      || !askPriceKeysOpen(source, supplierId, config, files, productType)) return [];
     const verified = supplierVerified(store, supplierId);
     if (verifiedOnly && !verified) return [];
     const distanceMeters = distanceMetersBetween(location, profile.shop);
@@ -284,19 +273,22 @@ export function askPriceFields(store, order) {
   });
 }
 
-// A new listing takes the answer for every paper, as the shop's first price.
-// A listing that was never approved gains the asked papers (Documents) or the
-// asked path (Plans); its other draft rows stay as they are.
-function setRate(item, config, print, prints, prices, created) {
-  let rates = [[pricePath(config, print), prices[config.priceFields[0].key]]];
+// A new listing takes the answer for every paper, as the shop's first price;
+// the shop's own unapproved answer gains only the asked papers.
+function setRate(item, config, print, prices, papers = config.papers) {
+  const pricing = item.expressPricing ||= {};
   if (!config.pricePath) {
-    const papers = created ? config.papers : [...new Set(prints.map(row => row.paper))].filter(paper => config.papers.includes(paper));
-    rates = papers.flatMap(paper => config.priceFields.flatMap(field => field.tiers.map(tier => [[paper, tier], prices[field.key]])));
+    for (const paper of papers) {
+      const row = pricing[paper] ||= {};
+      for (const field of config.priceFields) {
+        for (const tier of field.tiers) row[tier] = prices[field.key];
+      }
+    }
+    return;
   }
-  for (const [path, value] of rates) {
-    const container = path.slice(0, -1).reduce((node, key) => node[key] ||= {}, item.expressPricing ||= {});
-    container[path.at(-1)] = value;
-  }
+  const path = pricePath(config, print);
+  const container = path.slice(0, -1).reduce((node, key) => node[key] ||= {}, pricing);
+  container[path.at(-1)] = prices[config.priceFields[0].key];
 }
 
 function owningService(store, supplierId, config, id, at) {
@@ -357,35 +349,28 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   if (!client || !sameReviewData(order, client) || !eligibleProfile(store, shop, client, productForFiles(order.expressOrder.product.type, prints),
     prints, order.fulfillmentMode, at, supplierMatchBlockersFor(store, at))) fail(409, 'express_shop_unavailable');
   const autoLive = store.settings.expressAskPriceAutoLive === true && (isReviewData(order) || store.settings.expressAskPriceVisible === true);
-  const view = approvedCatalogView(store);
-  const groups = [...askPriceSelections(prints, order.expressOrder.product.type)].map(([key, group]) =>
-    ({ key, ...group, item: askPriceListingFor(store, order.supplierId, group.config, key) }));
-  // A listing approved since the ask may not quote it: write nothing at all,
-  // send no card, and leave the price to the shop's Catalogue and review.
-  const answerable = groups.every(({ key, config, prints: asked }) =>
-    groupAnswerable(view, askPriceListingFor(view, order.supplierId, config, key), config, asked, order.clientId, at));
+  const groups = [...askPriceSelections(prints, order.expressOrder.product.type)];
+  // An established listing may have appeared since the ask (a race or a private
+  // Catalogue edit): write nothing and send no card.
+  if (groups.some(([key]) => established(store, order.supplierId, key))) {
+    return { listingStatus: 'unchanged', listings: [], printingMinor: 0 };
+  }
   const listings = [];
   let queued = false;
-  for (const { key, config, print, prints: asked, item: existing } of groups) {
-    let item = existing;
-    if (!answerable || (item && everApproved(item))) {
-      // The live listing already quotes this group, or the answer cannot be
-      // published at all: the approved listing stays exactly as it is.
-      if (item) listings.push({ id: item.id, version: item.version, reviewStatus: item.reviewStatus ?? 'approved' });
-      continue;
-    }
-    if (item && (item.active === false || item.suspendedAt || item.suspendReason
+  for (const [key, { config, print, prints: asked }] of groups) {
+    let item = store.catalogItems.find(row => row.supplierId === order.supplierId && row.templateData?.expressAskPrice === key);
+    if (item && (!configListing(config, item) || item.active === false || item.suspendedAt || item.suspendReason
       || !store.supplierServices.some(service => service.id === item.supplierServiceId && service.state === 'live'))) fail(409, 'express_listing_unavailable');
-    const created = !item;
     const prior = item && listingSnapshot(store, item);
+    const created = !item;
     if (created) item = askPriceListing(store, order.supplierId, config, key, print, { id, at });
     else bumpVersion(item, at);
     const prices = pricesMinor[key];
-    setRate(item, config, print, asked, prices, created);
+    setRate(item, config, print, prices, created ? config.papers : config.papers?.filter(paper => asked.some(row => row.paper === paper)));
     item.basePriceMinor ||= Math.min(...Object.values(prices));
     item.express = true;
-    // Only the shop's first price can publish itself; an earlier unapproved
-    // answer, pending or sent back, stays with staff review.
+    // Only a first answer can publish itself; the shop's earlier unapproved
+    // answer stays with staff review.
     const publish = autoLive && created;
     if (publish) {
       item.reviewStatus = 'approved';
@@ -405,10 +390,7 @@ export function saveAskPrices(store, order, user, pricesMinor, { at, id }) {
   const subtotal = fields.reduce((sum, group) => sum + group.fields.reduce((amount, field) =>
     amount + BigInt(group.unitCounts[field.key]) * BigInt(pricesMinor[group.key][field.key]), 0n), 0n);
   if (subtotal > BigInt(Number.MAX_SAFE_INTEGER)) fail(400, 'invalid_money');
-  // The rollout gate decides whether this answer can become a price card; a
-  // review queued by this answer always holds the card back.
-  const listingStatus = queued ? 'pending_review' : autoLive && answerable ? 'live' : 'unchanged';
-  return { listingStatus, listings, printingMinor: Number(subtotal) };
+  return { listingStatus: queued ? 'pending_review' : 'live', listings, printingMinor: Number(subtotal) };
 }
 
 export function notifyAskPriceMissed(store, order, { at, id }) {
