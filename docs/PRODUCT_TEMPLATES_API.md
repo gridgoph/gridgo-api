@@ -455,11 +455,15 @@ and auto-approve (`goLive` is not acted on yet), staff edits, the Extras table.
 
 ### The switch
 
-While `addProducts.enabled` is not `true` (absent counts as off), every v2 call
-is `409 add_products_disabled`: a v2 `POST /me/template-products`, a v2
+While `addProducts.enabled` is not `true` (absent counts as off), every v2
+save is `409 add_products_disabled`: a v2 `POST /me/template-products`, a v2
 `POST /me/template-products/preview`, and any `PUT` of a listing saved this
-way (reads keep working). v1 bodies and every other route answer exactly as
-before, whether the switch is on or off.
+way. A stale `PUT` answers `409 catalog_item_stale` first. Reads keep working,
+and so does the read-only per-listing `POST /me/template-products/:id/ready-preview`
+with a ready-time chip code: it saves nothing and answers as it does for every
+template listing. v1 bodies and every other route answer exactly as before,
+whether the switch is on or off; `tests/fixtures/add-products-v1-baseline.json`
+holds dev's answers for the v1 calls and the tests compare them byte for byte.
 
 ### Calls
 
@@ -471,6 +475,8 @@ before, whether the switch is on or off.
 | `POST /me/template-products/preview` | The same v2 body (plus `itemId` when editing) returns `{item, prices, scheduling, calendar, productionTime}` without saving anything. |
 | `POST /ops/shops/:supplierId/template-products` (and its `PUT`) | Staff cannot prepare or edit these listings yet: `409 add_products_staff_edit_unavailable`. |
 
+Flyers (a pack unit with a minimum):
+
 ```jsonc
 {
   "addProductsServiceId": "ap_flyers",
@@ -479,8 +485,18 @@ before, whether the switch is on or off.
   "prices": [{ "optionKey": "a5.two_sides", "priceMinor": 65000 }],
   "unit": { "code": "pack", "packQty": 100 },   // optional: the service default
   "minimumOrder": { "pieces": 100 },      // optional; only on a service with minimumOrder
-  "rowNames": { "blue_paper": "Blueprint" },    // optional; renamable rows only
   "readyTime": "2_3_days"
+}
+```
+
+Plans (a fixed unit, a renamed row, Express minutes):
+
+```jsonc
+{
+  "addProductsServiceId": "ap_plans",
+  "prices": [{ "optionKey": "blue_paper.a1_24x36", "priceMinor": 6000 }],
+  "rowNames": { "blue_paper": "Blueprint" },    // optional; renamable rows only
+  "readyTime": 60
 }
 ```
 
@@ -504,39 +520,59 @@ No other field is accepted (`400 invalid_template_request` with `field`).
   - `pack`/`box` are per pack: `packQty` 2–10000 where the choice is
     `editable` (default: the choice's `packQty`), else exactly the choice's
     `packQty`. `dozen` is always 12.
-  - `other`: `customName` (1–20 characters, trimmed, one line) is the noun;
+  - `other`: `customName` (1–20 characters after trimming, plain text with no
+    control characters) is the noun;
     with `packQty` (2–10000) it is a pack of that count ("ream" of 500),
     without it a single unit ("roll").
   - The noun is stored as the listing's `unitName` (`pack`, `box`, `ream`, …).
   Changing the unit keeps the typed numbers and changes what they mean.
-- **`minimumOrder`**: `{pieces}`, 1–100000, counted in single pieces (sheets
-  for Stickers, shirts for Shirts), even when the unit is a pack. It is stored
-  as whole packs, rounded up (`ceil(pieces / packQty)`), because checkout counts
+- **`minimumOrder`**: `{pieces}`, counted in single pieces (sheets for
+  Stickers, shirts for Shirts), even when the unit is a pack. It is stored as
+  whole packs, rounded up (`ceil(pieces / packQty)`), because checkout counts
   ordered units; the stored value reads back as `minimumOrderPieces` (150
   pieces with packs of 100 is stored as 2 packs and reads back as 200).
-  Step the control by the pack size to avoid the rounding. Omitted or `null`:
+  The limit is on the rounded value: at most 100000 pieces once rounded up to
+  whole packs (100000 with packs of 9999 would be 109989 and is refused;
+  99990 is 10 packs). So every `minimumOrderPieces` the server returns can be
+  sent back unchanged with the same unit and stores the same packs. Step the
+  control by the pack size to avoid the rounding. Omitted or `null`:
   no minimum. Sending one to a service whose `minimumOrder` is `null` (ID
   photos, Document printing, Plans) is `400 invalid_template_request`,
   `field: "minimumOrder"`.
 - **`rowNames`**: what the shop calls a row, only on rows with
-  `renamable: true` (Plans). Up to 30 characters; `""` or `null` clears it.
+  `renamable: true` (Plans). Up to 30 characters after trimming, plain text
+  with no control characters; `""` or `null` clears it.
   The option label becomes `"<name> (<type>) / <column>"`, e.g.
   `"Blueprint (Blue paper) / A1"`; a type whose label repeats keeps its hint
   (`"Xerox (Whiteprint, B&W lines) / A1"`). A rename changes option labels, so
   like any table save it goes through the price check before clients see it.
-- **`readyTime`**: a regular service takes one of its `readyChips.choices`
-  codes. An Express service (Document printing, Plans) takes one of its
-  `expressReadyMinutes.choices` (a number of minutes, e.g. `15`) or
-  `"same_day"` where `sameDay` is `true`. Anything else is
-  `400 invalid_ready_time`.
-- **`supplierServiceId`**: optional. Omitted, the server uses the shop's one
-  service line in the service's category; none, several, or a line in another
-  category is `400 template_service_required`.
+- **`readyTime`**: required; the server has no default. A regular service
+  takes one of its `readyChips.choices` codes. An Express service (Document
+  printing, Plans) takes one of its `expressReadyMinutes.choices` (a number of
+  minutes, e.g. `15`) or `"same_day"` where `sameDay` is `true`. Anything else
+  is `400 invalid_ready_time`. The app pre-selects `readyChips.default` or
+  `expressReadyMinutes.default`; a screen that draws no ready-time control
+  (Stickers per sheet has one chip, `next_day`) sends that default.
+- **`supplierServiceId`**: optional. The app reads the shop's lines from
+  `GET /me/supplier-services` (each has `categoryCode` and `state`); the
+  eligible ones are those whose category is the service's `categoryCode` in
+  `GET /me/add-products`. Omitted, the server uses the shop's one line in that
+  category. With none, with several (even one live and one draft), or with a
+  line in another category the save is `400 template_service_required`
+  (`field: "supplierServiceId"`); with several the app must send one. Whether
+  the app asks the shop to pick is a screen decision still open.
+  A table can be saved on a draft or suspended line, and even approved, but it
+  is not sold until the line is live (the ordinary `service_not_live` hold).
 
 Other refusals: an unknown or hidden service (or one whose subcategory or
 category is inactive) is `404 add_products_service_not_found`; a SOON service is
 `409 add_products_service_not_open`; a suspended listing is
-`409 listing_suspended`.
+`409 listing_suspended`. A box name that a listing could not store (over 100
+characters, or equal to another box's ignoring case, as a long row name can
+make it) is `400 template_option_label_invalid` with `optionKey` and `reason`
+(`too_long` | `duplicate`), on preview and on save alike. Operations cannot
+define such a table: `PUT /ops/add-products/services/:id` checks every composed
+box name and answers `400 invalid_template_table`, `field: "table"`.
 
 ### What a save writes
 
@@ -548,6 +584,14 @@ re-snapshotted.
   formats) and a later edit leaves files alone. It has no photo step, so it
   needs no photo to go live. `express` stays as it is (false on a new
   listing); Express price rows come with the Express release.
+- **Documents and Plans are Express-only** (CEO Q7). A table saved from an
+  Express service records `template.addProductsExpress` (`documents` or
+  `plans`) and is never sold as a regular order, however it is approved: the
+  regular catalogue, shop pages, quotes, carts, matching and checkout treat it
+  as not public (blocker `express_only`; checkout answers
+  `409 catalog_item_stale` for a line already in a cart). Until the Express
+  release writes its Express price rows it is not on the Express map either.
+  Existing regular Documents and Plans listings are untouched.
 - One required option group holds one option per filled box, in table order.
   An option keeps its ID while its box stays filled; a cleared box removes its
   option, and orders already placed keep their frozen lines. Each option's
@@ -564,6 +608,23 @@ re-snapshotted.
   the usual `managed`, `priceOnly`, `shopConfirmed` and `priceCheck`.
 - Audit `template_product.save` (detail `addProductsServiceId`, `unitName`,
   `priceCheck`) and the usual price-check inbox notice.
+
+### The ordinary editor and a saved table
+
+Only the v2 save changes a table's grid. On a listing saved from a service the
+ordinary listing routes (Owner and Manager alike, switch on or off) answer
+`409 add_products_table_owned` before any other check when they would change:
+
+- the item's `basePriceMinor`, `pricingUnit`, `packageQty`, `unitName`,
+  `minimumOrderQuantity`, measurement minimums, `printerMaxWidthFeet`,
+  `subcategoryCode`, `supplierServiceId`, colour pricing, `express`,
+  `printLayouts`, `expressPricing` or `priceTiers` (`PATCH /me/catalog-items/:id`
+  with any of these fields is refused, even with an unchanged value);
+- any option group or option (`/me/catalog-items/:id/option-groups…`,
+  `/me/catalog-option-groups/…`).
+
+The same routes still change the name, description, visibility (`active`),
+photos, accepted files, prep steps, ready time and rush (`speedTiers`).
 
 ### New fields on the listing
 

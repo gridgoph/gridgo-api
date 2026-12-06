@@ -3,6 +3,7 @@ import { parseExpressPricing } from './express-print.js';
 import { missingShopName } from './supplier-onboarding.js';
 import { routeProductTemplates } from './product-templates.js';
 import { routeAddProducts } from './add-products.js';
+import { GRID_BODY_FIELDS, assertGridUnchanged, gridFingerprint, isAddProductsItem, refuseGridWrite } from './add-products-save.js';
 import { expandProductionTimeBody, clearProductionTimeReview, productionTimeFields, productionTimeAudit } from './production-time.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { previewProductionTime } from './production-time-preview.js';
@@ -695,11 +696,24 @@ export async function routeSupplierCatalog(args) {
   const before = listingWrite && (store.catalogItems || []).find(item => item.id === itemId);
   const snapshot = before ? listingSnapshot(store, before) : null;
   const priorStatus = before?.reviewStatus || "approved";
+  // A listing saved from an Add products table keeps its grid in that save
+  // only: refuse grid writes on the shop's own listing before any other check,
+  // and compare the grid after the write as the backstop.
+  const gridBefore = before && isAddProductsItem(before) ? gridFingerprint(store, before) : null;
+  if (gridBefore && before.supplierId === args.user?.id) {
+    if (parts[2] === "catalog-option-groups" || parts[4] === "option-groups") refuseGridWrite();
+    if (req.method === "PATCH" && parts.length === 4) {
+      const body = await args.readBody(req);
+      if (body && typeof body === "object" && GRID_BODY_FIELDS.some((key) => Object.hasOwn(body, key))) refuseGridWrite();
+      args = { ...args, readBody: async () => body };
+    }
+  }
   const catalogRead = req.method === 'GET' && (isPublicSupplierCatalogRoute(req.method, url.pathname) || url.pathname.startsWith('/ops/catalog/') || url.pathname === '/me/catalog-preview');
   const reviewed = catalogRead ? reviewCatalogView(store, args.user, includeReviewData(args.user, url.searchParams)) : store;
   const visible = req.method === 'GET' && url.pathname === '/catalog/shops' ? shopMapCatalogView(reviewed, args.user) : reviewed;
   const response = await routeSupplierCatalogExisting(visible === store ? args : {...args, store: visible});
   const item = snapshot && (store.catalogItems || []).find(row => row.id === itemId);
+  if (response?.mutated) assertGridUnchanged(store, item, gridBefore);
   const pricingChanged = response?.mutated && item && sensitiveSnapshot(snapshot) !== sensitiveSnapshot(listingSnapshot(store, item));
   if (pricingChanged) {
     if (item.templateData?.managed) item.templateData.priceOnly = false;

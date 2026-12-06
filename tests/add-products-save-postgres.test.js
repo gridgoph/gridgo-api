@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createDatabase } from "../src/database.js";
 import { loadStore, saveStore } from "../src/postgres-store.js";
 import { resetDatabase } from "./fixtures/reset-database.js";
-import { fixture } from "./fixtures/reschedule.js";
+import { fixture, AT } from "./fixtures/reschedule.js";
 import { apiForTest } from "./fixtures/reschedule-http.js";
 import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultAcceptedFileFormats } from "../src/reference-data.js";
@@ -19,7 +19,7 @@ const LINES = {
   corporate_event_merch: "service_merch",
 };
 
-async function seeded(t, { enabled = true } = {}) {
+async function seeded(t, { enabled = true, mutate } = {}) {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
@@ -36,6 +36,13 @@ async function seeded(t, { enabled = true } = {}) {
     s.supplierServices.push({ ...structuredClone(base), id: serviceId, categoryCode });
     s.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: "pdf" });
   }
+  // A shop Manager: may use the ordinary listing editor, not the table save.
+  s.shopMemberships.push({ shopId: "supplier", userId: "shopmanager", role: "staff", status: "active", createdAt: AT, updatedAt: AT });
+  (s.shopTeamMemberSettings ||= []).push({ shopId: "supplier", userId: "shopmanager", manager: true, jobAlerts: true });
+  s.users.push({ id: "shopmanager", role: "client", email: "shopmanager@example.invalid", name: "shopmanager", clerkUserId: "clerk_shopmanager", createdAt: AT, accountType: "individual" });
+  s.userRoleMemberships.push({ userId: "shopmanager", role: "client", createdAt: AT });
+  s.clientProfiles.push({ userId: "shopmanager", clientKind: "personal", updatedAt: AT });
+  mutate?.(s);
   await db.transaction(() => saveStore(db, s));
   return { db, api: await apiForTest(t) };
 }
@@ -146,4 +153,95 @@ test("HTTP: with the switch off a v2 body is refused and a v1 body still saves",
   });
   assert.equal(v1.status, 201, JSON.stringify(v1.body));
   assert.equal(Object.hasOwn(v1.body.item, "unitName"), false);
+});
+
+const asShop = { headers: { "X-GRIDGO-Role": "supplier", "X-GRIDGO-Shop-Id": "supplier" } };
+const fullBody = (service) => ({
+  addProductsServiceId: service.id,
+  readyTime: service.readyChips?.default ?? service.expressReadyMinutes.default,
+  prices: derivedOptions(service.table).map((o, i) => ({ optionKey: o.key, priceMinor: (i + 1) * 100 })),
+});
+
+test("HTTP: approved Documents and Plans tables are not sold as regular orders (CEO Q7)", { skip: !DATABASE_URL }, async (t) => {
+  const { api } = await seeded(t);
+  const services = (await api("supplier", "GET", "/me/add-products")).body.services;
+  for (const serviceId of ["ap_document_printing", "ap_plans"]) {
+    const saved = await api("supplier", "POST", "/me/template-products", fullBody(services.find((x) => x.id === serviceId)));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const id = saved.body.item.id;
+    const approved = await api("ops", "POST", `/ops/catalog-reviews/${id}/decision`, { expectedVersion: saved.body.item.version, status: "approved" });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal((await api("client", "GET", `/catalog/items/${id}`)).status, 404, serviceId);
+    const quote = await api("client", "POST", "/me/catalog-quotes", { catalogItemId: id, quantity: 1, optionIds: [saved.body.item.optionGroups[0].options[0].id], measurement: { pages: 1 } });
+    assert.deepEqual([quote.status, quote.body.error], [404, "catalog_item_not_found"], serviceId);
+    const shop = await api("client", "GET", "/catalog/shops/supplier");
+    assert.equal(JSON.stringify(shop.body).includes(id), false, `${serviceId} not on the shop page`);
+  }
+});
+
+test("HTTP: Owner and Manager cannot change a table's grid in the ordinary editor, switch on or off", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t);
+  const created = await api("supplier", "POST", "/me/template-products", flyers);
+  assert.equal(created.status, 201);
+  const id = created.body.item.id;
+  const row = async () => (await db.query("SELECT base_price_minor, package_qty, minimum_order_quantity, unit_name, name, version FROM supplier_catalog_items WHERE id = $1", [id])).rows[0];
+  const options = async () => (await db.query("SELECT o.id, o.label, o.price_modifier_minor FROM supplier_catalog_options o JOIN supplier_catalog_option_groups g ON g.id = o.option_group_id WHERE g.catalog_item_id = $1 ORDER BY o.id", [id])).rows;
+  for (const enabled of [true, false]) {
+    await db.transaction(async () => { const s = await loadStore(db); s.settings.addProducts = { enabled, autoApprove: false }; await saveStore(db, s); });
+    const before = [await row(), await options()];
+    for (const [actor, opts] of [["supplier", {}], ["shopmanager", asShop]]) {
+      for (const body of [{ basePriceMinor: 40000, packageQty: 50 }, { minimumOrderQuantity: 9 }, { priceTiers: [{ minQuantity: 5, unitPriceMinor: 20000 }] }]) {
+        const refused = await api(actor, "PATCH", `/me/catalog-items/${id}`, { expectedVersion: before[0].version, ...body }, opts);
+        assert.deepEqual([refused.status, refused.body.error], [409, "add_products_table_owned"], `${enabled} ${actor} ${JSON.stringify(body)}`);
+      }
+      const groupId = created.body.item.optionGroups[0].id;
+      const option = await api(actor, "POST", `/me/catalog-option-groups/${groupId}/options`, { expectedVersion: before[0].version, label: "A3 / Two sides", priceModifierMinor: 100 }, opts);
+      assert.deepEqual([option.status, option.body.error], [409, "add_products_table_owned"], `${enabled} ${actor} option`);
+    }
+    assert.deepEqual([await row(), await options()], before, "nothing changed");
+  }
+  const renamed = await api("shopmanager", "PATCH", `/me/catalog-items/${id}`, { expectedVersion: (await row()).version, name: "Team flyers" }, asShop);
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+  assert.equal((await row()).name, "Team flyers");
+});
+
+test("HTTP: box names that cannot be stored are refused, never a 500", { skip: !DATABASE_URL }, async (t) => {
+  const long = "L".repeat(40);
+  const { db, api } = await seeded(t, {
+    mutate: (s) => {
+      // Rows an older validator could have stored: one too long, one duplicate.
+      const flyers = s.addProductsServices.find((x) => x.id === "ap_flyers");
+      flyers.table.extraAxis = { key: "paper", label: "Paper", values: [{ key: "x", label: `${long.slice(1)}1`, hint: null }, { key: "y", label: `${long.slice(1)}2`, hint: null }] };
+      flyers.table.rows[0].label = long;
+      flyers.table.columns[0].label = long;
+      s.addProductsServices.find((x) => x.id === "ap_brochures").table.columns[1].label = "MATTE 150GSM";
+    },
+  });
+  for (const [serviceId, optionKey, reason] of [["ap_flyers", "a6.one_side.x", "too_long"], ["ap_brochures", "bi_fold.matte_150gsm", "duplicate"]]) {
+    const body = { addProductsServiceId: serviceId, readyTime: "2_3_days", prices: [{ optionKey, priceMinor: 100 }] };
+    for (const path of ["/me/template-products/preview", "/me/template-products"]) {
+      const refused = await api("supplier", "POST", path, body);
+      assert.deepEqual([refused.status, refused.body.error, refused.body.reason], [400, "template_option_label_invalid", reason], `${serviceId} ${path} ${JSON.stringify(refused.body)}`);
+    }
+  }
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM supplier_catalog_items WHERE unit_name IS NOT NULL")).rows[0].n, 0);
+  // Operations cannot define such a service in the first place.
+  const staff = (await api("ops", "GET", "/ops/add-products/services")).body.services.find((x) => x.id === "ap_brochures");
+  const { id: _id, version, categoryCode: _c, options: _o, ...definition } = staff;
+  const refused = await api("ops", "PUT", "/ops/add-products/services/ap_brochures", { expectedVersion: version, service: definition });
+  assert.deepEqual([refused.status, refused.body.error, refused.body.field], [400, "invalid_template_table", "table"]);
+});
+
+test("HTTP: the largest minimum a pack unit returns is accepted back unchanged", { skip: !DATABASE_URL }, async (t) => {
+  const { api } = await seeded(t);
+  const unit = { code: "pack", packQty: 9999 };
+  const tooBig = await api("supplier", "POST", "/me/template-products", { ...flyers, unit, minimumOrder: { pieces: 100000 } });
+  assert.deepEqual([tooBig.status, tooBig.body.error, tooBig.body.field], [400, "invalid_template_request", "minimumOrder.pieces"]);
+  const saved = await api("supplier", "POST", "/me/template-products", { ...flyers, unit, minimumOrder: { pieces: 99990 } });
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  assert.deepEqual([saved.body.item.minimumOrderQuantity, saved.body.item.minimumOrderPieces], [10, 99990]);
+  const again = await api("supplier", "PUT", `/me/template-products/${saved.body.item.id}`,
+    { ...flyers, unit, minimumOrder: { pieces: saved.body.item.minimumOrderPieces }, expectedVersion: saved.body.item.version });
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.deepEqual([again.body.item.minimumOrderQuantity, again.body.item.minimumOrderPieces], [10, 99990]);
 });

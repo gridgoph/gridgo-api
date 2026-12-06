@@ -18,7 +18,7 @@
  *
  * Contract: docs/PRODUCT_TEMPLATES_API.md#saving-a-price-table-v2-body.
  */
-import { addProductsSettings, derivedOptions, liveCategoryCode } from "./add-products.js";
+import { OPTION_LABEL_MAX, addProductsSettings, derivedOptions, liveCategoryCode, optionLabelProblem } from "./add-products.js";
 import { fail, templateNotice } from "./product-template-common.js";
 import { READY_TIME_CHIPS } from "./product-template-data.js";
 import { productionTimeFields } from "./production-time.js";
@@ -35,6 +35,8 @@ const MAX_PACK_QTY = 10000;
 const MAX_MINIMUM_PIECES = 100000;
 const UNIT_NAME_MAX = 20;
 const ROW_NAME_MAX = 30;
+// One line of plain text: no C0 or C1 control characters (NUL cannot be stored).
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 const invalid = (code, message, field, status = 400) => fail(code, message, status, field ? { field } : {});
 const isObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -85,7 +87,7 @@ function parseRowNames(service, value) {
     const row = service.table.rows.find((r) => r.key === key);
     if (!row || row.renamable !== true) invalid("invalid_template_request", "Only the rows marked renamable take your own name.", `rowNames.${key}`);
     if (raw == null || raw === "") continue;
-    if (typeof raw !== "string" || !raw.trim() || raw.trim().length > ROW_NAME_MAX || /[\r\n\t]/.test(raw))
+    if (typeof raw !== "string" || !raw.trim() || raw.trim().length > ROW_NAME_MAX || CONTROL.test(raw))
       invalid("invalid_template_request", `Use a name of up to ${ROW_NAME_MAX} characters.`, `rowNames.${key}`);
     names[key] = raw.trim();
   }
@@ -126,7 +128,7 @@ function parseUnit(service, value) {
   if (unit.code === "other") {
     if (units.fixed || units.allowOther !== true) invalid("invalid_template_unit", "This service has no Other unit.", "unit.code");
     const name = typeof unit.customName === "string" ? unit.customName.trim() : "";
-    if (!name || name.length > UNIT_NAME_MAX || /[\r\n\t]/.test(name))
+    if (!name || name.length > UNIT_NAME_MAX || CONTROL.test(unit.customName))
       invalid("invalid_template_unit", `Name your unit in up to ${UNIT_NAME_MAX} characters.`, "unit.customName");
     if (unit.packQty != null && (!Number.isSafeInteger(unit.packQty) || unit.packQty < 2 || unit.packQty > MAX_PACK_QTY))
       invalid("invalid_template_unit", `A count per unit is 2 to ${MAX_PACK_QTY}.`, "unit.packQty");
@@ -150,7 +152,11 @@ function parseUnit(service, value) {
   return { pricingUnit: "per_package", packageQty: packQty, unitName: choice.code, choice: { code: choice.code, packQty } };
 }
 
-/** The minimum in pieces, stored as ordered units (whole packs, rounded up). */
+/**
+ * The minimum in pieces, stored as ordered units (whole packs, rounded up).
+ * The bound applies to the rounded value, so whatever reads back as
+ * `minimumOrderPieces` can be sent again unchanged for the same unit.
+ */
 function parseMinimum(service, value, unit) {
   if (value == null) return null;
   if (!service.minimumOrder) invalid("invalid_template_request", "This service has no minimum order.", "minimumOrder");
@@ -158,7 +164,11 @@ function parseMinimum(service, value, unit) {
     invalid("invalid_template_request", "Send the minimum as {pieces}.", "minimumOrder");
   if (!Number.isSafeInteger(value.pieces) || value.pieces < 1 || value.pieces > MAX_MINIMUM_PIECES)
     invalid("invalid_template_request", `Use a whole number from 1 to ${MAX_MINIMUM_PIECES}.`, "minimumOrder.pieces");
-  return unit.pricingUnit === "per_package" ? Math.ceil(value.pieces / unit.packageQty) : value.pieces;
+  if (unit.pricingUnit !== "per_package") return value.pieces;
+  const packs = Math.ceil(value.pieces / unit.packageQty);
+  if (packs * unit.packageQty > MAX_MINIMUM_PIECES)
+    invalid("invalid_template_request", `Rounded up to whole ${unit.unitName}s this is more than ${MAX_MINIMUM_PIECES} pieces.`, "minimumOrder.pieces");
+  return packs;
 }
 
 /**
@@ -214,6 +224,14 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   const line = serviceLine(store, supplierId, service, body, item);
   const rowNames = parseRowNames(service, body.rowNames);
   const options = tableOptions(service.table, rowNames);
+  // Checked on every save and preview, renames included, so a preview never
+  // accepts a table the save cannot store.
+  const problem = optionLabelProblem(options);
+  if (problem)
+    fail("template_option_label_invalid", problem.reason === "too_long"
+      ? `A box name is longer than ${OPTION_LABEL_MAX} characters. Use a shorter row name.`
+      : "Two boxes would have the same name. Use a different row name.", 400,
+      { field: Object.keys(rowNames).length ? "rowNames" : "addProductsServiceId", optionKey: problem.optionKey, reason: problem.reason });
   const rows = parsePrices(options, body.prices);
   const unit = parseUnit(service, body.unit);
   const minimumOrderQuantity = parseMinimum(service, body.minimumOrder, unit);
@@ -264,6 +282,8 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   item.templateData = {
     addProductsServiceId: service.id,
     addProductsServiceVersion: service.version,
+    // Documents and Plans tables are Express-only (CEO Q7); a regular order never sells them.
+    addProductsExpress: service.express ?? null,
     managed: true,
     priceOnly: !store.catalogOptionGroups.some((g) => g.catalogItemId === item.id && g.kind === "addon"),
     // The v1 unit word older clients read as templateUnit.
@@ -327,4 +347,48 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   });
   templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
   return item;
+}
+
+// What only the v2 save may change on a listing it saved: money, unit and
+// pack, minimum, measurement, Express switches, every option group and option,
+// and volume price tiers. Names, descriptions, visibility, photos, files,
+// prep steps, ready time and rush stay editable in the ordinary editor.
+const GRID_ITEM_FIELDS = [
+  "supplierServiceId", "subcategoryCode", "basePriceMinor", "pricingUnit", "packageQty", "unitName", "minimumOrderQuantity",
+  "measureUnit", "minimumWidthMilli", "minimumHeightMilli", "minimumLengthMilli", "printerMaxWidthFeet",
+  "pricedByColour", "oneColour", "colourPricing", "expressPricing", "express", "printLayouts",
+];
+
+/** A stable fingerprint of the grid-owned data of a listing. */
+export function gridFingerprint(store, item) {
+  const groups = (store.catalogOptionGroups || []).filter((g) => g.catalogItemId === item.id)
+    .map(({ id, name, kind, required, selectionMode }) => ({ id, name, kind: kind ?? "spec", required: required ?? null, selectionMode: selectionMode ?? null }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const groupIds = new Set(groups.map((g) => g.id));
+  const options = (store.catalogOptions || []).filter((o) => groupIds.has(o.optionGroupId))
+    .map(({ id, optionGroupId, label, priceModifierMinor, priceMultiplierBps, specBinding, active }) =>
+      ({ id, optionGroupId, label, priceModifierMinor: priceModifierMinor ?? null, priceMultiplierBps: priceMultiplierBps ?? null, specBinding: specBinding ?? null, active: active !== false }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const tiers = (store.catalogPriceTiers || []).filter((t) => t.catalogItemId === item.id)
+    .map(({ version: _v, createdAt: _c, updatedAt: _u, id: _id, sortOrder: _s, ...tier }) => tier)
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const fields = Object.fromEntries(GRID_ITEM_FIELDS.map((k) => [k, item[k] ?? null]));
+  fields.express = item.express === true;
+  fields.pricedByColour = item.pricedByColour === true;
+  fields.oneColour = item.oneColour === true;
+  if (Array.isArray(fields.printLayouts) && !fields.printLayouts.length) fields.printLayouts = null;
+  return JSON.stringify({ fields, groups, options, tiers });
+}
+
+/** Item PATCH fields the ordinary editor may not send for a v2 listing. */
+export const GRID_BODY_FIELDS = [...GRID_ITEM_FIELDS, "priceTiers"];
+
+export function refuseGridWrite() {
+  fail("add_products_table_owned", "Change this product's prices, unit, minimum and options in Add products.", 409);
+}
+
+/** The ordinary editor may not change a v2 listing's grid (any role, switch on or off). */
+export function assertGridUnchanged(store, item, before) {
+  if (before == null || !item || !(store.catalogItems || []).includes(item)) return;
+  if (gridFingerprint(store, item) !== before) refuseGridWrite();
 }

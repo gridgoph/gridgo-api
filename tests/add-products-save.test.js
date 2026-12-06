@@ -8,6 +8,10 @@ import { routeSupplierCatalog } from "../src/catalog-routes.js";
 import { defaultAddProductsServices, defaultCategoryAddProducts, derivedOptions } from "../src/add-products.js";
 import { createOrderLineSnapshot, priceCatalogSelection, publicCatalogItem } from "../src/supplier-catalog.js";
 import { listingSnapshot, sensitiveSnapshot } from "../src/catalog-review-state.js";
+import { catalogItemBlockers } from "../src/supplier-catalog.js";
+import { readFileSync } from "node:fs";
+import { routeOrderMatch } from "../src/order-match-routes.js";
+import { v1Answers } from "./fixtures/add-products-v1-calls.js";
 
 const LINES = {
   marketing_collateral: "service_supplier",
@@ -106,30 +110,11 @@ test("switch off: every v2 call is refused and nothing is written", async () => 
   assert.equal((await call(on, "supplier", "GET", path)).status, 200, "reads keep working");
 });
 
-test("a v1 body answers exactly the same with the switch on or off", async () => {
-  const body = {
-    templateId: "tpl_flyers",
-    supplierServiceId: "service_supplier",
-    readyTime: "next_day",
-    prices: [{ optionKey: "standard", priceMinor: 1250 }],
-    minimumOrderQuantity: 3,
-  };
-  const results = [];
-  for (const enabled of [false, true]) {
-    const s = setup({ enabled });
-    const id = ids();
-    const created = await call(s, "supplier", "POST", "/me/template-products", body, id);
-    const updated = await call(s, "supplier", "PUT", `/me/template-products/${created.body.item.id}`, { ...body, expectedVersion: 1 }, id);
-    const preview = await call(s, "supplier", "POST", "/me/template-products/preview", { ...body, itemId: created.body.item.id }, id);
-    delete s.settings.addProducts;
-    results.push({ created: created.body, updated: updated.body, preview: preview.body, items: s.catalogItems, options: s.catalogOptions });
-  }
-  assert.deepEqual(results[1], results[0]);
-  const v1 = results[0].created.item;
-  for (const key of ["unitName", "minimumOrderPieces", "table"]) assert.equal(Object.hasOwn(v1, key), false, key);
-  assert.equal(v1.minimumOrderQuantity, 3);
-  // Centavos stay allowed on v1.
-  assert.equal(results[0].items.at(-1).basePriceMinor, 1250);
+test("v1 answers are byte-identical to dev's, with the switch off and on", async () => {
+  const modules = { fixture, actors, audit, AT, routeSupplierCatalog, publicCatalogItem, defaultTaxonomy, defaultAcceptedFileFormats, defaultProductTemplates, defaultAddProductsServices };
+  const baseline = readFileSync(new URL("./fixtures/add-products-v1-baseline.json", import.meta.url), "utf8");
+  for (const addProducts of [undefined, { enabled: false, autoApprove: false }, { enabled: true, autoApprove: false }])
+    assert.equal(await v1Answers(modules, { addProducts }), baseline, JSON.stringify(addProducts));
 });
 
 test("every seeded open service's full table saves and reads back", async () => {
@@ -156,7 +141,9 @@ test("every seeded open service's full table saves and reads back", async () => 
     assert.deepEqual(options.map((o) => o.specBinding.axes), derivedOptions(service.table).map((o) => o.axes));
     assert.equal(listing.basePriceMinor, 100);
     await approve(s, item(s, saved));
-    assert.ok(publicCatalogItem(s, item(s, saved)), `${service.id} is orderable once approved`);
+    // Documents and Plans wait for Express from the table (CEO Q7).
+    if (service.express) assert.equal(publicCatalogItem(s, item(s, saved)), null, `${service.id} is Express-only`);
+    else assert.ok(publicCatalogItem(s, item(s, saved)), `${service.id} is orderable once approved`);
   }
   // Document printing carries both colour rows (CEO Q3); the Plans A0 column is one box (Q6).
   const docs = s.catalogItems.find((i) => i.templateData?.addProductsServiceId === "ap_document_printing");
@@ -323,7 +310,9 @@ test("a renamed row shows in the client label; only renamable rows take a name",
   const listing = item(s, saved);
   assert.deepEqual(listing.templateData.rowNames, { blue_paper: "Blueprint", whiteprint_bw: "Xerox" });
   await approve(s, listing);
-  const pub = publicCatalogItem(s, listing);
+  // Plans is Express-only (CEO Q7): the client projection is the Express one.
+  assert.equal(publicCatalogItem(s, listing), null);
+  const pub = publicCatalogItem(s, listing, { express: true });
   assert.deepEqual(pub.optionGroups[0].options.map((o) => o.label),
     ["Xerox (Whiteprint, B&W lines) / A1", "Whiteprint (colour lines) / A1", "Blueprint (Blue paper) / A1"]);
   assert.deepEqual(pub.table.rows.map((r) => [r.key, r.shopName]), [["whiteprint_bw", "Xerox"], ["whiteprint_colour", null], ["blue_ink", null], ["blue_paper", "Blueprint"]]);
@@ -384,4 +373,165 @@ test("services, service lines and listings that cannot take a v2 save", async ()
 
   // Nothing else moved: the fixture's own listing is byte-identical.
   assert.deepEqual(s.catalogItems.find((i) => i.id === "item_supplier"), setup().catalogItems.find((i) => i.id === "item_supplier"));
+});
+
+test("an approved Documents or Plans table is Express-only: never a regular order (CEO Q7)", async () => {
+  const s = setup();
+  // A regular document listing that already exists keeps selling as before.
+  s.catalogItems.push({ ...structuredClone(s.catalogItems.find((i) => i.id === "item_supplier")), id: "item_docs", supplierServiceId: "service_documents",
+    subcategoryCode: "document_printing", pricingUnit: "per_page" });
+  s.catalogItemPhotos.push({ catalogItemId: "item_docs", fileId: "photo_supplier", sortOrder: 0, createdAt: AT });
+  const held = [];
+  for (const serviceId of ["ap_document_printing", "ap_plans"]) {
+    const saved = await call(s, "supplier", "POST", "/me/template-products", fullBody(s, serviceId));
+    const listing = item(s, saved);
+    assert.equal((await approve(s, listing)).status, 200, serviceId);
+    assert.equal(listing.reviewStatus, "approved");
+    assert.equal(publicCatalogItem(s, listing), null, serviceId);
+    assert.ok(catalogItemBlockers(s, listing, { publicOnly: true }).includes("express_only"), serviceId);
+    assert.equal(listing.express, false, "and not Express either until the Express release");
+    held.push(listing);
+  }
+  assert.ok(publicCatalogItem(s, s.catalogItems.find((i) => i.id === "item_docs")), "existing regular Documents untouched");
+  const flyer = item(s, await call(s, "supplier", "POST", "/me/template-products", flyers()));
+  await approve(s, flyer);
+  assert.ok(publicCatalogItem(s, flyer), "regular services stay regular");
+  // The ordinary editor cannot switch Express on either.
+  for (const listing of held)
+    assert.equal((await refusal(call(s, "supplier", "PATCH", `/me/catalog-items/${listing.id}`, { expectedVersion: listing.version, express: true, printLayouts: ["fit_to_paper"] }))).code, "add_products_table_owned");
+});
+
+test("the ordinary editor cannot change a table's grid, with the switch on or off", async () => {
+  for (const enabled of [true, false]) {
+    const s = setup();
+    const saved = await call(s, "supplier", "POST", "/me/template-products", flyers({ minimumOrder: { pieces: 100 } }));
+    const listing = item(s, saved);
+    s.settings.addProducts.enabled = enabled;
+    const groupId = listing.templateData.groupId;
+    const optionId = optionsOf(s, listing)[0].id;
+    const before = JSON.stringify([listing, optionsOf(s, listing), s.catalogPriceTiers]);
+    const writes = [
+      ["PATCH", `/me/catalog-items/${listing.id}`, { basePriceMinor: 50000 }],
+      ["PATCH", `/me/catalog-items/${listing.id}`, { packageQty: 50 }],
+      ["PATCH", `/me/catalog-items/${listing.id}`, { pricingUnit: "per_unit", packageQty: null }],
+      ["PATCH", `/me/catalog-items/${listing.id}`, { minimumOrderQuantity: 9 }],
+      ["PATCH", `/me/catalog-items/${listing.id}`, { priceTiers: [{ minQuantity: 10, unitPriceMinor: 20000 }] }],
+      ["POST", `/me/catalog-items/${listing.id}/option-groups`, { name: "Lamination", kind: "addon", required: false, options: [{ label: "Gloss", priceModifierMinor: 500 }] }],
+      ["PATCH", `/me/catalog-items/${listing.id}/option-groups/${groupId}`, { name: "Size" }],
+      ["POST", `/me/catalog-option-groups/${groupId}/options`, { label: "A3 / Two sides", priceModifierMinor: 100, sortOrder: 150 }],
+      ["PATCH", `/me/catalog-option-groups/${groupId}/options/${optionId}`, { priceModifierMinor: 700 }],
+      ["DELETE", `/me/catalog-option-groups/${groupId}/options/${optionId}`, {}],
+    ];
+    for (const [method, path, body] of writes) {
+      const clone = structuredClone(s);
+      const refused = await refusal(call(clone, "supplier", method, path, { expectedVersion: listing.version, ...body }));
+      assert.deepEqual([refused.status, refused.code], [409, "add_products_table_owned"], `${enabled} ${method} ${path} ${JSON.stringify(body)}`);
+    }
+    assert.equal(JSON.stringify([listing, optionsOf(s, listing), s.catalogPriceTiers]), before);
+    // Edits outside the grid still work.
+    const renamed = await call(s, "supplier", "PATCH", `/me/catalog-items/${listing.id}`, { expectedVersion: listing.version, name: "My flyers", description: "Glossy", active: false });
+    assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+    assert.deepEqual([listing.name, listing.active, listing.unitName], ["My flyers", false, "pack"]);
+  }
+});
+
+test("composed box names fit the stored option: definition, preview and save agree", async () => {
+  const s = setup();
+  const defined = (mutate) => {
+    const service = structuredClone(s.addProductsServices.find((x) => x.id === "ap_flyers"));
+    const { id: _id, version: _v, ...definition } = service;
+    mutate(definition);
+    return call(s, "admin", "PUT", "/ops/add-products/services/ap_flyers", { expectedVersion: service.version, service: definition });
+  };
+  const long = "L".repeat(40);
+  const tooLong = await refusal(defined((d) => {
+    d.table.extraAxis = { key: "paper", label: "Paper", values: [{ key: "x", label: `${long.slice(1)}1`, hint: null }, { key: "y", label: `${long.slice(1)}2`, hint: null }] };
+    d.table.rows[0].label = long;
+    d.table.columns[0].label = long;
+  }));
+  assert.deepEqual([tooLong.code, tooLong.field], ["invalid_template_table", "table"]);
+  const duplicate = await refusal(defined((d) => { d.table.columns[1].label = "ONE SIDE"; }));
+  assert.deepEqual([duplicate.code, duplicate.field], ["invalid_template_table", "table"]);
+
+  // A valid definition whose rename would overflow: refused alike on preview and save.
+  const ok = await defined((d) => {
+    d.table.rows[0] = { key: "a6", label: long, hint: null, renamable: true };
+    d.table.columns[0].label = long;
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const body = flyers({ rowNames: { a6: "N".repeat(30) }, prices: [{ optionKey: "a6.one_side", priceMinor: 100 }] });
+  for (const path of ["/me/template-products/preview", "/me/template-products"]) {
+    const refused = await refusal(call(s, "supplier", "POST", path, body));
+    assert.deepEqual([refused.status, refused.code, refused.field], [400, "template_option_label_invalid", "rowNames"], path);
+  }
+  const plain = await call(s, "supplier", "POST", "/me/template-products", { ...body, rowNames: { a6: "Short" } });
+  assert.equal(plain.status, 201);
+  assert.ok(plain.body.item.optionGroups[0].options[0].label.length <= 100);
+});
+
+test("every returned minimum is accepted back unchanged for the same unit", async () => {
+  const s = setup();
+  // 100,000 pieces in packs of 9,999 would round to 109,989: refused up front.
+  assert.deepEqual(await refusal(call(s, "supplier", "POST", "/me/template-products", flyers({ unit: { code: "pack", packQty: 9999 }, minimumOrder: { pieces: 100000 } }))),
+    { status: 400, code: "invalid_template_request", field: "minimumOrder.pieces" });
+  for (const [packQty, pieces] of [[9999, 99990], [9999, 90000], [100, 100000], [7, 99995], [100, 150]]) {
+    const store = setup();
+    const unit = { code: "pack", packQty };
+    const saved = await call(store, "supplier", "POST", "/me/template-products", flyers({ unit, minimumOrder: { pieces } }));
+    assert.equal(saved.status, 201, `${packQty} ${pieces}`);
+    const shown = saved.body.item.minimumOrderPieces;
+    assert.ok(shown <= 100000 && shown >= pieces);
+    const again = await call(store, "supplier", "PUT", `/me/template-products/${saved.body.item.id}`, flyers({ unit, minimumOrder: { pieces: shown }, expectedVersion: saved.body.item.version }));
+    assert.equal(again.status, 200, `${packQty} ${pieces} -> ${shown}`);
+    assert.deepEqual([again.body.item.minimumOrderPieces, again.body.item.minimumOrderQuantity], [shown, saved.body.item.minimumOrderQuantity]);
+  }
+});
+
+test("row names and custom units are one line of plain text", async () => {
+  for (const name of ["Blue\u0000print", "Blue\u0007", "Blue\u001bprint", "Blue\u0085", "Blue\tprint"]) {
+    const refused = await refusal(call(setup(), "supplier", "POST", "/me/template-products",
+      { addProductsServiceId: "ap_plans", readyTime: 60, rowNames: { blue_paper: name }, prices: [{ optionKey: "blue_paper.a0", priceMinor: 9000 }] }));
+    assert.deepEqual([refused.code, refused.field], ["invalid_template_request", "rowNames.blue_paper"], JSON.stringify(name));
+    const unit = await refusal(call(setup(), "supplier", "POST", "/me/template-products", flyers({ unit: { code: "other", customName: name } })));
+    assert.deepEqual([unit.code, unit.field], ["invalid_template_unit", "unit.customName"], JSON.stringify(name));
+  }
+});
+
+test("cart and checkout refuse an approved Documents or Plans table; a regular table checks out", async () => {
+  const s = setup();
+  s.files.push({ fileId: "art", ownerId: "client", purpose: "artwork", state: "ready", objectKey: "private/art.pdf", originalFilename: "art.pdf",
+    declaredContentType: "application/pdf", detectedContentType: "application/pdf", size: 100, createdAt: AT, references: [], artworkCheck: { status: "passed" } });
+  s.files.push({ fileId: "proof", ownerId: "client", purpose: "payment_proof", state: "ready", objectKey: "private/proof.png", originalFilename: "proof.png",
+    declaredContentType: "image/png", detectedContentType: "image/png", size: 100, createdAt: AT, references: [] });
+  const client = s.users.find((u) => u.id === "client");
+  const order = (method, path, body = {}) => routeOrderMatch({ store: s, user: client, req: { method, headers: {} }, url: new URL(path, "http://api.test"),
+    readBody: async () => structuredClone(body), id: storeIds.get(s), now: () => AT, audit }).catch((error) => ({ status: error.status, body: { error: error.code } }));
+  const saved = {};
+  for (const [serviceId, body] of [["ap_flyers", flyers()], ["ap_plans", fullBody(s, "ap_plans")], ["ap_document_printing", fullBody(s, "ap_document_printing")]]) {
+    const listing = item(s, await call(s, "supplier", "POST", "/me/template-products", body));
+    assert.equal((await approve(s, listing)).status, 200);
+    saved[serviceId] = { listing, optionId: optionsOf(s, listing)[0].id };
+  }
+  const cartFor = async () => (await order("POST", "/me/carts", { fulfillmentMode: "delivery", defaultDropoff: { lat: 7.07, lng: 125.61, label: "Home" } })).body.cart.id;
+  const checkout = (cartId) => order("POST", `/me/carts/${cartId}/checkout`, { payment: { method: "qr_manual", proofFileId: "proof", reference: "ADD-PRODUCTS" } });
+
+  for (const serviceId of ["ap_plans", "ap_document_printing"]) {
+    const { listing, optionId } = saved[serviceId];
+    const cartId = await cartFor();
+    const line = { catalogItemId: listing.id, quantity: 1, optionIds: [optionId], artworkFileId: "art", ...(serviceId === "ap_document_printing" ? { measurement: { pages: 1 } } : {}) };
+    const added = await order("POST", `/me/carts/${cartId}/lines`, line);
+    assert.notEqual(added.status, 201, `${serviceId} cart line ${JSON.stringify(added.body)}`);
+    assert.equal((await order("POST", "/me/catalog-quotes", line)).status, 404, `${serviceId} quote`);
+    // Even a line already in a cart (saved before approval, say) cannot be checked out.
+    s.cartLines.push({ id: `line_${serviceId}`, cartId, supplierId: "supplier", ...line, structuredSpec: {}, sortOrder: 0, createdAt: AT, updatedAt: AT });
+    const refused = await checkout(cartId);
+    // The listing is not public for a regular order (a real request rolls back).
+    assert.deepEqual([refused.status, refused.body.error], [409, "catalog_item_stale"], serviceId);
+  }
+  const cartId = await cartFor();
+  const { listing, optionId } = saved.ap_flyers;
+  assert.equal((await order("POST", `/me/carts/${cartId}/lines`, { catalogItemId: listing.id, quantity: 1, optionIds: [optionId], artworkFileId: "art" })).status, 201);
+  const placed = await checkout(cartId);
+  assert.equal(placed.status, 201, JSON.stringify(placed.body));
+  assert.equal(placed.body.order.itemSubtotalMinor, 30000);
 });

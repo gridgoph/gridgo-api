@@ -393,7 +393,8 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at, expre
     }
   }
   if (publicOnly) {
-    if (!express && (item.templateData?.expressAskPrice || service.expressAskPriceOnly)) blockers.push("express_only");
+    // An Add products Documents or Plans table is Express-only (CEO Q7): never a regular order.
+    if (!express && (item.templateData?.expressAskPrice || item.templateData?.addProductsExpress || service.expressAskPriceOnly)) blockers.push("express_only");
     if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
