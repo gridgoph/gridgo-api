@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createDatabase } from "../src/database.js";
+import { loadStore, saveStore } from "../src/postgres-store.js";
+import { resetDatabase } from "./fixtures/reset-database.js";
+import { fixture } from "./fixtures/reschedule.js";
+import { apiForTest } from "./fixtures/reschedule-http.js";
+import { defaultTaxonomy } from "../src/taxonomy.js";
+import { defaultAcceptedFileFormats } from "../src/reference-data.js";
+import { defaultProductTemplates } from "../src/product-template-data.js";
+import { defaultAddProductsServices, defaultCategoryAddProducts, derivedOptions } from "../src/add-products.js";
+import { clientMoneyMinor } from "../src/supplier-catalog.js";
+
+const DATABASE_URL = process.env.DATABASE_URL;
+const LINES = {
+  marketing_collateral: "service_supplier",
+  document_publication: "service_documents",
+  specialized_prototyping: "service_plans",
+  corporate_event_merch: "service_merch",
+};
+
+async function seeded(t, { enabled = true } = {}) {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  await resetDatabase(db, "TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE");
+  const s = fixture();
+  s.taxonomy = defaultTaxonomy();
+  for (const c of s.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  s.acceptedFileFormats = defaultAcceptedFileFormats();
+  s.productTemplates = defaultProductTemplates();
+  s.addProductsServices = defaultAddProductsServices();
+  s.settings.addProducts = { enabled, autoApprove: false };
+  const base = s.supplierServices.find((x) => x.id === "service_supplier");
+  for (const [categoryCode, serviceId] of Object.entries(LINES)) {
+    if (serviceId === base.id) continue;
+    s.supplierServices.push({ ...structuredClone(base), id: serviceId, categoryCode });
+    s.supplierServiceFileFormats.push({ supplierServiceId: serviceId, formatCode: "pdf" });
+  }
+  await db.transaction(() => saveStore(db, s));
+  return { db, api: await apiForTest(t) };
+}
+const flyers = {
+  addProductsServiceId: "ap_flyers",
+  readyTime: "2_3_days",
+  unit: { code: "pack", packQty: 100 },
+  minimumOrder: { pieces: 150 },
+  prices: [
+    { optionKey: "a6.one_side", priceMinor: 30000 },
+    { optionKey: "a5.two_sides", priceMinor: 65000 },
+    { optionKey: "a4.one_side", priceMinor: 90000 },
+  ],
+};
+
+test("migration adds only a nullable unit_name column", { skip: !DATABASE_URL }, async (t) => {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  const column = (await db.query(`SELECT data_type, is_nullable, column_default FROM information_schema.columns
+    WHERE table_name = 'supplier_catalog_items' AND column_name = 'unit_name'`)).rows;
+  assert.deepEqual(column, [{ data_type: "text", is_nullable: "YES", column_default: null }]);
+});
+
+test("HTTP: a saved table persists, prices exactly through /me/catalog-quotes and projects its unit, minimum and table", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t);
+  const created = await api("supplier", "POST", "/me/template-products", flyers);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = created.body.item.id;
+  const row = (await db.query("SELECT unit_name, pricing_unit, package_qty, minimum_order_quantity, base_price_minor, review_status FROM supplier_catalog_items WHERE id = $1", [id])).rows[0];
+  assert.deepEqual({ ...row, base_price_minor: Number(row.base_price_minor) },
+    { unit_name: "pack", pricing_unit: "per_package", package_qty: 100, minimum_order_quantity: 2, base_price_minor: 30000, review_status: "pending" },
+    "150 pieces rounds up to two packs of 100");
+
+  const read = await api("supplier", "GET", `/me/template-products/${id}`);
+  assert.deepEqual(read.body.prices, flyers.prices);
+  assert.equal(read.body.item.minimumOrderPieces, 200);
+  const list = await api("supplier", "GET", "/me/catalog-items");
+  const listed = list.body.items.find((i) => i.id === id);
+  assert.deepEqual([listed.unitName, listed.minimumOrderPieces], ["pack", 200]);
+  assert.equal(Object.hasOwn(list.body.items.find((i) => i.id === "item_supplier"), "unitName"), false, "other listings answer as before");
+
+  assert.equal((await api("client", "GET", `/catalog/items/${id}`)).status, 404, "pending until the price check");
+  const approved = await api("ops", "POST", `/ops/catalog-reviews/${id}/decision`, { expectedVersion: created.body.item.version, status: "approved" });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  const pub = (await api("client", "GET", `/catalog/items/${id}`)).body.item;
+  assert.deepEqual([pub.unitName, pub.minimumOrderPieces, pub.minimumOrderQuantity, pub.pricingUnit, pub.packageQty], ["pack", 200, 2, "per_package", 100]);
+  assert.deepEqual(pub.table.rows.map((r) => r.key), ["a6", "a5", "a4", "short"]);
+  assert.deepEqual(pub.table.columns.map((c) => c.label), ["One side", "Two sides"]);
+  const staff = (await api("ops", "GET", `/ops/catalog/items/${id}`)).body.item;
+  assert.deepEqual([staff.unitName, staff.minimumOrderPieces, staff.table.rowHeader], ["pack", 200, "Size"]);
+
+  const store = await db.transaction(() => loadStore(db));
+  assert.equal(store.catalogItems.find((i) => i.id === id).unitName, "pack");
+  const options = pub.optionGroups[0].options;
+  assert.deepEqual(options.map((o) => o.specBinding.value), flyers.prices.map((p) => p.optionKey));
+  for (const { optionKey, priceMinor } of flyers.prices) {
+    const option = options.find((o) => o.specBinding.value === optionKey);
+    const quote = await api("client", "POST", "/me/catalog-quotes", { catalogItemId: id, quantity: 3, optionIds: [option.id] });
+    assert.equal(quote.status, 200, JSON.stringify(quote.body));
+    assert.equal(quote.body.quote.clientUnitRateMinor, clientMoneyMinor(store, priceMinor), optionKey);
+    assert.equal(quote.body.quote.clientLineSubtotalMinor, clientMoneyMinor(store, priceMinor * 3), optionKey);
+  }
+  const below = await api("client", "POST", "/me/catalog-quotes", { catalogItemId: id, quantity: 1, optionIds: [options[0].id] });
+  assert.deepEqual([below.status, below.body.error], [409, "below_minimum_quantity"]);
+  // The empty A5 one-side box was never created; no option ID names it.
+  for (const optionIds of [[], ["sco_a5_one_side"]])
+    assert.notEqual((await api("client", "POST", "/me/catalog-quotes", { catalogItemId: id, quantity: 2, optionIds })).status, 200, JSON.stringify(optionIds));
+
+  // A unit change reopens the price check; clients keep the approved pack.
+  const version = (await api("supplier", "GET", `/me/template-products/${id}`)).body.item.version;
+  const changed = await api("supplier", "PUT", `/me/template-products/${id}`, { ...flyers, unit: { code: "pc" }, minimumOrder: { pieces: 150 }, expectedVersion: version });
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  assert.deepEqual([changed.body.item.reviewStatus, changed.body.item.unitName, changed.body.item.minimumOrderPieces], ["pending", "pc", 150]);
+  const still = (await api("client", "GET", `/catalog/items/${id}`)).body.item;
+  assert.deepEqual([still.unitName, still.minimumOrderPieces], ["pack", 200]);
+});
+
+test("HTTP: every seeded open service's table saves and reads back from PostgreSQL", { skip: !DATABASE_URL }, async (t) => {
+  const { api } = await seeded(t);
+  const catalogue = (await api("supplier", "GET", "/me/add-products")).body;
+  for (const service of catalogue.services.filter((x) => x.status === "open")) {
+    const body = {
+      addProductsServiceId: service.id,
+      readyTime: service.readyChips?.default ?? service.expressReadyMinutes.default,
+      prices: derivedOptions(service.table).map((o, i) => ({ optionKey: o.key, priceMinor: (i + 1) * 100 })),
+      ...(service.minimumOrder ? { minimumOrder: { pieces: service.minimumOrder.default } } : {}),
+    };
+    const saved = await api("supplier", "POST", "/me/template-products", body);
+    assert.equal(saved.status, 201, `${service.id} ${JSON.stringify(saved.body)}`);
+    const read = await api("supplier", "GET", `/me/template-products/${saved.body.item.id}`);
+    assert.deepEqual(read.body.prices, body.prices, service.id);
+    assert.equal(read.body.item.unitName, service.units.default, service.id);
+    assert.deepEqual(read.body.item.optionGroups[0].options.map((o) => o.specBinding.axes), service.options.map((o) => o.axes), service.id);
+  }
+  const after = (await api("supplier", "GET", "/me/add-products")).body;
+  for (const service of after.services.filter((x) => x.status === "open")) assert.equal(service.addedItemIds.length, 1, service.id);
+});
+
+test("HTTP: with the switch off a v2 body is refused and a v1 body still saves", { skip: !DATABASE_URL }, async (t) => {
+  const { db, api } = await seeded(t, { enabled: false });
+  const refused = await api("supplier", "POST", "/me/template-products", flyers);
+  assert.deepEqual([refused.status, refused.body.error], [409, "add_products_disabled"]);
+  const preview = await api("supplier", "POST", "/me/template-products/preview", flyers);
+  assert.deepEqual([preview.status, preview.body.error], [409, "add_products_disabled"]);
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM supplier_catalog_items WHERE unit_name IS NOT NULL")).rows[0].n, 0);
+  const v1 = await api("supplier", "POST", "/me/template-products", {
+    templateId: "tpl_flyers", supplierServiceId: "service_supplier", readyTime: "next_day", prices: [{ optionKey: "standard", priceMinor: 1250 }],
+  });
+  assert.equal(v1.status, 201, JSON.stringify(v1.body));
+  assert.equal(Object.hasOwn(v1.body.item, "unitName"), false);
+});

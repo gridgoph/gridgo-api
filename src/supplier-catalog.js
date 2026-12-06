@@ -1,3 +1,4 @@
+import { addProductsListingFields } from "./add-products-projection.js";
 import { homePrinterResponse } from './home-printers.js';
 import { standardSignupDocument } from './supplier-onboarding.js';
 import { supplierVerified, verificationSummary } from "./supplier-verification.js";
@@ -384,7 +385,8 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at, expre
     .filter((photo) => photo.catalogItemId === item.id)
     .filter((photo) => readyFile(store, photo.fileId));
   // A quote listing is the shop's price for one client's brief; it has no sample photo.
-  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice) blockers.push("photo");
+  // An Add products listing has no photo step (gridgo-supplier#347), like an Ask price answer.
+  if (photos.length === 0 && !item.templateData?.stockPhotos?.length && !isQuoteListing(item) && !standardSignupDocument(store,item) && !item.templateData?.expressAskPrice && !item.templateData?.addProductsServiceId) blockers.push("photo");
   for (const group of catalogGroupsForItem(store, item.id)) {
     if (group.options.filter((option) => option.active !== false).length === 0) {
       blockers.push(`option_group:${group.id}`);
@@ -585,6 +587,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     minimumHeightMilli: item.minimumHeightMilli ?? null,
     minimumLengthMilli: item.minimumLengthMilli ?? null,
     minimumOrderQuantity: item.minimumOrderQuantity ?? null,
+    // Add products listings only: unitName, minimumOrderPieces, table.
+    ...addProductsListingFields(item),
     printerMaxWidthFeet: projectedPrinterMaxWidthFeet(item),
     // Layouts the client must choose from; empty means the product asks nothing.
     printLayouts: listingPrintLayouts(item),
@@ -1346,6 +1350,8 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
     minimumHeightMilli: item.minimumHeightMilli ?? null,
     minimumLengthMilli: item.minimumLengthMilli ?? null,
     minimumOrderQuantity: item.minimumOrderQuantity ?? null,
+    // Add products listings only: unitName, minimumOrderPieces, table.
+    ...addProductsListingFields(item),
     printerMaxWidthFeet: projectedPrinterMaxWidthFeet(item),
     printLayouts: listingPrintLayouts(item),
     pricedByColour: item.pricedByColour === true,
