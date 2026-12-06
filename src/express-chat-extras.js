@@ -99,7 +99,7 @@ export function applyExpressPrice(store, order, money, at, priceAdjustment = nul
   if (extras) {
     extras.printingMinor = money.printingMinor;
     extras.price = money;
-    if (extras.items.length) extras.appliedAt = at;
+    if (extras.items.length && !extras.appliedAt) extras.appliedAt = at;
   }
   const invoice = store.orderInvoices.find(i => i.orderId === order.id)?.snapshot;
   if (invoice) {

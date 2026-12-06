@@ -1,6 +1,6 @@
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
-import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
+import { priceDiscussion, publicPriceChanges, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { publicExpressPrint } from './express-shop-pricing.js';
@@ -177,6 +177,7 @@ export function publicExpress(order,user) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+    if (e.priceChanges?.length) result.priceChanges = publicPriceChanges(order, { staff });
     // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
     if (shop) result.fileReplacementResend = e.fileReplacementResend === true;
   }

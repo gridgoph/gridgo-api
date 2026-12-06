@@ -148,7 +148,9 @@ Each Express shop message snapshots `senderFirstName`, `senderShop` and optional
 phone numbers and worker/account IDs are omitted. System messages include
 `systemEvent: accepted | ready` and name the actor. Acceptance assigns the chat
 owner atomically; any active teammate can follow up without taking ownership.
-Each lifecycle system event is written once per shop/order. Thread reads expose
+Each lifecycle system event is written once per shop/order, except
+`price_lowered`, which is written once per lower price
+([Express price discussion](EXPRESS_API.md#lowering-the-price)). Thread reads expose
 `chat.typing:[{firstName,role,expiresAt}]`; replies clear the sender's indicator.
 Indicators expire without a lifecycle job, have no push, and use a separate
 60-per-minute rate limit. Apps refetch on the existing `orders`/`jobs` SSE
