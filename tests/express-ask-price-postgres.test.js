@@ -715,20 +715,30 @@ const pricedDocuments = (autoLive, pricing = tieredPricing, listing = {}) => sto
   store.settings.expressAskPriceAutoLive = autoLive;
   const item = askPriceListing(store, 'supplier', expressPriceSettings('documents'), 'documents', document, { id, at: AT }, true);
   Object.assign(item, { expressPricing: structuredClone(pricing), basePriceMinor: 300, ...listing });
+  return item;
 };
 const documentsListing = store => store.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'documents');
+const a3Listing = store => store.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'a3');
 const quoteFor = async (api, print) => check(await api('client', 'POST', '/express/shops', { files: [print], location,
   acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops.find(row => row.supplierId === 'supplier')?.quote?.printingMinor ?? null;
+const long = { ...document, paper: 'long' };
 // 3 pages x 2 copies, B&W, at the A4 and Long rates.
-const livePrices = async api => [await quoteFor(api, document), await quoteFor(api, { ...document, paper: 'long' })];
+const livePrices = async api => [await quoteFor(api, document), await quoteFor(api, long)];
 const answer = async (api, order, pricesMinor) => check(await api('supplier', 'POST', `/orders/${order.id}/express/ask-price`, { pricesMinor }), 200);
 const a3Ask = { ...document, paper: 'a3' };
 const a3Prices = { a3: { bwMinor: 600, colourMinor: 900 } };
+const documentPrices = { documents: { bwMinor: 500, colourMinor: 1500 } };
 const approvePending = async (api, db, listings) => {
   for (const listing of listings.filter(row => row.reviewStatus === 'pending')) {
     const current = (await loadStore(db)).catalogItems.find(row => row.id === listing.id);
     check(await api('ops', 'POST', `/ops/catalog-reviews/${listing.id}/decision`, { expectedVersion: current.version, status: 'approved' }), 200);
   }
+};
+const unavailable = async (ask, files) => assert.equal(check(await ask('supplier', files), 409).error, 'express_ask_price_unavailable');
+// The approved Documents listing as SQL holds it, minus its bookkeeping.
+const pricesOf = store => {
+  const { expressPricing, version, reviewStatus, express, basePriceMinor } = documentsListing(store);
+  return { expressPricing, version, reviewStatus, express, basePriceMinor };
 };
 
 for (const autoLive of [true, false]) {
@@ -740,102 +750,146 @@ for (const autoLive of [true, false]) {
     test(`Answering ${label} keeps the shop's per-paper and per-tier Documents prices (${mode})`, { skip }, async t => {
       const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive)(store); });
       assert.deepEqual(await livePrices(api), [1800, 2400]);
+      const before = pricesOf(await loadStore(db));
       const saved = await answer(api, check(await ask('supplier', files), 201).order, pricesMinor);
       assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
       const afterAnswer = await loadStore(db);
-      const listing = documentsListing(afterAnswer);
-      assert.deepEqual(listing.expressPricing, tieredPricing);
-      assert.equal(listing.version, 1);
-      assert.equal(listing.reviewStatus, 'approved');
-      assert.equal(listing.approvedSnapshot ?? null, null);
+      assert.deepEqual(pricesOf(afterAnswer), before);
+      assert.deepEqual(before.expressPricing, tieredPricing);
+      assert.equal(documentsListing(afterAnswer).approvedSnapshot ?? null, null);
       assert.deepEqual(await livePrices(api), [1800, 2400]);
-      const a3 = afterAnswer.catalogItems.find(row => row.supplierId === 'supplier' && row.templateData?.expressAskPrice === 'a3');
-      assert.deepEqual(a3.expressPricing, { a3: { bw: 600, light: 900, full: 900 } });
+      assert.deepEqual(a3Listing(afterAnswer).expressPricing, { a3: { bw: 600, light: 900, full: 900 } });
       await approvePending(api, db, saved.listings);
-      assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, tieredPricing);
+      assert.deepEqual(pricesOf(await loadStore(db)), before);
       assert.deepEqual(await livePrices(api), [1800, 2400]);
     });
   }
 
-  test(`A paper without its own row already sells at the listing's base price, so an answer keeps that price (${mode})`, { skip }, async t => {
-    const { a4, short } = tieredPricing;
-    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive, { a4, short })(store); });
-    assert.deepEqual(await livePrices(api), [1800, 1800]);
-    const saved = await answer(api, check(await ask('supplier', [{ ...document, paper: 'long' }, a3Ask]), 201).order,
-      { documents: { bwMinor: 500, colourMinor: 1500 }, ...a3Prices });
-    assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
-    assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, { a4, short });
-    await approvePending(api, db, saved.listings);
-    assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, { a4, short });
-    assert.deepEqual(await livePrices(api), [1800, 1800]);
-  });
+  // Reviewer reproductions: an approved listing whose effective price comes
+  // from its own options. The answer must not add rows that would replace it.
+  for (const [label, configure, asked, quoted, price] of [
+    ['a Long row without a full-colour rate sells colour at the option price',
+      item => { item.expressPricing.long = { bw: 400, light: 1200 }; },
+      [{ ...long, colour: 'colour' }, a3Ask], { ...long, colour: 'colour' }, 1800],
+    ['a paper without a row sells only duplex, at the option price plus the sides modifier',
+      (item, store) => {
+        delete item.expressPricing.long;
+        const group = { id: 'cog_sides', catalogItemId: item.id, name: 'Sides', kind: 'spec', required: true, sortOrder: 1, version: 1, createdAt: AT, updatedAt: AT };
+        store.catalogOptionGroups.push(group);
+        store.catalogOptions.push(...[['Back-to-back', 100]].map(([label, priceModifierMinor], sortOrder) => ({
+          id: `cop_sides_${sortOrder}`, optionGroupId: group.id, label, priceModifierMinor, active: true, sortOrder, version: 1, createdAt: AT, updatedAt: AT })));
+      },
+      [{ ...long, sides: 'two' }, { ...a3Ask, sides: 'two' }], { ...long, sides: 'two' }, 2400],
+  ]) {
+    test(`An answer keeps an approved option-priced rate: ${label} (${mode})`, { skip }, async t => {
+      const { api, ask, db } = await setup(t, store => { visible(store); configure(pricedDocuments(autoLive)(store), store); });
+      assert.equal(await quoteFor(api, quoted), price);
+      if (quoted.sides === 'two') assert.equal(await quoteFor(api, long), null);
+      const before = pricesOf(await loadStore(db));
+      const listingId = documentsListing(await loadStore(db)).id;
+      const sqlRows = async () => (await db.query(`SELECT paper_size, tier_code, price_minor::bigint AS price FROM supplier_catalog_express_prices
+        WHERE catalog_item_id = $1 ORDER BY 1, 2`, [listingId])).rows;
+      const rowsBefore = await sqlRows();
+      const saved = await answer(api, check(await ask('supplier', asked), 201).order, { ...documentPrices, ...a3Prices });
+      assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
+      assert.deepEqual(pricesOf(await loadStore(db)), before);
+      assert.deepEqual(await sqlRows(), rowsBefore);
+      assert.equal(await quoteFor(api, quoted), price);
+      await approvePending(api, db, saved.listings);
+      assert.deepEqual(pricesOf(await loadStore(db)), before);
+      assert.deepEqual(await sqlRows(), rowsBefore);
+      assert.equal(await quoteFor(api, quoted), price);
+    });
+  }
 
-  test(`An answer adds a paper no client can buy yet and keeps the priced ones (${mode})`, { skip }, async t => {
+  test(`A shop is not askable for a paper its approved listing cannot quote, and a stale ask writes nothing (${mode})`, { skip }, async t => {
     const { a4, short } = tieredPricing;
-    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive, { a4, short }, { basePriceMinor: 0 })(store); });
+    // Long has no row and no option price: no client can buy it here.
+    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive, { a4, short }, { basePriceMinor: 0, reviewStatus: 'pending' })(store); });
+    // While the listing was never approved, the ask is open.
+    const asked = check(await ask('supplier', [long, a3Ask]), 201).order;
+    const listingId = documentsListing(await loadStore(db)).id;
+    check(await api('ops', 'POST', `/ops/catalog-reviews/${listingId}/decision`, { expectedVersion: 1, status: 'approved' }), 200);
     assert.deepEqual(await livePrices(api), [1800, null]);
-    const asked = check(await ask('supplier', { ...document, paper: 'long' }), 201).order;
-    const saved = await answer(api, asked, { documents: { bwMinor: 500, colourMinor: 1500 } });
-    assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
-    const expected = { a4, short, long: { bw: 500, light: 1500, full: 1500 } };
-    const stored = documentsListing(await loadStore(db));
-    assert.deepEqual(stored.expressPricing, expected);
-    assert.equal(stored.basePriceMinor, 0);
-    // Until Operations approves, the live rows stay exactly as they were.
-    assert.deepEqual(await livePrices(api), autoLive ? [1800, 3000] : [1800, null]);
-    await approvePending(api, db, saved.listings);
-    assert.deepEqual(documentsListing(await loadStore(db)).expressPricing, expected);
-    assert.deepEqual(await livePrices(api), [1800, 3000]);
+    await unavailable(ask, [long, a3Ask]);
+    await unavailable(ask, long);
+    const pins = check(await api('client', 'POST', '/express/shops', { files: [long], location, acceptFirst: true, fulfillmentMode: 'pickup' }), 200).shops;
+    assert.equal(pins.some(row => row.supplierId === 'supplier'), false);
+    const before = await loadStore(db);
+    const saved = await answer(api, asked, { ...documentPrices, ...a3Prices });
+    assert.equal(saved.listingStatus, 'unchanged');
+    assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+    const after = await loadStore(db);
+    assert.deepEqual(pricesOf(after), pricesOf(before));
+    assert.equal(a3Listing(after), undefined);
+    assert.equal(after.catalogItems.length, before.catalogItems.length);
+    assert.deepEqual(await livePrices(api), [1800, null]);
+    const notices = after.notifications.filter(row => !before.notifications.some(old => old.id === row.id));
+    assert.deepEqual(notices.filter(row => ['express_ask_price_missed', 'catalog_review_pending', 'catalog_review_decided'].includes(row.type)), []);
+    assert.equal(notices.find(row => row.userId === 'client' && row.type === 'express_price_declined').title, 'The shop can’t send a price yet');
   });
 
   for (const decision of ['pending', 'needs_revision']) {
-    test(`An answer never publishes a shop revision that is ${decision === 'pending' ? 'waiting for review' : 'sent back by staff'} (${mode})`, { skip }, async t => {
-      // Long has no full-colour rate yet, so a Long ask has one tier to add.
-      const { a4, short, long: { bw, light } } = tieredPricing;
-      const pricing = { a4, short, long: { bw, light } };
+    test(`An answer never touches a shop revision that is ${decision === 'pending' ? 'waiting for review' : 'sent back by staff'} (${mode})`, { skip }, async t => {
       // The shop's own catalogue edit raised A4 B&W to PHP 9 and waits for review.
       const { api, ask, db } = await setup(t, store => {
         visible(store);
-        pricedDocuments(autoLive, pricing)(store);
-        const item = documentsListing(store);
+        const item = pricedDocuments(autoLive)(store);
         startListingReview(store, item, listingSnapshot(store, item));
-        Object.assign(item, { version: 2, expressPricing: { ...structuredClone(pricing), a4: { ...a4, bw: 900 } } });
+        Object.assign(item, { version: 2, expressPricing: { ...structuredClone(tieredPricing), a4: { ...tieredPricing.a4, bw: 900 } } });
       });
       const listingId = documentsListing(await loadStore(db)).id;
-      const revised = documentsListing(await loadStore(db));
-      assert.equal(revised.reviewStatus, 'pending');
       if (decision === 'needs_revision') {
         check(await api('ops', 'POST', `/ops/catalog-reviews/${listingId}/decision`,
-          { expectedVersion: revised.version, status: 'needs_revision', reason: 'Check the A4 price.' }), 200);
+          { expectedVersion: 2, status: 'needs_revision', reason: 'Check the A4 price.' }), 200);
       }
+      const before = documentsListing(await loadStore(db));
       assert.deepEqual(await livePrices(api), [1800, 2400]);
-      const saved = await answer(api, check(await ask('supplier', [{ ...document, paper: 'long' }, a3Ask]), 201).order,
-        { documents: { bwMinor: 500, colourMinor: 1500 }, ...a3Prices });
-      assert.equal(saved.listingStatus, 'pending_review');
-      assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+      const saved = await answer(api, check(await ask('supplier', [document, a3Ask]), 201).order,
+        { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices });
+      assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
       const stored = documentsListing(await loadStore(db));
-      assert.equal(stored.reviewStatus, 'pending');
-      assert.deepEqual(stored.approvedSnapshot.item.expressPricing, pricing);
-      assert.deepEqual(stored.expressPricing, { a4: { ...a4, bw: 900 }, short, long: { bw, light, full: 1500 } });
-      // The approved rates stay on sale, untouched, until staff decide.
+      assert.deepEqual(stored, before);
+      assert.equal(stored.reviewStatus, decision);
+      assert.deepEqual(stored.approvedSnapshot.item.expressPricing, tieredPricing);
       assert.deepEqual(await livePrices(api), [1800, 2400]);
     });
   }
 
-  test(`An Express-off listing is switched back on through the usual gate without rewriting its rates (${mode})`, { skip }, async t => {
-    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive, tieredPricing, { express: false })(store); });
+  test(`An approved listing with Express off is not askable and a stale answer does not switch it on (${mode})`, { skip }, async t => {
+    const { api, ask, db } = await setup(t, store => { visible(store); pricedDocuments(autoLive)(store); });
+    const asked = check(await ask('supplier', [document, a3Ask]), 201).order;
+    await db.transaction(async () => {
+      const current = await loadStore(db);
+      documentsListing(current).express = false;
+      await saveStore(db, current);
+    });
     assert.deepEqual(await livePrices(api), [null, null]);
-    const saved = await answer(api, check(await ask('supplier', document), 201).order, { documents: { bwMinor: 500, colourMinor: 700 } });
-    assert.equal(saved.listingStatus, autoLive ? 'live' : 'pending_review');
-    const stored = documentsListing(await loadStore(db));
-    assert.deepEqual(stored.expressPricing, tieredPricing);
-    assert.equal(stored.express, true);
-    assert.equal(stored.version, 2);
-    assert.deepEqual(saved.listings, [{ id: stored.id, version: 2, reviewStatus: autoLive ? 'approved' : 'pending' }]);
-    await approvePending(api, db, saved.listings);
-    assert.deepEqual(await livePrices(api), [1800, 2400]);
+    await unavailable(ask, document);
+    const before = pricesOf(await loadStore(db));
+    const saved = await answer(api, asked, { documents: { bwMinor: 500, colourMinor: 700 }, ...a3Prices });
+    assert.equal(saved.listingStatus, 'unchanged');
+    assert.equal(saved.expressOrder.priceDiscussion.offer, null);
+    const after = await loadStore(db);
+    assert.deepEqual(pricesOf(after), before);
+    assert.equal(pricesOf(after).express, false);
+    assert.equal(a3Listing(after), undefined);
   });
 }
+
+test('An answer updates only the shop\'s own earlier unapproved answer', { skip }, async t => {
+  const { api, ask, db } = await setup(t, store => { visible(store); withoutListings(store); });
+  const first = await answer(api, check(await ask(), 201).order, { documents: { bwMinor: 400, colourMinor: 700 } });
+  assert.equal(first.listingStatus, 'pending_review');
+  const saved = await answer(api, check(await ask('supplier', long), 201).order, documentPrices);
+  assert.equal(saved.listingStatus, 'pending_review');
+  assert.deepEqual(saved.listings.map(row => row.id), first.listings.map(row => row.id));
+  const draft = documentsListing(await loadStore(db));
+  assert.deepEqual(draft.expressPricing, { a4: { bw: 400, light: 700, full: 700 }, short: { bw: 400, light: 700, full: 700 },
+    long: { bw: 500, light: 1500, full: 1500 } });
+  assert.equal(draft.approvedSnapshot ?? null, null);
+  assert.equal(await quoteFor(api, long), null);
+});
 
 test('With automatic publication off, an answer that changes nothing reports no review, sends no card and no missed-job notice', { skip }, async t => {
   const { api, ask, db, settings } = await setup(t, store => { visible(store); withoutListings(store); store.settings.expressAskPriceAutoLive = true; });
