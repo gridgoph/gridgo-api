@@ -144,6 +144,11 @@ function validateTable(table, express) {
     if (express) bad("An Express table has no extra axis.", `${field}.extraAxis`);
   }
   if (rows.length * columns.length * extraCount > MAX_TABLE_CELLS) bad(`Keep the table to ${MAX_TABLE_CELLS} boxes.`, field);
+  // Every box becomes a stored option; its composed name must fit one.
+  const labelProblem = optionLabelProblem(derivedOptions(table));
+  if (labelProblem) bad(labelProblem.reason === "too_long"
+    ? `The box ${labelProblem.optionKey} would be named with more than ${OPTION_LABEL_MAX} characters.`
+    : `The box ${labelProblem.optionKey} would have the same name as another box.`, field);
   if (table.notes != null) list(table.notes, 0, 6, `${field}.notes`).forEach((n, i) => words(n, 240, `${field}.notes[${i}]`));
   if (table.priceNote != null) {
     only(table.priceNote, ["title", "body"], `${field}.priceNote`);
@@ -309,6 +314,37 @@ export function validateAddProductsService(store, service) {
     if (service.readyChips == null) bad("An open service needs ready-time chips.", "readyChips");
     validateReadyChips(service.readyChips);
   }
+}
+
+// Stored option labels: 1-100 characters, unique per group ignoring case
+// (supplier_catalog_options_label_check and its unique index).
+export const OPTION_LABEL_MAX = 100;
+
+/**
+ * The first composed option label a listing could not store: longer than 100
+ * characters, or equal to another ignoring case. Returns `{optionKey, reason}`
+ * (`too_long` | `duplicate`) or null. Used by the service definition and by
+ * every table save and preview (with the shop's row names).
+ */
+export function optionLabelProblem(options) {
+  const seen = new Set();
+  for (const option of options) {
+    if (option.label.length > OPTION_LABEL_MAX) return { optionKey: option.key, reason: "too_long" };
+    const folded = foldedLabel(option.label);
+    if (seen.has(folded)) return { optionKey: option.key, reason: "duplicate" };
+    seen.add(folded);
+  }
+  return null;
+}
+
+/**
+ * Label equality at least as strict as the database's `lower(label)` unique
+ * index under any collation it may run: compatibility-decomposed, accents
+ * dropped, then case-folded through upper and lower case ("İpek" = "ipek",
+ * "ſ" = "s"). Stricter than the index is safe; looser would be a 500.
+ */
+export function foldedLabel(label) {
+  return String(label).normalize("NFKD").replace(/\p{M}/gu, "").toUpperCase().toLowerCase().normalize("NFKC");
 }
 
 /** Stable option keys: `<row>.<column>[.<extra>]`, one per box. */

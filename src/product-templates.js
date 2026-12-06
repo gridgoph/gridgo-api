@@ -18,6 +18,14 @@ import {
 } from "./product-template-common.js";
 import { createProduct, priceRows } from "./product-template-products.js";
 import { migrationPlan } from "./product-template-migration.js";
+import {
+  addProductsProductionTime,
+  addProductsServiceFor,
+  assertAddProductsEnabled,
+  isAddProductsBody,
+  isAddProductsItem,
+  saveAddProductsTable,
+} from "./add-products-save.js";
 export { templateNotice } from "./product-template-common.js";
 export { convertPriceTable } from "./product-template-products.js";
 export { migrationPlan } from "./product-template-migration.js";
@@ -226,21 +234,27 @@ export async function routeProductTemplates(args) {
       : null;
     if (body.itemId && !existing)
       fail("catalog_item_not_found", "Product not found.", 404);
-    const item = createProduct(
-      previewStore,
-      user.id,
-      body,
-      { ...args, audit: undefined },
-      false,
-      existing,
-    );
-    const chip = READY_TIME_CHIPS.find((c) => c.code === body.readyTime);
+    const v2 = isAddProductsBody(body) || isAddProductsItem(existing);
+    if (v2) assertAddProductsEnabled(store);
+    const item = v2
+      ? saveAddProductsTable(previewStore, user.id, body, { ...args, audit: undefined, preview: true }, existing)
+      : createProduct(
+          previewStore,
+          user.id,
+          body,
+          { ...args, audit: undefined },
+          false,
+          existing,
+        );
+    const productionTime = v2
+      ? addProductsProductionTime(addProductsServiceFor(previewStore, body, existing), body.readyTime).productionTime
+      : READY_TIME_CHIPS.find((c) => c.code === body.readyTime).productionTime;
     return {
       status: 200,
       body: {
         item: privateCatalogItem(previewStore, item),
         prices: priceRows(previewStore, item),
-        ...previewProductionTime(previewStore, item, chip.productionTime, {
+        ...previewProductionTime(previewStore, item, productionTime, {
           now: args.now(),
           days: 7,
         }),
@@ -352,6 +366,7 @@ export async function routeProductTemplates(args) {
     );
     if (!item)
       fail("catalog_item_not_found", "Template product not found.", 404);
+    if (isAddProductsItem(item) || isAddProductsBody(body)) staffV2Refused();
     assertExpectedVersion(req, body, "catalog_item_stale", item.version);
     return {
       status: 200,
@@ -371,13 +386,14 @@ export async function routeProductTemplates(args) {
     req.method === "POST"
   ) {
     const supplierId = staff ? decodeURIComponent(shop[1]) : user.id;
-    const item = createProduct(
-      store,
-      supplierId,
-      await args.readBody(req),
-      args,
-      staff,
-    );
+    const body = await args.readBody(req);
+    if (isAddProductsBody(body)) {
+      if (staff) staffV2Refused();
+      assertAddProductsEnabled(store);
+    }
+    const item = isAddProductsBody(body)
+      ? saveAddProductsTable(store, supplierId, body, args)
+      : createProduct(store, supplierId, body, args, staff);
     return {
       status: 201,
       body: { item: privateCatalogItem(store, item, { staff }) },
@@ -443,17 +459,28 @@ export async function routeProductTemplates(args) {
         mutated: true,
       };
     }
-    if (!match[2] && req.method === "PUT")
+    if (!match[2] && req.method === "PUT") {
+      const v2 = isAddProductsItem(item) || isAddProductsBody(body);
+      if (v2) assertAddProductsEnabled(store);
+      if (isAddProductsItem(item) && !isAddProductsBody(body))
+        fail(
+          "add_products_body_required",
+          "Save this product's table with its Add products service.",
+          409,
+        );
       return {
         status: 200,
         body: {
           item: privateCatalogItem(
             store,
-            createProduct(store, user.id, body, args, false, item),
+            v2
+              ? saveAddProductsTable(store, user.id, body, args, item)
+              : createProduct(store, user.id, body, args, false, item),
           ),
         },
         mutated: true,
       };
+    }
   }
   if (
     path === "/me/product-setup-requests" ||
@@ -561,6 +588,14 @@ export async function routeProductTemplates(args) {
     return { status: 200, body: { request: r }, mutated: true };
   }
   return null;
+}
+// Staff preparation and edits of Add products listings are a later release.
+function staffV2Refused() {
+  fail(
+    "add_products_staff_edit_unavailable",
+    "Staff cannot prepare or edit Add products listings yet.",
+    409,
+  );
 }
 function validateTemplate(store, t) {
   text(t.name, 120);

@@ -1,3 +1,4 @@
+import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -120,7 +121,7 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
@@ -541,6 +542,7 @@ function rowsFromStore(store) {
       subcategory_code: item.subcategoryCode, name: item.name, description: item.description || "",
       base_price_minor: money(item.basePriceMinor, "catalogItem.basePriceMinor"),
       pricing_unit: item.pricingUnit || "per_unit", package_qty: item.packageQty ?? null,
+      unit_name: item.unitName ?? null,
       measure_unit: item.measureUnit ?? null,
       minimum_width_milli: item.minimumWidthMilli ?? null,
       minimum_height_milli: item.minimumHeightMilli ?? null,
@@ -3619,6 +3621,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
       version: row.version, createdAt: row.created_at, updatedAt: row.updated_at,
     };
     present(item, "templateData", row.template_data);
+    present(item, "unitName", row.unit_name);
     present(item, "suspendReason", row.suspend_reason);
     present(item, "suspendedAt", row.suspended_at);
     present(item, "suspendedBy", row.suspended_by);
@@ -4023,6 +4026,30 @@ async function upsertChanged(database, table, before, current) {
 }
 
 /**
+ * Option labels are unique per group under an immediate expression index, so
+ * relabelled rows first take a placeholder carrying their own ID (a swap of two
+ * labels would otherwise collide row by row). IDs, and so cart references,
+ * stay. A label the database still refuses is the validator's clean 400.
+ */
+async function saveCatalogOptions(database, table, before, current) {
+  try {
+    for (const [key, row] of current) {
+      const prior = before.get(key);
+      if (!prior || prior.label === row.label) continue;
+      await database.query("UPDATE supplier_catalog_options SET label = $2 WHERE id = $1", [row.id, `\u2060relabel\u2060${row.id}`.slice(0, 100)]);
+    }
+    await upsertChanged(database, table, before, current);
+  } catch (error) {
+    const duplicate = error?.code === "23505" && error.constraint === "supplier_catalog_option_label_uidx";
+    const invalid = error?.code === "23514" && error.table === "supplier_catalog_options";
+    if (!duplicate && !invalid) throw error;
+    throw new CatalogError(400, "template_option_label_invalid",
+      duplicate ? "Two options would have the same name. Rename one and save again." : "An option name is empty or longer than 100 characters.",
+      { reason: duplicate ? "duplicate" : "too_long" });
+  }
+}
+
+/**
  * `tables`, when given, is the complete list of tables this save writes
  * directly; it issues no INSERT, UPDATE or DELETE against any other table,
  * whatever the store holds for it. The reference seed uses it so that loading
@@ -4086,6 +4113,10 @@ export async function saveStore(database, store, { tables: only } = {}) {
         toWrite.set(key, { ...row, snapshot_finalized: false });
       }
       await upsertChanged(database, table, before, toWrite);
+      continue;
+    }
+    if (table.name === "supplier_catalog_options") {
+      await saveCatalogOptions(database, table, before, current);
       continue;
     }
     await upsertChanged(database, table, before, current);
@@ -4211,7 +4242,7 @@ function catalogHitsCte() {
              item.file_format_mode, item.active, item.sort_order, item.version,
              item.created_at, item.updated_at, item.search_text, item.search_tsv,
              item.printer_max_width_feet, item.print_layouts, item.express, item.production_time_review_reasons, item.review_status, item.review_reason, item.reviewed_at, item.reviewed_by, item.approved_snapshot,
-             item.suspend_reason, item.suspended_at,
+             item.suspend_reason, item.suspended_at, item.unit_name,
              COALESCE(item.turnaround_minutes / 60.0, item.turnaround_hours, service.standard_turnaround_minutes / 60.0, service.standard_turnaround_hours, service.turnaround_minutes / 60.0, service.turnaround_hours)::double precision
                AS effective_hours
         FROM supplier_catalog_items item
@@ -4289,6 +4320,7 @@ function catalogItemFromListRow(row) {
     basePriceMinor: row.base_price_minor,
     pricingUnit: row.pricing_unit,
     packageQty: row.package_qty,
+    ...(row.unit_name == null ? {} : { unitName: row.unit_name }),
     measureUnit: row.measure_unit ?? null,
     minimumWidthMilli: row.minimum_width_milli ?? null,
     minimumHeightMilli: row.minimum_height_milli ?? null,

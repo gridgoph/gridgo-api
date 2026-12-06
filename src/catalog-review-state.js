@@ -27,7 +27,9 @@ export function sensitiveSnapshot(snapshot) {
   // Normalize optional defaults so a released client's text-only PATCH cannot
   // open a review merely by materializing null pricing fields on an old row.
   const fields = ["supplierServiceId", "subcategoryCode", "basePriceMinor", "pricingUnit", "packageQty", "measureUnit",
-    "minimumWidthMilli", "minimumHeightMilli", "minimumLengthMilli", "minimumOrderQuantity", "printerMaxWidthFeet", "printLayouts", "fileFormatMode", "pricedByColour", "oneColour", "colourPricing", "expressPricing"];
+    "minimumWidthMilli", "minimumHeightMilli", "minimumLengthMilli", "minimumOrderQuantity", "printerMaxWidthFeet", "printLayouts", "fileFormatMode", "pricedByColour", "oneColour", "colourPricing", "expressPricing",
+    // What a price is per (Add products); null on every other listing.
+    "unitName"];
   value.item = Object.fromEntries(fields.map(key => [key, snapshot.item[key] ??
     (key === "pricedByColour" || key === "oneColour" ? false : key === "pricingUnit" ? "per_unit" : key === "fileFormatMode" ? "inherit" : key === "printLayouts" ? [] : null)]));
   value.item.colourPricing = canonicalColourPricing(value.item.colourPricing);

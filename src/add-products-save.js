@@ -1,0 +1,434 @@
+/**
+ * Saving a shop's Add products price table (gridgo-supplier#347, server PR S2).
+ *
+ * A v2 body on `POST /me/template-products` (and the shop's `PUT` of a listing
+ * it saved this way) names an Add products service instead of a v1 template.
+ * The table is stored the way template products already are: one required
+ * option group with one option per filled box, the cheapest box as the base
+ * price and every other box as its difference. An empty box is never created,
+ * so it cannot be ordered. Option keys are stable (`<row>.<column>[.<extra>]`)
+ * and every option carries its axes in `specBinding.axes`.
+ *
+ * Only the listing being saved is written. Nothing converts, rewrites or
+ * re-snapshots another listing. The save goes through today's template review
+ * rules: a new listing starts pending, and every shop save of an existing one
+ * reopens the price check while its approved version keeps selling. Acting on
+ * a service's `goLive` (auto-approve) is a later release, and so are Express
+ * price rows, accepted files and staff edits.
+ *
+ * Contract: docs/PRODUCT_TEMPLATES_API.md#saving-a-price-table-v2-body.
+ */
+import { OPTION_LABEL_MAX, addProductsSettings, derivedOptions, liveCategoryCode, optionLabelProblem } from "./add-products.js";
+import { fail, templateNotice } from "./product-template-common.js";
+import { READY_TIME_CHIPS } from "./product-template-data.js";
+import { productionTimeFields } from "./production-time.js";
+import { shopProductionDayMinutes } from "./production-days.js";
+import { resolveCategoryCode } from "./taxonomy.js";
+import { manilaDay } from "./shop-availability.js";
+import { bumpVersion } from "./supplier-catalog.js";
+import { startListingReview, listingSnapshot } from "./catalog-review-state.js";
+
+export const ADD_PRODUCTS_MAX_PRICES = 200;
+const BODY_FIELDS = ["addProductsServiceId", "supplierServiceId", "expectedVersion", "prices", "unit", "minimumOrder", "rowNames", "readyTime"];
+const PACK_CODES = ["pack", "box", "dozen"];
+const MAX_PACK_QTY = 10000;
+const MAX_MINIMUM_PIECES = 100000;
+const UNIT_NAME_MAX = 20;
+const ROW_NAME_MAX = 30;
+// One line of plain text: no C0 or C1 control characters (NUL cannot be stored).
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+const invalid = (code, message, field, status = 400) => fail(code, message, status, field ? { field } : {});
+const isObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+/** A body is v2 when it names an Add products service. */
+export const isAddProductsBody = (body) => isObject(body) && Object.hasOwn(body, "addProductsServiceId");
+/** A listing is v2 when it was saved from an Add products service. */
+export const isAddProductsItem = (item) => Boolean(item?.templateData?.addProductsServiceId);
+
+/** Every v2 call is refused while `addProducts.enabled` is off. */
+export function assertAddProductsEnabled(store) {
+  if (addProductsSettings(store.settings).enabled !== true)
+    fail("add_products_disabled", "Add products is not open yet. Use the current product screens.", 409);
+}
+
+function serviceFor(store, serviceId) {
+  if (typeof serviceId !== "string" || !serviceId)
+    invalid("add_products_service_not_found", "Choose an Add products service.", "addProductsServiceId", 404);
+  const service = (store.addProductsServices || []).find((s) => s.id === serviceId);
+  if (!service || service.active === false || !liveCategoryCode(store.taxonomy, service.subcategoryCode))
+    invalid("add_products_service_not_found", "Choose an Add products service.", "addProductsServiceId", 404);
+  if (service.status !== "open" || !service.table || !service.units)
+    invalid("add_products_service_not_open", "This service is not open yet.", "addProductsServiceId", 409);
+  return service;
+}
+
+/** Option labels with the shop's row names: "Blueprint (Blue paper) / A1". */
+export function tableOptions(table, rowNames = {}) {
+  const repeated = new Set(table.rows.filter((r, i) => table.rows.findIndex((o) => o.label === r.label) !== i).map((r) => r.label));
+  const rowLabel = (row) => {
+    const type = repeated.has(row.label) && row.hint ? [row.label, row.hint] : [row.label];
+    return rowNames[row.key] ? `${rowNames[row.key]} (${type.join(", ")})` : type.length === 2 ? `${type[0]} (${type[1]})` : type[0];
+  };
+  const rows = new Map(table.rows.map((r) => [r.key, r]));
+  const columns = new Map(table.columns.map((c) => [c.key, c]));
+  const extras = new Map((table.extraAxis?.values || []).map((v) => [v.key, v]));
+  return derivedOptions(table).map((option) => ({
+    ...option,
+    label: [extras.get(option.axes.extra)?.label, rowLabel(rows.get(option.axes.row)), columns.get(option.axes.column).label].filter(Boolean).join(" / "),
+  }));
+}
+
+function parseRowNames(service, value) {
+  if (value == null) return {};
+  if (!isObject(value)) invalid("invalid_template_request", "Send row names as an object of row key to name.", "rowNames");
+  const names = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const row = service.table.rows.find((r) => r.key === key);
+    if (!row || row.renamable !== true) invalid("invalid_template_request", "Only the rows marked renamable take your own name.", `rowNames.${key}`);
+    if (raw == null || raw === "") continue;
+    if (typeof raw !== "string" || !raw.trim() || raw.trim().length > ROW_NAME_MAX || CONTROL.test(raw))
+      invalid("invalid_template_request", `Use a name of up to ${ROW_NAME_MAX} characters.`, `rowNames.${key}`);
+    names[key] = raw.trim();
+  }
+  return names;
+}
+
+function parsePrices(options, prices) {
+  if (!Array.isArray(prices) || !prices.length) invalid("template_price_required", "Fill at least one price box.", "prices");
+  if (prices.length > ADD_PRODUCTS_MAX_PRICES)
+    invalid("template_price_limit", `A table holds at most ${ADD_PRODUCTS_MAX_PRICES} prices.`, "prices");
+  const seen = new Set();
+  return prices.map((row, i) => {
+    const field = `prices[${i}]`;
+    if (!isObject(row) || Object.keys(row).some((k) => !["optionKey", "priceMinor"].includes(k)))
+      invalid("invalid_template_request", "Send each box as {optionKey, priceMinor}.", field);
+    const option = options.find((o) => o.key === row.optionKey);
+    if (!option || seen.has(option.key)) invalid("invalid_template_options", "Price each box of this table once.", `${field}.optionKey`);
+    seen.add(option.key);
+    if (!Number.isSafeInteger(row.priceMinor) || row.priceMinor <= 0)
+      invalid("template_price_required", "Enter a price greater than zero, or leave the box empty.", `${field}.priceMinor`);
+    // Whole pesos (CEO Q5): a v2 rule only; v1 template saves are unchanged.
+    if (row.priceMinor % 100 !== 0) invalid("template_price_whole_pesos", "Use whole pesos.", `${field}.priceMinor`);
+    return { optionKey: option.key, label: option.label, axes: option.axes, priceMinor: row.priceMinor };
+  });
+}
+
+/**
+ * The unit the table is priced per. Returns the stored arithmetic
+ * (`pricingUnit`, `packageQty`), the noun (`unitName`) and the choice as sent
+ * back to the app (`choice`).
+ */
+function parseUnit(service, value) {
+  const units = service.units;
+  const choices = units.fixed ? [{ code: units.fixed }] : units.choices;
+  const unit = value == null ? { code: units.default } : value;
+  if (!isObject(unit) || Object.keys(unit).some((k) => !["code", "packQty", "customName"].includes(k)))
+    invalid("invalid_template_unit", "Send the unit as {code, packQty?, customName?}.", "unit");
+  if (unit.code === "other") {
+    if (units.fixed || units.allowOther !== true) invalid("invalid_template_unit", "This service has no Other unit.", "unit.code");
+    const name = typeof unit.customName === "string" ? unit.customName.trim() : "";
+    if (!name || name.length > UNIT_NAME_MAX || CONTROL.test(unit.customName))
+      invalid("invalid_template_unit", `Name your unit in up to ${UNIT_NAME_MAX} characters.`, "unit.customName");
+    if (unit.packQty != null && (!Number.isSafeInteger(unit.packQty) || unit.packQty < 2 || unit.packQty > MAX_PACK_QTY))
+      invalid("invalid_template_unit", `A count per unit is 2 to ${MAX_PACK_QTY}.`, "unit.packQty");
+    const packQty = unit.packQty ?? null;
+    return {
+      pricingUnit: packQty ? "per_package" : "per_unit", packageQty: packQty, unitName: name,
+      choice: { code: "other", ...(packQty ? { packQty } : {}), customName: name },
+    };
+  }
+  const choice = choices.find((c) => c.code === unit.code);
+  if (!choice) invalid("invalid_template_unit", `Use ${[...choices.map((c) => c.code), ...(units.allowOther ? ["other"] : [])].join(", ")}.`, "unit.code");
+  if (unit.customName != null) invalid("invalid_template_unit", "Only an Other unit takes a name.", "unit.customName");
+  if (!PACK_CODES.includes(choice.code)) {
+    if (unit.packQty != null) invalid("invalid_template_unit", "Only a pack, box or dozen has a count.", "unit.packQty");
+    return { pricingUnit: choice.code === "page" ? "per_page" : "per_unit", packageQty: null, unitName: choice.code, choice: { code: choice.code } };
+  }
+  const packQty = unit.packQty ?? choice.packQty;
+  if (!choice.editable && packQty !== choice.packQty) invalid("invalid_template_unit", `A ${choice.code} is ${choice.packQty}.`, "unit.packQty");
+  if (!Number.isSafeInteger(packQty) || packQty < 2 || packQty > MAX_PACK_QTY)
+    invalid("invalid_template_unit", `A count per ${choice.code} is 2 to ${MAX_PACK_QTY}.`, "unit.packQty");
+  return { pricingUnit: "per_package", packageQty: packQty, unitName: choice.code, choice: { code: choice.code, packQty } };
+}
+
+/**
+ * The minimum in pieces, stored as ordered units (whole packs, rounded up).
+ * The bound applies to the rounded value, so whatever reads back as
+ * `minimumOrderPieces` can be sent again unchanged for the same unit.
+ */
+function parseMinimum(service, value, unit) {
+  if (value == null) return null;
+  if (!service.minimumOrder) invalid("invalid_template_request", "This service has no minimum order.", "minimumOrder");
+  if (!isObject(value) || Object.keys(value).some((k) => k !== "pieces"))
+    invalid("invalid_template_request", "Send the minimum as {pieces}.", "minimumOrder");
+  if (!Number.isSafeInteger(value.pieces) || value.pieces < 1 || value.pieces > MAX_MINIMUM_PIECES)
+    invalid("invalid_template_request", `Use a whole number from 1 to ${MAX_MINIMUM_PIECES}.`, "minimumOrder.pieces");
+  if (unit.pricingUnit !== "per_package") return value.pieces;
+  const packs = Math.ceil(value.pieces / unit.packageQty);
+  if (packs * unit.packageQty > MAX_MINIMUM_PIECES)
+    invalid("invalid_template_request", `Rounded up to whole ${unit.unitName}s this is more than ${MAX_MINIMUM_PIECES} pieces.`, "minimumOrder.pieces");
+  return packs;
+}
+
+/**
+ * The production time a ready-time answer means. Regular services take one of
+ * their `readyChips` codes; Express services take one of their
+ * `expressReadyMinutes` minutes, or `same_day` where the service offers it.
+ */
+export function addProductsProductionTime(service, readyTime) {
+  if (service.express) {
+    const ready = service.expressReadyMinutes;
+    if (ready?.choices.includes(readyTime)) return { readyTime, productionTime: { mode: "same_day", hours: readyTime / 60 } };
+    if (ready?.sameDay && readyTime === "same_day") return { readyTime, productionTime: READY_TIME_CHIPS.find((c) => c.code === "same_day").productionTime };
+    invalid("invalid_ready_time", "Choose one of this service's ready times.", "readyTime");
+  }
+  if (!service.readyChips?.choices.includes(readyTime)) invalid("invalid_ready_time", "Choose one of this service's ready times.", "readyTime");
+  return { readyTime, productionTime: READY_TIME_CHIPS.find((c) => c.code === readyTime).productionTime };
+}
+
+/** The service a v2 body or listing is priced from (for previews). */
+export function addProductsServiceFor(store, body, item = null) {
+  return serviceFor(store, body.addProductsServiceId ?? item?.templateData?.addProductsServiceId);
+}
+
+function serviceLine(store, supplierId, service, body, item) {
+  const categoryCode = liveCategoryCode(store.taxonomy, service.subcategoryCode);
+  const fits = (s) => s.supplierId === supplierId && resolveCategoryCode(store.taxonomy, s.categoryCode)?.code === categoryCode;
+  const wanted = body.supplierServiceId ?? item?.supplierServiceId;
+  if (wanted != null) {
+    const line = (store.supplierServices || []).find((s) => s.id === wanted);
+    if (!line || !fits(line)) invalid("template_service_required", "Choose your service line for this category.", "supplierServiceId");
+    return line;
+  }
+  const lines = (store.supplierServices || []).filter(fits);
+  if (lines.length !== 1) invalid("template_service_required", "Choose your service line for this category.", "supplierServiceId");
+  return lines[0];
+}
+
+/**
+ * Save a shop's price table: create the listing (`item` null) or replace the
+ * table of the listing it saved earlier from the same service. Returns the item.
+ */
+export function saveAddProductsTable(store, supplierId, body, args, item = null) {
+  if (!isObject(body)) invalid("invalid_template_request", "Send a JSON object.");
+  const unknown = Object.keys(body).find((k) => !BODY_FIELDS.includes(k) && !(k === "itemId" && args.preview));
+  if (unknown) invalid("invalid_template_request", `Unknown field ${unknown}.`, unknown);
+  if (item) {
+    if (!isAddProductsItem(item)) invalid("template_change_not_allowed", "Add a separate product for another template.", "addProductsServiceId");
+    if (item.templateData.mergedInto) fail("product_merged", "Edit the surviving product instead of its merged history.", 409, { catalogItemId: item.templateData.mergedInto });
+    if (body.addProductsServiceId !== item.templateData.addProductsServiceId)
+      invalid("template_change_not_allowed", "Add a separate product for another service.", "addProductsServiceId");
+  }
+  const service = serviceFor(store, body.addProductsServiceId);
+  const line = serviceLine(store, supplierId, service, body, item);
+  const rowNames = parseRowNames(service, body.rowNames);
+  const options = tableOptions(service.table, rowNames);
+  // Checked on every save and preview, renames included, so a preview never
+  // accepts a table the save cannot store.
+  const problem = optionLabelProblem(options);
+  if (problem)
+    fail("template_option_label_invalid", problem.reason === "too_long"
+      ? `A box name is longer than ${OPTION_LABEL_MAX} characters. Use a shorter row name.`
+      : "Two boxes would have the same name. Use a different row name.", 400,
+      { field: Object.keys(rowNames).length ? "rowNames" : "addProductsServiceId", optionKey: problem.optionKey, reason: problem.reason });
+  const rows = parsePrices(options, body.prices);
+  const unit = parseUnit(service, body.unit);
+  const minimumOrderQuantity = parseMinimum(service, body.minimumOrder, unit);
+  const { readyTime, productionTime } = addProductsProductionTime(service, body.readyTime);
+
+  const at = args.now();
+  const before = item ? listingSnapshot(store, item) : null;
+  if (!item) {
+    const added = (store.catalogItems || []).find((i) => i.supplierId === supplierId && i.templateData?.addProductsServiceId === service.id && !i.templateData?.mergedInto);
+    if (added) fail("add_products_service_already_added", "You already added this service. Edit its prices.", 409, { catalogItemId: added.id });
+    item = {
+      id: args.id("sci"),
+      supplierId,
+      sortOrder: (store.catalogItems || []).filter((i) => i.supplierId === supplierId).reduce((max, i) => Math.max(max, i.sortOrder + 1), 0),
+      version: 1,
+      createdAt: at,
+      updatedAt: at,
+      fileFormatMode: "inherit",
+      active: true,
+    };
+    store.catalogItems.push(item);
+  }
+  if (item.suspendReason || item.suspendedAt) fail("listing_suspended", "The GRIDGO team has hidden this product.", 409);
+
+  const basePriceMinor = Math.min(...rows.map((r) => r.priceMinor));
+  const groupId = item.templateData?.groupId || `${item.id}_template_variants`;
+  const oldKeys = item.templateData?.optionKeys || {};
+  const previousOptions = store.catalogOptions.filter((o) => o.optionGroupId === groupId);
+  Object.assign(item, {
+    supplierServiceId: line.id,
+    subcategoryCode: service.subcategoryCode,
+    name: service.name,
+    description: service.subtitle,
+    basePriceMinor,
+    pricingUnit: unit.pricingUnit,
+    packageQty: unit.packageQty,
+    unitName: unit.unitName,
+    measureUnit: null,
+    minimumWidthMilli: null,
+    minimumHeightMilli: null,
+    minimumLengthMilli: null,
+    printerMaxWidthFeet: null,
+    minimumOrderQuantity,
+    // Express price rows from the table are a later release.
+    express: item.express === true,
+    ...productionTimeFields(productionTime, shopProductionDayMinutes(store, supplierId)),
+  });
+  item.templateData = {
+    addProductsServiceId: service.id,
+    addProductsServiceVersion: service.version,
+    // Documents and Plans tables are Express-only (CEO Q7); a regular order never sells them.
+    addProductsExpress: service.express ?? null,
+    managed: true,
+    priceOnly: !store.catalogOptionGroups.some((g) => g.catalogItemId === item.id && g.kind === "addon"),
+    // The v1 unit word older clients read as templateUnit.
+    unit: unit.pricingUnit === "per_page" ? "page" : unit.unitName === "sheet" ? "sheet" : "piece",
+    addProductsUnit: unit.choice,
+    readyTime,
+    stockPhotos: [],
+    clientTips: [],
+    rowNames,
+    table: {
+      rowHeader: service.table.rowHeader,
+      rows: service.table.rows.map(({ key, label, hint }) => ({ key, label, hint: hint ?? null })),
+      columns: service.table.columns.map(({ key, label, hint }) => ({ key, label, hint: hint ?? null })),
+      extraAxis: service.table.extraAxis
+        ? { key: service.table.extraAxis.key, label: service.table.extraAxis.label, values: service.table.extraAxis.values.map(({ key, label, hint }) => ({ key, label, hint: hint ?? null })) }
+        : null,
+    },
+    groupId,
+    optionKeys: {},
+    shopConfirmed: true,
+    confirmedAt: at,
+    priceCheck: { required: true, submittedAt: at, targetBy: manilaDay(at), flags: [] },
+  };
+  // The table owns the listing's spec groups; extras (addon groups) stay.
+  const replaced = new Set(store.catalogOptionGroups.filter((g) => g.catalogItemId === item.id && (g.kind || "spec") === "spec").map((g) => g.id));
+  replaced.add(groupId);
+  store.catalogOptionGroups = store.catalogOptionGroups.filter((g) => !replaced.has(g.id));
+  store.catalogOptions = store.catalogOptions.filter((o) => !replaced.has(o.optionGroupId));
+  store.catalogOptionGroups.filter((g) => g.catalogItemId === item.id).forEach((g, i) => (g.sortOrder = i + 1));
+  store.catalogOptionGroups.push({
+    id: groupId, catalogItemId: item.id, name: "Option", kind: "spec", required: true, selectionMode: "single",
+    sortOrder: 0, version: item.version, createdAt: at, updatedAt: at,
+  });
+  // Boxes keep the table's order, and an option keeps its ID while its box stays filled.
+  const order = new Map(options.map((o, i) => [o.key, i]));
+  rows.sort((a, b) => order.get(a.optionKey) - order.get(b.optionKey));
+  for (const [i, row] of rows.entries()) {
+    const optionId = previousOptions.find((o) => oldKeys[o.id] === row.optionKey)?.id || args.id("sco");
+    item.templateData.optionKeys[optionId] = row.optionKey;
+    store.catalogOptions.push({
+      id: optionId, optionGroupId: groupId, label: row.label, priceModifierMinor: row.priceMinor - basePriceMinor,
+      specBinding: { fieldCode: "add_products_box", value: row.optionKey, axes: row.axes },
+      active: true, sortOrder: i, createdAt: at, updatedAt: at,
+    });
+  }
+  // Today's template rule: every shop save is price-checked again; an
+  // approved version keeps selling until staff decide.
+  if (before) {
+    startListingReview(store, item, before);
+    bumpVersion(item, at);
+  } else {
+    item.reviewStatus = "pending";
+    item.reviewReason = null;
+  }
+  args.audit?.(store, {
+    actor: args.user,
+    action: "template_product.save",
+    entityType: "supplier_catalog_item",
+    entityId: item.id,
+    detail: { addProductsServiceId: service.id, unitName: unit.unitName, priceCheck: item.templateData.priceCheck },
+  });
+  templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
+  return item;
+}
+
+// What only the v2 save may change on a listing it saved: money, unit and
+// pack, minimum, measurement, Express switches, every option group and option,
+// and volume price tiers. Names, descriptions, visibility, photos, files,
+// prep steps, ready time and rush stay editable in the ordinary editor.
+const GRID_ITEM_FIELDS = [
+  "supplierServiceId", "subcategoryCode", "basePriceMinor", "pricingUnit", "packageQty", "unitName", "minimumOrderQuantity",
+  "measureUnit", "minimumWidthMilli", "minimumHeightMilli", "minimumLengthMilli", "printerMaxWidthFeet",
+  "pricedByColour", "oneColour", "colourPricing", "expressPricing", "express", "printLayouts",
+];
+
+/** A stable fingerprint of the grid-owned data of a listing. */
+export function gridFingerprint(store, item) {
+  const groups = (store.catalogOptionGroups || []).filter((g) => g.catalogItemId === item.id)
+    .map(({ id, name, kind, required, selectionMode }) => ({ id, name, kind: kind ?? "spec", required: required ?? null, selectionMode: selectionMode ?? null }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const groupIds = new Set(groups.map((g) => g.id));
+  const options = (store.catalogOptions || []).filter((o) => groupIds.has(o.optionGroupId))
+    .map(({ id, optionGroupId, label, priceModifierMinor, priceMultiplierBps, specBinding, active }) =>
+      ({ id, optionGroupId, label, priceModifierMinor: priceModifierMinor ?? null, priceMultiplierBps: priceMultiplierBps ?? null, specBinding: specBinding ?? null, active: active !== false }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const tiers = (store.catalogPriceTiers || []).filter((t) => t.catalogItemId === item.id)
+    .map(({ version: _v, createdAt: _c, updatedAt: _u, id: _id, sortOrder: _s, ...tier }) => tier)
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const fields = Object.fromEntries(GRID_ITEM_FIELDS.map((k) => [k, item[k] ?? null]));
+  fields.express = item.express === true;
+  fields.pricedByColour = item.pricedByColour === true;
+  fields.oneColour = item.oneColour === true;
+  if (Array.isArray(fields.printLayouts) && !fields.printLayouts.length) fields.printLayouts = null;
+  return JSON.stringify({ fields, groups, options, tiers });
+}
+
+/** Item PATCH fields the ordinary editor may not send for a v2 listing. */
+export const GRID_BODY_FIELDS = [...GRID_ITEM_FIELDS, "priceTiers"];
+
+const BOOLEAN_GRID_FIELDS = new Set(["express", "pricedByColour", "oneColour"]);
+
+function canonical(key, value) {
+  if (BOOLEAN_GRID_FIELDS.has(key) && (value == null || value === false)) return false;
+  if (value == null || (Array.isArray(value) && !value.length)) return null;
+  if (key === "priceTiers" && Array.isArray(value))
+    value = value.map((tier) => ({ minQuantity: tier?.minQuantity ?? null, unitPriceMinor: tier?.unitPriceMinor ?? null }))
+      .sort((x, y) => (x.minQuantity ?? 0) - (y.minQuantity ?? 0));
+  return value;
+}
+
+function stable(value) {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stable(value[k])}`).join(",")}}`;
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * The released full editor echoes every grid field on any save (a rename
+ * included). A grid field equal to the listing's current value, as stored or
+ * as the shop's own item shows it, is accepted and dropped; only a value that
+ * differs is refused. Returns the body without the echoed grid fields.
+ */
+export function withoutEchoedGrid(store, item, shown, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const current = {
+    ...Object.fromEntries(GRID_ITEM_FIELDS.map((key) => [key, item[key]])),
+    priceTiers: (store.catalogPriceTiers || []).filter((tier) => tier.catalogItemId === item.id),
+  };
+  const rest = { ...body };
+  for (const key of GRID_BODY_FIELDS) {
+    if (!Object.hasOwn(body, key)) continue;
+    const sent = stable(canonical(key, body[key]));
+    if (sent !== stable(canonical(key, current[key])) && sent !== stable(canonical(key, shown?.[key]))) refuseGridWrite();
+    delete rest[key];
+  }
+  return rest;
+}
+
+export function refuseGridWrite() {
+  fail("add_products_table_owned", "Change this product's prices, unit, minimum and options in Add products.", 409);
+}
+
+/** The ordinary editor may not change a v2 listing's grid (any role, switch on or off). */
+export function assertGridUnchanged(store, item, before) {
+  if (before == null || !item || !(store.catalogItems || []).includes(item)) return;
+  if (gridFingerprint(store, item) !== before) refuseGridWrite();
+}
