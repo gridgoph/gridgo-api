@@ -997,6 +997,7 @@ function orderedBy(rows, ...columns) {
 }
 
 export async function loadStore(database) {
+  if (!database.inTransaction()) return database.snapshot(() => loadStore(database));
   return loadCompleteStore(database, false);
 }
 
@@ -1006,11 +1007,12 @@ export async function loadStore(database) {
  * a store, so a read that later tries to write fails loudly.
  */
 export async function loadReadOnlyStore(database) {
+  if (!database.inTransaction()) return database.snapshot(() => loadReadOnlyStore(database));
   return loadCompleteStore(database, true);
 }
 
+/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
 async function loadCompleteStore(database, readOnly) {
-  if (!database.inTransaction()) return database.snapshot(() => loadCompleteStore(database, readOnly));
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
