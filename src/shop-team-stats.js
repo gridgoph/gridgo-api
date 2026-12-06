@@ -9,8 +9,12 @@ export function teamStats(store, shopId, role, at) {
     ...(store.shopPinStaff || []).filter(m => m.shopId === shopId && m.status === 'active').map(m => ({pinStaffId:m.id,name:m.name})),
   ];
   const ownOrders = new Set((store.orders || []).filter(o => o.supplierId === shopId).map(o => o.id));
+  // The first acceptance of an order counts: earliest event time, then the
+  // lower id (code-unit order) for equal times. Never the order rows were read
+  // in, which follows the query plan and physical storage.
   const actions = (store.orderActions || []).filter(a => Date.parse(a.at) >= start && Date.parse(a.at) < end && Date.parse(a.at) <= Date.parse(at)
-    && (a.shopId ? a.shopId === shopId : ownOrders.has(a.orderId) && ['owner','staff','manager'].includes(a.actorRole)));
+    && (a.shopId ? a.shopId === shopId : ownOrders.has(a.orderId) && ['owner','staff','manager'].includes(a.actorRole)))
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const key = row => row.pinStaffId || row.userId;
   const metrics = members.map(member => {
     const own = actions.filter(a => (a.actorPinStaffId || a.actorUserId) === key(member));

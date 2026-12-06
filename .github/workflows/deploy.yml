@@ -58,12 +58,17 @@ jobs:
       - run: npm ci
       - run: npm run migrate
       - run: npm run seed
-      # scripts/run-tests.mjs stops a file after 15 minutes and the run after
-      # 90, naming the file; a normal run takes 35-68 minutes and the slowest
-      # file about 5. The step limit is only the backstop if the watchdog
-      # itself cannot stop the runner.
-      - run: npm test -- --maxWorkers=2
-        timeout-minutes: 95
+      # scripts/run-tests.mjs stops a file that reports no test event for 15
+      # minutes, naming it, and stops any run after 120 minutes even while it
+      # progresses; successful runs have taken 34-68. The step execs the
+      # wrapper after the database guard (same as npm test) so a cancellation
+      # signal reaches it and it stops every test process. The step limit is
+      # only the backstop if the watchdog itself cannot stop the runner.
+      - name: npm test -- --maxWorkers=2
+        run: |
+          node scripts/assert-test-database.mjs
+          exec node scripts/run-tests.mjs --maxWorkers=2
+        timeout-minutes: 125
       # Production dependencies, high/critical gate. Only the two approved IDs
       # in audit-check.js are exempt through 2026-11-14 UTC; see issue #330.
       - run: node scripts/audit-check.js
