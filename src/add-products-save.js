@@ -28,7 +28,7 @@ import { shopProductionDayMinutes } from "./production-days.js";
 import { manilaDay } from "./shop-availability.js";
 import { bumpVersion } from "./supplier-catalog.js";
 import { startListingReview, listingSnapshot, retainApprovedPhotos } from "./catalog-review-state.js";
-import { addProductsHolds } from "./add-products-holds.js";
+import { addProductsHolds, changeName, otherPendingChanges } from "./add-products-holds.js";
 import { privilegedAdminMemberships, queueInvalidate } from "./notifications.js";
 import { expressBoxes, expressPricingFromTable, tableExpressFields } from "./add-products-express.js";
 
@@ -358,7 +358,12 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   // Server part 4: a service whose goLive is auto is approved at once while
   // the addProducts.autoApprove switch is on. A hold (suspended line or shop,
   // account) still keeps it off sale, as it does any approved listing.
-  const live = !args.preview && goesLiveAtOnce(store, service);
+  // Only the table goes live without a check: a pending change from the
+  // ordinary editor (photos, Extras, rush, files) still waits for staff.
+  const others = otherPendingChanges(store, item, Boolean(files));
+  const live = !args.preview && goesLiveAtOnce(store, service) && !others.length;
+  // Recorded for the Review result: what else this save waits with.
+  item.templateData.waitingWith = !live && others.length ? others : null;
   args.audit?.(store, {
     actor: args.user,
     action: "template_product.save",
@@ -368,6 +373,9 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
       ...(service.express ? { expressPricing: structuredClone(item.expressPricing) } : {}) },
   });
   if (live) autoApprove(store, item, service, args, at);
+  else if (others.length)
+    templateNotice(store, item, args, "template_product_price_check",
+      `New prices saved in Add products wait for a price check together with other changes on this product: ${others.map(changeName).join(", ")}.`);
   else templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
   return item;
 }
