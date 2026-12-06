@@ -1,6 +1,6 @@
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
-import { priceDiscussion, publicPriceDiscussion } from './express-price-discussion.js';
+import { priceDiscussion, publicPriceChanges, publicPriceDiscussion } from './express-price-discussion.js';
 import { publicShopExtras } from './express-chat-extras.js';
 import { topShopBadge, nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { publicExpressPrint } from './express-shop-pricing.js';
@@ -177,6 +177,7 @@ export function publicExpress(order,user) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
+    if (e.priceChanges?.length) result.priceChanges = publicPriceChanges(order, { staff });
     // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
     if (shop) result.fileReplacementResend = e.fileReplacementResend === true;
   }
@@ -249,7 +250,7 @@ function acceptFirstProjection(order,{own,staff,shop}) {
     Object.assign(out.money, { printingMinor: null, gridgoFeeMinor: null, discountMinor: null, totalMinor: null });
   }
   out.payment={method:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease?structuredClone(e.paymentRelease):null,
-    review:e.paymentReview?structuredClone(e.paymentReview):null,status:order.payments?.initial?.status||null,
+    review:e.paymentReview?structuredClone(e.paymentReview):null,start:e.paymentStart?structuredClone(e.paymentStart):null,lateReceipt:e.lateReceipt?structuredClone(e.lateReceipt):null,status:order.payments?.initial?.status||null,
     options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(restrictReviewPaymentOptions(order,e.paymentOptions)||null):null};
   const point=order.homePrinter?.supplierId===order.supplierId?order.homePrinter.pickupPoint:null;
   out.pickupPoint=null;

@@ -1,3 +1,4 @@
+import { expressPaymentInProgress, PAYMENT_IN_PROGRESS_MESSAGE } from './express-price-discussion.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { actorUserId } from './shop-team.js';
 import { rescheduleHold } from './order-reschedule-policy.js';
@@ -11,7 +12,7 @@ import { changesFor, changeWindowOpen, supplementTotals } from './order-change-p
 import { productionLatenessTier } from './production-penalties.js';
 import { OPERATIONS_RECOVERY_CAUSES, SHOP_FAULT_KINDS, recoveryFault, samePricing, applyStagePriceAdjustment, recordRecoveryRefundChoice } from './shop-move-pricing.js';
 
-const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
+const fail = (status, code, message = code) => { throw Object.assign(new Error(message), { status, code }); };
 const LATE_STATES = new Set(['payment_authorized', 'production', 'supplier_self_qc']);
 /** The frozen zero-rate schedule keeps "pay the rest" free of a second service fee. */
 const NO_FEE_SCHEDULE = Object.freeze({ version: 1, rateBps: 0 });
@@ -99,6 +100,7 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
   if (['decline', 'shop-cancel'].includes(match[2]) && !match[3]) {
     if (!ownSupplier) fail(403, 'forbidden');
     if (match[2] === 'decline' && order.state !== 'supplier_assigned') fail(409, 'decline_not_available');
+    if (expressPaymentInProgress(order)) fail(409, 'express_payment_in_progress', PAYMENT_IN_PROGRESS_MESSAGE);
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
     if (!reason || reason.length > 2000) fail(400, 'shop_cancel_reason_required');
     const reasonCode = body.reasonCode ?? null;

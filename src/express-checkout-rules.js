@@ -11,6 +11,8 @@ export const EXPRESS_CHECKOUT_DEFAULTS = Object.freeze({
   manualQrInstantMaxMinor: 30000, manualQrReviewMinutes: 3,
   manualQrReviewOpens: '08:00', manualQrReviewCloses: '17:00',
 });
+/** Shop price lowering (issue 570) writes stay off until the shop, client and dashboard builds read it. */
+export const expressPriceLoweringDefaults = Object.freeze({ expressPriceLoweringEnabled: false });
 export const expressAskPriceDefaults = Object.freeze({
   expressAskPriceVisible: false,
   expressAskPriceAutoLive: false,
@@ -127,7 +129,7 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
   for (const order of store.orders || []) {
     const offer = order.shopAcceptance;
     if (!isAcceptFirst(order) || order.reviewData === true || order.removedAt || offer?.supplierId !== supplierId) continue;
-    if (order.expressOrder.priceDiscussion?.status === 'agreed') continue;
+    if (['agreed', 'lowered'].includes(order.expressOrder.priceDiscussion?.status)) continue;
     const assigned = Date.parse(offer.assignedAt);
     if (!(assigned >= since && assigned < until && assigned <= cutoff)) continue;
     let status = offer.status;

@@ -408,6 +408,10 @@ Per-day `schedule.weekdayOverrides` editing remains Owner-only on
 and feedback also require active Owner access; personal client/rider tester
 memberships retain their existing authorization. `POST /ops/orders/:id/remove`
 remains Super Admin-only, including when a shop Owner holds other roles.
+Lowering an Express price through `POST /orders/:id/express/price-offer` is
+also Owner-only (`403 shop_owner_required`). The work-only projections omit
+Express `priceChanges` and the chat `priceChange`
+([EXPRESS_API](EXPRESS_API.md#lowering-the-price)).
 Staff order projections include Express work and a bounded `paymentMethod` label, allow only work fields and remove nested prices,
 payouts, earnings, payment/settlement snapshots and raw financial timeline notes.
 

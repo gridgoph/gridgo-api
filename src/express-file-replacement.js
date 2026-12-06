@@ -5,6 +5,7 @@ import { appendAudit } from './audit.js';
 import { closeAttempt, draftBody, openRefundedReplacementChoices, openUnpricedReplacementChoices, resendExpressReplacement } from './express-accept-first.js';
 import { documentPagesFor } from './document-pages.js';
 import { extraPrice } from './express-chat-extras.js';
+import { expressPaymentInProgress, loweredLineBasis, PAYMENT_IN_PROGRESS_MESSAGE } from './express-price-discussion.js';
 import { EXPRESS_PAY_WINDOW_MS, expressPaymentOptions, homePrinterLimitMinor, isAcceptFirst } from './express-checkout-rules.js';
 import { createExpressSnapshot, expressFail as fail, expressLinePrice, publicExpress } from './express-orders.js';
 import { expressPriceSettings, expressProductForOrder, expressProductSettings } from './express.js';
@@ -326,6 +327,8 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
     && (order.payments.initial.method === 'qr_manual' || order.payments.initial.amountMinor === 0);
   if (body.approval !== undefined && !unpaid) fail(400, 'invalid_express_file_replacement');
   if (!unpaid && !paid) fail(409, 'express_file_replacement_not_available', keepOriginal);
+  // A transfer may already be on its way for the started amount: never cancel this attempt under it.
+  if (unpaid && expressPaymentInProgress(order)) fail(409, 'express_payment_in_progress', PAYMENT_IN_PROGRESS_MESSAGE);
   assertRefundWorkAllowed(store, order);
   if (paid && (store.refundRequests || []).some(request => request.orderId === order.id && ACTIVE_REFUND_STATUSES.includes(request.status))) {
     fail(409, 'refund_fulfillment_stopped');
@@ -377,9 +380,12 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
     .map(row => [row.lineItemId, row.printingMinor]));
   repricedLines.set(row.lineItemId, proposed.printingMinor);
   const originalInputs = draftBody(order).files;
+  // An untouched line keeps its share of an accepted lower price, never the original listed amount.
+  const loweredLines = loweredLineBasis(order, lines);
   const printingMinor = lines.reduce((sum, line, position) => {
     const acceptedPrice = repricedLines.get(line.id);
     if (acceptedPrice != null) return sum + BigInt(acceptedPrice);
+    if (loweredLines) return sum + BigInt(loweredLines.get(line.id));
     if (line.lineSubtotalMinor > 0 || !e.askPrice) return sum + BigInt(line.lineSubtotalMinor);
     return sum + BigInt(filePrint(store, ctx.actor, order, originalInputs[position], ctx).printingMinor);
   }, 0n);

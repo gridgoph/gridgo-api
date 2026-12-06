@@ -47,7 +47,8 @@ export function clientShopChatParty(user, order, store) {
 export function clientShopChatProjection(order, user, store, at) {
   if (!clientShopChatParty(user, order, store)) return null;
   return { ...clientShopChatWindow(order, at, store.settings), participants: ['Client', 'Print shop', 'GRIDGO'], reminder: CHAT_REMINDER,
-    ...(priceDiscussion(order) ? { priceDiscussion: publicPriceDiscussion(order) } : {}),
+    // Work-only shop roles get the discussion without its price history.
+    ...(priceDiscussion(order) ? { priceDiscussion: publicPriceDiscussion(order, { workOnly: ['staff', 'manager'].includes(user?.shopRole) }) } : {}),
     ...(order.orderType === 'express' ? { note: 'Keep the chat about the job. Call the shop with the call button.',
       quickReplies: quickMessages(order, user.role), calling: { available: false, reason: 'calling_service_not_configured' } } : {}) };
 }

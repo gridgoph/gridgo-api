@@ -1465,7 +1465,7 @@ existing Express countdown components and refresh when they pass.
 | Method and path | Caller | Request and result |
 |---|---|---|
 | `POST /orders/:id/express/price-discussion` | Assigned shop | `{}`. Starts the discussion, posts the opening line in the existing Express chat and sends the client a notification. |
-| `POST /orders/:id/express/price-offer` | Assigned shop | `{ printingMinor, reason, note?, specialInstructionsRead? }`. Posts the card. Read and acknowledge existing special instructions when required. |
+| `POST /orders/:id/express/price-offer` | Assigned shop | `{ printingMinor, reason, note?, specialInstructionsRead? }`. A price above the price in force posts the card. A lower price applies at once ([Lowering the price](#lowering-the-price)). Read and acknowledge existing special instructions when required. |
 | `POST /orders/:id/express/price-offer/respond` | Owning client | `{ offerId, decision: "agree" \| "disagree" }`. Agree accepts the order and opens Pay. Disagree starts the choice flow below. |
 | `GET /orders/:id/express/price-discussion` | Owning client or assigned shop | `{ orderId, state, priceDiscussion }`. Returns `null` for an attempt without a discussion. The original shop can read the result here after its work and artwork access ends. |
 
@@ -1506,15 +1506,16 @@ Before the discussion, `acceptBy` is the shop offer deadline and
 `priceDiscussion` is omitted from the order. During the discussion,
 `shopAcceptance.status` is `discussing` and `acceptBy` is null. The discussion
 starts in `discussing` with `offer: null`, then moves to `price_sent` after the
-card is posted. Final statuses are `agreed`, `disagreed`, `timed_out`,
+card is posted. Final statuses are `agreed`, `lowered`, `disagreed`, `timed_out`,
 `declined` and `cancelled`. Only `price_sent` before `deadlineAt` lets the
 owning client respond. The shop can still use the existing Express decline
 route during the discussion. A manual shop decline follows the existing
-decline behavior. Agree, Disagree and discussion timeout do not affect its
+decline behavior. Agree, Disagree, a lower price and discussion timeout do not affect its
 accept rate or missed-offer counts.
 
-`printingMinor` is the new printing subtotal in integer PHP minor units. It
-must exceed `listedPrintingMinor`. Reasons are `heavy_ink_or_photos`,
+`printingMinor` is the new printing subtotal in integer PHP minor units. A
+card must exceed `listedPrintingMinor`; a lower value follows
+[Lowering the price](#lowering-the-price). Reasons are `heavy_ink_or_photos`,
 `special_paper`, `file_needs_fixing` and `other`. The optional note is at most
 100 characters and uses the existing chat contact masking.
 `expressOrder.product` is available before the discussion. The same snapshot
@@ -1547,6 +1548,210 @@ The API returns `409 express_price_unpayable` with a displayable `message`,
 `paymentReasons` and, for a capped home printer, `maximumPayableTotalMinor`.
 A refused send leaves the shop able to send its one card. A refused Agree
 leaves the card open for Disagree or expiry. No payment is taken by the card.
+
+#### Lowering the price
+
+Lowering is behind the Super Admin switch `expressPriceLoweringEnabled`. It is
+seeded `false` and returned by `GET /settings` to Operations and Super Admin.
+A Super Admin changes it with `PATCH /settings`, using `expectedVersion` and a
+reason, and the change is audited. With the switch off, the route behaves as
+before lowering existed: every value takes the card path, so a value at or
+below the listed price returns `400 express_price_must_increase`. Reads of
+earlier `lowered` data, `priceChanges`, `price_lowered` chat lines and the
+`pay/start` call are not affected by the switch.
+
+Turn-on order:
+
+1. Release the client app that calls `pay/start`, sends `expectedAmountMinor`
+   and reads `lowered`, `priceChanges` and `price_lowered`. Confirm that old
+   builds have been updated.
+2. Release the shop app that sends a lower price from the existing card. The
+   shop app must allow lowering in the Pay window and show that a lower price
+   applies at once.
+3. Release the dashboard that reads `result: "lowered"` rows and the order
+   history.
+4. Then turn the switch on.
+
+Only the shop Owner may lower a price, because only the Owner sets prices. Shop
+Staff and Managers get `403 shop_owner_required`. Their work-only projections
+omit `priceChanges`, `priceDiscussion.priceChanges` and the chat
+`priceChange`. This includes the shared chat thread projection
+(`chat.priceDiscussion`), so no part of their chat response carries the price
+history. The higher-price card keeps its existing access rules.
+
+The shop lowers the price with the same `POST /orders/:id/express/price-offer`
+and the same body. The server compares `printingMinor` with the printing price
+in force: the listed price, or the latest applied change. It does not compare
+with a pending card, which has not been applied and may never be. A value below
+the price in force is a lower price. A value at or above it is a card, under the
+rules above.
+
+A lower price applies at once, with no Agree or Disagree:
+
+- In an open discussion (`discussing`, or `price_sent` before `deadlineAt`), it
+  is also the shop's acceptance at that price. The discussion closes with the
+  new final status `lowered`. The order moves to `awaiting_initial_payment` and
+  opens the normal five-minute Pay window at `payBy`. The shop accept gates
+  apply: the file check, paused shops, home-printer status, and special
+  instructions (`specialInstructionsRead`). A pending higher card is superseded
+  and can no longer be agreed (`409 express_price_discussion_closed`). An Agree
+  that commits before the lower price applies the card first. The lower price
+  then applies against the agreed price.
+- In the unpaid Pay window (`awaiting_initial_payment`, accepted, before
+  `payBy`), it lowers the amount due. `payBy` does not move. This includes an
+  order the shop accepted directly and an order whose card was agreed. No
+  discussion is needed.
+- A shop can lower the price any number of times. A lower price never uses the
+  one card. In the Pay window there is no discussion, so a price at or above
+  the price in force is refused with `409 express_price_discussion_closed`.
+
+`reason` is optional for a lower price. When it is present it must be one of
+the card reasons. `note` follows the card rules. `printingMinor` must be at
+least 1. A delivery order cannot go below its Express delivery minimum
+(`409 express_delivery_minimum_not_met`). The new total must stay payable
+(`409 express_price_unpayable`). It must also stay above zero
+(`409 express_price_below_minimum`). A voucher or Friend Pass fee credit
+reserved at checkout is not re-allocated. If the reserved credit would no
+longer fit inside the new fee, the API returns `409 express_price_lower_voucher`
+with the message "This order uses a voucher, so its price cannot be lowered."
+The shop app can show that message as it is.
+
+The new price uses the same repricing as an agreed card: the order's frozen
+fee schedule (the higher of the minimum or the rate, with its total rounding),
+organization discount, member perk, voucher and delivery fee. A lowered order
+has exactly the money of the same order listed at that printing price. The
+order totals, `payments.initial.amountMinor`, payment allocation, Pay options
+(`payment.options.amountMinor`, so the QR amount), invoice, job and shop payout
+all move together. Agreed extras stay separate and unchanged. The invoice
+`priceAdjustment` uses `source: "shop_lowered"`. `oldPrintingMinor` is the
+original listed price and `increaseMinor` is negative when the final price is
+below it. The stored invoice keeps the original line snapshots. For an agreed
+or lowered price, the invoice read splits the charged printing price over the
+lines in proportion to their listed amounts. The remainder centavos go to the
+largest remainders first. Line `unitPriceMinor`, `amountMinor`,
+`clientUnitPriceMinor` and `clientAmountMinor` therefore add up to the invoice
+total, including for released apps. Where supplier amounts are visible, the
+listed values remain as `listedUnitPriceMinor` and `listedAmountMinor`.
+
+A later paid file replacement keeps the same split. An untouched file is priced
+at its share of the latest lowered printing price, never at its listed amount.
+The replaced file is priced fresh.
+
+If a raise was agreed on a build before price history existed, the first lower
+price recovers it from the accepted card. It adds a `direction: "raised"`,
+`recovered: true` row whose `oldTotalMinor` is null, so the listed baseline
+stays the real listed price.
+
+The price is locked in both directions once payment has started. Payment starts
+when the client starts paying, not when the receipt arrives, because a bank or
+wallet transfer can be made before the receipt is sent. Any of these refuses a
+lower price with `409 express_price_payment_started`:
+
+- `POST /orders/:id/express/pay/start` (owning client, body `{}`)
+- a QR receipt, instant or in manual review
+- cash at pickup
+- a submitted, confirmed or rejected installment
+- any other installment amount
+- any payout stage activity
+
+`pay/start` locks the current payable amount. Call it before showing the QR. It
+is idempotent: a repeat call returns the same lock. It answers
+`{ orderId, state, paymentStart: { at, amountMinor, expiresAt }, expressOrder }`,
+and `expiresAt` is the existing `payBy`. The lock also appears on the order as
+`expressOrder.payment.start`. It is refused with `409 express_payment_not_due`
+outside the unpaid Pay window and with `409 express_payment_expired` after
+`payBy`.
+
+`POST /orders/:id/express/pay` accepts an optional `expectedAmountMinor`: the
+amount the client showed and paid. A QR receipt whose expected amount differs
+from the current payable amount is never settled silently and never releases
+the shop to print. The order moves to `initial_payment_review`. The installment
+keeps `expectedAmountMinor`, and `expressOrder.payment.review` records
+`reason: "amount_mismatch"`, `expectedAmountMinor` and `payableAmountMinor` for
+Operations to resolve by hand. Cash at pickup with a different expected amount
+is refused with `409 express_price_changed`, because nothing has been paid yet.
+A started payment is never thrown away silently. While the `pay/start` lock is
+live and no receipt has arrived, an unpaid file replacement (preview and submit)
+and a shop `POST /orders/:id/shop-cancel` are refused with
+`409 express_payment_in_progress`. The client's own cancel stays allowed. The
+Pay expiry sweep still closes the attempt at `payBy`.
+
+A QR receipt that arrives for an order whose payment was started, after the
+attempt stopped being payable, is not refused. This covers an expired Pay
+window, a client cancel, or an attempt replaced by a new one. The API answers
+`200` and records `expressOrder.lateReceipt` as
+`{ at, reference, proofFileId, lockedAmountMinor, expectedAmountMinor, reason, status: "ops_review" }`,
+where `reason` is `expired`, `cancelled` or `replaced`. The installment is not
+settled and the shop is never released. Operations and Super Admin get an
+`express_late_payment_receipt` notification and an
+`express.late_payment_receipt` audit row, and reconcile the transfer by hand.
+`expressOrder.payment.lateReceipt` shows it. A second late receipt returns the
+first unchanged. Cash at pickup has nothing to reconcile and is still refused
+with `409 express_payment_not_due`.
+
+A client that sends neither `pay/start` nor `expectedAmountMinor` keeps the
+earlier behaviour. This is why the switch stays off until the new client is
+out.
+
+Cash at pickup leaves the installment `not_submitted`. It still counts as
+started, because the order leaves `awaiting_initial_payment` and the release is
+recorded. Ask price orders, baskets, group orders and rider-cash orders cannot
+be lowered (`409 express_price_lower_unavailable`). Ask price stays as it is.
+All Express mutations run under the domain lock. The lower price and a payment
+submission therefore cannot both commit against the same price. Whichever
+commits first wins, and the other sees the result. The database independently
+refuses a lower price unless all of these hold:
+
+- the initial installment is unsubmitted
+- every other installment amount is zero
+- no payment has started
+- the change has a concrete event time, equal to the `created_at` of its
+  recorded `price_lowered` chat row, and that time is before `payBy`, or
+  before the discussion deadline
+- the delivery minimum holds
+- the route exclusions hold
+
+Each applied change is recorded on `expressOrder.priceChanges`, oldest first.
+It is also on `priceDiscussion.priceChanges` while a discussion exists. The
+client, shop and staff see the order and chat projections:
+
+```json
+{
+  "id": "<chat message UUID>",
+  "at": "2026-12-03T00:01:00.000Z",
+  "direction": "lowered",
+  "oldPrintingMinor": 3600,
+  "newPrintingMinor": 2400,
+  "perUnitMinor": 200,
+  "gridgoFeeMinor": 500,
+  "extrasMinor": 0,
+  "oldTotalMinor": 4350,
+  "newTotalMinor": 2900,
+  "reason": null,
+  "note": null,
+  "changedBy": { "role": "supplier", "firstName": "Ana", "shop": "Lovis Printshop" },
+  "approvedBy": null
+}
+```
+
+An agreed card adds a `direction: "raised"` row with
+`approvedBy: { role: "client" }`. Operations and Super Admin also receive
+`changedBy.userId` and `approvedBy.userId`. The history is append-only in the
+database. A lower price posts the chat line `systemEvent: "price_lowered"`
+("The shop lowered the price.") with `priceChange` set to the row above. Show
+"Shop lowered the price" with `newTotalMinor`. The client, Operations and Super
+Admin receive the `express_price_lowered` notification. Shop teammates refetch
+on the `jobs` invalidate. The order timeline records the old and new printing
+prices. The audit log records `express.price_lowered` with the actor, the stage
+(`discussion` or `payment`) and the old and new printing and total. Each lower
+price is also a `result: "lowered"` row in
+`GET /ops/express/price-changes`, with `source: "shop_lowered"`,
+`listedPrintingMinor` set to the price it replaced, and the chat target. A
+discussion closed by a lower price is listed only through that row. Lowering
+does not affect the shop's accept rate, as with Agree.
+
+Regular (non-Express) orders have no price discussion yet. This change
+does not add one.
 
 #### No deal and map handoff
 
@@ -1629,6 +1834,14 @@ records the start, offer, decision and destination with the appropriate actor.
   `409 express_price_discussion_active`, `409 express_price_offer_used`,
   and `409 express_price_offer_not_current` cover conflicting actions, stale
   cards and late requests. Use the Express routes to decline or respond.
+- `409 express_price_lower_unavailable`, `409 express_price_below_minimum`,
+  `409 express_price_lower_voucher`, `409 express_delivery_minimum_not_met`
+  and `409 express_payment_expired` refuse a lower price outside its rules.
+  `403 shop_owner_required` refuses a lower price from shop Staff or Managers.
+- `409 express_payment_in_progress` refuses an unpaid file replacement or a
+  shop cancel while a started payment awaits its receipt.
+- `400 invalid_express_payment_amount` and `409 express_price_changed` cover
+  `expectedAmountMinor` on Pay.
 - `409 express_price_unpayable`, `409 express_price_payment_started`,
   `409 express_extra_discount_requote_required`, and existing artwork,
   instruction, shop and refund holds protect the payment boundary.
