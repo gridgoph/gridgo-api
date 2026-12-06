@@ -10,6 +10,10 @@ import { fixture, AT } from "./fixtures/reschedule.js";
 import { apiForTest, domainClockEnv } from "./fixtures/reschedule-http.js";
 import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultOperationalSettings } from "../src/operational-model.js";
+import { addOpeningMilliseconds } from "../src/availability.js";
+import { routeOrderMatch } from "../src/order-match-routes.js";
+import { routeExpressOrders } from "../src/express-routes.js";
+import { PRICE_DISCUSSION_MS } from "../src/express-price-discussion.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const skip = !DATABASE_URL;
@@ -17,10 +21,21 @@ const location = { lat: 7.06, lng: 125.6 };
 const manila = (iso) => iso && new Date(Date.parse(iso) + 480 * 60000).toISOString().replace("T", " ").slice(0, 16);
 const allDay = () => ({ utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 0, closesMinute: 1440 })) });
 
-async function setup(t, clock, { hours = 2, shopSchedule = allDay(), platformAllDay = false, queue = [], night = null } = {}) {
+async function freshDatabase(t) {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, "TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE");
+  return db;
+}
+
+async function setup(t, clock, options = {}) {
+  const db = await freshDatabase(t);
+  await db.transaction(() => saveStore(db, readyTimeStore(options)));
+  const api = await apiForTest(t, domainClockEnv(clock));
+  return { db, api };
+}
+
+function readyTimeStore({ hours = 2, shopSchedule = allDay(), platformAllDay = false, queue = [], night = null } = {}) {
   const s = fixture();
   Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   // Production defaults: the fixture's shortened allowances would hide the gap.
@@ -42,9 +57,9 @@ async function setup(t, clock, { hours = 2, shopSchedule = allDay(), platformAll
   s.settings.expressCheckout = { ...s.settings.expressCheckout, manualQrReviewOpens: "00:00", manualQrReviewCloses: "23:59" };
   s.files.push({ fileId: "art", ownerId: "client", purpose: "artwork", state: "ready", objectKey: "client/art.pdf", declaredContentType: "application/pdf",
     detectedContentType: "application/pdf", originalFilename: "art.pdf", size: 100, createdAt: AT, detected: { pageCount: 1 }, artworkCheck: { status: "passed" }, references: [] });
-  await db.transaction(() => saveStore(db, s));
-  const api = await apiForTest(t, domainClockEnv(clock));
-  return { db, api };
+  s.files.push({ fileId: "qr", ownerId: "client", purpose: "payment_proof", state: "ready", objectKey: "client/qr.jpg", declaredContentType: "image/jpeg",
+    detectedContentType: "image/jpeg", originalFilename: "qr.jpg", size: 100, createdAt: AT, references: [] });
+  return s;
 }
 
 const file = { fileId: "art", copies: 100, colour: "bw", paper: "a4", sides: "one", layout: "fit_to_paper", acceptedWarnings: [] };
@@ -71,6 +86,9 @@ async function observe(t, clock, mode, options) {
   const orderId = sent.body.order.id;
   const client = (await api("client", "GET", `/orders/${orderId}`)).body;
   const shop = (await api("supplier", "GET", `/orders/${orderId}`)).body;
+  // The rider's own read, once a rider is on the order.
+  await db.query("UPDATE orders SET rider_id = 'rider' WHERE id = $1", [orderId]);
+  const rider = (await api("rider", "GET", `/orders/${orderId}`)).body;
   const loaded = await db.transaction(() => loadStore(db));
   const stored = loaded.orders.find((o) => o.id === orderId);
   // Work placed before this send keeps the promise it was given.
@@ -81,7 +99,7 @@ async function observe(t, clock, mode, options) {
   assert.equal((client.order ?? client).readyBy, undefined, "the client never sees the shop's time");
   assert.equal((shop.order ?? shop).promiseBy, undefined, "the shop never sees the client's time");
   return { ...row, clientOrder: manila((client.order ?? client).promiseBy), shopDue: manila((shop.order ?? shop).readyBy),
-    rider: manila(stored.readyBy), review: stored.reviewSchedule?.reviewCompletesAt ? manila(stored.reviewSchedule.reviewCompletesAt) : null };
+    rider: manila((rider.order ?? rider).readyBy), stored: manila(stored.readyBy), review: stored.reviewSchedule?.reviewCompletesAt ? manila(stored.reviewSchedule.reviewCompletesAt) : null };
 }
 
 const at = (manilaTime) => new Date(`${manilaTime.replace(" ", "T")}:00+08:00`).toISOString();
@@ -91,20 +109,30 @@ const RERUN = { hours: 10, platformAllDay: true, queue: [4, 5, 2, 3] };
 // "client" is the card, draft and sent order; "shop" is the shop's due time and the rider's.
 // The client's time still carries GRIDGO's promise allowance and 16:00 dispatch
 // cutoff (held for a product decision), so client and shop still differ by it.
+const CLOSING = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 720, closesMinute: 841 })) };
+// [case, Manila clock, mode, setup, before {client, shop}, after {client, shop}].
+// "client" is the card, draft and sent order; "shop" is the shop's due time and the rider's.
+// Before = dev (30 review minutes on GRIDGO's Mon-Sat 08:00-17:00 calendar).
+// After = the same 30 minutes as an elapsed accept-and-pay allowance from the
+// send, so every send inside GRIDGO's hours keeps dev's times exactly. The
+// client's time still carries GRIDGO's promise allowance and 16:00 dispatch
+// cutoff (held for a product decision), so client and shop still differ by it.
 const CASES = [
-  ["Mon 10:00 pickup", "2026-12-07 10:00", "pickup", {}, ["2026-12-07 14:30", "2026-12-07 12:30"], ["2026-12-07 14:00", "2026-12-07 12:00"]],
-  ["Mon 10:00 delivery", "2026-12-07 10:00", "delivery", {}, ["2026-12-07 14:30", "2026-12-07 12:30"], ["2026-12-07 14:00", "2026-12-07 12:00"]],
-  ["Mon 14:30 pickup (production 'ready Tue 10:00')", "2026-12-07 14:30", "pickup", {}, ["2026-12-08 10:00", "2026-12-07 17:00"], ["2026-12-08 09:30", "2026-12-07 16:30"]],
-  ["Mon 16:45 pickup", "2026-12-07 16:45", "pickup", {}, ["2026-12-08 12:15", "2026-12-08 10:15"], ["2026-12-08 10:00", "2026-12-07 18:45"]],
-  ["Mon 16:45 delivery", "2026-12-07 16:45", "delivery", {}, ["2026-12-08 12:15", "2026-12-08 10:15"], ["2026-12-08 10:00", "2026-12-07 18:45"]],
-  ["Sat 16:45 pickup", "2026-12-12 16:45", "pickup", {}, ["2026-12-14 12:15", "2026-12-14 10:15"], ["2026-12-14 10:00", "2026-12-12 18:45"]],
-  ["Sat 16:45 delivery", "2026-12-12 16:45", "delivery", {}, ["2026-12-14 12:15", "2026-12-14 10:15"], ["2026-12-14 10:00", "2026-12-12 18:45"]],
-  ["Sun 10:00 pickup", "2026-12-13 10:00", "pickup", {}, ["2026-12-14 12:30", "2026-12-14 10:30"], ["2026-12-14 10:00", "2026-12-13 12:00"]],
+  ["Mon 10:00 pickup", "2026-12-07 10:00", "pickup", {}, ["2026-12-07 14:30", "2026-12-07 12:30"], ["2026-12-07 14:30", "2026-12-07 12:30"]],
+  ["Mon 10:00 delivery", "2026-12-07 10:00", "delivery", {}, ["2026-12-07 14:30", "2026-12-07 12:30"], ["2026-12-07 14:30", "2026-12-07 12:30"]],
+  ["Mon 14:30 pickup (production 'ready Tue 10:00')", "2026-12-07 14:30", "pickup", {}, ["2026-12-08 10:00", "2026-12-07 17:00"], ["2026-12-08 10:00", "2026-12-07 17:00"]],
+  ["Mon 14:30 delivery", "2026-12-07 14:30", "delivery", {}, ["2026-12-08 10:00", "2026-12-07 17:00"], ["2026-12-08 10:00", "2026-12-07 17:00"]],
+  ["Mon 12:00 pickup, shop open 12:00-14:01 (closing window)", "2026-12-07 12:00", "pickup", { shopSchedule: CLOSING }, ["2026-12-08 14:29", "2026-12-08 12:29"], ["2026-12-08 14:29", "2026-12-08 12:29"]],
+  ["Mon 16:45 pickup", "2026-12-07 16:45", "pickup", {}, ["2026-12-08 12:15", "2026-12-08 10:15"], ["2026-12-08 10:00", "2026-12-07 19:15"]],
+  ["Mon 16:45 delivery", "2026-12-07 16:45", "delivery", {}, ["2026-12-08 12:15", "2026-12-08 10:15"], ["2026-12-08 10:00", "2026-12-07 19:15"]],
+  ["Sat 16:45 pickup", "2026-12-12 16:45", "pickup", {}, ["2026-12-14 12:15", "2026-12-14 10:15"], ["2026-12-14 10:00", "2026-12-12 19:15"]],
+  ["Sat 16:45 delivery", "2026-12-12 16:45", "delivery", {}, ["2026-12-14 12:15", "2026-12-14 10:15"], ["2026-12-14 10:00", "2026-12-12 19:15"]],
+  ["Sun 10:00 pickup", "2026-12-13 10:00", "pickup", {}, ["2026-12-14 12:30", "2026-12-14 10:30"], ["2026-12-14 10:00", "2026-12-13 12:30"]],
   ["Sun 10:00 delivery (riders off Sunday)", "2026-12-13 10:00", "delivery", {}, null, null],
-  ["Sun 23:30 pickup", "2026-12-13 23:30", "pickup", {}, ["2026-12-14 12:30", "2026-12-14 10:30"], ["2026-12-14 10:00", "2026-12-14 01:30"]],
+  ["Sun 23:30 pickup", "2026-12-13 23:30", "pickup", {}, ["2026-12-14 12:30", "2026-12-14 10:30"], ["2026-12-14 10:00", "2026-12-14 02:00"]],
   ["Sun 23:30 delivery (riders off Sunday)", "2026-12-13 23:30", "delivery", {}, null, null],
-  ["Mon 16:45 pickup, GRIDGO hours all day", "2026-12-07 16:45", "pickup", { platformAllDay: true }, ["2026-12-08 00:00", "2026-12-07 19:15"], ["2026-12-08 00:00", "2026-12-07 18:45"]],
-  ["Rerun: Sun 23:53 delivery, all day, 10 h + 14 h queue", "2026-12-06 23:53", "delivery", RERUN, ["2026-12-08 02:23", "2026-12-08 00:23"], ["2026-12-08 01:53", "2026-12-07 23:53"]],
+  ["Mon 16:45 pickup, GRIDGO hours all day", "2026-12-07 16:45", "pickup", { platformAllDay: true }, ["2026-12-08 00:00", "2026-12-07 19:15"], ["2026-12-08 00:00", "2026-12-07 19:15"]],
+  ["Rerun: Sun 23:53 delivery, all day, 10 h + 14 h queue", "2026-12-06 23:53", "delivery", RERUN, ["2026-12-08 02:23", "2026-12-08 00:23"], ["2026-12-08 02:23", "2026-12-08 00:23"]],
   ["Night window Mon 22:00 pickup (right today)", "2026-12-07 22:00", "pickup", { shopSchedule: NIGHT_SHOP, night: "all_night" }, ["2026-12-08 00:00", "2026-12-08 00:00"], ["2026-12-08 00:00", "2026-12-08 00:00"]],
 ];
 const table = [];
@@ -122,7 +150,7 @@ for (const [label, clock, mode, options, before, after] of CASES) {
     const [client, shop] = after;
     assert.deepEqual({ card: row.card, fileCard: row.fileCard, draft: row.draft, clientOrder: row.clientOrder },
       { card: client, fileCard: client, draft: client, clientOrder: client });
-    assert.deepEqual({ shopDue: row.shopDue, rider: row.rider }, { shopDue: shop, rider: shop });
+    assert.deepEqual({ shopDue: row.shopDue, rider: row.rider, stored: row.stored }, { shopDue: shop, rider: shop, stored: shop });
     assert.equal(row.review, null, "an accept-first send waits for no manual review");
     // The old reviewed projection still answers a read that does not opt in.
     assert.equal(row.legacyCard, before[0]);
@@ -136,3 +164,70 @@ test("a draft without acceptFirst still waits for the manual review, as before",
   assert.equal(draft.status, 201, JSON.stringify(draft.body));
   assert.equal(manila(draft.body.shop.readyAt), "2026-12-08 12:15");
 });
+
+/*
+ Production may start only once the shop has accepted and the payment is
+ released. Run every step to its limit: accept one second before the shop's
+ window closes, a full price discussion (PRICE_DISCUSSION_MS, added on top,
+ since it sits between them), pay one second before the five-minute window
+ closes, and for a QR receipt above the instant limit GRIDGO's check taking its
+ whole target. The committed shop time must never be earlier than the earliest
+ finish that leaves.
+*/
+async function committedAgainstLatestStart(t, { clock, shopSchedule, copies, method }) {
+  const db = await freshDatabase(t);
+  const store = readyTimeStore({ shopSchedule });
+  if (method === "cash") {
+    store.settings.cash = { ...store.settings.cash, enabled: true };
+    store.shopMoneyEvents = [{ id: "policy_cash", key: "policy:supplier:1", kind: "policy", supplierId: "supplier", at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  }
+  await db.transaction(() => saveStore(db, store));
+  let loaded = await db.transaction(() => loadStore(db));
+  const actor = (id) => loaded.users.find((u) => u.id === id);
+  const seq = { n: 0 };
+  const createId = (prefix) => `${prefix}_${++seq.n}`;
+  const call = (path, body, at) => routeOrderMatch({ req: { method: "POST" }, url: new URL(`http://test${path}`), store: loaded, user: actor("client"),
+    readBody: async () => body, id: createId, now: () => at });
+  const express = (action, user, orderId, body, at) => routeExpressOrders({ req: { method: "POST" }, url: new URL(`http://test/orders/${orderId}/express/${action}`),
+    store: loaded, user, readBody: async () => body, id: createId, now: () => at });
+  const sendAt = at(clock);
+  const draft = await call("/express/drafts", { acceptFirst: true, supplierId: "supplier", location, fulfillmentMode: "pickup", files: [{ ...file, copies }] }, sendAt);
+  assert.equal(draft.status, 201, JSON.stringify(draft.body));
+  const placed = await call(`/me/carts/${draft.body.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.body.confirmation }, sendAt);
+  await db.transaction(() => saveStore(db, loaded));
+  loaded = await db.transaction(() => loadStore(db));
+  let order = loaded.orders.find((o) => o.id === placed.body.order.id);
+  const committed = { readyBy: order.readyBy, promiseBy: order.promiseBy };
+  const acceptAt = new Date(Date.parse(order.shopAcceptance.deadlineAt) - 1000).toISOString();
+  await express("accept", actor("supplier"), order.id, {}, acceptAt);
+  const payAt = new Date(Date.parse(order.expressOrder.payBy) - 1000).toISOString();
+  await express("pay", actor("client"), order.id, method === "cash" ? { method: "cash_at_pickup" }
+    : { method: "qr_ph", reference: `REF-${method}`, proofFileId: "qr" }, payAt);
+  await db.transaction(() => saveStore(db, loaded));
+  loaded = await db.transaction(() => loadStore(db));
+  order = loaded.orders.find((o) => o.id === order.id);
+  const above = method === "qr_above_limit";
+  assert.equal(order.state, above ? "initial_payment_review" : "payment_authorized", method);
+  const releasedAt = above ? order.expressOrder.paymentReview.dueAt : order.expressOrder.paymentRelease.at;
+  const latestStart = new Date(Date.parse(releasedAt) + PRICE_DISCUSSION_MS).toISOString();
+  assert.equal(Date.parse(latestStart) - Date.parse(sendAt), (above ? 14 * 60 - 2 : 11 * 60 - 2) * 1000, "1 + 5 + 5 (+ 3) minutes");
+  const earliestFinish = addOpeningMilliseconds(shopSchedule, latestStart, 2 * 3600000);
+  assert.ok(Date.parse(committed.readyBy) >= Date.parse(earliestFinish),
+    `${method}: committed ${manila(committed.readyBy)} is earlier than the earliest finish ${manila(earliestFinish)}`);
+  assert.ok(Date.parse(committed.promiseBy) >= Date.parse(committed.readyBy));
+  // Accepting and paying never rewrite the committed times.
+  assert.deepEqual({ readyBy: order.readyBy, promiseBy: order.promiseBy }, committed);
+  return { committed: manila(committed.readyBy), client: manila(committed.promiseBy), earliestFinish: manila(earliestFinish) };
+}
+
+for (const method of ["qr_under_limit", "qr_above_limit", "cash"]) {
+  const copies = method === "qr_above_limit" ? 100 : 10;
+  test(`${method}: Mon 10:00 at an all-day shop, the committed time covers accept, discussion, payment and review at their limits`, { skip }, async (t) => {
+    const row = await committedAgainstLatestStart(t, { clock: "2026-12-07 10:00", shopSchedule: allDay(), copies, method });
+    assert.deepEqual(row, { committed: "2026-12-07 12:30", client: "2026-12-07 14:30", earliestFinish: method === "qr_above_limit" ? "2026-12-07 12:13" : "2026-12-07 12:10" });
+  });
+  test(`${method}: Mon 12:00 at a shop open 12:00-14:01, the committed time is the next day, after the earliest finish`, { skip }, async (t) => {
+    const row = await committedAgainstLatestStart(t, { clock: "2026-12-07 12:00", shopSchedule: CLOSING, copies, method });
+    assert.deepEqual(row, { committed: "2026-12-08 12:29", client: "2026-12-08 14:29", earliestFinish: method === "qr_above_limit" ? "2026-12-08 12:12" : "2026-12-08 12:09" });
+  });
+}

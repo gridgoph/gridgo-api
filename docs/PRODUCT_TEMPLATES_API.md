@@ -842,8 +842,8 @@ when the two-hour same-day finish, counted from now in the shop's own hours
 (schedule, closures and same-day extension) with its queue and capacity, ends
 by the shop's last closing today. GRIDGO's review calendar and the client
 promise allowance do not apply to it (every other ready time keeps the
-allowance; an accept-first send skips only the review calendar, see
-`EXPRESS_API.md`); the ready time shown (`readyAt`, the draft's `shop.readyAt`)
+allowance; an accept-first send replaces the review calendar with an
+elapsed accept-and-pay allowance, see `EXPRESS_API.md`); the ready time shown (`readyAt`, the draft's `shop.readyAt`)
 and the order's `readyBy`/`promiseBy` are then that closing time. Too near
 closing, closed, or a closed day: the shop is not offered for that file
 (`409 express_same_day_unavailable` if a draft or send is made anyway). A shop

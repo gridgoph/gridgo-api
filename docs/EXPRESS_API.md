@@ -77,22 +77,41 @@ Ready time uses the existing queue/calendar projection, not an invented rush SLA
 **Accept-first ready time.** An accept-first send (`acceptFirst: true` on
 `POST /express/shops`, `POST /express/drafts` and the `GET /express/shops`
 opt-in) has no manual file check: its files pass the automatic check at send.
-Its projection therefore starts at the send. The shop's finish is the listing's
-production time plus the shop's queue, counted in the shop's own open hours with
-its capacity, the same count as Same day on Plans (`shopFinishProjector`,
-`acceptFirst`). It never waits for GRIDGO's manual review calendar
-(`reviewTiming`, Monday to Saturday 08:00 to 17:00).
+It still cannot start printing at once. Production may start only after:
+- the shop accepts (`shopMoney.acceptanceSeconds`, or a price discussion of up
+  to 5 minutes);
+- the client pays within the 5-minute pay window;
+- above the instant QR limit, GRIDGO checks the receipt (`manualQrReviewMinutes`).
+
+The projection therefore starts production after an **accept-and-pay
+allowance**: the same 30 minutes (`operatingHours.sameDayReviewMinutes`;
+`artworkReviewMinutes` for multi-day work) that the reviewed projection already
+used, counted as **elapsed time from the send** rather than on GRIDGO's
+Monday-to-Saturday 08:00-17:00 calendar. No new setting is involved. Production
+plus the shop's queue is then counted in the shop's own open hours with its
+capacity (`shopFinishProjector` with `acceptFirst`;
+`acceptFirstAcceptAndPayAllowanceMs` in `src/operating-hours.js`).
+- **Inside GRIDGO's hours,** every time is what it was before: a two-hour job
+  sent Monday 10:00 is due at the shop 12:30 and promised to the client 14:30.
+- **Outside GRIDGO's hours,** the send no longer waits for the next GRIDGO
+  morning. A two-hour job sent Monday 16:45 at a shop open all evening is due at
+  the shop at 19:15, not Tuesday 10:15.
 - **Shop and rider:** the shop's due time and the rider's time are the order's
   `readyBy`, which is that finish.
 - **Client:** the card's `readyAt`, the draft's `shop.readyAt` and the order's
   `promiseBy` still add GRIDGO's promise allowance in GRIDGO's hours and the
-  dispatch cutoff after it. The client's time is therefore later than the
-  shop's, as for every order. For example, a two-hour job sent Monday 16:45 at
-  a shop open all evening is due at the shop at 18:45 and promised to the client
-  Tuesday 10:00.
+  dispatch cutoff after it. A daytime accept-first client time is therefore
+  later than the shop's; the Monday 16:45 job above is promised Tuesday 10:00.
+  Same day on Plans and night windows have their own rules, where the two can
+  be the same instant.
+- **Not covered:** the allowance covers accept, a full price discussion, the
+  pay window and the receipt check run to their limits (at most 14 minutes). As
+  before this change, it does not cover a manual receipt check that brings the
+  total past 30 minutes, or a rejected receipt that reopens the pay window.
 - **Unchanged:** a read or draft without `acceptFirst` (the manually reviewed
   A3/legacy path) keeps waiting for the review. Night windows and Same day keep
   their rules. Orders already placed keep their stored `readyBy` and `promiseBy`.
+
 Review-data suppliers never mix with ordinary clients.
 
 ### Who prints it? (B26328C8)
@@ -1212,9 +1231,10 @@ the one place the shop enters those prices. Only that listing is written.
   Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
   `36x42` is a new exact paper for Plans requests (see Plans below).
 - **Ready time:** the table's Express ready time (15/30/60/120 minutes) is the
-  listing's production time; an accept-first read counts it from now within
-  the shop's hours (see Accept-first ready time above), and the map's `readyAt`
-  and the draft's `shop.readyAt` add GRIDGO's promise allowance to it. Plans
+  listing's production time; an accept-first read counts it in the shop's
+  hours after the accept-and-pay allowance (see Accept-first ready time above),
+  and the map's `readyAt` and the draft's `shop.readyAt` add GRIDGO's promise
+  allowance to it. Plans
   Same day is the rule below.
 - **Review:** the prices go live when Operations approves the listing, as any
   `expressPricing` change does; until then the approved prices (or nothing, for
@@ -1236,7 +1256,8 @@ ready by the shop's last closing today:
   (`shopFinishProjector` with `ownHours`) skips GRIDGO's manual review calendar
   (`reviewTiming`, Monday to Saturday 08:00 to 17:00) and the client promise
   allowance (`dispatchReadyAt`). Every other listing keeps that allowance; an
-  accept-first send also skips the review calendar (Accept-first ready time). Two hours is the Plans Same-day production time
+  accept-first send replaces the review calendar with its elapsed
+  accept-and-pay allowance (Accept-first ready time). Two hours is the Plans Same-day production time
   the shops already chose before this release, so the rule needs no new
   number; a shop that can still finish two hours of work before closing can
   promise closing time.

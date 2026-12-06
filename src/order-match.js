@@ -5,7 +5,7 @@ import { isQuoteListing } from "./quote-listings.js";
 import { performanceTopPick } from './supplier-performance-policy.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { hasWeekdayOverrides, nextShopDispatchAt } from './shop-dispatch-hours.js';
-import { operatingHours, reviewTiming, schedulingDay, deadlineDayReason, dispatchReadyAt } from './operating-hours.js';
+import { operatingHours, reviewTiming, acceptFirstAcceptAndPayAllowanceMs, schedulingDay, deadlineDayReason, dispatchReadyAt } from './operating-hours.js';
 import { addOpeningMilliseconds, closingTimeToday } from './availability.js';
 import { shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { cartGroups, earliestDate } from "./cart-groups.js";
@@ -248,12 +248,12 @@ export function projectShopFinish(store, { supplierId, turnaroundHours, turnarou
  * GRIDGO's review calendar (`reviewTiming`) or the client promise allowance
  * (`dispatchReadyAt`): its promise is the shop's closing time
  * (`readyByCloseProjection`).
- * `acceptFirst` (an accept-first Express send) counts the shop's finish the
- * same way, from now in the shop's own hours with its queue and capacity:
- * its files pass the automatic check at send, so there is no manual review
- * to wait for. Its client promise still adds GRIDGO's allowance and dispatch
- * cutoff below, as for every other listing. Every other listing is projected
- * as before.
+ * `acceptFirst` (an accept-first Express send) has no manual file review: it
+ * starts the shop's production after the accept-and-pay allowance, elapsed from
+ * the send (`acceptFirstAcceptAndPayAllowanceMs`), then counts it in the shop's
+ * own hours with its queue and capacity like `ownHours`. Its client promise
+ * still adds GRIDGO's allowance and dispatch cutoff below, as for every other
+ * listing. Every other listing is projected as before.
  */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
   minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
@@ -273,9 +273,11 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
     const project = duration => {
       const sameDay = duration * 60 < dayMinutes;
       // Only a manually reviewed file waits for GRIDGO's review calendar.
-      const fromSend = ownHours || acceptFirst;
-      const review = fromSend ? null : reviewTiming(store.settings, now, { sameDay });
-      const projection = projectFinish({ schedule, now: fromSend ? now : review.reviewCompletesAt,
+      const review = ownHours || acceptFirst ? null : reviewTiming(store.settings, now, { sameDay });
+      const startsAt = ownHours ? now : acceptFirst
+        ? new Date(Date.parse(now) + acceptFirstAcceptAndPayAllowanceMs(store.settings, { sameDay })).toISOString()
+        : review.reviewCompletesAt;
+      const projection = projectFinish({ schedule, now: startsAt,
         preserveSeconds: true, queueMinutes: queue.minutes, turnaroundMinutes: duration * 60,
         units: Number.isSafeInteger(units) && units > 0 ? units : null, capacityDaily: capacityDaily || null });
       projection.review = review;
