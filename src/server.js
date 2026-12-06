@@ -3340,12 +3340,15 @@ async function handleAuditedRequest(req, res, expectContinue) {
     res.gridgoHomeUser=user;
     if (user && ['rider', 'ops_admin', 'super_admin'].includes(user.role)
       && (pathname === '/dispatch/offers' || req.method === 'POST' && /^\/dispatch\/[^/]+\/(accept|decline)$/.test(pathname))) {
+      // The rider's own app asking for offers is the only presence the server
+      // has: it lifts the scheduler's re-offer limit for that rider.
+      const presentRiderIds = user.role === 'rider' ? new Set([user.id]) : undefined;
       if (database.inWriteTransaction()) {
-        if (reconcileDispatchOffers(store, { at: now(), id, audit })) await save(store);
-      } else if (await dispatchOffersDue(true)) {
+        if (reconcileDispatchOffers(store, { at: now(), id, audit, presentRiderIds })) await save(store);
+      } else if (await dispatchOffersDue(true, presentRiderIds ? user.id : null)) {
         store = await enqueueMutation(async () => {
           const latest = await load();
-          if (reconcileDispatchOffers(latest, { at: now(), id, audit })) await save(latest);
+          if (reconcileDispatchOffers(latest, { at: now(), id, audit, presentRiderIds })) await save(latest);
           return latest;
         });
       } else if (req.method === 'GET' && user.role === 'rider') {
@@ -9129,12 +9132,15 @@ async function sweepCalls() {
   finally { callsBusy = false; }
 }
 let dispatchOffersBusy = false;
-async function dispatchOffersDue(includeWaiting = false) {
+/** `riderId`: a rider's own app is asking, so its pending re-offers count as due too. */
+async function dispatchOffersDue(includeWaiting = false, riderId = null) {
   return (await database.query(`SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
     AND state = 'ready_for_dispatch' AND rider_id IS NULL AND (
       ($2::boolean AND (data->'dispatchOffer' IS NULL OR data#>>'{dispatchOffer,status}' IN ('waiting','withdrawn')))
-      OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)) LIMIT 1`,
-  [now(), includeWaiting])).rowCount > 0;
+      OR (data#>>'{dispatchOffer,status}' = 'offered' AND data#>>'{dispatchOffer,expiresAt}' <= $1)
+      OR (data#>>'{dispatchOffer,status}' = 'exhausted' AND (data#>>'{dispatchOffer,retryAt}' <= $1
+        OR data->'dispatchOffer'->'retryRiders'->>$3::text <= $1))) LIMIT 1`,
+  [now(), includeWaiting, riderId])).rowCount > 0;
 }
 async function sweepDispatchOffers(includeWaiting = false) {
   if (dispatchOffersBusy) return;

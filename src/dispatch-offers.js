@@ -7,7 +7,33 @@ import { cashCovered, cashAmounts, cashAmountKey } from './cash-policy.js';
 
 export const DEFAULT_OFFER_TIMEOUT_SECONDS = 30;
 export const offerTimeoutSeconds = settings => settings?.riderOfferTimeoutSeconds ?? DEFAULT_OFFER_TIMEOUT_SECONDS;
+/**
+ * Wait after a rider's 1st, 2nd and 3rd-or-later unanswered (expired) offer for
+ * one order before that order is offered to them again. A decline is final.
+ */
+export const REOFFER_BACKOFF_SECONDS = [30, 120, 600];
+/**
+ * Unanswered offers after which the scheduler stops re-offering one order to a
+ * rider on its own. Past it, only that rider's own app asking for offers (going
+ * online, back on the map after a delivery) brings the order back.
+ */
+export const SWEEP_REOFFER_LIMIT = 3;
 const stableId = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+/** When an expired rider may be offered this order again, or null (declined, or never expired). */
+export function reofferWindow(order, riderId) {
+  let expiries = 0, last = null;
+  for (const attempt of order?.dispatchOfferAttempts || []) {
+    if (attempt.riderId !== riderId) continue;
+    if (attempt.status === 'declined') return null;
+    if (attempt.status !== 'expired') continue;
+    expiries += 1;
+    if (!last || attempt.respondedAt > last) last = attempt.respondedAt;
+  }
+  if (!expiries || !last) return null;
+  const wait = REOFFER_BACKOFF_SECONDS[Math.min(expiries, REOFFER_BACKOFF_SECONDS.length) - 1];
+  return { expiries, notBefore: new Date(Date.parse(last) + wait * 1000).toISOString() };
+}
 const fail = code => { throw Object.assign(new Error(code), { code, status: 409 }); };
 
 function finish(store, order, status, ctx) {
@@ -21,7 +47,11 @@ function finish(store, order, status, ctx) {
   queueInvalidate(store, { resource: 'dispatch', id: order.id, userIds: [offer.riderId] });
 }
 
-/** Run only on the complete graph under the domain transaction lock. */
+/**
+ * Run only on the complete graph under the domain transaction lock.
+ * `ctx.presentRiderIds` names riders whose own app is asking for offers in this
+ * request; they lift the scheduler's re-offer limit, never the back-off.
+ */
 export function reconcileDispatchOffers(store, ctx) {
   let changed = false;
   const levels = new Map();
@@ -50,19 +80,52 @@ export function reconcileDispatchOffers(store, ctx) {
   for (const order of orders) {
     if (!availableDispatch(order, store, ctx.at) || order.dispatchOffer?.status==='offered') continue;
     const attempted = new Set((order.dispatchOfferAttempts || []).filter(a => ['declined', 'expired'].includes(a.status)).map(a => a.riderId));
-    const remaining = riders.filter(r => !attempted.has(r.id) && canOffer(order, r));
+    // An expired offer is not a decline: the rider may never have seen it (app
+    // closed). After the back-off they may be offered the order again; the
+    // scheduler does so a bounded number of times, the rider's own app asking
+    // for offers lifts that bound. A decline is never retried.
+    const windows = new Map(riders.filter(r => attempted.has(r.id)).map(r => [r.id, reofferWindow(order, r.id)]).filter(([, w]) => w));
+    const retryable = id => { const w = windows.get(id);
+      return Boolean(w && w.notBefore <= ctx.at && (w.expiries <= SWEEP_REOFFER_LIMIT || ctx.presentRiderIds?.has(id))); };
+    const remaining = riders.filter(r => (!attempted.has(r.id) || retryable(r.id)) && canOffer(order, r));
     // Starter intake, a returned slot or full approval can make a rider newly
-    // eligible. Never retry a rider who already declined or timed out.
+    // eligible; a re-offer window opening does too.
+    // Pending re-offers, kept on an exhausted order for the scheduler's and the
+    // rider's cheap due probes. A rider who can no longer be offered it drops out.
+    const pending = [...windows].filter(([riderId]) => riders.some(r => r.id === riderId && canOffer(order, r)));
+    const retry = {};
+    if (pending.length) retry.retryRiders = Object.fromEntries(pending.map(([riderId, w]) => [riderId, w.notBefore]));
+    const sweepAt = pending.filter(([, w]) => w.expiries <= SWEEP_REOFFER_LIMIT).map(([, w]) => w.notBefore).sort()[0];
+    if (sweepAt) retry.retryAt = sweepAt;
+    // Refresh stale probe fields only: a due time that cannot be acted on would
+    // otherwise wake the one-second sweep forever.
+    const refreshRetry = () => {
+      const current = order.dispatchOffer;
+      const riderKey = value => JSON.stringify(Object.entries(value || {}).sort());
+      if (current.retryAt === retry.retryAt && riderKey(current.retryRiders) === riderKey(retry.retryRiders)) return false;
+      const { retryAt, retryRiders, ...rest } = current;
+      order.dispatchOffer = { ...rest, ...retry };
+      queueOrderInvalidate(store, order, ['dispatch']);
+      return true;
+    };
     if (!order.cash && order.dispatchOffer?.status === 'exhausted'
-      && !remaining.some(rider => started.has(rider.id))) continue;
-    const next = remaining.filter(r => !busy.has(r.id)).sort((a, b) => stableId(a.lastDispatchOfferAt || '', b.lastDispatchOfferAt || '') || stableId(a.id, b.id))[0];
+      && !remaining.some(rider => started.has(rider.id) || retryable(rider.id))) { changed = refreshRetry() || changed; continue; }
+    // Riders not yet tried on this order go before a re-offer.
+    const next = remaining.filter(r => !busy.has(r.id)).sort((a, b) => (attempted.has(a.id) - attempted.has(b.id))
+      || stableId(a.lastDispatchOfferAt || '', b.lastDispatchOfferAt || '') || stableId(a.id, b.id))[0];
+    const exhaustedNoticeAt = order.dispatchOffer?.exhaustedNoticeAt;
     if (!next) {
       const status = remaining.length ? 'waiting' : 'exhausted';
-      if (order.dispatchOffer?.status === status) continue;
-      order.dispatchOffer = { status, at: ctx.at };
+      if (order.dispatchOffer?.status === status) { if (status === 'exhausted') changed = refreshRetry() || changed; continue; }
+      order.dispatchOffer = { status, at: ctx.at, ...(exhaustedNoticeAt ? { exhaustedNoticeAt } : {}), ...(status === 'exhausted' ? retry : {}) };
       if (status === 'exhausted') {
-        notifyAdmins(store, 'dispatch_offer_exhausted', 'No rider accepted this delivery', order, `dispatch-exhausted:${order.id}:${ctx.at}`, { createId: ctx.id, at: ctx.at });
-        ctx.audit(store, { action: 'dispatch_offer.exhausted', entityType: 'order', entityId: order.id, orderId: order.id });
+        // Operations hears once per order, not after every unanswered re-offer.
+        if (!exhaustedNoticeAt) {
+          order.dispatchOffer.exhaustedNoticeAt = ctx.at;
+          notifyAdmins(store, 'dispatch_offer_exhausted', 'No rider accepted this delivery', order, `dispatch-exhausted:${order.id}:${ctx.at}`, { createId: ctx.id, at: ctx.at });
+        }
+        ctx.audit(store, { action: 'dispatch_offer.exhausted', entityType: 'order', entityId: order.id, orderId: order.id,
+          ...(order.dispatchOffer.retryAt ? { detail: { retryAt: order.dispatchOffer.retryAt } } : {}) });
       }
       queueOrderInvalidate(store, order, ['dispatch', 'orders']);
       changed = true;
@@ -71,6 +134,7 @@ export function reconcileDispatchOffers(store, ctx) {
     const timeoutSeconds = offerTimeoutSeconds(store.settings);
     const offer = { id: ctx.id('offer'), status: 'offered', riderId: next.id, offeredAt: ctx.at,
       timeoutSeconds, expiresAt: new Date(Date.parse(ctx.at) + timeoutSeconds * 1000).toISOString(),
+      ...(windows.has(next.id) ? { reoffer: true } : {}), ...(exhaustedNoticeAt ? { exhaustedNoticeAt } : {}),
       ...(order.cash?{cashAmounts:cashAmounts(order)}:{}) };
     order.dispatchOffer = offer;
     next.lastDispatchOfferAt = ctx.at;

@@ -21,14 +21,32 @@ active-trip eligibility filters**. All existing job holds and shop/platform
 hours continue to apply. The app's online switch is presentation only in this
 contract; it does not register server-side dispatch presence.
 
-A decline or expiry advances to the next rider in that rotation, skipping riders
-who already declined or timed out for this order. A temporarily withdrawn offer
-(e.g. an order hold) is not a decline. When all eligible riders have declined or
-expired, or the pool is empty, `dispatchOffer.status` becomes `exhausted` and one
-`dispatch_offer_exhausted` inbox row is written to **each** current Operations
-and Super Admin membership. Starter intake, a returned slot or full approval can make that rider newly eligible for an exhausted order. Operations can use its existing audited rider assignment transition. If the
-remaining riders are reserved by other offers, the order waits instead of
-escalating. No rider assignment or money changes merely because an offer exists.
+A decline or expiry advances to the next rider in that rotation; riders not yet
+tried on this order go first. A decline is final for that order. An expiry is
+not: the rider may never have seen it (app closed, phone asleep). The order may
+be offered to that rider again once a back-off has passed since their latest
+expiry on it: **30 seconds** after the first, **2 minutes** after the second,
+**10 minutes** after the third and later. The one-second scheduler makes up to
+three such re-offers per rider and order on its own; after that only the
+rider's own app asking for offers (`GET /dispatch/offers`, which the app makes
+when it goes online, returns to the map after a delivery, or polls while online)
+brings the order back, still after the back-off. This is the only presence the
+server reads; it has no online register. Every eligibility, review-data,
+cash-wallet, Starter, hold and hours rule applies to a re-offer unchanged. A
+temporarily withdrawn offer (e.g. an order hold) is not a decline.
+
+When no rider can be offered the order now, and none is merely reserved by
+another offer, `dispatchOffer.status` becomes `exhausted`. The first time per
+order, one `dispatch_offer_exhausted` inbox row is written to **each** current
+Operations and Super Admin membership; later unanswered re-offers do not alert
+again. Operations and Super Admin see `dispatchOffer.retryAt` on an exhausted
+order while the scheduler still has a re-offer due (absent once it has stopped).
+Starter intake, a returned slot or full approval can make a rider newly eligible
+for an exhausted order. Operations can use its existing audited rider assignment
+transition at any time; an assignment withdraws a pending offer and no re-offer
+follows. If the remaining riders are reserved by other offers, the order waits
+instead of escalating. No rider assignment or money changes merely because an
+offer exists.
 
 Offer creation, end-of-offer history, rotation timestamps, audit and inbox/outbox
 rows commit under the existing domain advisory lock. Reservation metadata lives

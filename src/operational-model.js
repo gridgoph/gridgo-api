@@ -1544,7 +1544,8 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.dispatchOffer;
   if (order.dispatchOffer && (ops || user?.role === 'rider' && order.dispatchOffer.riderId === user.id)) {
     // Keep fresh reservations byte-identical to JSONB reloads; never expose future internal metadata.
-    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at']
+    // Operations also sees when an exhausted order is next offered on its own.
+    publicRecord.dispatchOffer = Object.fromEntries(['id', 'status', 'riderId', 'offeredAt', 'timeoutSeconds', 'expiresAt', 'respondedAt', 'at', ...(ops ? ['retryAt'] : [])]
       .filter(key => Object.hasOwn(order.dispatchOffer, key)).map(key => [key, order.dispatchOffer[key]]));
   }
   delete publicRecord.acknowledgementSignatureFileIds;
