@@ -349,7 +349,7 @@ export function projectListingGroup(store, lines, { now, deadline = null } = {})
   }
   const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
-    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(listingExpress) });
+    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)) });
   const tiers = timing.map(row => row.tier).filter(Boolean);
   if (tiers.length) {
     result.projection.scheduling.rushTier = tiers[0];

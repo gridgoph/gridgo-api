@@ -10,6 +10,8 @@ import { routeSupplierCatalog } from "../src/catalog-routes.js";
 import { defaultAddProductsServices, defaultCategoryAddProducts } from "../src/add-products.js";
 import { catalogItemBlockers } from "../src/supplier-catalog.js";
 import { appendUnavailableExpressShops } from "../src/express-unavailable-shops.js";
+import { projectListingGroup } from "../src/order-match.js";
+import { listingExpress } from "../src/express.js";
 
 const LINES = { document_publication: "service_documents", specialized_prototyping: "service_plans" };
 
@@ -59,4 +61,13 @@ test("a home printer's switched-off table is held like an earlier table: no home
   const pins = appendUnavailableExpressShops(s, actors.client, { productType: "documents", fulfillmentMode: "pickup", location: profile.shop }, AT,
     { shops: [] }, [], []);
   assert.equal(pins.shops.some((shop) => shop.supplierId === "supplier"), false, "no express_off pin for the switched-off table");
+});
+
+test("a group of Express table lines is projected as an Express listing (settings passed, not the array index)", async () => {
+  const s = setup();
+  const item = await approvedDocumentsTable(s);
+  const lines = [{ id: "line_1", catalogItemId: item.id, quantity: 1, expressPrint: { paper: "a4" } }];
+  const projected = () => projectListingGroup(s, lines, { now: AT }).projection.scheduling.expressListing;
+  assert.equal(projected(), true, "switch on: the approved table is an Express listing");
+  assert.equal(projected(), listingExpress(item, s.settings));
 });
