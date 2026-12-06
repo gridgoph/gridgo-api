@@ -77,7 +77,12 @@ refund choice remains available.
   principal, fee and unused delivery**, with zero shop/rider entitlement; partial
   settlement is refused. A 75% paid order refunds all collected money, not its
   unpaid balance. If nothing was collected, cancellation completes with no cash
-  refund; pending payment proofs require reconciliation first. Ordinary refund intake
+  refund; pending payment proofs require reconciliation first. An accept-first
+  Express receipt that already released the shop (`expressOrder.paymentRelease`)
+  stays decidable during the recovery: Operations confirms or rejects it through
+  `POST /orders/:id/payments/initial/confirm|reject`, which keeps the order state
+  and the recovery; the client's refund then follows that result. Every other work
+  hold still refuses the decision. Ordinary refund intake
   during recovery records the same full-refund choice. Withdrawal returns the
   order to `awaiting_client`; rejection flags `ops_review`; a recorded transfer
   sets `refunded`. These statuses never release the recovery work hold.

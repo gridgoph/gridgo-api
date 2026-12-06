@@ -4041,7 +4041,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
           && /^(payout-reservations\/(reconcile|cancel)|milestones\/[^/]+\/cancel-reservation)$/.test(refundGuard[2]);
         const replacementRoute = guardedOrder?.expressOrder?.fileReplacementRefund
           && /^express\/(reroute|cancel|file-replacement(?:\/respond)?)$/.test(refundGuard[2]);
-        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) assertRefundWorkAllowed(store, guardedOrder);
+        // A receipt that already released the shop, which then cancelled: the client's refund waits
+        // for this decision, and deciding it keeps the order's state. Every other hold still applies.
+        const reconcileReleasedReceipt = /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
+          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease
+          && guardedOrder.payments?.initial?.status === "pending_confirmation";
+        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) {
+          assertRefundWorkAllowed(store, reconcileReleasedReceipt ? { ...guardedOrder, shopRecovery: null } : guardedOrder);
+        }
       }
     }
 
