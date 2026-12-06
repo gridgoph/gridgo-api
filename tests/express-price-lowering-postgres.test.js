@@ -549,8 +549,15 @@ for (const close of ['expired', 'cancelled']) test(`a receipt for a started paym
     const sent = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
     assert.equal(sent.status, 200, `${close}: ${JSON.stringify(sent.body)}`);
     const current = await order();
-    assert.ok(['expired', 'cancelled'].includes(current.expressOrder.lateReceipt.reason), close);
-    if (close === 'cancelled') assert.equal(current.expressOrder.lateReceipt.reason, 'cancelled');
+    if (close === 'expired') assert.equal(current.state, 'cancelled', 'the real expiry sweep closed the attempt');
+    assert.equal(current.expressOrder.lateReceipt.reason, close);
+    // A follow-up cash request is refused; only a QR request replays the kept receipt.
+    const cash = await submit('client', 'pay', { method: 'cash_at_pickup' });
+    assert.equal(cash.status, 409, JSON.stringify(cash.body));
+    assert.equal(cash.body.error, 'express_payment_not_due');
+    const replay = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.deepEqual((await order()).expressOrder.lateReceipt, current.expressOrder.lateReceipt);
     assert.deepEqual({ ...current.expressOrder.lateReceipt, at: undefined, reason: undefined }, { at: undefined, reason: undefined,
       reference: `LATE-${close}`, proofFileId: 'lower_qr', lockedAmountMinor: paymentStart.amountMinor, expectedAmountMinor: paymentStart.amountMinor,
       status: 'ops_review' });

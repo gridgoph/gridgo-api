@@ -508,13 +508,16 @@ function receiptProof(store, user, order, body) {
  */
 function lateReceipt(store, user, order, body, ctx) {
   const e = order.expressOrder;
-  if (e.lateReceipt) return order;
+  // Only a QR receipt is reconciled: cash at pickup has nothing to reconcile, even on a replay.
   if (body.method !== 'qr_ph') fail(409, 'express_payment_not_due');
+  if (e.lateReceipt) return order;
   if (body.expectedAmountMinor !== undefined && (!Number.isSafeInteger(body.expectedAmountMinor) || body.expectedAmountMinor < 0)) {
     fail(400, 'invalid_express_payment_amount');
   }
   const { reference, proof } = receiptProof(store, user, order, body);
-  const reason = order.state !== 'cancelled' ? 'expired' : e.reroute?.nextOrderId || e.request?.nextOrderId ? 'replaced' : 'cancelled';
+  // The expiry sweep cancels the attempt, so its payment_expired event decides the reason.
+  const expired = order.state !== 'cancelled' || (e.events || []).some(event => event.state === 'payment_expired');
+  const reason = expired ? 'expired' : e.reroute?.nextOrderId || e.request?.nextOrderId ? 'replaced' : 'cancelled';
   e.lateReceipt = { at: ctx.at, reference, proofFileId: proof.fileId, lockedAmountMinor: e.paymentStart.amountMinor,
     expectedAmountMinor: body.expectedAmountMinor ?? null, reason, status: 'ops_review' };
   order.updatedAt = ctx.at;
