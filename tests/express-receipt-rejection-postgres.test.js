@@ -194,3 +194,61 @@ for (const fulfillmentMode of ['pickup', 'delivery']) {
     assert.equal(order.paymentStatus, 'paid');
   });
 }
+
+test('a receipt sent after a completed order\'s receipt was rejected goes to Operations, not into the order', { skip }, async t => {
+  const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 30000 });
+  const path = `/orders/${orderId}`;
+  const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+  const early = await apiForTest(t, domainClockEnv(at(30)));
+  check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
+  check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1' }), 200);
+  // Under the limit the counter may hand over before Operations reviews; the order then completes.
+  let loaded = await loadStore(db);
+  let order = loaded.orders.find(row => row.id === orderId);
+  Object.assign(order, { state: 'completed', updatedAt: at(400) });
+  order.expressOrder.pickedUpAt = at(300);
+  await db.transaction(() => saveStore(db, loaded));
+  const late = await apiForTest(t, domainClockEnv(at(600)));
+  check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'No such transfer' }), 200);
+  const before = await money(db, orderId);
+  const sent = check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-AFTER', proofFileId: 'rr_proof_2' }), 200);
+  assert.equal(sent.expressOrder.payment.lateReceipt.status, 'ops_review');
+  loaded = await loadStore(db);
+  order = loaded.orders.find(row => row.id === orderId);
+  assert.equal(order.state, 'completed');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  assert.deepEqual({ ...order.expressOrder.lateReceipt, at: undefined }, { at: undefined, reference: 'RR-AFTER', proofFileId: 'rr_proof_2',
+    lockedAmountMinor: order.totalMinor, expectedAmountMinor: null, reason: 'order_closed', status: 'ops_review' });
+  assert.ok(loaded.notifications.some(row => row.userId === 'ops' && row.type === 'express_late_payment_receipt' && row.orderId === orderId));
+  check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 409);
+  assert.deepEqual(await money(db, orderId), before);
+});
+
+test('pay/start after a checked rejection returns the fresh deadline and the rejected amount is not carried over', { skip }, async t => {
+  const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 100 });
+  const path = `/orders/${orderId}`;
+  const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+  const early = await apiForTest(t, domainClockEnv(at(30)));
+  check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
+  const first = check(await early('client', 'POST', `${path}/express/pay/start`, {}), 200).paymentStart;
+  assert.equal(first.expiresAt, at(330));
+  check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1',
+    expectedAmountMinor: first.amountMinor + 100 }), 200);
+  let order = (await loadStore(db)).orders.find(row => row.id === orderId);
+  assert.equal(order.payments.initial.expectedAmountMinor, first.amountMinor + 100);
+  const late = await apiForTest(t, domainClockEnv(at(600)));
+  check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'The amount does not match' }), 200);
+  // The amount lock stays; its deadline follows the reopened window.
+  const again = check(await late('client', 'POST', `${path}/express/pay/start`, {}), 200).paymentStart;
+  assert.deepEqual(again, { ...first, expiresAt: at(900) });
+  order = (await loadStore(db)).orders.find(row => row.id === orderId);
+  assert.equal(order.expressOrder.payBy, at(900));
+  check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-SECOND', proofFileId: 'rr_proof_2',
+    expectedAmountMinor: first.amountMinor }), 200);
+  order = (await loadStore(db)).orders.find(row => row.id === orderId);
+  assert.equal(order.state, 'initial_payment_review');
+  assert.equal(order.payments.initial.expectedAmountMinor, undefined);
+  assert.equal(order.expressOrder.paymentReview.reason, undefined);
+  assert.equal(order.expressOrder.lateReceipt ?? null, null);
+  check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 200);
+});

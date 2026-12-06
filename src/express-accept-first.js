@@ -518,26 +518,35 @@ function lateReceipt(store, user, order, body, ctx) {
   const { reference, proof } = receiptProof(store, user, order, body);
   // The expiry sweep cancels the attempt, so its payment_expired event decides the reason.
   const expired = order.state !== 'cancelled' || (e.events || []).some(event => event.state === 'payment_expired');
-  const reason = expired ? 'expired' : e.reroute?.nextOrderId || e.request?.nextOrderId ? 'replaced' : 'cancelled';
-  e.lateReceipt = { at: ctx.at, reference, proofFileId: proof.fileId, lockedAmountMinor: e.paymentStart.amountMinor,
+  const reason = order.state !== 'cancelled' && e.paymentRelease?.receiptRejected ? 'order_closed'
+    : expired ? 'expired' : e.reroute?.nextOrderId || e.request?.nextOrderId ? 'replaced' : 'cancelled';
+  // A released receipt may have had no payment start (older clients): its installment holds the amount.
+  const lockedAmountMinor = e.paymentStart?.amountMinor ?? order.payments.initial.amountMinor;
+  e.lateReceipt = { at: ctx.at, reference, proofFileId: proof.fileId, lockedAmountMinor,
     expectedAmountMinor: body.expectedAmountMinor ?? null, reason, status: 'ops_review' };
   order.updatedAt = ctx.at;
-  audit(store, order, 'late_payment_receipt', { ...ctx, actorId: user.id, detail: { reason, lockedAmountMinor: e.paymentStart.amountMinor,
+  audit(store, order, 'late_payment_receipt', { ...ctx, actorId: user.id, detail: { reason, lockedAmountMinor,
     expectedAmountMinor: body.expectedAmountMinor ?? null } });
   for (const { userId, role } of privilegedAdminMemberships(store)) {
     (store.notifications ||= []).push({ id: ctx.id('ntf'), at: ctx.at, userId, appRole: role, type: 'express_late_payment_receipt', orderId: order.id,
-      title: 'Check a payment receipt', body: `A client sent a receipt for PHP ${(e.paymentStart.amountMinor / 100).toFixed(2)} after the order closed. Reconcile it by hand.`, read: false });
+      title: 'Check a payment receipt', body: `A client sent a receipt for PHP ${(lockedAmountMinor / 100).toFixed(2)} after the order closed. Reconcile it by hand.`, read: false });
   }
   queueOrderInvalidate(store, order, ['orders', 'notifications']);
   return order;
 }
 
+/** Released work not yet handed over: a rejected receipt may be replaced through Pay here. */
+const RESUBMIT_STATES = ['payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection'];
+
 /** After acceptance: cash at the counter, or the GRIDGO QR with a receipt. */
 function pay(store, user, order, body, ctx) {
   const { at, id } = ctx, e = order.expressOrder, installment = order.payments?.initial;
   // Operations' rejection empties the installment (`not_submitted`, as for every order) and marks the release.
-  const resubmit = e.paymentRelease?.receiptRejected && installment?.status === 'not_submitted' && installment.rejectedAt === e.paymentRelease.receiptRejected.at
-    && order.state !== 'cancelled' && order.shopAcceptance?.status === 'accepted';
+  const rejected = Boolean(e.paymentRelease?.receiptRejected?.at) && installment?.status === 'not_submitted'
+    && installment.rejectedAt === e.paymentRelease.receiptRejected.at;
+  // A new receipt is a normal installment only while the released work is still open for handover.
+  const resubmit = rejected && RESUBMIT_STATES.includes(order.state) && order.shopAcceptance?.status === 'accepted';
+  if (rejected && !resubmit) return lateReceipt(store, user, order, body, ctx);
   // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
   if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
     && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
@@ -568,6 +577,9 @@ function pay(store, user, order, body, ctx) {
     const { reference, proof } = receiptProof(store, user, order, body);
     Object.assign(installment, { method: 'qr_manual', status: 'pending_confirmation', reference, proofFileId: proof.fileId, submittedAt: at,
       confirmedAt: null, confirmedBy: null, confirmationSource: null, rejectedAt: null, rejectedBy: null, rejectionReason: null });
+    // The expected amount belongs to this attempt only, never to a rejected one.
+    if (mismatch) installment.expectedAmountMinor = body.expectedAmountMinor;
+    else delete installment.expectedAmountMinor;
     order.paymentMethod = 'qr_manual';
     order.paymentStatus = 'initial_payment_pending';
     const rules = expressCheckoutSettings(store.settings);
@@ -576,7 +588,6 @@ function pay(store, user, order, body, ctx) {
     else if (mismatch) {
       // The transfer may already be made for another amount: never settle it silently and never
       // release the print. Operations reviews both amounts by hand.
-      installment.expectedAmountMinor = body.expectedAmountMinor;
       e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
         expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
@@ -635,6 +646,8 @@ export function reopenExpressPayWindow(store, order, { at, id }) {
   if (!isAcceptFirst(order) || e.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return null;
   e.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
   delete e.paymentReview;
+  // A started payment keeps its amount lock; its deadline follows the reopened window.
+  if (e.paymentStart) e.paymentStart = { ...e.paymentStart, expiresAt: e.payBy };
   (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
     title: 'Waiting for a new payment receipt', body: `GRIDGO could not confirm the payment. Hold the slot until ${manilaTimeLabel(e.payBy)}; the client may send a new receipt.`, read: false });
   return e.payBy;

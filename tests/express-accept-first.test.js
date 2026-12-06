@@ -248,9 +248,21 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   Object.assign(order.payments.initial, { status: 'not_submitted', reference: null, proofFileId: null, submittedAt: null, rejectedAt: later(90) });
   order.expressOrder.paymentRelease.receiptRejected = { at: later(90), reason: 'Amount does not match' };
   ctx.store.files.push({ fileId: 'file_qr3', ownerId: ctx.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
-  // A cancelled order takes no new receipt, even with the rejection still marked.
-  order.state = 'cancelled';
-  await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(95)), e => e.code === 'express_payment_not_due');
+  // Without a stored rejection time the marker alone never reopens Pay.
+  const rejectedAt = order.payments.initial.rejectedAt;
+  delete order.payments.initial.rejectedAt; delete order.expressOrder.paymentRelease.receiptRejected.at;
+  await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(94)), e => e.code === 'express_payment_not_due');
+  order.payments.initial.rejectedAt = rejectedAt; order.expressOrder.paymentRelease.receiptRejected.at = rejectedAt;
+  // A closed order takes no new installment: the receipt goes to Operations to reconcile by hand.
+  for (const closed of ['cancelled', 'completed']) {
+    order.state = closed;
+    await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(95));
+    assert.deepEqual({ ...order.expressOrder.lateReceipt, at: undefined }, { at: undefined, reference: 'REF-1B', proofFileId: 'file_qr3',
+      lockedAmountMinor: order.payments.initial.amountMinor, expectedAmountMinor: null, reason: closed === 'cancelled' ? 'cancelled' : 'order_closed', status: 'ops_review' });
+    assert.equal(order.payments.initial.status, 'not_submitted');
+    assert.equal(order.state, closed);
+    delete order.expressOrder.lateReceipt;
+  }
   order.state = 'ready_for_dispatch';
   await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-1B', proofFileId: 'file_qr3' }, later(100));
   assert.equal(order.payments.initial.status, 'pending_confirmation');

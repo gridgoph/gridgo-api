@@ -1657,7 +1657,9 @@ lower price with `409 express_price_payment_started`:
 `pay/start` locks the current payable amount. Call it before showing the QR. It
 is idempotent: a repeat call returns the same lock. It answers
 `{ orderId, state, paymentStart: { at, amountMinor, expiresAt }, expressOrder }`,
-and `expiresAt` is the existing `payBy`. The lock also appears on the order as
+and `expiresAt` is the existing `payBy`. When Operations rejects a checked
+receipt and the Pay window reopens, the lock keeps its amount and its
+`expiresAt` moves to the new `payBy`. The lock also appears on the order as
 `expressOrder.payment.start`. It is refused with `409 express_payment_not_due`
 outside the unpaid Pay window and with `409 express_payment_expired` after
 `payBy`.
@@ -1668,7 +1670,8 @@ from the current payable amount is never settled silently and never releases
 the shop to print. The order moves to `initial_payment_review`. The installment
 keeps `expectedAmountMinor`, and `expressOrder.payment.review` records
 `reason: "amount_mismatch"`, `expectedAmountMinor` and `payableAmountMinor` for
-Operations to resolve by hand. Cash at pickup with a different expected amount
+Operations to resolve by hand. The expected amount belongs to one receipt: a
+later receipt replaces it, or removes it when it matches. Cash at pickup with a different expected amount
 is refused with `409 express_price_changed`, because nothing has been paid yet.
 A started payment is never thrown away silently. While the `pay/start` lock is
 live and no receipt has arrived, an unpaid file replacement (preview and submit)
@@ -1681,7 +1684,12 @@ attempt stopped being payable, is not refused. This covers an expired Pay
 window, a client cancel, or an attempt replaced by a new one. The API answers
 `200` and records `expressOrder.lateReceipt` as
 `{ at, reference, proofFileId, lockedAmountMinor, expectedAmountMinor, reason, status: "ops_review" }`,
-where `reason` is `expired`, `cancelled` or `replaced`. The installment is not
+where `reason` is `expired`, `cancelled` or `replaced`. A receipt replacing a
+rejected instant receipt takes the same path, with reason `order_closed`, once
+the order is no longer open for handover (anything but `payment_authorized`,
+`production`, `supplier_self_qc`, `ready_for_dispatch` or `awaiting_collection`,
+for example `completed`) or with `cancelled` on a cancelled order. Without a
+`pay/start` lock, `lockedAmountMinor` is the installment amount. The installment is not
 settled and the shop is never released. Operations and Super Admin get an
 `express_late_payment_receipt` notification and an
 `express.late_payment_receipt` audit row, and reconcile the transfer by hand.
@@ -2075,8 +2083,11 @@ order returns `409 payment_reference_already_used`.
 If Operations rejects a receipt that already released the shop, work continues,
 `paymentRelease.receiptRejected` is set, and handover waits. The installment is
 emptied to `not_submitted` with its `rejectedAt` and `rejectionReason`, as for any
-order. The client sends a new receipt to `/express/pay`: QR only, with no Pay
-window, and again after each rejection, one receipt pending at a time. The shop
+order. While the work is still open for handover, the client sends a new
+receipt to `/express/pay`: QR only, with no Pay window, and again after each
+rejection, one receipt pending at a time. The match needs the stored rejection
+time on both the installment and `receiptRejected`; after the order closes the
+receipt goes to Operations as a late receipt (below). The shop
 is told "New payment receipt", not "Start printing" again. Handover still waits
 until Operations confirms that new receipt, which clears `receiptRejected`.
 
