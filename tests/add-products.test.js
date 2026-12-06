@@ -231,3 +231,35 @@ test("category Add products fields and the addProducts setting validate strictly
     assert.throws(() => validateOperationalSettings({ ...defaultOperationalSettings(), addProducts }), (e) => e.code === "invalid_add_products_settings");
   }
 });
+
+test("a service stored without goLive reads as review everywhere; a PUT that omits goLive keeps the current policy", async () => {
+  const s = setup();
+  delete s.addProductsServices.find((x) => x.id === "ap_brochures").goLive;
+  const shop = (await call(s, "supplier", "GET", "/me/add-products")).body.services;
+  const staff = (await call(s, "admin", "GET", "/ops/add-products/services")).body.services;
+  for (const list of [shop, staff]) {
+    assert.equal(list.find((x) => x.id === "ap_brochures").goLive, "review");
+    assert.equal(list.find((x) => x.id === "ap_document_printing").goLive, "auto");
+    assert.ok(list.every((x) => !("seededVersion" in x)), "the seed marker is never served");
+  }
+  assert.equal("goLive" in s.addProductsServices.find((x) => x.id === "ap_brochures"), false, "stored row untouched");
+
+  // Omitted: an auto service stays auto, a legacy row stays without the field
+  // (still read as review), and a new service is review.
+  const { goLive: _g, ...docsBody } = service(s, "ap_document_printing");
+  assert.equal((await put(s, "ap_document_printing", { ...docsBody, subtitle: "A4 and A3" })).body.service.goLive, "auto");
+  assert.equal(s.addProductsServices.find((x) => x.id === "ap_document_printing").goLive, "auto");
+  const brochures = await put(s, "ap_brochures", { ...service(s, "ap_brochures"), subtitle: "Bi-fold" });
+  assert.equal(brochures.status, 200);
+  assert.equal(brochures.body.service.goLive, "review");
+  assert.equal("goLive" in s.addProductsServices.find((x) => x.id === "ap_brochures"), false);
+  const { goLive: _f, ...fresh } = service(s, "ap_booklets");
+  const created = await call(s, "admin", "PUT", "/ops/add-products/services/ops_new", { service: { ...fresh, name: "New" } });
+  assert.equal(created.status, 200);
+  assert.equal(s.addProductsServices.find((x) => x.id === "ops_new").goLive, "review");
+  // An explicit invalid value is still refused.
+  for (const goLive of [null, "live"]) {
+    const refused = await refusal(put(s, "ap_flyers", { ...service(s, "ap_flyers"), goLive }));
+    assert.deepEqual(refused, { status: 400, code: "invalid_template_table", field: "goLive" });
+  }
+});

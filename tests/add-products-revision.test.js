@@ -63,9 +63,8 @@ test("Q10: go-live is per-service data (auto for Documents and Plans, review for
   assert.deepEqual(defaultOperationalSettings().addProducts, { enabled: false, autoApprove: false });
   const store = { taxonomy: defaultTaxonomy() };
   const { id: _id, version: _v, ...flyers } = byId(seeded(), "ap_flyers");
-  for (const goLive of [undefined, null, "live", true]) {
+  for (const goLive of [null, "live", true]) {
     const body = { ...structuredClone(flyers), goLive };
-    if (goLive === undefined) delete body.goLive;
     assert.throws(() => validateAddProductsService(store, body), (e) => e.code === "invalid_template_table" && e.details.field === "goLive", String(goLive));
   }
 });
@@ -96,38 +95,73 @@ test("the earlier-seed fingerprints are exactly the S1 rows", () => {
   assert.notEqual(addProductsServiceFingerprint({ ...docs, subtitle: "A4 only" }), addProductsServiceFingerprint(docs));
 });
 
-test("the revision updates untouched seeded rows, skips edited ones, and is idempotent", () => {
+test("the revision updates rows the first seed wrote and nobody saved, skips every staff save, and is idempotent", () => {
   const stored = structuredClone(S1);
   byId(stored, "ap_flyers").subtitle = "A6 to A3";
   byId(stored, "ap_flyers").version = 2;
   byId(stored, "ap_plans").active = false;
   byId(stored, "ap_plans").version = 2;
-  // A team save that left the content as seeded is still untouched content.
+  // Staff saved Shirts and then restored its exact seeded content: a staff
+  // save, so it stays as it is even though the content equals the seed.
   byId(stored, "ap_shirts").version = 3;
-  const report = reviseAddProductsServices(stored, seeded());
-  assert.deepEqual(report.skipped, [{ id: "ap_flyers", version: 2 }, { id: "ap_plans", version: 2 }]);
-  assert.deepEqual(report.updated.map((u) => u.id), S1.map((s) => s.id).filter((id) => !["ap_flyers", "ap_plans"].includes(id)));
-  assert.deepEqual(byId(report.updated, "ap_shirts"), { id: "ap_shirts", fromVersion: 3, toVersion: 4 });
-  for (const { id } of report.updated) {
-    const { version, ...content } = byId(stored, id);
-    const { version: _v, ...expected } = byId(seeded(), id);
-    assert.deepEqual(content, expected, id);
-    assert.equal(version, byId(report.updated, id).toVersion);
+  // Still at version 1, but the audit log holds a staff save for it.
+  const staffSaved = new Set(["ap_id_photos"]);
+  const report = reviseAddProductsServices(stored, seeded(), { staffSaved });
+  const kept = ["ap_id_photos", "ap_flyers", "ap_plans", "ap_shirts"];
+  assert.deepEqual(report.skipped, [{ id: "ap_id_photos", version: 1 }, { id: "ap_flyers", version: 2 }, { id: "ap_plans", version: 2 }, { id: "ap_shirts", version: 3 }]);
+  assert.deepEqual(report.updated, S1.filter((s) => !kept.includes(s.id)).map((s) => ({ id: s.id, fromVersion: 1, toVersion: 2 })));
+  for (const { id } of report.updated) assert.deepEqual(byId(stored, id), { ...byId(seeded(), id), version: 2, seededVersion: 2 }, id);
+  for (const id of kept) {
+    const before = structuredClone(S1).find((s) => s.id === id);
+    if (id === "ap_flyers") Object.assign(before, { subtitle: "A6 to A3", version: 2 });
+    if (id === "ap_plans") Object.assign(before, { active: false, version: 2 });
+    if (id === "ap_shirts") before.version = 3;
+    assert.deepEqual(byId(stored, id), before, id);
   }
-  assert.equal(byId(stored, "ap_flyers").subtitle, "A6 to A3");
-  assert.deepEqual(byId(stored, "ap_plans"), { ...byId(S1, "ap_plans"), active: false, version: 2 });
 
   const snapshot = structuredClone(stored);
-  const again = reviseAddProductsServices(stored, seeded());
+  const again = reviseAddProductsServices(stored, seeded(), { staffSaved });
   assert.deepEqual(again.updated, []);
   assert.deepEqual(again.skipped, report.skipped);
   assert.deepEqual(stored, snapshot, "second run changes nothing");
 });
 
-test("a row the team already brought to this revision, or a row not seeded yet, is left alone", () => {
+test("seed ownership is recorded on the rows a revision writes; a later staff save ends it", () => {
+  const stored = structuredClone(S1);
+  reviseAddProductsServices(stored, seeded());
+  assert.ok(stored.every((s) => s.seededVersion === s.version && s.version === 2));
+  // A later revision reaches an owned row by its marker, whatever its version.
+  const next = seeded().map((s) => ({ ...s, subtitle: `${s.subtitle}.` }));
+  const earlier = { ...ADD_PRODUCTS_EARLIER_SEEDS };
+  for (const s of seeded()) earlier[s.id] = [...earlier[s.id], addProductsServiceFingerprint(s)];
+  // A staff PUT writes a new version without the marker.
+  const docs = byId(stored, "ap_document_printing");
+  Object.assign(docs, { version: 3, seededVersion: null });
+  const report = reviseAddProductsServices(stored, next, { earlier });
+  assert.deepEqual(report.skipped, [{ id: "ap_document_printing", version: 3 }]);
+  assert.equal(report.updated.length, 12);
+  assert.ok(report.updated.every((u) => u.fromVersion === 2 && u.toVersion === 3));
+  assert.equal(byId(stored, "ap_flyers").seededVersion, 3);
+  // A marked row whose content changed without a new version (a direct
+  // database edit) is not the seed's either.
+  byId(stored, "ap_flyers").subtitle = "Edited in SQL";
+  for (const s of next) earlier[s.id] = [...earlier[s.id], addProductsServiceFingerprint(s)];
+  const third = next.map((s) => ({ ...s, name: `${s.name}!` }));
+  const later = reviseAddProductsServices(stored, third, { earlier });
+  assert.deepEqual(later.skipped.map((s) => s.id), ["ap_document_printing", "ap_flyers"]);
+  assert.equal(later.updated.length, 11);
+  assert.equal(byId(stored, "ap_flyers").subtitle, "Edited in SQL");
+});
+
+test("a row staff saved with this revision's content is still reported and never rewritten", () => {
   const stored = [{ ...byId(seeded(), "ap_flyers"), version: 5 }];
+  const before = structuredClone(stored);
   const report = reviseAddProductsServices(stored, seeded());
-  assert.deepEqual(report, { updated: [], skipped: [] });
-  assert.equal(stored.length, 1);
-  assert.equal(stored[0].version, 5);
+  assert.deepEqual(report, { updated: [], skipped: [{ id: "ap_flyers", version: 5 }] });
+  assert.deepEqual(stored, before);
+});
+
+test("the seed marker is not content: the fingerprint ignores it", () => {
+  const docs = byId(S1, "ap_document_printing");
+  assert.equal(addProductsServiceFingerprint({ ...docs, seededVersion: 4 }), addProductsServiceFingerprint(docs));
 });

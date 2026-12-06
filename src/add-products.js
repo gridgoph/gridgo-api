@@ -274,7 +274,8 @@ export function validateAddProductsService(store, service) {
   integer(service.sortOrder, 0, 999, "service.sortOrder");
   for (const k of ["express", "tabs", "bigOrderLimit", "table", "units", "minimumOrder", "readyChips", "expressReadyMinutes"])
     if (!Object.hasOwn(service, k)) bad(`Send ${k} (null when unused).`, k);
-  if (!ADD_PRODUCTS_GO_LIVE.includes(service.goLive)) bad("Use auto or review.", "goLive");
+  // Omitted keeps the current policy (see the PUT route); sent, it must be valid.
+  if (Object.hasOwn(service, "goLive") && !ADD_PRODUCTS_GO_LIVE.includes(service.goLive)) bad("Use auto or review.", "goLive");
   const express = service.express;
   if (express != null) {
     if (typeof express !== "string" || !Object.hasOwn(EXPRESS, express)) bad("Use documents, plans or null.", "service.express");
@@ -336,8 +337,11 @@ const bySort = (a, b) => a.sortOrder - b.sortOrder || String(a.code || a.id).loc
 
 /** A service as served: its live category and derived options added. */
 export function serviceProjection(store, service) {
+  const { seededVersion: _seeded, ...served } = structuredClone(service);
   return {
-    ...structuredClone(service),
+    ...served,
+    // A row saved before goLive existed reads as review; the row is not touched.
+    goLive: service.goLive ?? "review",
     categoryCode: liveCategoryCode(store.taxonomy, service.subcategoryCode),
     options: service.status === "open" ? derivedOptions(service.table) : [],
   };
@@ -409,6 +413,12 @@ export async function routeAddProducts(args) {
     if (current) assertExpectedVersion(req, body, "add_products_service_stale", current.version);
     validateAddProductsService(store, body.service);
     const next = { ...structuredClone(body.service), id: serviceId, version: (current?.version || 0) + 1 };
+    // An omitted goLive keeps the current policy (none stays none, read as
+    // review); a new service starts at review. A staff save is never seed-owned.
+    if (!Object.hasOwn(body.service, "goLive")) {
+      if (!current) next.goLive = "review";
+      else if (Object.hasOwn(current, "goLive")) next.goLive = current.goLive;
+    }
     store.addProductsServices = [...store.addProductsServices.filter((s) => s.id !== serviceId), next];
     args.audit?.(store, {
       actor: user,

@@ -3,12 +3,21 @@
  *
  * The seed only appends missing services, so a revised definition (the CEO's
  * answers of 6 December 2026) would never reach the rows production already
- * holds. This brings a revision to a row only when nobody has changed it: the
- * row must still equal, field for field, a definition an earlier seed wrote.
- * Such a row takes the new definition and its version advances by one. A row
- * the team has edited (any field, including `active`) is left exactly as it
- * is and reported. A row that already equals the current definition is left
- * alone, so a second run changes nothing.
+ * holds. This brings a revision to a row only with proof that the seed owns
+ * it: no staff save ever touched it, and it still equals, field for field, a
+ * definition an earlier seed wrote. Such a row takes the new definition, its
+ * version advances by one, and `seededVersion` records that the seed wrote
+ * that version. Anything staff ever saved, even a save that restored the
+ * seeded content, is left exactly as it is and reported. A seed-owned row that
+ * already equals the current definition is left alone, so a second run
+ * changes nothing.
+ *
+ * Proof of ownership:
+ * - a row with `seededVersion` (written by the seed from this release on) is
+ *   the seed's while its `version` still equals it; a staff save writes a new
+ *   version and clears the marker;
+ * - a row without it (the first seed, S1) is the seed's only at that seed's
+ *   initial version 1 and with no `add_products_service.save` audit entry.
  *
  * Only `add_products_services` rows are touched. No listing, price, option,
  * snapshot or v1 product template is read or written here.
@@ -25,7 +34,7 @@ function canonical(value) {
 
 /** SHA-256 of a service's content. The version number is not content. */
 export function addProductsServiceFingerprint(service) {
-  const { version: _version, ...content } = service;
+  const { version: _version, seededVersion: _seeded, ...content } = service;
   return createHash("sha256").update(canonical(content)).digest("hex");
 }
 
@@ -52,13 +61,23 @@ export const ADD_PRODUCTS_EARLIER_SEEDS = Object.freeze({
   ap_shirts: ["e2afcde21498e1419f43569aa72ab226bdf9985789f4c53462b8c766b7865980"],
 });
 
+/** The version the first seed (S1) wrote on every row. */
+const FIRST_SEED_VERSION = 1;
+
+/** Whether the seed provably owns a stored row (see the module comment). */
+function seedOwned(row, staffSaved) {
+  if (row.seededVersion != null) return row.version === row.seededVersion;
+  return row.version === FIRST_SEED_VERSION && !staffSaved.has(row.id);
+}
+
 /**
- * Bring each stored service that still equals an earlier seed up to the
- * current seeded definition, in place and in the seed's order. Returns
+ * Bring each seed-owned stored service up to the current seeded definition,
+ * in place and in the seed's order. `staffSaved` holds the IDs with an
+ * `add_products_service.save` audit entry. Returns
  * `{updated: [{id, fromVersion, toVersion}], skipped: [{id, version}]}`, where
- * `skipped` lists rows the team edited away from every seeded definition.
+ * `skipped` lists every row the seed cannot prove it owns.
  */
-export function reviseAddProductsServices(stored, seeded) {
+export function reviseAddProductsServices(stored, seeded, { staffSaved = new Set(), earlier = ADD_PRODUCTS_EARLIER_SEEDS } = {}) {
   const updated = [];
   const skipped = [];
   for (const definition of seeded) {
@@ -66,13 +85,14 @@ export function reviseAddProductsServices(stored, seeded) {
     if (index < 0) continue;
     const row = stored[index];
     const fingerprint = addProductsServiceFingerprint(row);
-    if (fingerprint === addProductsServiceFingerprint(definition)) continue;
-    if (!(ADD_PRODUCTS_EARLIER_SEEDS[definition.id] || []).includes(fingerprint)) {
+    const owned = seedOwned(row, staffSaved);
+    if (owned && fingerprint === addProductsServiceFingerprint(definition)) continue;
+    if (!owned || !(earlier[definition.id] || []).includes(fingerprint)) {
       skipped.push({ id: row.id, version: row.version });
       continue;
     }
     const toVersion = row.version + 1;
-    stored[index] = { ...structuredClone(definition), version: toVersion };
+    stored[index] = { ...structuredClone(definition), version: toVersion, seededVersion: toVersion };
     updated.push({ id: row.id, fromVersion: row.version, toVersion });
   }
   return { updated, skipped };

@@ -57,15 +57,20 @@ export async function seedReferenceData(database) {
       appendMissing(store.taxonomy[key], reference.taxonomy[key], "code");
     }
     // Add products services live in their own table, which no v1 code reads.
-    // Missing IDs are appended. A row that still equals an earlier seed takes
-    // this build's revision; a team edit (or a switched-off service) is kept
-    // as it is and reported. A service never stores its category; it follows
+    // Missing IDs are appended as seed-owned. A row the seed provably owns
+    // takes this build's revision; anything staff ever saved (or a
+    // switched-off service) is kept as it is and reported. A service never stores its category; it follows
     // its live subcategory.
     store.addProductsServices ||= [];
     const subcategoryCodes = new Set(store.taxonomy.subcategories.map((s) => s.code));
     const services = defaultAddProductsServices().filter((s) => subcategoryCodes.has(s.subcategoryCode));
-    const addProductsServices = reviseAddProductsServices(store.addProductsServices, services);
-    appendMissing(store.addProductsServices, services, "id");
+    // Every service a staff save ever touched, read straight from the audit
+    // log rather than from whatever part of it the store holds.
+    const staffSaved = new Set((await database.query(
+      "SELECT DISTINCT entity_id FROM audit_log WHERE action = 'add_products_service.save' AND entity_type = 'add_products_service'",
+    )).rows.map((r) => r.entity_id));
+    const addProductsServices = reviseAddProductsServices(store.addProductsServices, services, { staffSaved });
+    appendMissing(store.addProductsServices, services.map((s) => ({ ...s, seededVersion: s.version })), "id");
     // Category card text for Add products: filled only where a category has
     // none, so a Super Admin edit (including a deliberate null) survives.
     for (const [code, fields] of Object.entries(defaultCategoryAddProducts())) {
@@ -108,7 +113,7 @@ async function main() {
     for (const { id, fromVersion, toVersion } of addProductsServices.updated)
       console.log(`Add products service ${id}: updated to this build's catalogue (version ${fromVersion} -> ${toVersion}).`);
     for (const { id, version } of addProductsServices.skipped)
-      console.log(`Add products service ${id}: skipped, edited by the team (version ${version} kept as it is).`);
+      console.log(`Add products service ${id}: skipped, saved by the team (version ${version} kept as it is).`);
     if (process.env.MINIO_ENDPOINT) await seedProductTemplatePhotos(createObjectStorage(process.env));
     console.log("Seeded GRIDGO platform reference data (no users or operational records).\n");
   } finally {

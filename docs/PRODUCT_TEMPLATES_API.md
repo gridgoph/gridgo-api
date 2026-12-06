@@ -298,8 +298,9 @@ shows it with `categoryCode: null`).
 release to read. A shop's save of an `auto` service goes live at once only while
 the global `addProducts.autoApprove` switch is on; with the switch off (the
 default), or for a `review` service, the save enters the price check. A row
-without `goLive` (one the team edited before this field existed, which the seed
-leaves as it is) reads as `review`. Staff edits from the dashboard go live at
+without `goLive` (one the team saved before this field existed, which the seed
+leaves as it is) is served as `review` on every read (staff list and
+`GET /me/add-products`); the stored row is not changed. Staff edits from the dashboard go live at
 once, audited (also Q10); that belongs to the staff edit release.
 
 Staff routes (Operations and Super Admin):
@@ -309,7 +310,9 @@ Staff routes (Operations and Super Admin):
 - `PUT /ops/add-products/services/:id` with `{expectedVersion, service}` (no
   version for a new ID) saves the whole definition: every field above except
   `id`, `version`, `categoryCode` and `options`, with unused ones sent as
-  `null` (`goLive` is always `auto` or `review`). A stale version is `409 add_products_service_stale`. It audits
+  `null`. `goLive`, when sent, must be `auto` or `review`; omitted, it keeps
+  the service's current policy (a row without one stays without one and reads
+  as `review`), and a new service starts at `review`. A stale version is `409 add_products_service_stale`. It audits
   `add_products_service.save` and sends the catalogue-updated inbox notice.
   `active:false` hides a service.
 
@@ -346,17 +349,26 @@ every reference row. It never writes `product_templates` beyond the v1 list
 above.
 
 **Catalogue revisions** (`src/add-products-revision.js`). The same seed step
-brings a revised definition to rows nobody has edited. A stored row that still
-equals, field for field (key order and `version` ignored), a definition an
-earlier seed wrote takes this build's definition, and its `version` advances
-by one. A row the team edited (any field, including `active`) is left exactly
-as it is and reported. A row already equal to this build's definition is left
-alone, so a second run changes nothing. The seed logs each update and each
-skip:
+brings a revised definition only to rows the seed provably owns:
+
+- a row with `seeded_version` (migration `1796540000000`, additive) is the
+  seed's while its `version` still equals it. The seed sets it on every row it
+  appends or revises; a staff `PUT` writes a new version and clears it;
+- a row without it (written by the first seed, S1) is the seed's only at
+  version 1 with no `add_products_service.save` entry in `audit_log`;
+- and in both cases the row must still equal, field for field (key order,
+  `version` and `seeded_version` ignored), a definition an earlier seed wrote.
+
+Such a row takes this build's definition, its `version` advances by one, and
+`seeded_version` records it. Anything staff ever saved, even a save that
+restored the seeded content, and anything else unproven is left exactly as it
+is and reported. A seed-owned row already equal to this build's definition is
+left alone, so a second run changes nothing. The seed logs each update and
+each skip:
 
 ```
 Add products service ap_plans: updated to this build's catalogue (version 1 -> 2).
-Add products service ap_brochures: skipped, edited by the team (version 2 kept as it is).
+Add products service ap_brochures: skipped, saved by the team (version 2 kept as it is).
 ```
 
 Earlier definitions are kept as SHA-256 fingerprints in

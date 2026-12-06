@@ -59,7 +59,7 @@ test("seed adds the Add products catalogue in its own table, keeps team edits an
   assert.deepEqual(await templateRows(), beforeRows, "product_templates untouched");
   assert.deepEqual(first.productTemplates, before.productTemplates);
   assert.deepEqual(first.addProductsServices.map((x) => x.id).sort(), [...v2Ids].sort());
-  assert.deepEqual(first.addProductsServices.find((x) => x.id === "ap_plans"), defaultAddProductsServices().find((x) => x.id === "ap_plans"));
+  assert.deepEqual(first.addProductsServices.find((x) => x.id === "ap_plans"), { ...defaultAddProductsServices().find((x) => x.id === "ap_plans"), seededVersion: 1 });
   assert.equal(first.addProductsServices.some((x) => "categoryCode" in x), false, "no stored parent");
   assert.equal(first.taxonomy.subcategories.find((x) => x.code === "brochures").categoryCode, "specialized_prototyping");
   for (const c of first.taxonomy.categories) {
@@ -260,18 +260,31 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
   const api = await apiForTest(t);
   const before = await api("supplier", "GET", "/me/add-products");
   assert.equal(before.status, 200);
+  // Staff edit Document printing with the previous build's body shape, then
+  // restore its exact seeded content: two staff saves, version 3.
+  const docsS1 = s1.find((x) => x.id === "ap_document_printing");
+  const { id: _i, version: _v, ...docsBody } = docsS1;
+  assert.equal((await api("ops", "PUT", "/ops/add-products/services/ap_document_printing", { expectedVersion: 1, service: { ...docsBody, subtitle: "A4 only" } })).status, 200);
+  const reverted = await api("ops", "PUT", "/ops/add-products/services/ap_document_printing", { expectedVersion: 2, service: docsBody });
+  assert.equal(reverted.status, 200, JSON.stringify(reverted.body));
+  const docsRow = async () => (await db.query("SELECT id, subcategory_code, active, version, seeded_version, data::text FROM add_products_services WHERE id = 'ap_document_printing'")).rows[0];
+  const docsBefore = await docsRow();
+  assert.equal(docsBefore.version, 3);
   const beforeTables = await untouched();
   assert.ok(beforeTables.supplier_catalog_items.length > 0);
 
   const report = await seedReferenceData(db);
   const revised = report.addProductsServices;
-  assert.deepEqual(revised.skipped, [{ id: "ap_brochures", version: 2 }]);
-  assert.deepEqual(revised.updated, s1.filter((x) => x.id !== "ap_brochures").map((x) => ({ id: x.id, fromVersion: 1, toVersion: 2 })));
+  const kept = ["ap_document_printing", "ap_brochures"];
+  assert.deepEqual(revised.skipped, [{ id: "ap_document_printing", version: 3 }, { id: "ap_brochures", version: 2 }]);
+  assert.deepEqual(revised.updated, s1.filter((x) => !kept.includes(x.id)).map((x) => ({ id: x.id, fromVersion: 1, toVersion: 2 })));
+  assert.deepEqual(await docsRow(), docsBefore, "edited then reverted by staff: byte-identical");
   const stored = (await db.transaction(() => loadStore(db))).addProductsServices;
   for (const seed of defaultAddProductsServices()) {
     const row = stored.find((x) => x.id === seed.id);
-    if (seed.id === "ap_brochures") assert.deepEqual(row, { ...s1.find((x) => x.id === seed.id), subtitle: "Bi-fold and tri-fold", version: 2 });
-    else assert.deepEqual(row, { ...seed, version: 2 }, seed.id);
+    if (seed.id === "ap_brochures") assert.deepEqual(row, { ...s1.find((x) => x.id === seed.id), subtitle: "Bi-fold and tri-fold", version: 2, seededVersion: null });
+    else if (seed.id === "ap_document_printing") assert.deepEqual(row, { ...docsS1, version: 3, seededVersion: null });
+    else assert.deepEqual(row, { ...seed, version: 2, seededVersion: 2 }, seed.id);
   }
   assert.deepEqual(await untouched(), beforeTables, "no listing, price, option or v1 template changed");
 
@@ -285,22 +298,37 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
   const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
   for (const old of before.body.services) {
     const now = after.body.services.find((x) => x.id === old.id);
-    // A row the team edited keeps its S1 content, so it has no goLive; the
-    // write path reads a missing goLive as review.
-    assert.deepEqual(Object.keys(now).filter((k) => !(k in old)), old.id === "ap_brochures" ? [] : ["goLive"], old.id);
+    // goLive is projected on every read (review for a row without it), so it
+    // was already served before the revision; a row staff saved keeps review.
+    assert.deepEqual(Object.keys(now).filter((k) => !(k in old)), [], old.id);
+    assert.equal(old.goLive, "review", old.id);
+    if (kept.includes(old.id)) assert.equal(now.goLive, "review", old.id);
     for (const [k, v] of Object.entries(old)) {
       if (k === "minimumOrder" && old.id === "ap_shirts") assert.equal(kind(now[k]), "object");
       else assert.equal(kind(now[k]), kind(v), `${old.id}.${k}`);
     }
   }
   assert.deepEqual(after.body.services.find((x) => x.id === "ap_flyers").addedItemIds, [s.catalogItems[0].id]);
-  assert.deepEqual(after.body.services.find((x) => x.id === "ap_document_printing").options.map((o) => o.key).slice(0, 5), ["bw.a4", "bw.short", "bw.long", "bw.a3", "light.a4"]);
+  // Document printing was saved by staff, so it keeps S1's one Colour row;
+  // Plans was not, so it took the A0 + 36x42 pair.
+  assert.deepEqual(after.body.services.find((x) => x.id === "ap_document_printing").options.map((o) => o.key).slice(0, 5), ["bw.a4", "bw.short", "bw.long", "bw.a3", "colour.a4"]);
+  assert.deepEqual(after.body.services.find((x) => x.id === "ap_plans").table.columns.at(-1).express, { sizes: ["a0", "36x42"] });
 
   // Running it again changes nothing and still reports the edited row.
   const rows = await serviceRows();
   const again = await seedReferenceData(db);
-  assert.deepEqual(again.addProductsServices, { updated: [], skipped: [{ id: "ap_brochures", version: 2 }] });
+  assert.deepEqual(again.addProductsServices, { updated: [], skipped: revised.skipped });
   assert.deepEqual(await serviceRows(), rows, "idempotent");
   assert.deepEqual(await untouched(), beforeTables);
   assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts ?? { enabled: false, autoApprove: false }, { enabled: false, autoApprove: false });
+
+  // A preserved row reads as review for staff too, and an S1-shaped staff PUT
+  // (no goLive) still saves it without inventing a policy.
+  const staff = (await api("ops", "GET", "/ops/add-products/services")).body.services.find((x) => x.id === "ap_brochures");
+  assert.equal(staff.goLive, "review");
+  const { id: _b, version: _bv, ...brochuresBody } = s1.find((x) => x.id === "ap_brochures");
+  const saved = await api("ops", "PUT", "/ops/add-products/services/ap_brochures", { expectedVersion: 2, service: { ...brochuresBody, subtitle: "Bi-fold" } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.service.goLive, "review");
+  assert.equal((await db.query("SELECT data ? 'goLive' AS has FROM add_products_services WHERE id = 'ap_brochures'")).rows[0].has, false);
 });
