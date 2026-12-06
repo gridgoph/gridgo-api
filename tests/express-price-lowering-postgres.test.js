@@ -19,7 +19,16 @@ const lower = printingMinor => ({ printingMinor, reason: 'other', note: 'Listing
 async function setup(t, { startAt = AT, basePriceMinor = 300, configure, lowering = true, fileCount = 1, voucherMinor = 0, replacement = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  // A test that calls setup twice resets while the first API's boot lifecycle pass may still be loading
+  // the whole store; PostgreSQL then picks one side as a deadlock victim. Only that reset is retried.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+      break;
+    } catch (error) {
+      if (error?.code !== '40P01' || attempt >= 5) throw error;
+    }
+  }
   const store = fixture();
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
@@ -83,6 +92,17 @@ const print = fileId => ({ fileId, copies: 1, colour: 'bw', paper: 'a4', sides: 
 const asShop = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
 
 const ok = (response, status = 200) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+
+/** Polls a stored row until a background sweep's outcome is persisted, then returns it. */
+async function persisted(read, done, message, timeoutMs = 15_000) {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const row = await read();
+    if (done(row)) return row;
+    if (Date.now() >= until) assert.fail(`${message}: still ${JSON.stringify(row?.state)} after ${timeoutMs} ms`);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
 
 function money(order, store) {
   return { supplierSubtotalMinor: order.supplierSubtotalMinor, supplierPlatformPayoutMinor: order.supplierPlatformPayoutMinor,
@@ -548,8 +568,10 @@ for (const close of ['expired', 'cancelled']) test(`a receipt for a started paym
     }
     const sent = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
     assert.equal(sent.status, 200, `${close}: ${JSON.stringify(sent.body)}`);
-    const current = await order();
-    if (close === 'expired') assert.equal(current.state, 'cancelled', 'the real expiry sweep closed the attempt');
+    // The late API's boot lifecycle pass is the real expiry sweep. It runs beside this request, so
+    // the receipt may land before or after the cancellation; wait for the cancellation to persist.
+    const current = close === 'expired' ? await persisted(order, row => row.state === 'cancelled', 'the real expiry sweep closed the attempt')
+      : await order();
     assert.equal(current.expressOrder.lateReceipt.reason, close);
     // A follow-up cash request is refused; only a QR request replays the kept receipt.
     const cash = await submit('client', 'pay', { method: 'cash_at_pickup' });
