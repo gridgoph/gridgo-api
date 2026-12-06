@@ -82,6 +82,10 @@ export async function routeBaskets({ req, url, store, user, readBody, id, now })
   const payment = basket.payment;
   if (action === 'submit') {
     if (payment.status !== 'not_submitted') fail(409, 'payment_already_submitted', 'This basket payment is already submitted.');
+    // One transfer pays every group; after Operations cancels one, the old total is wrong.
+    if (basket.orderIds.some((orderId) => store.orders.find((row) => row.id === orderId)?.state === 'cancelled')) {
+      fail(409, 'basket_payment_unavailable', 'An order in this basket was cancelled, so it can no longer accept payment. Check out again.');
+    }
     if (body.method !== 'qr_manual') fail(400, 'payment_method_not_allowed', 'Use the manual QR payment method.');
     if (typeof body.reference !== 'string' || !body.reference.trim() || body.reference.trim().length > 100) fail(400, 'payment_reference_required', 'Supply a payment reference of at most 100 characters.');
     const proof = (store.files || []).find((file) => file.fileId === body.proofFileId && file.ownerId === user.id);
