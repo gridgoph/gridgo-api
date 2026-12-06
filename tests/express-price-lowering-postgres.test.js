@@ -558,6 +558,11 @@ for (const close of ['expired', 'cancelled']) test(`a receipt for a started paym
     const replay = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
     assert.deepEqual((await order()).expressOrder.lateReceipt, current.expressOrder.lateReceipt);
+    // A different receipt is refused while the kept one waits for Operations.
+    const other = await submit('client', 'pay', { method: 'qr_ph', reference: `LATE-${close}-2`, proofFileId: 'lower_qr', expectedAmountMinor: paymentStart.amountMinor });
+    assert.equal(other.status, 409, JSON.stringify(other.body));
+    assert.equal(other.body.error, 'express_late_receipt_pending');
+    assert.deepEqual((await order()).expressOrder.lateReceipt, current.expressOrder.lateReceipt);
     assert.deepEqual({ ...current.expressOrder.lateReceipt, at: undefined, reason: undefined }, { at: undefined, reason: undefined,
       reference: `LATE-${close}`, proofFileId: 'lower_qr', lockedAmountMinor: paymentStart.amountMinor, expectedAmountMinor: paymentStart.amountMinor,
       status: 'ops_review' });

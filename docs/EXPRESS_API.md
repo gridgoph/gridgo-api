@@ -1693,8 +1693,10 @@ for example `completed`) or with `cancelled` on a cancelled order. Without a
 settled and the shop is never released. Operations and Super Admin get an
 `express_late_payment_receipt` notification and an
 `express.late_payment_receipt` audit row, and reconcile the transfer by hand.
-`expressOrder.payment.lateReceipt` shows it. A second late receipt returns the
-first unchanged. Cash at pickup has nothing to reconcile and is still refused
+`expressOrder.payment.lateReceipt` shows it. While it waits for Operations, the
+same receipt again (same reference, case and surrounding spaces ignored, and
+the same proof file) returns `200` with the kept receipt unchanged. Any other
+receipt is refused with `409 express_late_receipt_pending` and is not recorded. Cash at pickup has nothing to reconcile and is still refused
 with `409 express_payment_not_due`.
 
 A client that sends neither `pay/start` nor `expectedAmountMinor` keeps the
@@ -2098,7 +2100,12 @@ slot until then and the client's rejection notice names the same time. The
 client pays again through `/express/pay`. A receipt that went to review once
 records `expressOrder.receiptReviewRequired`, so every replacement is checked by
 hand too, whatever the instant limit or confirmation setting is when it is sent,
-and cash at pickup is refused (`409 express_cash_unavailable`). If nothing is
+and cash at pickup is refused (`409 express_cash_unavailable`). A receipt that was
+already in review before `receiptReviewRequired` existed gets the marker when
+it is rejected. The reopened window's `payment.options` match what Pay takes:
+`payBy` is the new deadline, cash is `available: false` with reason
+`receipt_review_required`, `defaultMethod` is `qr_ph`, and the QR choice says
+`shopStartsOnReceipt: false` with its `reviewMinutes`. If nothing is
 sent by `payBy`, the attempt is cancelled as above. Only accept-first orders get
 the fresh window; a legacy after-acceptance Express order (A3, Plans) keeps its
 original `payBy`.

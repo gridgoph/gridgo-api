@@ -21,7 +21,7 @@ test.after(async () => {
 });
 
 /** One accept-first Express order placed and saved; `instantMaxMinor` picks the receipt mode. */
-async function placeOrder(t, { fulfillmentMode, instantMaxMinor }) {
+async function placeOrder(t, { fulfillmentMode, instantMaxMinor, cash = false }) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -32,9 +32,14 @@ async function placeOrder(t, { fulfillmentMode, instantMaxMinor }) {
     Object.assign(item, { subcategoryCode: 'document_printing', express: true, pricingUnit: 'per_page', printLayouts: ['fit_to_paper'], basePriceMinor: 300 });
   }
   store.settings.expressCheckout = { ...(store.settings.expressCheckout || {}), manualQrInstantMaxMinor: instantMaxMinor };
+  if (cash) {
+    // Cash at pickup offered: platform switch on and the shop takes counter cash.
+    store.settings.cash = { ...(store.settings.cash || {}), enabled: true };
+    store.shopMoneyEvents = [...(store.shopMoneyEvents || []), { id: 'rr_policy', key: 'rr_policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  }
   const file = { ownerId: 'client', state: 'ready', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', size: 100, createdAt: AT, references: [] };
   store.files.push({ ...file, fileId: 'rr_art', purpose: 'artwork', objectKey: 'client/rr.pdf', originalFilename: 'rr.pdf', detected: { pageCount: 12 }, artworkCheck: { status: 'passed' } });
-  for (const name of ['rr_proof_1', 'rr_proof_2']) {
+  for (const name of ['rr_proof_1', 'rr_proof_2', 'rr_proof_3']) {
     store.files.push({ ...file, fileId: name, purpose: 'payment_proof', objectKey: `client/${name}.jpg`, declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', originalFilename: `${name}.jpg` });
   }
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
@@ -164,14 +169,23 @@ for (const mode of ['instant', 'manual']) {
   }
 }
 
-for (const fulfillmentMode of ['pickup', 'delivery']) {
-  test(`a checked ${fulfillmentMode} receipt stays checked when the instant limit rises before the resend`, { skip }, async t => {
+for (const [fulfillmentMode, shape] of [['pickup', 'current'], ['delivery', 'current'], ['delivery', 'before this change']]) {
+  test(`a checked ${fulfillmentMode} receipt (${shape} shape) stays checked when the instant limit rises before the resend`, { skip }, async t => {
     const { db, orderId } = await placeOrder(t, { fulfillmentMode, instantMaxMinor: 100 });
     const path = `/orders/${orderId}`;
     const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
     const early = await apiForTest(t, domainClockEnv(at(30)));
     check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
     check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1' }), 200);
+    if (shape !== 'current') {
+      // A receipt already under review at deploy: dev's Pay stored paymentReview and no review marker.
+      const stored = await loadStore(db);
+      const pending = stored.orders.find(row => row.id === orderId);
+      delete pending.expressOrder.receiptReviewRequired;
+      assert.equal(pending.state, 'initial_payment_review');
+      assert.deepEqual(Object.keys(pending.expressOrder.paymentReview).sort(), ['dueAt', 'requestedAt']);
+      await db.transaction(() => saveStore(db, stored));
+    }
     const late = await apiForTest(t, domainClockEnv(at(600)));
     check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'Unreadable screenshot' }), 200);
     // Super Admin raises the instant limit above this order's total before the client resends.
@@ -220,6 +234,14 @@ test('a receipt sent after a completed order\'s receipt was rejected goes to Ope
   assert.deepEqual({ ...order.expressOrder.lateReceipt, at: undefined }, { at: undefined, reference: 'RR-AFTER', proofFileId: 'rr_proof_2',
     lockedAmountMinor: order.totalMinor, expectedAmountMinor: null, reason: 'order_closed', status: 'ops_review' });
   assert.ok(loaded.notifications.some(row => row.userId === 'ops' && row.type === 'express_late_payment_receipt' && row.orderId === orderId));
+  // The same receipt again returns what was kept; a different one is refused while the first waits.
+  const kept = order.expressOrder.lateReceipt;
+  check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-AFTER', proofFileId: 'rr_proof_2' }), 200);
+  const other = check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-OTHER', proofFileId: 'rr_proof_3' }), 409);
+  assert.equal(other.error, 'express_late_receipt_pending');
+  assert.equal(check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-AFTER', proofFileId: 'rr_proof_3' }), 409).error,
+    'express_late_receipt_pending');
+  assert.deepEqual((await loadStore(db)).orders.find(row => row.id === orderId).expressOrder.lateReceipt, kept);
   check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 409);
   assert.deepEqual(await money(db, orderId), before);
 });
@@ -251,4 +273,32 @@ test('pay/start after a checked rejection returns the fresh deadline and the rej
   assert.equal(order.expressOrder.paymentReview.reason, undefined);
   assert.equal(order.expressOrder.lateReceipt ?? null, null);
   check(await late('ops', 'POST', `${path}/payments/initial/confirm`, {}), 200);
+});
+
+test('a reopened Pay window offers only QR, with the current deadline and the review flags', { skip }, async t => {
+  const { db, orderId } = await placeOrder(t, { fulfillmentMode: 'pickup', instantMaxMinor: 100, cash: true });
+  const path = `/orders/${orderId}`;
+  const check = (response, status) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
+  const early = await apiForTest(t, domainClockEnv(at(30)));
+  check(await early('supplier', 'POST', `${path}/express/accept`, {}), 200);
+  let options = check(await early('client', 'GET', path), 200).order.expressOrder.payment.options;
+  assert.equal(options.defaultMethod, 'cash_at_pickup');
+  check(await early('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-FIRST', proofFileId: 'rr_proof_1' }), 200);
+  const late = await apiForTest(t, domainClockEnv(at(600)));
+  check(await late('ops', 'POST', `${path}/payments/initial/reject`, { reason: 'Unreadable screenshot' }), 200);
+  const express = check(await late('client', 'GET', path), 200).order.expressOrder;
+  options = express.payment.options;
+  assert.equal(express.payBy, at(900));
+  assert.equal(options.payBy, express.payBy);
+  assert.equal(options.defaultMethod, 'qr_ph');
+  const cash = options.methods.find(row => row.method === 'cash_at_pickup');
+  assert.deepEqual([cash.available, cash.reason], [false, 'receipt_review_required']);
+  const qr = options.methods.find(row => row.method === 'qr_ph');
+  assert.equal(qr.available, true);
+  assert.equal(qr.shopStartsOnReceipt, false);
+  assert.ok(qr.reviewMinutes > 0);
+  // What it advertises is what Pay takes.
+  assert.equal(check(await late('client', 'POST', `${path}/express/pay`, { method: 'cash_at_pickup' }), 409).error, 'express_cash_unavailable');
+  check(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'RR-SECOND', proofFileId: 'rr_proof_2' }), 200);
+  assert.equal((await loadStore(db)).orders.find(row => row.id === orderId).state, 'initial_payment_review');
 });

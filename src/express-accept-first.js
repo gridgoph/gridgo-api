@@ -511,7 +511,12 @@ function lateReceipt(store, user, order, body, ctx) {
   const e = order.expressOrder;
   // Only a QR receipt is reconciled: cash at pickup has nothing to reconcile, even on a replay.
   if (body.method !== 'qr_ph') fail(409, 'express_payment_not_due');
-  if (e.lateReceipt) return order;
+  if (e.lateReceipt) {
+    // The same receipt again returns what was kept; another one waits until Operations reconciles the first.
+    const reference = typeof body.reference === 'string' ? body.reference.trim().toLowerCase() : '';
+    if (reference === e.lateReceipt.reference.trim().toLowerCase() && body.proofFileId === e.lateReceipt.proofFileId) return order;
+    fail(409, 'express_late_receipt_pending');
+  }
   if (body.expectedAmountMinor !== undefined && (!Number.isSafeInteger(body.expectedAmountMinor) || body.expectedAmountMinor < 0)) {
     fail(400, 'invalid_express_payment_amount');
   }
@@ -645,7 +650,18 @@ export function reopenExpressPayWindow(store, order, { at, id }) {
   const e = order.expressOrder;
   if (!isAcceptFirst(order) || e.paymentTiming !== 'after_acceptance' || !e.payBy || e.paymentRelease) return null;
   e.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
+  // The rejected receipt was checked by hand, so its replacement is too, even for a review stored
+  // before receiptReviewRequired existed: keep that requirement before the review is cleared.
+  e.receiptReviewRequired ||= { at: e.paymentReview?.requestedAt ?? at };
   delete e.paymentReview;
+  if (e.paymentOptions) {
+    // The retry is QR only and checked by hand: advertise exactly what Pay takes, with the new deadline.
+    const rules = expressCheckoutSettings(store.settings);
+    const methods = (e.paymentOptions.methods || []).map(row => row.method === 'cash_at_pickup'
+      ? { ...row, available: false, reason: 'receipt_review_required' }
+      : row.method === 'qr_ph' ? { ...row, shopStartsOnReceipt: false, reviewMinutes: row.reviewMinutes ?? rules.manualQrReviewMinutes } : row);
+    e.paymentOptions = { ...e.paymentOptions, payBy: e.payBy, methods, defaultMethod: methods.find(row => row.available)?.method ?? null };
+  }
   // A started payment keeps its amount lock; its deadline follows the reopened window.
   if (e.paymentStart) e.paymentStart = { ...e.paymentStart, expiresAt: e.payBy };
   (store.notifications ||= []).push({ id: id('ntf'), at, userId: order.supplierId, appRole: 'supplier', type: 'express_order', orderId: order.id,
