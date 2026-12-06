@@ -6,6 +6,7 @@ import { performanceTopPick } from './supplier-performance-policy.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { hasWeekdayOverrides, nextShopDispatchAt } from './shop-dispatch-hours.js';
 import { operatingHours, reviewTiming, schedulingDay, deadlineDayReason, dispatchReadyAt } from './operating-hours.js';
+import { acceptFirstAcceptAndPayAllowanceMs } from './express-checkout-rules.js';
 import { addOpeningMilliseconds, closingTimeToday } from './availability.js';
 import { shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { cartGroups, earliestDate } from "./cart-groups.js";
@@ -236,9 +237,9 @@ function allowanceMinutesFrom(settings) {
 
 /** One ready-by rule for every new quote, including Express and listed tiers. */
 export function projectShopFinish(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, now, express = false, deadline = null, ownHours = false }) {
+  minimumTurnaroundHours = null, units, now, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
   return shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-    minimumTurnaroundHours, units, express, deadline, ownHours })(now);
+    minimumTurnaroundHours, units, express, deadline, ownHours, acceptFirst })(now);
 }
 
 /**
@@ -247,10 +248,16 @@ export function projectShopFinish(store, { supplierId, turnaroundHours, turnarou
  * from now in the shop's own schedule with its queue and capacity, without
  * GRIDGO's review calendar (`reviewTiming`) or the client promise allowance
  * (`dispatchReadyAt`): its promise is the shop's closing time
- * (`readyByCloseProjection`). Every other listing is projected as before.
+ * (`readyByCloseProjection`).
+ * `acceptFirst` (an accept-first Express send) has no manual file review: it
+ * starts the shop's production after the accept-and-pay allowance, elapsed from
+ * the send (`acceptFirstAcceptAndPayAllowanceMs`), then counts it in the shop's
+ * own hours with its queue and capacity like `ownHours`. Its client promise
+ * still adds GRIDGO's allowance and dispatch cutoff below, as for every other
+ * listing. Every other listing is projected as before.
  */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false }) {
+  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
   const hours = Number.isSafeInteger(turnaroundDays) && turnaroundDays > 0
     ? turnaroundDays * shopProductionDayMinutes(store, supplierId) / 60
     : Number.isSafeInteger(turnaroundMinutes) && turnaroundMinutes > 0 ? turnaroundMinutes / 60
@@ -266,8 +273,12 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
   return now => {
     const project = duration => {
       const sameDay = duration * 60 < dayMinutes;
-      const review = ownHours ? null : reviewTiming(store.settings, now, { sameDay });
-      const projection = projectFinish({ schedule, now: ownHours ? now : review.reviewCompletesAt,
+      // Only a manually reviewed file waits for GRIDGO's review calendar.
+      const review = ownHours || acceptFirst ? null : reviewTiming(store.settings, now, { sameDay });
+      const startsAt = ownHours ? now : acceptFirst
+        ? new Date(Date.parse(now) + acceptFirstAcceptAndPayAllowanceMs(store.settings, { sameDay })).toISOString()
+        : review.reviewCompletesAt;
+      const projection = projectFinish({ schedule, now: startsAt,
         preserveSeconds: true, queueMinutes: queue.minutes, turnaroundMinutes: duration * 60,
         units: Number.isSafeInteger(units) && units > 0 ? units : null, capacityDaily: capacityDaily || null });
       projection.review = review;
@@ -369,6 +380,8 @@ export function projectListingGroup(store, lines, { now, deadline = null } = {})
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
   const byClose = lines.every(line => line.expressPrint) && items.some(item => readyByCloseListing(store.settings, item));
+  // An accept-first Express line carries its routing; its files are never reviewed by hand.
+  const acceptFirst = lines.every(line => line.expressPrint?.routing);
   if (lines.every(line => line.expressPrint) && !byClose) {
     const night = projectExpressNightFinish(store, items[0].supplierId, Math.max(...timing.map(t => t.maximum)), now,
       lines.reduce((sum, line) => sum + line.quantity, 0));
@@ -376,7 +389,7 @@ export function projectListingGroup(store, lines, { now, deadline = null } = {})
   }
   const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
-    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose });
+    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose, acceptFirst });
   if (byClose) {
     const projection = readyByCloseProjection(store, items[0].supplierId, result.projection, now);
     if (!projection) throw new MatchError(409, 'express_same_day_unavailable', 'This shop cannot finish Same day work before it closes today.');

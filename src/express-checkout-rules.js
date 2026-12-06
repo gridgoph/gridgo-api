@@ -2,6 +2,8 @@ import { expressFeeSchedule } from './service-fee.js';
 import { isReviewData } from './review-data.js';
 import { cashSettings } from './cash-policy.js';
 import { shopMoneyPolicy } from './shop-money-policy.js';
+import { shopMoneySettings } from './shop-money-settings.js';
+import { operatingHours } from './operating-hours.js';
 
 /** Super Admin rules for accept-first Express. Defaults need no seed or migration. */
 export const EXPRESS_CHECKOUT_DEFAULTS = Object.freeze({
@@ -24,6 +26,33 @@ export const EXPRESS_PAY_WINDOW_MS = 5 * 60_000;
 export const EXPRESS_SHOPS_PER_ROUND = 3;
 export const EXPRESS_KEEP_TRYING_MS = 5 * 60_000;
 export const EXPRESS_CLIENT_DECISION_MS = 10 * 60_000;
+/** How long a shop's price discussion (or an Ask price offer) stays open. */
+export const PRICE_DISCUSSION_MS = 5 * 60_000;
+
+/**
+ * The accept-and-pay allowance of an accept-first Express send: elapsed time
+ * from the send before production may start. It is not a file review: the
+ * files pass the automatic check at send, so nothing waits for GRIDGO's review
+ * calendar. Production may start only once the shop has accepted and the
+ * payment is released, so the allowance is the larger of:
+ * - the review duration today's projection already allowed
+ *   (`sameDayReviewMinutes`, or `artworkReviewMinutes` for multi-day work),
+ *   reused so that no new setting exists; and
+ * - every bounded step at its configured limit: the shop's accept window (the
+ *   longer of `shopMoney.acceptanceSeconds` and the Ask price window), a price
+ *   discussion, the client's pay window and GRIDGO's receipt check above the
+ *   instant QR limit (`manualQrReviewMinutes`).
+ * It is counted as elapsed time from the send, not on GRIDGO's Mon-Sat
+ * 08:00-17:00 calendar. A receipt check running past its target or a
+ * rejected receipt is not covered, as before.
+ */
+export function acceptFirstAcceptAndPayAllowanceMs(settings, { sameDay = false } = {}) {
+  const hours = operatingHours(settings);
+  const reviewMs = (sameDay ? hours.sameDayReviewMinutes : hours.artworkReviewMinutes) * 60_000;
+  const acceptMs = Math.max(shopMoneySettings(settings).acceptanceSeconds * 1000, EXPRESS_ACCEPT_FIRST_MS);
+  const stepsMs = acceptMs + PRICE_DISCUSSION_MS + EXPRESS_PAY_WINDOW_MS + expressCheckoutSettings(settings).manualQrReviewMinutes * 60_000;
+  return Math.max(reviewMs, stepsMs);
+}
 
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 const KEYS = Object.keys(EXPRESS_CHECKOUT_DEFAULTS);

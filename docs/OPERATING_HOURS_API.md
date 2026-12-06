@@ -49,6 +49,20 @@ The estimate proceeds in this order:
 3. Feed review completion into the existing shop queue, production duration, working-day calendar and capacity calculation. The shop's production calendar remains independent.
 4. Consume the existing platform delivery/promise allowance in platform operating time after production. The existing `promiseAllowanceMinutes` value, or its established 600-minute fallback, is retained; no new delivery duration or fee is invented. A zero allowance still moves a closed-hours finish to the next dispatch window.
 
+**Exceptions.** Three Express paths do not run steps 1–2 on the platform calendar
+([Express API](EXPRESS_API.md)):
+- **Accept-first Express:** its files pass the automatic check at send. Its
+  production starts after an accept-and-pay allowance counted as elapsed time
+  from the send. The allowance is the larger of the review duration and the
+  bounded accept, discussion, pay and receipt-check windows at their configured
+  limits. Steps 3–4 then apply unchanged.
+- **Night windows:** these count from the send within the night window.
+- **Same day on Plans:** this counts from the send in the shop's hours and
+  promises the shop's closing time, with no step 4.
+
+All other estimates, including Express drafts made without `acceptFirst`,
+follow steps 1–4.
+
 `readyBy` stored on an order remains the internal shop production deadline. `promiseBy` remains the immutable client promise including review, wait and delivery allowance. Client-facing listing and summary `readyBy` means this client promise; never display the internal shop deadline. Settings edits never silently amend a committed promise or its money/stage snapshots. Existing reschedule consent remains required to amend promises.
 
 For example, with launch hours and a Monday closure, a Saturday 16:30:15 order completes its one-hour review Tuesday 08:30:15. One shop working hour of production completes Tuesday 09:30:15; a one-hour configured delivery allowance produces Tuesday 10:30:15 as the client promise.
@@ -70,7 +84,7 @@ This object is exposed as `operatingStatus` on `GET /settings`, `POST /me/matche
 
 Cart groups carry `readyBy`, computed using the group's combined quantity and longest production duration, matching checkout's group projection. An unavailable group has `readyBy: null`. Cart responses contain `checkoutNotice: null` while open, otherwise `{code:"outside_operating_hours", ...timing, readyBy}`. Its ready-by is the latest group promise, or null if any group cannot be estimated. Show the review time and estimate; do not disable payment or automatic checks. Checkout recomputes feasibility, so a stale cart preview is not a reservation.
 
-`GET /me/deadline-days` retains the legacy `state` field and adds explicit `status`, reason, ready time and rush tier. Closed dates cannot be selected. The shortest/longest calculation and full app projection are defined in [Scheduling release 1](SCHEDULING_API.md). Express uses exactly the same calculation.
+`GET /me/deadline-days` retains the legacy `state` field and adds explicit `status`, reason, ready time and rush tier. Closed dates cannot be selected. The shortest/longest calculation and full app projection are defined in [Scheduling release 1](SCHEDULING_API.md). Express uses the same calculation, except for the accept-first, night and Same day starts listed under Calendar and ready-by.
 
 Related client/Operations/Super Admin order projections and checkout summaries expose `review` while the new order's file check is pending:
 

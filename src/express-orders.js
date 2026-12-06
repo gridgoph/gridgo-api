@@ -94,7 +94,7 @@ export function expressNightShopProjection(store, supplierId, productType, fulfi
   }
 }
 
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false,acceptFirst=false}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
@@ -135,7 +135,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     } else if (availability) {
       const day=items=>{
         const sameDay=items.some(byClose);
-        const finish=projectShopFinish(store, { supplierId, turnaroundHours: hoursOf(items), units: 1, now: at, ownHours: sameDay }).projection;
+        const finish=projectShopFinish(store, { supplierId, turnaroundHours: hoursOf(items), units: 1, now: at, ownHours: sameDay, acceptFirst: acceptFirst===true }).projection;
         return sameDay?readyByCloseProjection(store,supplierId,finish,at):finish;
       };
       projection = day(timed) ?? (timed === listings || !others.length ? null : day(others));
