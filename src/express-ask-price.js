@@ -1,4 +1,5 @@
 import { appendAudit } from './audit.js';
+import { isTableExpressItem } from './add-products-express.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { declaredDocumentRequestSupported } from './document-capabilities.js';
@@ -82,8 +83,10 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
 // Express off) is established: its prices change only in the shop's Catalogue.
 const everApproved = item => Boolean(item.approvedSnapshot) || (item.reviewStatus ?? 'approved') === 'approved';
 
-function established(store, supplierId, key) {
-  return store.catalogItems.some(row => row.supplierId === supplierId && row.templateData?.expressAskPrice === key && everApproved(row));
+function established(store, supplierId, key, productType) {
+  return store.catalogItems.some(row => row.supplierId === supplierId && everApproved(row)
+    // An Add products table of this product establishes every key of it, priced or left empty.
+    && (row.templateData?.expressAskPrice === key || isTableExpressItem(row) && row.templateData.addProductsExpress === productType));
 }
 
 // All or nothing: a request is askable only when no part of it is priced or
@@ -91,7 +94,7 @@ function established(store, supplierId, key) {
 function askPriceKeysOpen(store, supplierId, config, files, productType) {
   const keys = files?.length ? [...askPriceSelections(files.map(file => ({ ...file, productType })), productType).keys()]
     : config.pricePath ? [] : [config.code];
-  return keys.every(key => !established(store, supplierId, key));
+  return keys.every(key => !established(store, supplierId, key, config.type));
 }
 
 // The one Ask price decision for a request at a shop, for the pin list, the

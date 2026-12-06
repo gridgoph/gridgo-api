@@ -337,9 +337,8 @@ the offending `field`.
   Plans rows `{planType, tiers}` (`whiteprint` bw/colour, `blue_ink`/`blue_paper`
   blue) and columns `{sizes}` from `20x30, 24x36, 30x40, a2, a1, a0, 36x42`.
   Two boxes may not write the same Express row. An Express table has no extra
-  axis. `36x42` is catalogue-only for now: the Express engine, its price-row
-  constraint and the client size picker gain it with the Express-from-table
-  release, before any save writes it.
+  axis. `36x42` is an Express Plans paper since the Express-from-table release
+  (S3, migration `1796570000000`); the client size picker is a client change.
 - `priceNote.title` may be `null` (one paragraph, no bold title).
 - Tabs: the first is the open price table; others stay `soon` this release.
 
@@ -450,8 +449,10 @@ The table is stored the way template products already are (one required option
 group, one option per filled box, the cheapest box as the base price, every
 other box as its exact difference), so checkout, the catalogue quote, the
 "from" price, the price check and approved snapshots work unchanged. Not in
-this part: Express price rows from the table, accepted files, save-and-go-live
-and auto-approve (`goLive` is not acted on yet), staff edits, the Extras table.
+this part: accepted files, save-and-go-live and auto-approve (`goLive` is not
+acted on yet), staff edits, the Extras table. Express price rows from a
+Documents or Plans table are server part 3, below
+([Express from the table](#express-from-the-table)).
 
 ### The switch
 
@@ -586,15 +587,17 @@ re-snapshotted.
 - The listing takes the service's subcategory, name and subtitle (as its
   description); `fileFormatMode` starts `inherit` (the shop's service-line
   formats) and a later edit leaves files alone. It has no photo step, so it
-  needs no photo to go live. `express` stays as it is (false on a new
-  listing); Express price rows come with the Express release.
+  needs no photo to go live. A regular service leaves `express` as it is
+  (false on a new listing); Document printing and Plans write their Express
+  prices ([Express from the table](#express-from-the-table)).
 - **Documents and Plans are Express-only** (CEO Q7). A table saved from an
   Express service records `template.addProductsExpress` (`documents` or
   `plans`) and is never sold as a regular order, however it is approved: the
   regular catalogue, shop pages, quotes, carts, matching and checkout treat it
   as not public (blocker `express_only`; checkout answers
-  `409 catalog_item_stale` for a line already in a cart). Until the Express
-  release writes its Express price rows it is not on the Express map either.
+  `409 catalog_item_stale` for a line already in a cart). It sells on Express
+  only, from the price rows its table writes. A table saved before that
+  release has none and stays off the Express map until the shop saves it again.
   Existing regular Documents and Plans listings are untouched. Only the
   classification stored at the shop's save counts: a later Operations edit of
   the service never changes whether a saved listing sells until the shop saves
@@ -618,6 +621,60 @@ re-snapshotted.
   the usual `managed`, `priceOnly`, `shopConfirmed` and `priceCheck`.
 - Audit `template_product.save` (detail `addProductsServiceId`, `unitName`,
   `priceCheck`) and the usual price-check inbox notice.
+
+### Express from the table
+
+Server part 3 (plan PR S3). A save of a service with `express: "documents"`
+or `"plans"` (Document printing, Plans) also writes **that listing's** Express
+price rows from the same boxes, so the table is the one place a shop enters
+them. Engine side: `docs/EXPRESS_API.md#express-prices-from-an-add-products-table`.
+While `addProducts.enabled` is off the save is refused, so nothing is written
+and Express answers as before.
+
+| Box | Express price row |
+| --- | --- |
+| Documents B&W / Light colour / Full colour, column A4, Short, Long, A3 | `expressPricing[<paper>].bw / .light / .full` |
+| Plans Whiteprint B&W lines / colour lines | `expressPricing.plans.whiteprint[<size>].bw / .colour` |
+| Plans Blue ink / Blue paper | `expressPricing.plans.blue_ink / blue_paper[<size>].blue` |
+| Plans column A2, A1, 30×40, A0 | sizes `a2`+`20x30`, `a1`+`24x36`, `30x40`, `a0`+`36x42` |
+
+- Only filled boxes are written; every save replaces the listing's rows, so a
+  box cleared on the next save withdraws exactly that Express offer and nothing
+  else. A paper with no filled box (A3 included) is not offered. A colour
+  document needs the Full colour box of its paper, and each light-colour page
+  the Light colour box; an empty box is never priced from another tier.
+  A save needs at least one box (`400 template_price_required`), so to stop
+  Express altogether the shop hides the product.
+- The save also sets `express: true` and every print layout (`printLayouts`,
+  as an Ask price listing has), and records `template.expressBoxes`
+  (`{<optionKey>: {papers, tiers} | {planType, sizes, tiers}}`): which Express
+  rows each box writes, as saved, so a later Operations edit of the service
+  never changes what the saved listing sells until the shop saves again.
+  The shop's and staff item carry `expressPricing`; the audit
+  `template_product.save` detail carries it too.
+- **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
+  30/60/120 or `same_day`, which is the same-day two hours) are the listing's
+  production time, counted from acceptance within the shop's hours. The Express
+  map's `readyAt` shows it.
+- **What goes live, and when.** Express prices follow today's rule for any
+  `expressPricing` change: they go live when Operations approves the listing in
+  the price check; until then clients get the approved prices (none, for a new
+  listing). The ready time is live at save, as for every listing. A suspended
+  or draft service line, a hidden or taken-down listing, or an account hold
+  keeps the listing off Express as for every listing. Auto-approve (`goLive`)
+  is part 4. For the Review screen ("Goes live on the Express map"): the
+  listing's `reviewStatus` is `pending` after a save; show the saved boxes
+  (`GET /me/template-products/:id` `prices`), the `template.readyTime`, and that
+  they go live after the price check.
+- **A shop with an older Express listing for the same product** (hand-entered
+  prices, an Ask price answer or a signup listing) keeps it exactly as it is:
+  the first save creates a separate listing and nothing converts, rewrites or
+  re-prices the older one. On Express the table comes first (decided 6 Dec
+  2026): a print whose box is filled is priced from the table; a print the
+  table leaves empty is still offered at the older listing's price if it has
+  one, until the shop hides that listing (or the app's Replace step exists).
+- No deploy, migration or seed writes any of this: Express rows appear only
+  when a shop saves its own table, and only for that shop's listing.
 
 ### The ordinary editor and a saved table
 

@@ -12,6 +12,8 @@ import {planPdf, previewPdf} from './helpers/preview-fixtures.mjs';
 const sheets = [
   ['20x30', 2160, 1440], ['24x36', 1728, 2592], ['30x40', 2160, 2880, 90],
   ['a2', 1190.55, 1683.78], ['a1', 1683.78, 2383.94], ['a0', 2383.94, 3370.39],
+  // 36x42 is wider than A0 (CEO Q6): the renderer's plan bound covers it.
+  ['36x42', 2592, 3024],
 ];
 
 test('Express prepares real PDF pages at all supported plan sizes', {skip:!process.env.DATABASE_URL}, async t => {

@@ -1,4 +1,5 @@
 import { listingPrintLayouts } from './print-layout.js';
+import { isTableExpressItem, tableExpressPriced } from './add-products-express.js';
 
 export function documentExpressNeedsLayout(item) {
   return item?.subcategoryCode === 'document_printing' && listingPrintLayouts(item).length === 0;
@@ -7,7 +8,9 @@ export function documentExpressNeedsLayout(item) {
 /** The legacy listing switch remains editable. It never bypasses scheduling.
  * Existing orders retain their Express tag and immutable promises. */
 export function listingExpress(item) {
-  return item?.express === true && !documentExpressNeedsLayout(item);
+  return item?.express === true && !documentExpressNeedsLayout(item)
+    // An Add products table sells on Express only from its approved price rows.
+    && (!isTableExpressItem(item) || tableExpressPriced(item));
 }
 
 const documentPriceFields = [

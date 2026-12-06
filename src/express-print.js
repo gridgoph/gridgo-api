@@ -5,7 +5,8 @@ import { colourSettings } from './colour-pricing.js';
 import { analysisKey, queueColourRequest, COLOUR_TYPES } from './colour-analysis.js';
 
 const fail = code => {throw new PricingError(400,code,code);};
-export const EXPRESS_PLAN_SIZES = ['20x30','24x36','30x40','a2','a1','a0'];
+// 36x42 is the sheet Davao shops call A0 (CEO Q6); an Add products table prices it with A0.
+export const EXPRESS_PLAN_SIZES = ['20x30','24x36','30x40','a2','a1','a0','36x42'];
 export const EXPRESS_LIGHT_DEFAULT_BPS = 2500;
 export function expressDocumentTier(bps,lightMaxBps=EXPRESS_LIGHT_DEFAULT_BPS) {
  if(!Number.isSafeInteger(bps)||bps<0||bps>10000||!Number.isSafeInteger(lightMaxBps)||lightMaxBps<0||lightMaxBps>10000)fail('invalid_colour_result');

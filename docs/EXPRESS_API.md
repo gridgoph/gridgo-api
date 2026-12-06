@@ -1167,10 +1167,56 @@ subsequent checkout total for unchanged inputs. Mixed page rates set
 Never rebuild the total from that display rate. Legacy GET without files retains
 its released response and cannot quote a cheapest total.
 
+### Express prices from an Add products table
+
+Server part 3 of Add products (gridgo-supplier#347). A shop's v2 table save
+of Document printing or Plans (`docs/PRODUCT_TEMPLATES_API.md#express-from-the-table`)
+writes that listing's `expressPricing` from the boxes it filled, so the table is
+the one place the shop enters those prices. Only that listing is written.
+
+- **Documents:** B&W, Light colour and Full colour write `bw`, `light` and
+  `full` for the paper of their column. Each tier is stored only where its box
+  is filled; a paper with no filled box has no row and is not offered (A3 only
+  when filled). A black-and-white print needs the B&W box; a colour print needs
+  the Full colour box, and each light-colour page also the Light colour box. An
+  empty box is never priced from another tier, the listing's options or the
+  platform rates: that print is not offered at this listing.
+- **Plans:** each row writes its plan type and ink, each column every size of
+  its pair: A2 and `20x30`, A1 and `24x36`, `30x40`, A0 and `36x42` (the sheet
+  Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
+  `36x42` is a new exact paper for Plans requests (see Plans below).
+- **Ready time:** the table's Express ready time (15/30/60/120 minutes, Plans
+  also Same day) is the listing's production time; the map's `readyAt` and the
+  draft's `shop.readyAt` count it from now within the shop's hours.
+- **Review:** the prices go live when Operations approves the listing, as any
+  `expressPricing` change does; until then the approved prices (or nothing, for
+  a new listing) keep quoting. The ready time and `express` switch apply at
+  once, but a table listing is on Express only while its approved version has
+  price rows. A hidden or suspended listing, a service line that is not live, or
+  an account hold keeps it off Express as for every listing.
+
+**A shop that also has an older Express listing (table first, decided 6 Dec
+2026).** Express prices a file from the shop's table listing whenever the box
+it needs is filled; otherwise from the older listing if that prices the file.
+The older listing is never changed. So a paper or tier the shop left empty in
+its table can still be offered at the older listing's price, until the shop
+hides that listing (or the app's Replace step exists). The map lists the table
+listing first in `catalogItemIds`, the file-less map's `readyAt` uses the
+table's ready time, and each quoted card's `readyAt` and `price` are those of
+the listing that prices it, which checkout then charges. A shop with only
+older listings answers exactly as before.
+
+**Ask price.** A shop with an approved table for a product (or an approved
+version of one under review) is established for every Ask price key of that
+product, priced or left empty, so it is never an Ask price pin for it.
+
 ### Plans
 
 New Plans requests use `productType:"plans"`, `planType:"whiteprint"|"blue_ink"|
-"blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0`.
+"blue_paper"`, and exact paper `20x30 | 24x36 | 30x40 | a2 | a1 | a0 | 36x42`
+(`36x42` inches, priced only by shops whose Add products table fills its A0 box;
+migration `1796570000000` widens the price-row check, and print preparation
+covers a full 36x42 sheet).
 Orientation defaults to Auto, and sides must be One. Whiteprint accepts
 `colour:"bw"|"colour"`; Blue ink and Blue paper require `colour:"blue"` and convert
 all marks to blue ink. Blue paper uses a blue viewer backdrop; unmarked areas in
@@ -1911,7 +1957,9 @@ is all or nothing: a shop is an Ask price pin for a request only when none of
 its files is quoted by one of the shop's approved public listings and none of
 its products (Documents A4/Short/Long, A3, or one Plans type, size and ink) has
 an established Ask price listing at the shop, in any review state (approved, a
-revision waiting for review or sent back, Express off). A mixed request, partly
+revision waiting for review or sent back, Express off). An ever-approved Add
+products table of the product (Document printing or Plans) establishes all of
+that product's keys, including papers and sizes it left empty. A mixed request, partly
 priced at the shop, has no Ask price pin there and its send is refused; the
 client sends the unpriced part on its own. The map groups the files under the
 request's product type, as the send does. Review-data clients and shops match only each

@@ -1,5 +1,6 @@
 import {expressCatalogOptions,expressFail} from './express-orders.js';
 import {selectedCatalogPrice,publicCatalogItem} from './supplier-catalog.js';
+import {isTableExpressItem} from './add-products-express.js';
 import {priceExpressPages,resolveExpressPrintRequest,validateExpressPageSelection} from './express-print.js';
 
 // Internal capability: JSON requests cannot force a successful preparation to fall back.
@@ -37,6 +38,8 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }else{
   prices=item.expressPricing?.[print.paper];
+  // A paper an Add products table leaves empty is not offered; no fallback.
+  if(!prices&&isTableExpressItem(item))expressFail(409,'express_listing_configuration_required');
   if(!prices){
    const priceFor=mode=>{
     const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&row.express&&row.subcategoryCode==='document_printing')];
