@@ -33,6 +33,8 @@ import { enforceShopWorkerBoundary } from './shop-worker-boundary.js';
 import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRouteAllowed } from './shop-team-work.js';
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
+import { DEMAND_LOCK, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS, clientsWaitingEnabled, demandFromBody, recordDemand, pendingDemands, liveDemandEvents,
+  markDemandEvaluated, purgeDemandEvents, clientsWaitingAlerts, routeClientsWaiting } from './clients-waiting.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
 import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
@@ -507,6 +509,39 @@ function kickPushDrain() {
   drainPushOutbox().catch((error) => {
     console.warn(`push drain failed reason=${error?.message || "unknown"}`);
   });
+}
+
+/**
+ * Clients waiting alerts (docs/EXPRESS_API.md#clients-waiting). The client's
+ * POST /express/demand only writes its row; this matches it to shops and sends
+ * the counted push under the domain lock, after that request has answered.
+ * Single-flight: a burst of looks costs one pass plus one re-pass. Never
+ * rejects; the lifecycle tick is the retry backstop for rows left pending.
+ */
+let clientsWaitingRun = null, clientsWaitingAgain = false;
+function kickClientsWaitingAlerts() {
+  if (clientsWaitingRun) { clientsWaitingAgain = true; return clientsWaitingRun; }
+  clientsWaitingRun = (async () => {
+    do { clientsWaitingAgain = false; await enqueueMutation(alertWaitingClients); } while (clientsWaitingAgain);
+  })().catch((error) => {
+    console.warn(`clients waiting alerts failed reason=${error?.message || "unknown"}`);
+  }).finally(() => { clientsWaitingRun = null; });
+  return clientsWaitingRun;
+}
+
+async function alertWaitingClients() {
+  const at = now();
+  const pending = await pendingDemands(database);
+  if (!pending.length) return;
+  const store = await load();
+  const live = await liveDemandEvents(database, at);
+  const pendingIds = new Set(pending.map(row => row.id));
+  const { matches, changed } = clientsWaitingEnabled(store.settings)
+    ? clientsWaitingAlerts(store, { live, pendingIds: live.filter(e => pendingIds.has(e.id)).map(e => e.id), at, id })
+    : { matches: {}, changed: false };
+  if (changed) await save(store);
+  // A row the client refreshed meanwhile keeps waiting for the next pass.
+  await markDemandEvaluated(database, pending, matches, at);
 }
 
 function notifyMissingJobDetails(store, order) {
@@ -2966,6 +3001,29 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true });
     }
 
+    if (req.gridgoClientsWaitingDemand) {
+      // Switch on (dispatchRequest checked it): one row under the demand lock,
+      // never the domain store. The alerts follow after commit.
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const identityStore = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified?.claims?.sub || null));
+      const auth = await authenticateRequest(req, identityStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      const role = req.headers['x-gridgo-role'] || auth.user.role;
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) {
+        return send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
+      }
+      const demand = demandFromBody(await readBody(req), req.gridgoClientsWaitingSettings);
+      // A flooding client is answered the same way but writes nothing.
+      if (tooManyRequests(`express-demand:${auth.user.id}`, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS)) return send(res, 200, { ok: true });
+      const waitMinutes = shopMoneySettings(req.gridgoClientsWaitingSettings).knockWaitMinutes;
+      const { pending } = await database.transaction(() => recordDemand(database, { client: auth.user, demand, at: now(), waitMinutes }), { lockKey: DEMAND_LOCK });
+      if (pending) kickClientsWaitingAlerts();
+      return send(res, 200, { ok: true });
+    }
+
     if (isTesterProgramRoute(pathname)) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
@@ -4103,6 +4161,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (shopStatusResponse) {
       if (shopStatusResponse.mutated) await save(store);
       return send(res, shopStatusResponse.status, shopStatusResponse.body);
+    }
+    const clientsWaitingResponse = await routeClientsWaiting({ req, url, store, user, database, now });
+    if (clientsWaitingResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return send(res, clientsWaitingResponse.status, clientsWaitingResponse.body);
     }
     const groupResponse=await routeExpressGroups({req,url,store,user,readBody,id,now,database});
     if(groupResponse){
@@ -9161,6 +9224,33 @@ function dispatchRequest(req, res, expectContinue = false) {
       });
     return;
   }
+  if (req.method === "POST" && pathname === "/express/demand") {
+    // Clients waiting on: the look writes its own table under its own lock, so
+    // the client never waits behind the domain lock. Off: exactly as before.
+    void database.query("SELECT settings FROM platform_settings WHERE singleton")
+      .then(({ rows }) => {
+        const settings = rows[0]?.settings || {};
+        if (!clientsWaitingEnabled(settings)) return dispatchDomainMutation(req, res, pathname);
+        req.gridgoClientsWaitingDemand = true;
+        req.gridgoClientsWaitingSettings = settings;
+        return readBody(req).then(() => verifyClerkBeforeMutation(req, pathname)).then(() => handleRequest(req, res));
+      })
+      .catch((error) => {
+        if (res.headersSent) {
+          res.destroy(error);
+          return;
+        }
+        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+          sendDomainError(res, error);
+          return;
+        }
+        send(res, 500, {
+          error: "server_error",
+          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
+        });
+      });
+    return;
+  }
   if (mutatesStore) {
     dispatchDomainMutation(req, res, pathname);
     return;
@@ -9326,6 +9416,11 @@ async function runLifecycleWork() {
       },
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
+      // Backstop for Clients waiting rows a failed pass left pending, and the 48-hour purge.
+      async () => {
+        await purgeDemandEvents(database, now());
+        if ((await database.query('SELECT 1 FROM express_demand_events WHERE evaluated_at IS NULL LIMIT 1')).rowCount) await kickClientsWaitingAlerts();
+      },
       async () => {if(await shopMoneyWorkDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(sweepShopMoney(s,{at:now(),id}))await save(s);});},
       async () => {
         if (!await riderPayoutWorkDue(database, now())) return;

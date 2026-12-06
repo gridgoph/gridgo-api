@@ -538,6 +538,8 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
   };
   if (notification.type === 'printer_demand') return {
     title: reviewPrefix + notification.title, body: notification.body, data, ...presentation,
+    // Clients waiting: each counted push replaces the shop's previous one on the lock screen.
+    ...(notification.demandVersion === 3 ? { collapseKey: `clients-waiting-${notification.shopId || notification.userId}` } : {}),
     ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
     expiresAt: notification.expiresAt,
   };
@@ -649,8 +651,9 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
     androidNotification.visibility = "PUBLIC";
     androidNotification.default_vibrate_timings = true;
   }
+  if (message.collapseKey) androidNotification.tag = message.collapseKey;
   const apns = {
-    headers: { "apns-priority": "10", ...(message.transient ? { "apns-expiration": "0" } : Number.isFinite(Date.parse(message.expiresAt)) ? { "apns-expiration": String(Math.floor(Date.parse(message.expiresAt) / 1000)) } : {}) },
+    headers: { "apns-priority": "10", ...(message.collapseKey ? { "apns-collapse-id": message.collapseKey } : {}), ...(message.transient ? { "apns-expiration": "0" } : Number.isFinite(Date.parse(message.expiresAt)) ? { "apns-expiration": String(Math.floor(Date.parse(message.expiresAt) / 1000)) } : {}) },
     payload: { aps },
   };
   if (message.image) {

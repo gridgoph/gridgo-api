@@ -9,6 +9,8 @@ export const EXPRESS_PLAN_SIZES = ['20x30','24x36','30x40','a2','a1','a0'];
 // 36x42 is the sheet Davao shops call A0 (CEO Q6). Only an Add products table
 // prices it, and only while addProducts.enabled is on is it a Plans paper.
 export const TABLE_PLAN_SIZES = [...EXPRESS_PLAN_SIZES,'36x42'];
+/** A-series sizes in capitals (A1), inch sizes as written (24x36). */
+export const planSizeLabel = paper => /^a\d$/.test(paper) ? paper.toUpperCase() : paper;
 export const expressPlanSizes = settings => settings?.addProducts?.enabled===true?TABLE_PLAN_SIZES:EXPRESS_PLAN_SIZES;
 export const EXPRESS_LIGHT_DEFAULT_BPS = 2500;
 export function expressDocumentTier(bps,lightMaxBps=EXPRESS_LIGHT_DEFAULT_BPS) {
