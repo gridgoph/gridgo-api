@@ -263,6 +263,7 @@ function activeFormatCodes(store, codes) {
 }
 
 const readyTimeKey = (item) => JSON.stringify(PRODUCTION_TIME_FIELDS.map((key) => item[key] ?? null));
+const sendsReadyTime = (body) => ["productionTime", ...PRODUCTION_TIME_FIELDS].some((key) => Object.hasOwn(body, key));
 
 function pathIdentifier(value) {
   try {
@@ -1047,9 +1048,8 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     const at = now();
     for (const item of items) {
       const previous = productionTimeAudit(item);
-      const turnaround = readyTimeKey(item);
       Object.assign(item, fields, { express: false, productionTimeReviewReasons: [] });
-      if (readyTimeKey(item) !== turnaround) item.readyByClose = null;
+      item.readyByClose = null;
       bumpVersion(item, at);
       auditChange(audit, store, user, 'catalog_item.update', 'supplier_catalog_item', item.id,
         { bulk: true, productionTimeConfirmed: true, previous, current: productionTimeAudit(item) });
@@ -1189,8 +1189,10 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;
     const turnaround = readyTimeKey(item);
     Object.assign(item, pricingFields(body, item, shopProductionDayMinutes(store, item.supplierId)));
-    // A different ready time from the ordinary editor ends Same day (until close) on an Add products table.
-    if (readyTimeKey(item) !== turnaround) item.readyByClose = null;
+    // A ready time chosen in the ordinary editor ends Same day (until close) on
+    // an Add products table, even "2 hours", which stores the same minutes. The
+    // shop app sends productionTime only when the shop touches the ready time.
+    if (readyTimeKey(item) !== turnaround || sendsReadyTime(body)) item.readyByClose = null;
     Object.assign(item, printerCapFields(body, item, item.subcategoryCode));
     // Which layouts the shop prints, replaced as a set like the tiers below.
     if (writesLayouts) item.printLayouts = printLayouts;

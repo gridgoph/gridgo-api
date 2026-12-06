@@ -54,6 +54,14 @@ export function addProductsHolds(store, item, at) {
   }));
 }
 
+const IGNORED = new Set(["version", "createdAt", "updatedAt"]);
+function stable(value) {
+  if (Array.isArray(value)) return value.map(stable);
+  if (value && typeof value === "object")
+    return Object.fromEntries(Object.keys(value).filter((key) => !IGNORED.has(key)).sort().map((key) => [key, stable(value[key])]));
+  return value;
+}
+
 const CHANGE_NAMES = { photos: "photos", extras: "Extras", rush: "rush prices", files: "its own files" };
 export const changeName = (code) => CHANGE_NAMES[code] || code;
 
@@ -66,8 +74,9 @@ export const changeName = (code) => CHANGE_NAMES[code] || code;
  */
 export function otherPendingChanges(store, item, filesSet = false) {
   const table = item.templateData?.groupId || `${item.id}_template_variants`;
-  const strip = (rows) => JSON.stringify((rows || []).map(({ version: _v, createdAt: _c, updatedAt: _u, ...row }) => row)
-    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  // A snapshot read back from PostgreSQL jsonb has its keys in another order:
+  // compare canonical forms (keys sorted at every level), as catalog review does.
+  const strip = (rows) => JSON.stringify((rows || []).map((row) => stable(row)).map((row) => JSON.stringify(row)).sort());
   const parts = (snapshot) => {
     const groups = (snapshot.catalogOptionGroups || []).filter((g) => g.id !== table);
     const ids = new Set(groups.map((g) => g.id));

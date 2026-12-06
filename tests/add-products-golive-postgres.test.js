@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createDatabase } from "../src/database.js";
 import { loadStore, saveStore, riderExpressOwners } from "../src/postgres-store.js";
 import { catalogItemBlockers } from "../src/supplier-catalog.js";
+import { listingSnapshot, startListingReview } from "../src/catalog-review-state.js";
 import { resetDatabase } from "./fixtures/reset-database.js";
 import { fixture, AT } from "./fixtures/reschedule.js";
 import { apiForTest } from "./fixtures/reschedule-http.js";
@@ -343,4 +344,111 @@ test("same for all my services writes every line; a listing's own files stay unl
   const rows = (await db.query("SELECT supplier_id, express, template_data FROM supplier_catalog_items")).rows;
   assert.deepEqual([...riderExpressOwners(rows, { addProducts: { enabled: true } })], ["supplier"]);
   assert.deepEqual([...riderExpressOwners(rows, { addProducts: { enabled: false } })], []);
+});
+
+// Review of PR 584, B3: auto-approve covers the saved table only, proven
+// through PostgreSQL (approved snapshots come back from jsonb with their keys
+// in another order).
+const plansTable = { addProductsServiceId: "ap_plans", readyTime: 60, prices: [{ optionKey: "blue_paper.a1_24x36", priceMinor: 6000 }] };
+
+/** An ordinary-editor change persisted the way the editor leaves it: pending against the approved version. */
+async function editorEdit(db, id, change) {
+  await db.transaction(async () => {
+    const s = await loadStore(db);
+    const item = s.catalogItems.find((i) => i.id === id);
+    const before = listingSnapshot(s, item);
+    change(s, item);
+    startListingReview(s, item, before);
+    item.version += 1;
+    await saveStore(db, s);
+  });
+}
+function addPhoto(s, item, fileId) {
+  const photo = s.files.find((f) => f.fileId === s.catalogItemPhotos[0].fileId);
+  s.files.push({ ...structuredClone(photo), fileId, objectKey: `${photo.objectKey}_${fileId}`, references: [{ type: "supplier_catalog_item", id: item.id, field: "photos" }] });
+  s.catalogItemPhotos.push({ catalogItemId: item.id, fileId, sortOrder: 0, altText: null, createdAt: AT });
+}
+
+test("a pending photo keeps the table in review; removing it lets the next save go live (files never counted when unchanged)", { skip }, async (t) => {
+  const { db, api, check, load } = await seeded(t, { autoApprove: true });
+  const first = check(await api("supplier", "POST", "/me/add-products/save",
+    { services: [{ ...plansTable, files: { mode: "just_this", formatCodes: ["pdf"] } }] }), 200).items[0];
+  assert.equal(first.status, "live");
+  await editorEdit(db, first.item.id, (s, item) => addPhoto(s, item, "photo_pending"));
+  const current = () => load().then((s) => s.catalogItems.find((i) => i.id === first.item.id));
+  const waiting = check(await api("supplier", "POST", "/me/add-products/save", { services: [{ ...plansTable, expectedVersion: (await current()).version }] }), 200).items[0];
+  assert.deepEqual([waiting.status, waiting.review.code, waiting.review.changes], ["in_review", "other_changes_pending", ["photos"]]);
+  const reverted = check(await api("supplier", "POST", `/me/catalog-items/${first.item.id}/photos/reorder`, { expectedVersion: (await current()).version, fileIds: [] }), 200);
+  assert.ok(reverted);
+  const live = check(await api("supplier", "POST", "/me/add-products/save", { services: [{ ...plansTable, expectedVersion: (await current()).version }] }), 200).items[0];
+  assert.deepEqual([live.status, live.item.reviewStatus, live.review], ["live", "approved", undefined]);
+});
+
+test("an Operations-approved photo never blocks: a files change then a save that sets files goes live", { skip }, async (t) => {
+  const { db, api, check, load } = await seeded(t, { autoApprove: true });
+  const first = check(await api("supplier", "POST", "/me/add-products/save", { services: [plansTable] }), 200).items[0];
+  // The photo is on the approved version.
+  await db.transaction(async () => {
+    const s = await loadStore(db);
+    addPhoto(s, s.catalogItems.find((i) => i.id === first.item.id), "photo_approved");
+    await saveStore(db, s);
+  });
+  const current = () => load().then((s) => s.catalogItems.find((i) => i.id === first.item.id));
+  check(await api("supplier", "PUT", `/me/catalog-items/${first.item.id}/file-formats`, { expectedVersion: (await current()).version, mode: "override", formatCodes: ["pdf"] }), 200);
+  assert.equal((await current()).reviewStatus, "pending");
+  const saved = check(await api("supplier", "POST", "/me/add-products/save",
+    { services: [{ ...plansTable, expectedVersion: (await current()).version, files: { mode: "same_for_all" } }] }), 200).items[0];
+  assert.deepEqual([saved.status, saved.item.reviewStatus], ["live", "approved"]);
+});
+
+test("a pending rush tier or own files keep the table in review, named for the shop and Operations; a decision clears the reason", { skip }, async (t) => {
+  const { api, check, load } = await seeded(t, { autoApprove: true });
+  const first = check(await api("supplier", "POST", "/me/add-products/save", { services: [plansTable] }), 200).items[0];
+  const current = () => load().then((s) => s.catalogItems.find((i) => i.id === first.item.id));
+  check(await api("supplier", "PATCH", `/me/catalog-items/${first.item.id}`, { expectedVersion: (await current()).version,
+    speedTiers: [{ label: "Rush", turnaroundMinutes: 30, surchargeMinor: 5000 }] }), 200);
+  check(await api("supplier", "PUT", `/me/catalog-items/${first.item.id}/file-formats`, { expectedVersion: (await current()).version, mode: "override", formatCodes: ["pdf"] }), 200);
+  const waiting = check(await api("supplier", "POST", "/me/add-products/save", { services: [{ ...plansTable, expectedVersion: (await current()).version }] }), 200).items[0];
+  assert.deepEqual([waiting.status, waiting.review.changes], ["in_review", ["rush", "files"]]);
+  const store = await load();
+  const staff = store.notifications.filter((n) => n.type === "template_product_price_check" && n.userId === "ops").at(-1);
+  assert.match(staff.body, /together with other changes on this product: rush prices, its own files/);
+  const card = check(await api("supplier", "GET", "/me/add-products"), 200).services.find((x) => x.id === "ap_plans").added[0];
+  assert.deepEqual([card.status, card.review.code], ["in_review", "other_changes_pending"]);
+  // F1: Operations decide; a later editor change reopens review for its own reason only.
+  check(await api("ops", "POST", `/ops/catalog-reviews/${first.item.id}/decision`, { expectedVersion: (await current()).version, status: "approved", photosUnbranded: true }), 200);
+  assert.equal((await current()).templateData.waitingWith, null);
+  check(await api("supplier", "PUT", `/me/catalog-items/${first.item.id}/file-formats`, { expectedVersion: (await current()).version, mode: "override", formatCodes: ["pdf", "png"] }), 200);
+  const after = check(await api("supplier", "GET", "/me/add-products"), 200).services.find((x) => x.id === "ap_plans").added[0];
+  assert.deepEqual([after.status, after.review.code], ["in_review", "price_check"]);
+});
+
+test("F1: a save that does not go live at once records no other changes", { skip }, async (t) => {
+  const { api, check } = await seeded(t, { autoApprove: true });
+  const first = check(await api("supplier", "POST", "/me/add-products/save",
+    { services: [{ ...flyers, files: { mode: "just_this", formatCodes: ["pdf"] } }] }), 200).items[0];
+  const again = check(await api("supplier", "POST", "/me/add-products/save", { services: [{ ...flyers, expectedVersion: first.item.version }] }), 200).items[0];
+  assert.deepEqual([again.status, again.review], ["in_review", { code: "price_check", message: "Your prices go live after GRIDGO's price check." }]);
+  assert.equal(again.item.template.waitingWith ?? null, null);
+});
+
+test("F4: a service without its ID is 404 at step services and never matches another listing", { skip }, async (t) => {
+  const { db, api } = await seeded(t);
+  const before = await written(db);
+  const refused = await api("supplier", "POST", "/me/add-products/save", { services: [{}] });
+  assert.deepEqual([refused.status, refused.body.error, refused.body.step, refused.body.serviceIndex], [404, "add_products_service_not_found", "services", 0]);
+  assert.equal(await written(db), before);
+});
+
+test("F5: the ordinary editor choosing 2 hours on a Same day listing ends Same day; a rename keeps it", { skip }, async (t) => {
+  const { db, api, check, load } = await seeded(t, { autoApprove: true });
+  const first = check(await api("supplier", "POST", "/me/add-products/save", { services: [{ ...plansTable, readyTime: "same_day" }] }), 200).items[0];
+  const flag = async () => (await db.query("SELECT ready_by_close FROM supplier_catalog_items WHERE id = $1", [first.item.id])).rows[0].ready_by_close;
+  const current = () => load().then((s) => s.catalogItems.find((i) => i.id === first.item.id));
+  assert.equal(await flag(), true);
+  check(await api("supplier", "PATCH", `/me/catalog-items/${first.item.id}`, { expectedVersion: (await current()).version, name: "Blueprints" }), 200);
+  assert.equal(await flag(), true, "a rename sends no ready time");
+  check(await api("supplier", "PATCH", `/me/catalog-items/${first.item.id}`, { expectedVersion: (await current()).version,
+    turnaroundMode: "override", turnaroundMinutes: 120, minimumTurnaroundMinutes: 120 }), 200);
+  assert.equal(await flag(), null);
 });

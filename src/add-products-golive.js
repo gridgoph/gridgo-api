@@ -127,8 +127,9 @@ function saveServices(store, supplierId, entries, args) {
       if (!isObject(entry)) invalid("invalid_template_request", "Send each service as an object.", null);
       if (seen.has(serviceId)) invalid("invalid_template_request", "Send each service once.", "addProductsServiceId");
       seen.add(serviceId);
-      const existing = (store.catalogItems || []).find((i) => i.supplierId === supplierId
-        && i.templateData?.addProductsServiceId === serviceId && !i.templateData?.mergedInto);
+      // A missing service ID never matches a listing (the save answers 404 at step services).
+      const existing = typeof serviceId === "string" && serviceId ? (store.catalogItems || []).find((i) => i.supplierId === supplierId
+        && i.templateData?.addProductsServiceId === serviceId && !i.templateData?.mergedInto) : null;
       // An existing table is updated with its version, never duplicated.
       if (existing) assertExpectedVersion({ headers: {} }, entry, "catalog_item_stale", existing.version);
       else if (entry.expectedVersion != null)

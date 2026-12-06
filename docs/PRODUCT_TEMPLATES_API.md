@@ -797,8 +797,12 @@ answer `status: "in_review"` with
 `review: {code: "other_changes_pending", changes, message}`, and the price-check
 notice to the shop, Operations and Super Admin says the new prices wait
 together with those changes. Any other `in_review` answers
-`review: {code: "price_check", message}`. The changes are recorded at the save
-(`template.waitingWith`); the next save records them again.
+`review: {code: "price_check", message}`. The changes are looked for only on a
+save that would otherwise go live at once, recorded at that save
+(`template.waitingWith`) and cleared by the next save or by Operations' review
+decision. They are compared in a canonical form (keys sorted at every level),
+so an unchanged approved photo, Extra, rush tier or file read back from
+PostgreSQL never counts as a change.
 
 A save never changes an order already placed: orders keep their frozen lines
 and prices.
@@ -834,15 +838,20 @@ save (`409 listing_suspended`).
 2 hours: the listing keeps the two-hour production time and the new
 `readyByClose: true` (column `supplier_catalog_items.ready_by_close`). It means
 ready before the shop closes today (CEO Q3). Express offers the listing only
-when the two-hour same-day finish, counted from now in the shop's hours with
-its queue and file check exactly as 2 hours is, ends by the shop's last
-closing today; the ready time shown (`readyAt`, the draft's `shop.readyAt`)
+when the two-hour same-day finish, counted from now in the shop's own hours
+(schedule, closures and same-day extension) with its queue and capacity, ends
+by the shop's last closing today. GRIDGO's review calendar and the client
+promise allowance do not apply to it (2 hours and every other ready time are
+counted as before); the ready time shown (`readyAt`, the draft's `shop.readyAt`)
 and the order's `readyBy`/`promiseBy` are then that closing time. Too near
 closing, closed, or a closed day: the shop is not offered for that file
 (`409 express_same_day_unavailable` if a draft or send is made anyway). A shop
 with no hours of its own uses the default hours (08:00 to 18:00, Monday to
-Saturday). A ready-time change in the ordinary editor or the bulk ready-time
-route ends Same day. Engine side: `docs/EXPRESS_API.md#same-day-on-plans`.
+Saturday). Delivery and pickup are offered alike by day; riders' hours bind a
+night delivery only, as for every daytime Express listing. A ready time the
+shop chooses in the ordinary editor (even 2 hours, which stores the same
+minutes; the shop app sends one only when the shop touches it) or the bulk
+ready-time route ends Same day; a rename or other edit keeps it. Engine side: `docs/EXPRESS_API.md#same-day-on-plans`.
 
 Storage: migration `1796580000000` adds the nullable `ready_by_close` (true or
 null) and writes no row.

@@ -360,10 +360,12 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   // account) still keeps it off sale, as it does any approved listing.
   // Only the table goes live without a check: a pending change from the
   // ordinary editor (photos, Extras, rush, files) still waits for staff.
-  const others = otherPendingChanges(store, item, Boolean(files));
-  const live = !args.preview && goesLiveAtOnce(store, service) && !others.length;
+  // Only a save that would go live at once looks for other pending changes.
+  const atOnce = !args.preview && goesLiveAtOnce(store, service);
+  const others = atOnce ? otherPendingChanges(store, item, Boolean(files)) : [];
+  const live = atOnce && !others.length;
   // Recorded for the Review result: what else this save waits with.
-  item.templateData.waitingWith = !live && others.length ? others : null;
+  item.templateData.waitingWith = others.length ? others : null;
   args.audit?.(store, {
     actor: args.user,
     action: "template_product.save",

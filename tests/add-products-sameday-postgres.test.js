@@ -14,6 +14,8 @@ import { defaultProductTemplates } from "../src/product-template-data.js";
 import { defaultAddProductsServices, defaultCategoryAddProducts } from "../src/add-products.js";
 import { expressPrintRequest } from "../src/express-print.js";
 import { analysisKey } from "../src/colour-analysis.js";
+import { projectShopFinish } from "../src/order-match.js";
+import { approvedCatalogView } from "../src/catalog-review-state.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const skip = !DATABASE_URL;
@@ -70,11 +72,12 @@ async function shop(t, { readyTime = "same_day", clock, schedule } = {}) {
     assert.equal(response.status, status, JSON.stringify(response.body));
     return response.body;
   };
-  const directory = async () => check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}&productType=plans`), 200)
+  const directory = async (mode = "pickup") => check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}&productType=plans&fulfillmentMode=${mode}`), 200)
     .shops.find((row) => row.supplierId === "supplier") ?? null;
-  const card = async () => check(await api("client", "POST", "/express/shops", { files: [input], location, fulfillmentMode: "pickup", productType: "plans" }), 200)
+  const dropoff = (mode) => (mode === "delivery" ? { dropoff: { lat: 7.07, lng: 125.61, label: "House" } } : {});
+  const card = async (mode = "pickup") => check(await api("client", "POST", "/express/shops", { files: [input], location, fulfillmentMode: mode, productType: "plans", ...dropoff(mode) }), 200)
     .shops.find((row) => row.supplierId === "supplier" && row.quote?.status === "priced") ?? null;
-  const draft = () => api("client", "POST", "/express/drafts", { acceptFirst: true, supplierId: "supplier", location, fulfillmentMode: "pickup", productType: "plans", files: [input] });
+  const draft = (mode = "pickup") => api("client", "POST", "/express/drafts", { acceptFirst: true, supplierId: "supplier", location, fulfillmentMode: mode, ...dropoff(mode), productType: "plans", files: [input] });
   const send = async () => {
     const created = check(await draft(), 201);
     const sent = check(await api("client", "POST", `/me/carts/${created.cartId}/checkout`, { looksRight: true, expressConfirmation: created.confirmation }), 201);
@@ -111,6 +114,7 @@ test("well before closing (a shop with no hours of its own): offered, ready and 
   assert.deepEqual([order.readyBy, order.promiseBy, order.scheduling.readyByClose, order.scheduling.readyBy], [CLOSES, CLOSES, true, CLOSES]);
 });
 
+const SHORT_WEEK = { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 480, closesMinute: 1020 })) };
 const SHORT_DAY = { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5].map((weekday) => ({ weekday, opensMinute: 9 * 60, closesMinute: 15 * 60 })) };
 
 test("the shop's own hours decide closing time", { skip }, async (t) => {
@@ -164,4 +168,72 @@ test("a draft sent after it can no longer finish before closing is refused; noth
   assert.equal(sent.status, 409, JSON.stringify(sent.body));
   assert.ok(["express_same_day_unavailable", "express_shop_unavailable"].includes(sent.body.error), sent.body.error);
   assert.equal(Number((await db.query("SELECT count(*) FROM orders")).rows[0].count), 0);
+});
+
+// Review of PR 584, B1: delivery agrees with pickup by day. Riders' hours
+// bind a night delivery only, as for every daytime Express listing.
+for (const [name, schedule, closes] of [
+  ["default hours (08:00-18:00)", undefined, "18:00"],
+  ["08:00-17:00, closing with GRIDGO's hours", { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 480, closesMinute: 1020 })) }, "17:00"],
+]) {
+  test(`delivery, ${name}: the map, the card and the draft all offer Same day`, { skip }, async (t) => {
+    const { directory, card, draft, check } = await shop(t, { clock: manila("10:00"), schedule });
+    assert.equal((await directory("delivery"))?.readyAt, manila(closes));
+    assert.equal((await card("delivery"))?.readyAt, manila(closes));
+    const created = check(await draft("delivery"), 201);
+    assert.equal(created.shop.readyAt, manila(closes));
+  });
+}
+
+test("delivery too near closing: not on the map, no card, and the draft is refused", { skip }, async (t) => {
+  const { directory, card, draft } = await shop(t, { clock: manila("16:45") });
+  assert.equal(await directory("delivery"), null);
+  assert.equal(await card("delivery"), null);
+  assert.equal((await draft("delivery")).status, 409);
+});
+
+// B2: Same day counts in the shop's own hours, not GRIDGO's Mon-Sat
+// 08:00-17:00 review calendar.
+const LATE = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({ weekday, opensMinute: 540, closesMinute: 1260 })) };
+
+test("16:45 on a 09:00-21:00 shop: offered, ready and promised at 21:00", { skip }, async (t) => {
+  const { directory, card, send } = await shop(t, { clock: manila("16:45"), schedule: LATE });
+  assert.equal((await directory()).readyAt, manila("21:00"));
+  assert.equal((await card()).readyAt, manila("21:00"));
+  const { order } = await send();
+  assert.deepEqual([order.readyBy, order.promiseBy], [manila("21:00"), manila("21:00")]);
+});
+
+test("a Sunday-open shop: offered on Sunday until its own closing", { skip }, async (t) => {
+  const { directory, draft, check } = await shop(t, { clock: manila("10:00", "2026-10-04"), schedule: LATE });
+  assert.equal((await directory()).readyAt, manila("21:00", "2026-10-04"));
+  assert.equal(check(await draft(), 201).shop.readyAt, manila("21:00", "2026-10-04"));
+});
+
+test("a same-day extension after 16:30: offered until the extended closing", { skip }, async (t) => {
+  const schedule = { ...structuredClone(SHORT_WEEK), extension: { day: "2026-10-05", opensMinute: 1080, closesMinute: 1200 } };
+  const { directory, card } = await shop(t, { clock: manila("16:50"), schedule });
+  assert.equal((await directory()).readyAt, manila("20:00"));
+  assert.equal((await card()).readyAt, manila("20:00"));
+});
+
+// The last minutes: the two-hour finish stays in the sum, so no promise the
+// shop cannot keep.
+for (const [clock, offered] of [["16:00", true], ["16:01", false]]) {
+  test(`default hours at ${clock}: ${offered ? "offered, ready exactly at closing" : "not offered"}`, { skip }, async (t) => {
+    const { directory, draft } = await shop(t, { clock: manila(clock) });
+    assert.equal((await directory())?.readyAt ?? null, offered ? CLOSES : null);
+    assert.equal((await draft()).status, offered ? 201 : 409);
+  });
+}
+
+test("a 2-hour listing is projected exactly as before (GRIDGO's review step and the promise allowance)", { skip }, async (t) => {
+  const { db, directory } = await shop(t, { readyTime: 120, clock: manila("16:45"), schedule: LATE });
+  const store = await db.transaction(() => loadStore(db));
+  const before = projectShopFinish(approvedCatalogView(store), { supplierId: "supplier", turnaroundHours: 2, units: 1, now: manila("16:45") }).projection;
+  // After 16:30 GRIDGO's review step waits for its next morning, as on dev.
+  assert.ok(before.review?.reviewCompletesAt > manila("17:00"), JSON.stringify(before.review));
+  // Unchanged: the map shows exactly the existing projection (next morning here).
+  assert.equal((await directory()).readyAt, before.promiseBy);
+  assert.ok(before.promiseBy > manila("21:00"), before.promiseBy);
 });

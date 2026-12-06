@@ -236,14 +236,21 @@ function allowanceMinutesFrom(settings) {
 
 /** One ready-by rule for every new quote, including Express and listed tiers. */
 export function projectShopFinish(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, now, express = false, deadline = null }) {
+  minimumTurnaroundHours = null, units, now, express = false, deadline = null, ownHours = false }) {
   return shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-    minimumTurnaroundHours, units, express, deadline })(now);
+    minimumTurnaroundHours, units, express, deadline, ownHours })(now);
 }
 
-/** Freeze queue/capacity inputs once; calendar probes rerun the actual ready-by rule. */
+/**
+ * Freeze queue/capacity inputs once; calendar probes rerun the actual ready-by rule.
+ * `ownHours` (Same day on an Add products Plans table only) counts the finish
+ * from now in the shop's own schedule with its queue and capacity, without
+ * GRIDGO's review calendar (`reviewTiming`) or the client promise allowance
+ * (`dispatchReadyAt`): its promise is the shop's closing time
+ * (`readyByCloseProjection`). Every other listing is projected as before.
+ */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, express = false, deadline = null }) {
+  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false }) {
   const hours = Number.isSafeInteger(turnaroundDays) && turnaroundDays > 0
     ? turnaroundDays * shopProductionDayMinutes(store, supplierId) / 60
     : Number.isSafeInteger(turnaroundMinutes) && turnaroundMinutes > 0 ? turnaroundMinutes / 60
@@ -259,11 +266,12 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
   return now => {
     const project = duration => {
       const sameDay = duration * 60 < dayMinutes;
-      const review = reviewTiming(store.settings, now, { sameDay });
-      const projection = projectFinish({ schedule, now: review.reviewCompletesAt,
+      const review = ownHours ? null : reviewTiming(store.settings, now, { sameDay });
+      const projection = projectFinish({ schedule, now: ownHours ? now : review.reviewCompletesAt,
         preserveSeconds: true, queueMinutes: queue.minutes, turnaroundMinutes: duration * 60,
         units: Number.isSafeInteger(units) && units > 0 ? units : null, capacityDaily: capacityDaily || null });
       projection.review = review;
+      if (ownHours) return { ...projection, promiseBy: projection.readyBy, sameDay };
       const dispatchStart = hasWeekdayOverrides(schedule)
         ? nextShopDispatchAt(store.settings, schedule, projection.readyBy) : projection.readyBy;
       projection.promiseBy = dispatchReadyAt(store.settings, addOpeningMilliseconds(policy.schedule,
@@ -342,9 +350,9 @@ export function projectExpressNightFinish(store, supplierId, hours, now, units =
 
 /**
  * Same day on an Add products Express table (CEO answer of 6 December 2026):
- * ready before the shop closes today. `projection` is the ordinary finish of
- * the listing's two-hour same-day time from now (queue and review included),
- * which is the margin: the shop is offered only when that finish is no later
+ * ready before the shop closes today. `projection` is the finish of the
+ * listing's two-hour same-day time from now in the shop's own hours, with its
+ * queue and capacity (`ownHours` above), which is the margin: the shop is offered only when that finish is no later
  * than its last closing time today, and then the ready time shown and promised
  * is that closing time. Null when it does not fit: too near closing, already
  * closed, or closed all day.
@@ -368,7 +376,7 @@ export function projectListingGroup(store, lines, { now, deadline = null } = {})
   }
   const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
-    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)) });
+    units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose });
   if (byClose) {
     const projection = readyByCloseProjection(store, items[0].supplierId, result.projection, now);
     if (!projection) throw new MatchError(409, 'express_same_day_unavailable', 'This shop cannot finish Same day work before it closes today.');

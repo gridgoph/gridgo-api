@@ -78,7 +78,8 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   if(!availability.nightWindow&&!byClose)return;
   // Same day (until close) throws express_same_day_unavailable when it cannot finish before closing.
   const {projection}=projectListingGroup(store,lines,{now:at});
-  if(fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
+  // Riders' hours bind a night delivery only, as for every daytime Express listing.
+  if(availability.nightWindow && fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
 /** Called inside an open night window. A delivery must finish while riders can work. */
 export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at) {
@@ -133,8 +134,9 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       if (!projection) continue;
     } else if (availability) {
       const day=items=>{
-        const finish=projectShopFinish(store, { supplierId, turnaroundHours: hoursOf(items), units: 1, now: at }).projection;
-        return items.some(byClose)?readyByCloseProjection(store,supplierId,finish,at):finish;
+        const sameDay=items.some(byClose);
+        const finish=projectShopFinish(store, { supplierId, turnaroundHours: hoursOf(items), units: 1, now: at, ownHours: sameDay }).projection;
+        return sameDay?readyByCloseProjection(store,supplierId,finish,at):finish;
       };
       projection = day(timed) ?? (timed === listings || !others.length ? null : day(others));
       if (!projection) continue;
@@ -429,7 +431,7 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
  }
  if(lines.length) {
   try { assertExpressNightJob(store,shop.supplierId,lines,fulfillmentMode,at); }
-  catch(error) { if(['express_night_capacity','express_shop_unavailable'].includes(error.code))return false;throw error; }
+  catch(error) { if(['express_night_capacity','express_shop_unavailable','express_same_day_unavailable'].includes(error.code))return false;throw error; }
  }
  return true;
 }
