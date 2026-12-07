@@ -1884,7 +1884,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -3290,6 +3290,16 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       if (loaded.user_role_memberships.some(row => row.role === 'rider')) {
         await readRiderStarterContext(database, graph, ids, { orderHistory: false });
       }
+    } else if (pathname === '/me/production-lapses') {
+      // The caller's own lapses with what supplierLapses reads: each lapse's
+      // order and line items (schedulingWarningOnly), the settings and the
+      // performance launch time. Operations' twin is in staff-desk-reads.js.
+      await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
+      await read('platform_settings', 'WHERE singleton');
+      await read('production_lapses', 'WHERE supplier_id = ANY($1::text[])', [ids]);
+      await read('orders', 'WHERE id = ANY($1::text[])', [loaded.production_lapses.map(row => row.order_id)]);
+      await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+      return graph.finish({ supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
