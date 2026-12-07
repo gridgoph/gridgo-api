@@ -1893,7 +1893,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -3126,14 +3126,15 @@ async function readTeamRoute(graph, ids, pathname) {
 // Operations view, shop team or device binding, or home-printer facts. Every
 // other caller reads the complete read-only graph. The server's team/worker
 // preflight ran before this snapshot, so all of these are rechecked inside it.
-const PLAIN_CALLER_READS = new Map([['/me/production-lapses', ['supplier']], ['/me/surveys', ['client']],
+const PLAIN_CALLER_READS = new Map([['/me/surveys', ['client']],
   ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
 export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
 const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
-// The complete read returns each table in heap order and the routes keep it
-// (a stable sort's ties, an unsorted list). An index scan returns a row that
-// was updated in place at its old position, so put scoped rows back in heap
-// order. ctid is not visible through orderReadQuery's active-order view.
+// The complete read sorts orders by position (ordered()), so a scoped read
+// matches it for distinct positions. Rows sharing a position (positions are
+// not constrained unique) keep the complete read's scan order, which is heap
+// order only under a sequential plan; heap order is the nearest stand-in.
+// ctid is not visible through orderReadQuery's active-order view.
 async function inHeapOrder(database, table, rows) {
   if (rows.length < 2) return;
   const { rows: order } = await database.query(`SELECT id FROM ${table} WHERE id = ANY($1::text[]) ORDER BY ctid`, [rows.map(row => row.id)]);
@@ -3336,18 +3337,6 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       if (loaded.user_role_memberships.some(row => row.role === 'rider')) {
         await readRiderStarterContext(database, graph, ids, { orderHistory: false });
       }
-    } else if (pathname === '/me/production-lapses') {
-      // The caller's own lapses with what supplierLapses reads: each lapse's
-      // order and line items (schedulingWarningOnly), the settings and the
-      // performance launch time. Operations' twin is in staff-desk-reads.js.
-      await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
-      await read('platform_settings', 'WHERE singleton');
-      await read('production_lapses', 'WHERE supplier_id = ANY($1::text[])', [ids]);
-      await read('orders', 'WHERE id = ANY($1::text[])', [loaded.production_lapses.map(row => row.order_id)]);
-      await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
-      if (hasHomePrinterFacts(loaded.orders)) return loadReadOnlyStore(database);
-      await inHeapOrder(database, 'production_lapses', loaded.production_lapses);
-      return graph.finish({ supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
     } else if (pathname === '/me/surveys') {
