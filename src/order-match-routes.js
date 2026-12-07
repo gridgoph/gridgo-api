@@ -2947,6 +2947,36 @@ export function expressConfirmation(cart,lines) {
    (_key,value)=>value && !Array.isArray(value) && typeof value==='object'
      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value)).digest('hex');
 }
+/** The draft's lines, one file each, priced on `shop`'s listings. A knock
+ * (src/express-knocks.js) prices a closed shop's list price with it. */
+export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType,acceptFirst,routing,minimum,selectionPolicy=null,groupOwners=null,askPriceShop=null}) {
+ return body.files.map((input,index)=>{
+   record(input,'file');
+   const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
+   if(isExpressPrintV2(input))expressPreviewState(store,source,input,productType);
+   const prices=i=>{
+     try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop)});else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});return true;}catch(error){if(error.status)return false;throw error;}
+   };
+   const named=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):null;
+   if(input.catalogItemId&&(!named||!shop.catalogItemIds.includes(named.id)))fail(409,'express_listing_unavailable','Choose an Express document listing.');
+   // One file, one listing: the shop's table whenever it prices the whole file, whatever ID was named.
+   const item=expressListingForFile(store.settings,shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).filter(Boolean),named,prices);
+   if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
+   fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
+   if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
+   if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
+   if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
+   const standard=isExpressPrintV2(input)?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop)}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});
+   const line={id:id('line'),cartId,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
+     optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
+     specialInstructions:specialInstructions(input.note),
+     expressPrint:{deliveryMinimumMinor:minimum,...(askPriceShop?{askPrice:true}:{}),...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
+     structuredSpec:{size:input.paper,colourMode:standard.print?.colour||input.colour,sides:input.sides}};
+   line.documentPages=documentPagesFor(store,productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,input.pageRange??null,{required:true});line.measurement={pages:line.documentPages.printed};
+   expressLinePrice(line);assertListingArtwork(store,item,line);
+   return line;
+ });
+}
 export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null}={}) {
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
@@ -2975,32 +3005,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
- const lines=body.files.map((input,index)=>{
-   record(input,'file');
-   const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
-   if(isExpressPrintV2(input))expressPreviewState(store,source,input,productType);
-   const prices=i=>{
-     try{if(isExpressPrintV2(input))expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop)});else expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});return true;}catch(error){if(error.status)return false;throw error;}
-   };
-   const named=input.catalogItemId?store.catalogItems.find(i=>i.id===input.catalogItemId):null;
-   if(input.catalogItemId&&(!named||!shop.catalogItemIds.includes(named.id)))fail(409,'express_listing_unavailable','Choose an Express document listing.');
-   // One file, one listing: the shop's table whenever it prices the whole file, whatever ID was named.
-   const item=expressListingForFile(store.settings,shop.catalogItemIds.map(id=>store.catalogItems.find(i=>i.id===id)).filter(Boolean),named,prices);
-   if(!item||!shop.catalogItemIds.includes(item.id))fail(409,'express_listing_unavailable','Choose an Express document listing.');
-   fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
-   if(!isExpressPrintV2(input)&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
-   if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
-   if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
-   const standard=isExpressPrintV2(input)?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop)}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});
-   const line={id:id('line'),cartId:cart.id,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
-     optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
-     specialInstructions:specialInstructions(input.note),
-     expressPrint:{deliveryMinimumMinor:minimum,...(askPriceShop?{askPrice:true}:{}),...(selectionPolicy?{selection:structuredClone(selectionPolicy)}:{}),...(routing?{routing:structuredClone(routing)}:{}),...(productType==='plans'?{productType}:{}),colour:standard.print?.colour||input.colour,paper:input.paper,...(standard.print||{}),paperStock:standard.paperStock,sides:input.sides,rateMinor:standard.rateMinor,acceptedWarnings:[...new Set(input.acceptedWarnings)]},
-     structuredSpec:{size:input.paper,colourMode:standard.print?.colour||input.colour,sides:input.sides}};
-   line.documentPages=documentPagesFor(store,productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,input.pageRange??null,{required:true});line.measurement={pages:line.documentPages.printed};
-   expressLinePrice(line);assertListingArtwork(store,item,line);
-   return line;
- });
+ const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop});
  assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
  const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
  if(!quoteOnly&&!askPriceShop&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
