@@ -37,13 +37,38 @@ Additional `shopMoney` settings (partial patches retain omitted values):
 | missedJobPauseEnabled | false | Release switch for automatic missed-job pauses |
 | missedJobLimit | 3 | Consecutive unanswered accept-first offers |
 | acceptanceSeconds | 60 | Snapshotted on each new accept-first offer |
-| demandAlertsPerDay | 2 | Per-shop budget, Manila calendar day |
+| demandAlertsPerDay | 3 | Per-shop budget, Manila calendar day (1–100) |
 | demandRadiusMeters | 5000 | Maximum internal distance from demand |
-| openMinutes | [30,60] | Owner's temporary opening choices |
+| openMinutes | [60,180] | Owner's temporary opening choices ("Open for 1 hour, 3 hours"; "Rest of day" is `openFor: "midnight"`) |
+| knockWaitMinutes | 15 | Knock (api#583): how long a client's knock waits for the shop (1–120) |
+| knocksPerClientPerDay | 3 | Knock (api#583): knocks one client may send per Manila day (1–20) |
 
 Integer validation rejects fractional counts/money. Time, weekday and bounded
-positive values are validated. Changes affect future offers, runs and openings;
+positive values are validated; anything out of range is `400
+invalid_shop_money_settings`. Changes affect future offers, runs and openings;
 issued deadlines, scheduled amounts, paid amounts and order money stay fixed.
+
+A default applies only where the stored `shopMoney` object has no value. The
+seed writes the whole object when `shopMoney` is missing, and every `PATCH
+/settings` stores the merged object, so a database created before a default
+changed keeps the explicit value it already holds (for example
+`demandAlertsPerDay: 2` and `openMinutes: [30,60]`) until Super Admin writes a
+new one. No migration rewrites a stored value. `knockWaitMinutes` and
+`knocksPerClientPerDay` are read by no route yet; the Knock release reads them.
+
+### Knock, Clients waiting and shop profile switches
+
+`GET /settings` carries three release switches, the same for shops and clients:
+`knock: {enabled}`, `clientsWaiting: {enabled}` and `shopProfile: {enabled}`
+(`src/release-switches.js`). Each defaults `false`, and absent on an older
+database means `false`; the projection always sends all three. Super Admin
+writes them through the versioned, reason-required `PATCH /settings`; a partial
+object keeps the stored value, Operations gets `403`, and anything but
+`{enabled: <boolean>}` is `400 invalid_knock_settings`,
+`invalid_clients_waiting_settings` or `invalid_shop_profile_settings`. The
+change is recorded in the usual `settings.operational_update` audit row with
+`previous` and `current`. Nothing reads the switches yet: no route, push or
+behaviour depends on them in this release.
 
 ## Settlement
 
@@ -114,8 +139,8 @@ Owners patch `/me/shop-status` with the current `expectedVersion` and:
 
 - `missedJobs: "resume"` acknowledges the missed-job pause and resets its streak.
 - `missedJobs: "closed_today"` acknowledges it and pauses until Manila midnight.
-- `openFor: 30`, `openFor: 60`, or `openFor: "midnight"` explicitly opens for the
-  selected duration, acknowledging missed jobs and ending a temporary pause.
+- `openFor: <minutes from openOptions>` (by default 60 or 180) or `openFor: "midnight"`
+  explicitly opens for the selected duration, acknowledging missed jobs and ending a temporary pause.
 - `printerDemandPings: false` mutes demand alerts; `true` unmutes them.
 
 `openOptions` advertises current duration choices. A temporary opening does not
@@ -133,3 +158,7 @@ edits. New demand pushes recheck mute, owner membership and their immutable
 midnight expiry; legacy night-window notifications retain their original expiry
 rules. Notifications offer availability choices, never reserve jobs or promise
 ranking priority.
+
+With the `clientsWaiting` release switch on, demand carries the client's job
+facts and the alert becomes the counted Clients waiting push to closed shops:
+[Express API](EXPRESS_API.md#clients-waiting). It spends the same daily budget.

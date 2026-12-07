@@ -4,8 +4,8 @@ import { createDatabase } from "../src/database.js";
 import { loadStore, saveStore } from "../src/postgres-store.js";
 import { seedReferenceData } from "../src/seed.js";
 import { resetDatabase } from "./fixtures/reset-database.js";
-import { fixture } from "./fixtures/reschedule.js";
-import { apiForTest } from "./fixtures/reschedule-http.js";
+import { fixture, AT } from "./fixtures/reschedule.js";
+import { apiForTest, domainClockEnv } from "./fixtures/reschedule-http.js";
 import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultAcceptedFileFormats } from "../src/reference-data.js";
 import { defaultProductTemplates } from "../src/product-template-data.js";
@@ -110,7 +110,9 @@ test("switch off: existing template and catalogue routes answer as before; new r
   // One listing already added from the v1 template.
   s.catalogItems[0].templateData = { templateId: "tpl_flyers", shopConfirmed: true };
   await db.transaction(() => saveStore(db, s));
-  const api = await apiForTest(t);
+  // Shop hours in /catalog/shops are read at the current instant, and an open
+  // shop's nextOpeningAt is that instant: freeze it so two reads compare equal.
+  const api = await apiForTest(t, domainClockEnv(AT));
   const reads = [
     ["supplier", "/me/product-templates"],
     ["supplier", "/me/product-templates?group=marketing"],

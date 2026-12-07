@@ -7,7 +7,9 @@ import { chatSender } from './shop-chat.js';
 import { expressProductForOrder } from './express.js';
 import { actorUserId } from './shop-team.js';
 
-export const PRICE_DISCUSSION_MS = 5 * 60_000;
+// Defined with the other accept-first timers, which the ready-time allowance sums.
+export { PRICE_DISCUSSION_MS } from './express-checkout-rules.js';
+import { PRICE_DISCUSSION_MS } from './express-checkout-rules.js';
 export const PRICE_CHOICE_MS = 60_000;
 const REASONS = new Set(['heavy_ink_or_photos', 'special_paper', 'file_needs_fixing', 'other']);
 const fail = (status, code, message = code, details) => {

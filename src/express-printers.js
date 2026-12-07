@@ -31,7 +31,7 @@ export function expressPrinterChoices(store,user,options,at,quotedRows=null) {
  for(const value of [shopsOnly,verifiedOnly])if(typeof value!=='boolean')expressFail(400,'invalid_express_filter');
  if(!expressPriceSettings(options.productType||undefined))expressFail(400,'invalid_express_product_type');
  if(sort==='cheapest'&&!quotedRows)expressFail(400,'express_shop_pricing_required');
- const all=quotedRows||expressShopList(store,user,{location,fulfillmentMode,includeClosed:true,productType:options.productType,forMap:true},at);
+ const all=quotedRows||expressShopList(store,user,{location,fulfillmentMode,includeClosed:true,productType:options.productType,forMap:true,acceptFirst:options.acceptFirst===true},at);
  let rows=all.filter(row=>(!shopsOnly||row.printerType==='shop')&&(!verifiedOnly||row.verified));
  const expandedZones=[];let zones=null;
  if(sort==='nearby') {

@@ -73,6 +73,60 @@ printing jobs. New means less than seven elapsed days since supplier approval
 badges; the printer-choice sorts below determine the displayed order.
 Rating uses the existing public rating threshold; it is null below that threshold.
 Ready time uses the existing queue/calendar projection, not an invented rush SLA.
+
+**Accept-first ready time.** An accept-first send (`acceptFirst: true` on
+`POST /express/shops`, `POST /express/drafts` and the `GET /express/shops`
+opt-in) has no manual file check: its files pass the automatic check at send.
+It still cannot start printing at once. Production may start only after:
+- the shop accepts (`shopMoney.acceptanceSeconds`, or a price discussion of up
+  to 5 minutes);
+- the client pays within the 5-minute pay window;
+- above the instant QR limit, GRIDGO checks the receipt (`manualQrReviewMinutes`).
+
+The projection therefore starts production after an **accept-and-pay
+allowance**, counted as **elapsed time from the send** rather than on GRIDGO's
+Monday-to-Saturday 08:00-17:00 calendar. The allowance is the larger of:
+- the review duration the reviewed projection already used
+  (`operatingHours.sameDayReviewMinutes`, 30; `artworkReviewMinutes` for
+  multi-day work); and
+- every bounded step at its configured limit: the shop's accept window (the
+  longer of `shopMoney.acceptanceSeconds` and the 60-second Ask price window),
+  a 5-minute price discussion, the 5-minute pay window and
+  `manualQrReviewMinutes`.
+
+At the defaults that is the larger of 30 and 14 minutes, so 30. If shops are
+given longer to accept, the allowance grows with it: at the 3,600-second maximum
+it is 73 minutes. No new setting is involved. Production plus the shop's queue
+is then counted in the shop's own open hours with its capacity
+(`shopFinishProjector` with `acceptFirst`; `acceptFirstAcceptAndPayAllowanceMs`
+in `src/express-checkout-rules.js`).
+- **Inside GRIDGO's hours,** a send whose whole allowance ends before GRIDGO
+  closes keeps the time it had before. For example, a two-hour job sent Monday
+  10:00 is due at the shop 12:30 and promised to the client 14:30.
+- **Near GRIDGO's close or with a longer accept window,** times differ from
+  before. This applies when the allowance runs past GRIDGO's close (after 16:30
+  at the defaults), or when it is longer than the review was.
+- **Outside GRIDGO's hours,** the send no longer waits for the next GRIDGO
+  morning. A two-hour job sent Monday 16:45 at a shop open all evening is due at
+  the shop at 19:15, not Tuesday 10:15.
+- **Shop and rider:** the shop's due time and the rider's time are the order's
+  `readyBy`, which is that finish.
+- **Client:** the card's `readyAt`, the draft's `shop.readyAt` and the order's
+  `promiseBy` still add GRIDGO's promise allowance in GRIDGO's hours and the
+  dispatch cutoff after it. A daytime accept-first client time is therefore
+  later than the shop's; the Monday 16:45 job above is promised Tuesday 10:00.
+  Same day on Plans and night windows have their own rules, where the two can
+  be the same instant.
+- **Not covered:** the allowance covers accept, a full price discussion, the
+  pay window and the receipt check, each run to its configured limit. At the
+  default settings that is 14 minutes; it grows with a longer accept window. As
+  before this change, it does not cover a manual receipt check running past its
+  target so that the total exceeds the allowance, or a rejected receipt that
+  reopens the pay window.
+- **Unchanged:** a read or draft without `acceptFirst` (the manually reviewed
+  A3/legacy path) keeps waiting for the review. Night windows and Same day keep
+  their rules. Orders already placed keep their stored `readyBy` and `promiseBy`.
+
 Review-data suppliers never mix with ordinary clients.
 
 ### Who prints it? (B26328C8)
@@ -978,6 +1032,111 @@ deadline and the current matching night window end for mobile expiry and
 browser TTL; shorter hours shorten retries, and later extensions never extend
 an already-issued notice. All implemented demand events also create current Operations/Super Admin inbox rows.
 
+With the `clientsWaiting` switch on, the demand route follows
+[Clients waiting](#clients-waiting) instead; with it off, it behaves as
+described here and in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
+
+### Clients waiting
+
+Piece S5 of api#583, behind the Super Admin release switch `clientsWaiting`
+(`{enabled:false}` by default). With it off, `POST /express/demand` and its
+pushes are unchanged, no demand row is stored and `GET /me/clients-waiting`
+answers `404`.
+
+**The look.** The client app sends, once per "Who prints it?" session when the
+client has a job:
+
+```json
+{"location":{"lat":7.06,"lng":125.6},"fulfillmentMode":"pickup",
+ "job":{"productType":"documents","paper":"a4","quantity":12,"colour":"bw"}}
+```
+
+- Documents: `paper` `a4|short|long|a3`, `colour` `bw|colour`, `quantity` = pages.
+- Plans: `paper` one of the Plans sizes, `planType` `whiteprint|blue_ink|blue_paper`,
+  `colour` `bw|colour` for Whiteprint and `blue` otherwise, `quantity` = sheets.
+- `quantity` is a whole number from 1 to 100000. `fulfillmentMode` defaults to `pickup`.
+- Any other key, in the body or the job, is refused: `400 invalid_express_demand`
+  or `invalid_express_demand_job`. No job is `400 express_job_required`. Signed
+  out is `401`; a supplier, shop context or non-client is `403 membership_required`.
+- The answer is always `{ok:true}`, with no shop identity or count.
+
+The route writes one row in `express_demand_events` under its own advisory lock
+(`gridgo-express-demand`), never the domain lock or the domain store, and
+answers. One client has at most one live row, so a client never counts twice.
+A repeat look within `shopMoney.knockWaitMinutes` (15) of the last one changes
+nothing: no update, no new match, no alert. A later look updates the job (new
+facts or point are matched again; a shop's distance is kept while the point is
+unchanged) but never moves the end of the wait. Past 30 looks in 10 minutes
+from one client, per API process, a look is answered the same way and writes
+nothing.
+
+**How long a client waits** (CEO question Q10, built as the plan recommends):
+until the client sends any order, or 60 minutes after their first look
+(`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
+after they end.
+
+**The alert.** After the look commits, a single-flight job takes the domain lock,
+matches the new rows to shops and writes the alerts through `save()`, so the
+push leaves at commit like every other notice. The lifecycle tick is the
+backstop for rows a failed pass left pending. A shop is matched when it could
+take the job on Express (the Express shop list's own eligibility for the product
+and fulfilment, closed or not, and shown to clients on the map) and is within
+`shopMoney.demandRadiusMeters` (5 km). Documents and Plans are both covered. A
+product whose Add products services (by Express product or its subcategory) are
+all shown as SOON is never matched.
+
+A matched shop gets a push only when all of these hold: it is closed for Express
+(`shopOpenForExpress`: not open for pickup or delivery, not in its night
+window, and for a home printer not online), it has not muted
+`printerDemandPings`, at least one matched client has not already alerted it
+today, and it has budget left from `shopMoney.demandAlertsPerDay` (default 3)
+for the Manila day. One pass makes at most one push per shop, however many
+clients it matched: one budget unit, one Operations event, and every newly
+alerted client is recorded (`clientIds` on the history entry) so none of them
+alerts that shop again that day. The budget is the same per-shop history the
+previous demand alert used. Every push counts all of the shop's waiting
+clients, including those beyond the budget.
+
+The push is a `printer_demand` inbox row with `demandVersion: 3`, to the shop's
+active Owners only (CEO question Q1 is open; `clientsWaitingRecipients` is the
+one place staff would be added). The words are screen 5 of the report:
+
+- Two or more clients: `3 clients near you want to print now` /
+  `You're closed. 12 pages B&W, 2 A1 plans and 1 page colour. Nearest is 400 m away.`
+  At most three jobs are named, then `and N more`.
+- One client: `A client needs plans now` (or `documents`) /
+  `2 sheets A1 Whiteprint, 600 m from your shop. Open now and the job can be yours.`
+
+`now` stands in for the screen's `by 4 PM` because Express has no needed-by time
+(CEO question Q11); the per-job words and the three-job limit are interim
+wording awaiting the CEO. All of it is in `clientsWaitingCopy`.
+
+Push data keeps the allowlist (`notificationId`, `type`, `at`). Each counted push
+carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
+`apns-collapse-id`), so the newest replaces the last on the lock screen. It
+expires with the latest waiting client. Delivery rechecks mute, owner
+membership and expiry, and drops the push once the shop is open. Operations and
+Super Admin get their `ops_printer_demand` inbox row as before.
+
+**`GET /me/clients-waiting`** (shop app, screen 6). Owner and staff of the
+selected shop (`x-gridgo-shop-id`); staff read only. The shop must be able to
+work (`supplierCanWork`: active account, supplier membership, approval pending
+or approved), the same standing the push needs; otherwise `403 forbidden`.
+`closed` uses the same `shopOpenForExpress` as the push. Returns:
+
+```json
+{"count":3,"closed":true,"clients":[
+  {"productType":"documents","paper":"a4","quantity":12,"colour":"bw","distanceMeters":400,"needed":"now"},
+  {"productType":"plans","paper":"a1","quantity":2,"colour":"bw","planType":"whiteprint","distanceMeters":600,"needed":"now"}]}
+```
+
+Nearest first, at most 50 rows; `count` covers every waiting client matched to
+the shop. Distance is rounded up to 100 m (500 m for a home printer) and fixed
+when the row is matched, so a shop that moves its point cannot re-measure a
+client from elsewhere. No client
+name, id, point, file or time is returned. The app refetches on open and on the
+`notifications` invalidate that comes with each alert.
+
 ### Supplier app and supplier web calls
 
 - My shop card/status sheet: `GET/PATCH /me/shop-status` as above. Staff get the
@@ -1191,15 +1350,54 @@ the one place the shop enters those prices. Only that listing is written.
   its pair: A2 and `20x30`, A1 and `24x36`, `30x40`, A0 and `36x42` (the sheet
   Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
   `36x42` is a new exact paper for Plans requests (see Plans below).
-- **Ready time:** the table's Express ready time (15/30/60/120 minutes, Plans
-  also Same day) is the listing's production time; the map's `readyAt` and the
-  draft's `shop.readyAt` count it from now within the shop's hours.
+- **Ready time:** the table's Express ready time (15/30/60/120 minutes) is the
+  listing's production time; an accept-first read counts it in the shop's
+  hours after the accept-and-pay allowance (see Accept-first ready time above),
+  and the map's `readyAt` and the draft's `shop.readyAt` add GRIDGO's promise
+  allowance to it. Plans
+  Same day is the rule below.
 - **Review:** the prices go live when Operations approves the listing, as any
   `expressPricing` change does; until then the approved prices (or nothing, for
   a new listing) keep quoting. The ready time and `express` switch apply at
   once, but a table listing is on Express only while its approved version has
   price rows. A hidden or suspended listing, a service line that is not live, or
   an account hold keeps it off Express as for every listing.
+
+#### Same day on Plans
+
+Add products server part 4 (CEO Q3: ready before the shop closes today). A
+Plans table saved with Same day has `readyByClose: true` and the two-hour
+production time. Express offers it only when an order accepted now would be
+ready by the shop's last closing today:
+
+- **Margin.** The existing two-hour same-day finish, counted from now in the
+  shop's own schedule (closures and same-day extension included) with its
+  queue and capacity, must end at or before today's closing. This projection
+  (`shopFinishProjector` with `ownHours`) skips GRIDGO's manual review calendar
+  (`reviewTiming`, Monday to Saturday 08:00 to 17:00) and the client promise
+  allowance (`dispatchReadyAt`). Every other listing keeps that allowance; an
+  accept-first send replaces the review calendar with its elapsed
+  accept-and-pay allowance (Accept-first ready time). Two hours is the Plans Same-day production time
+  the shops already chose before this release, so the rule needs no new
+  number; a shop that can still finish two hours of work before closing can
+  promise closing time.
+- **Shown and promised.** `readyAt` on the map and card, the draft's
+  `shop.readyAt`, and the order's `readyBy`, `promiseBy` and
+  `scheduling.readyBy` are the closing time; `scheduling.readyByClose` is
+  `true`.
+- **Not offered.** Too near closing, after closing or on a closed day the shop
+  is not offered for that file: no card, and a draft or send answers
+  `409 express_same_day_unavailable` (a draft for a shop already off the map
+  answers `409 express_shop_unavailable`). The file-less directory uses the
+  shop's other listings for its ready time when the Same-day one cannot make
+  it, and drops the shop when none can. Night documents never take a Same-day
+  listing.
+- **Hours.** The shop's own schedule, closures and extension; a shop with no
+  hours of its own uses the default 08:00 to 18:00, Monday to Saturday. A
+  Sunday-open shop is offered on Sunday.
+- **Delivery.** Offered by day exactly as pickup: the map, the file-aware card
+  and the draft agree. Riders' hours bind only a night delivery, as for every
+  daytime Express listing.
 
 **A shop that also has an older Express listing (table first, decided 6 Dec
 2026).** Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. The older listing is never changed.

@@ -17,6 +17,8 @@ import { READY_TIME_CHIPS } from "./product-template-data.js";
 import { fail, templateNotice } from "./product-template-common.js";
 import { assertExpectedVersion } from "./supplier-catalog.js";
 import { identityHasMembership } from "./authorization-context.js";
+import { resolveCategoryCode } from "./taxonomy.js";
+import { addProductsResult } from "./add-products-holds.js";
 export { addProductsSettings, validateAddProductsSettings } from "./add-products-settings.js";
 
 export const ADD_PRODUCTS_STATUSES = ["open", "soon"];
@@ -263,6 +265,26 @@ export function liveCategoryCode(taxonomy, subcategoryCode) {
   return parent && parent.active !== false ? parent.code : null;
 }
 
+/** The shop's service lines in a category: the lines a table of that category can be saved on. */
+export function shopServiceLines(store, supplierId, categoryCode) {
+  return (store.supplierServices || []).filter((line) => line.supplierId === supplierId
+    && categoryCode != null && resolveCategoryCode(store.taxonomy, line.categoryCode)?.code === categoryCode);
+}
+
+/**
+ * Whether the shop can save a table of this category without choosing: `ready`
+ * (one line, used when the save names none), `choose` (several: the save must
+ * send `supplierServiceId`) or `missing` (none: the save is refused with
+ * `template_service_required`).
+ */
+export function serviceLineReadiness(store, supplierId, categoryCode) {
+  const lines = shopServiceLines(store, supplierId, categoryCode);
+  return {
+    status: lines.length === 1 ? "ready" : lines.length ? "choose" : "missing",
+    supplierServiceIds: lines.map((line) => line.id),
+  };
+}
+
 /**
  * Validate a service definition as sent to `PUT /ops/add-products/services/:id`.
  * Every refusal is `400 invalid_template_table` with the offending `field`.
@@ -383,8 +405,22 @@ export function serviceProjection(store, service) {
   };
 }
 
+/**
+ * The shop's saved table of a service: its id (`addedItemIds`, kept for
+ * released builds) and, for the Review result, its version and whether it is
+ * live, in review or held with the reasons (`added`).
+ */
+function added(store, supplierId, serviceId, at) {
+  const items = (store.catalogItems || [])
+    .filter((i) => i.supplierId === supplierId && i.templateData?.addProductsServiceId === serviceId && !i.templateData?.mergedInto);
+  return {
+    addedItemIds: items.map((i) => i.id),
+    added: items.map((i) => ({ id: i.id, version: i.version, ...addProductsResult(store, i, at) })),
+  };
+}
+
 /** `GET /me/add-products`: the Category and Services steps for the signed-in shop. */
-export function addProductsCatalogue(store, supplierId) {
+export function addProductsCatalogue(store, supplierId, at = new Date().toISOString()) {
   const categories = (store.taxonomy?.categories || []).filter((c) => c.active !== false);
   const services = (store.addProductsServices || [])
     .filter((s) => s.active !== false && liveCategoryCode(store.taxonomy, s.subcategoryCode))
@@ -392,9 +428,9 @@ export function addProductsCatalogue(store, supplierId) {
       const { active: _active, ...served } = serviceProjection(store, s);
       return {
         ...served,
-        addedItemIds: (store.catalogItems || [])
-          .filter((i) => i.supplierId === supplierId && i.templateData?.addProductsServiceId === s.id && !i.templateData?.mergedInto)
-          .map((i) => i.id),
+        // The line a save of this service lands on (gridgo-supplier#358 F1).
+        serviceLine: serviceLineReadiness(store, supplierId, served.categoryCode),
+        ...added(store, supplierId, s.id, at),
       };
     })
     .sort(bySort);
@@ -414,6 +450,7 @@ export function addProductsCatalogue(store, supplierId) {
           status: openCount ? "open" : "soon",
           openCount,
           soonCount: own.length - openCount,
+          serviceLine: serviceLineReadiness(store, supplierId, c.code),
         };
       })
       .sort(bySort),
@@ -437,7 +474,7 @@ export async function routeAddProducts(args) {
   if (!(own ? ["supplier"] : ["ops_admin", "super_admin"]).some((r) => identityHasMembership(user, r)))
     fail("forbidden", "This role cannot read the Add products catalogue.", 403);
   store.addProductsServices ||= [];
-  if (own && req.method === "GET") return { status: 200, body: addProductsCatalogue(store, user.id) };
+  if (own && req.method === "GET") return { status: 200, body: addProductsCatalogue(store, user.id, args.now?.() ?? new Date().toISOString()) };
   if (staffList && req.method === "GET")
     return { status: 200, body: { services: [...store.addProductsServices].sort(bySort).map((s) => serviceProjection(store, s)) } };
   if (staffOne && req.method === "PUT") {

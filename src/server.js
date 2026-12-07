@@ -33,10 +33,13 @@ import { enforceShopWorkerBoundary } from './shop-worker-boundary.js';
 import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRouteAllowed } from './shop-team-work.js';
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
+import { DEMAND_LOCK, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS, clientsWaitingEnabled, demandFromBody, recordDemand, pendingDemands, liveDemandEvents,
+  markDemandEvaluated, purgeDemandEvents, clientsWaitingAlerts, routeClientsWaiting } from './clients-waiting.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
 import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
+import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import { categoryAddProductsFields } from './add-products.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
@@ -389,12 +392,12 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
-  loadStore,
+  loadStore, loadReadOnlyStore,
   loadUploadIntakeStore, loadUploadMetadataStore,
   readFileRecord,
   saveArtworkPreviewPage,
@@ -422,6 +425,14 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 const AUTH = authConfiguration(process.env);
 const clerkBackend = createClerkBackend(AUTH);
+// Sign-in (/auth/me) waits this long for the Clerk profile copy; see clerkProfileForSignIn.
+const CLERK_PROFILE_WAIT_MS = 1000;
+// A Clerk subject's in-flight marker stops counting after this long, so a call
+// that never settles cannot block that subject's lookups or keep the map growing.
+const CLERK_LOOKUP_MARKER_MS = 30_000;
+const CLERK_PROFILE_TIMED_OUT = Symbol('clerk profile timed out');
+// Clerk subject -> { startedAt } while its users.getUser call is in flight. Only a marker: no result is ever read through it.
+const clerkProfileLookups = new Map();
 const database = createDatabase(process.env);
 // Baked into the image at build time (see Dockerfile). `/health` reports them so
 // a deploy can be *proven* to have taken: a stale container answering `ok` is
@@ -500,6 +511,39 @@ function kickPushDrain() {
   });
 }
 
+/**
+ * Clients waiting alerts (docs/EXPRESS_API.md#clients-waiting). The client's
+ * POST /express/demand only writes its row; this matches it to shops and sends
+ * the counted push under the domain lock, after that request has answered.
+ * Single-flight: a burst of looks costs one pass plus one re-pass. Never
+ * rejects; the lifecycle tick is the retry backstop for rows left pending.
+ */
+let clientsWaitingRun = null, clientsWaitingAgain = false;
+function kickClientsWaitingAlerts() {
+  if (clientsWaitingRun) { clientsWaitingAgain = true; return clientsWaitingRun; }
+  clientsWaitingRun = (async () => {
+    do { clientsWaitingAgain = false; await enqueueMutation(alertWaitingClients); } while (clientsWaitingAgain);
+  })().catch((error) => {
+    console.warn(`clients waiting alerts failed reason=${error?.message || "unknown"}`);
+  }).finally(() => { clientsWaitingRun = null; });
+  return clientsWaitingRun;
+}
+
+async function alertWaitingClients() {
+  const at = now();
+  const pending = await pendingDemands(database);
+  if (!pending.length) return;
+  const store = await load();
+  const live = await liveDemandEvents(database, at);
+  const pendingIds = new Set(pending.map(row => row.id));
+  const { matches, changed } = clientsWaitingEnabled(store.settings)
+    ? clientsWaitingAlerts(store, { live, pendingIds: live.filter(e => pendingIds.has(e.id)).map(e => e.id), at, id })
+    : { matches: {}, changed: false };
+  if (changed) await save(store);
+  // A row the client refreshed meanwhile keeps waiting for the next pass.
+  await markDemandEvaluated(database, pending, matches, at);
+}
+
 function notifyMissingJobDetails(store, order) {
   if (!order?.supplierId) return;
   const lines = (store.orderLineItems || []).filter(line => line.orderId === order.id)
@@ -575,6 +619,13 @@ async function recordArtworkDownloadAuthorization(req, store, user, file, orderI
   await save(store);
 }
 
+/** The first row per id, as `rows.find(row => row.id === id)` returns it. */
+function firstById(rows) {
+  const byId = new Map();
+  for (const row of rows || []) if (!byId.has(row.id)) byId.set(row.id, row);
+  return byId;
+}
+
 function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
@@ -598,9 +649,9 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const scope = clientSaveScope(store);
   const maintenance = saveMaintenanceView(store);
   if (!scope) {
-    const before=originalDomainStore(store);
+    const beforeOrders=firstById(originalDomainStore(store)?.orders);
     for(const order of store.orders||[]) {
-      const previous=before?.orders?.find(o=>o.id===order.id);
+      const previous=beforeOrders.get(order.id);
       if(order.state==='cancelled' && previous && previous.state!=='cancelled'
         && order.cancelledBy===order.supplierId)recordVerificationRecovery(store,order,{at:order.cancelledAt||now(),failureId:`cancelled:${order.cancelledAt||order.id}`,actor:{id:order.cancelledBy,role:'supplier'},id});
       if(reconcileVerificationRecovery(store,order,{at:now(),actor:{role:'system'},id}))queueOrderInvalidate(store,order,['payouts']);
@@ -725,8 +776,9 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   sweepGroups(store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
+  const ordersById=firstById(store.orders);
   for(const n of store.notifications||[]) {
-    const o=n.orderId&&store.orders.find(o=>o.id===n.orderId);
+    const o=n.orderId&&ordersById.get(n.orderId);
     if(o?.groupOrder&&n.userId===o.clientId&&(!n.appRole||n.appRole==='client')&&['express_order','order_supplier_accepted','order_assignment_changed','order_receipt_ready','order_rate_reminder'].includes(n.type))n.push=false;
   }
   const previousNotificationIds = originalNotificationIds(store);
@@ -1156,6 +1208,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     operatingHours: operatingHours(settings),
     homePrinter: homeSettings(settings),
     shopMoney: shopMoneySettings(settings),
+    ...releaseSwitches(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
     riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
     riderOfferTimeoutSeconds: offerTimeoutSeconds(rest),
@@ -1309,14 +1362,14 @@ async function testOperationsSession(req) {
   return rows.length > 0;
 }
 
-async function authenticateRequest(req, store) {
+async function authenticateRequest(req, store, { recordSignIn = true } = {}) {
   const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
   const verified = await verifiedClerkClaimsFor(req);
   const auth = await timeRequestPhase("auth", () => authenticateBearerToken(m?.[1] || null, store, AUTH, verified));
   if (auth.user) {
     bindShopDeviceRequest(store,req,auth.user);
     setAuditActor(auth.user);
-    noteLastAuthenticated(auth.user, verified.claims?.sid);
+    if (recordSignIn) noteLastAuthenticated(auth.user, verified.claims?.sid);
   }
   return auth;
 }
@@ -1384,6 +1437,32 @@ function noteLastAuthenticated(user, sessionId) {
   // optional write into the domain transaction. Directory reads see persisted
   // telemetry on a subsequent load.
   void recordUserSignIn(database, user.id, sessionId, at);
+}
+
+/**
+ * The Clerk profile for /auth/me's name, email and photo copy, or null when
+ * there is none to use: Clerk did not answer within CLERK_PROFILE_WAIT_MS, it
+ * failed, or this subject already has a lookup in flight (a retry starts no
+ * second call). A result that arrives after its request answered is discarded,
+ * never saved; the stored copy catches up on the next sign-in Clerk answers in
+ * time, or through the Clerk user webhook. Backend SDK 3.16.5 offers no request
+ * deadline, so the call itself is unbounded, as it was when every sign-in
+ * waited on it; the marker keeps it to one call per subject at a time.
+ */
+async function clerkProfileForSignIn(user) {
+  const subject = user.clerkUserId, at = performance.now();
+  const inFlight = clerkProfileLookups.get(subject);
+  if (inFlight && at - inFlight.startedAt < CLERK_LOOKUP_MARKER_MS) return null;
+  for (const [key, marker] of clerkProfileLookups) if (at - marker.startedAt >= CLERK_LOOKUP_MARKER_MS) clerkProfileLookups.delete(key);
+  const marker = { startedAt: at };
+  clerkProfileLookups.set(subject, marker);
+  const call = Promise.resolve().then(() => clerkBackend.users.getUser(subject)).catch(() => null);
+  void call.finally(() => { if (clerkProfileLookups.get(subject) === marker) clerkProfileLookups.delete(subject); });
+  let timer;
+  const answer = await Promise.race([call,
+    new Promise((resolve) => { timer = setTimeout(resolve, CLERK_PROFILE_WAIT_MS, CLERK_PROFILE_TIMED_OUT); })]);
+  clearTimeout(timer);
+  return answer === CLERK_PROFILE_TIMED_OUT ? null : answer;
 }
 
 // Clerk owns sign-in. Record the first authenticated app bootstrap for a session;
@@ -2650,6 +2729,9 @@ function sendPaymentOrderCancelled(res, order, installment) {
   });
 }
 
+/** Open shop recoveries in which Operations may still decide a receipt that released the shop. */
+const RECEIPT_DECISION_RECOVERY_STATUSES = new Set(["awaiting_client", "ops_review", "refund_requested"]);
+
 /** The installment whose receipt Operations has still to confirm or reject, if any. */
 function pendingPaymentDecision(order) {
   return Object.entries(order.payments || {}).find(([, payment]) => payment?.status === 'pending_confirmation')?.[0] || null;
@@ -2922,6 +3004,29 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true });
     }
 
+    if (req.gridgoClientsWaitingDemand) {
+      // Switch on (dispatchRequest checked it): one row under the demand lock,
+      // never the domain store. The alerts follow after commit.
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const identityStore = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified?.claims?.sub || null));
+      const auth = await authenticateRequest(req, identityStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      const role = req.headers['x-gridgo-role'] || auth.user.role;
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) {
+        return send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
+      }
+      const demand = demandFromBody(await readBody(req), req.gridgoClientsWaitingSettings);
+      // A flooding client is answered the same way but writes nothing.
+      if (tooManyRequests(`express-demand:${auth.user.id}`, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS)) return send(res, 200, { ok: true });
+      const waitMinutes = shopMoneySettings(req.gridgoClientsWaitingSettings).knockWaitMinutes;
+      const { pending } = await database.transaction(() => recordDemand(database, { client: auth.user, demand, at: now(), waitMinutes }), { lockKey: DEMAND_LOCK });
+      if (pending) kickClientsWaitingAlerts();
+      return send(res, 200, { ok: true });
+    }
+
     if (isTesterProgramRoute(pathname)) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
@@ -2994,6 +3099,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       clientTeamContext: personalRead ? clientContext : null,
       sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
     };
+    // The shop app's Home polls these. An owner's own device reads the targeted
+    // graph; team members and bound devices keep the complete graph, without
+    // the write baseline these reads never use (see loadReadOnlyStore).
+    const shopHomeRead = req.method === 'GET' && SHOP_HOME_READ_PATHS.has(pathname);
     const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
     const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
     let expressFiles;
@@ -3016,7 +3125,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
         replay: true, lastEventId: String(req.headers['last-event-id'] || '').trim() || null,
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
-      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database) : scopedClientStore || await load());
+      : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
+      : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
+      : scopedClientStore || await load());
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
@@ -3110,17 +3221,21 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 404, { error: "not_found", path: pathname });
     }
     if (req.method === "GET" && pathname === "/auth/me") {
-      const auth = await authenticateRequest(req, store);
+      let auth = await authenticateRequest(req, store);
       res.gridgoHomeUser=auth.user;
       if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
       const supplierBootstrap = shopBootstrap(req, store, auth.user, pathname);
       if (supplierBootstrap) { res.setHeader('Cache-Control', 'private, no-store'); return send(res, 200, supplierBootstrap); }
       res.setHeader('Cache-Control', 'private, no-store');
-      let clerkUser = null;
-      try {
-        clerkUser = await clerkBackend.users.getUser(auth.user.clerkUserId);
-      } catch {
-        clerkUser = null;
+      const clerkUser = await clerkProfileForSignIn(auth.user);
+      if (!clerkUser) {
+        // No Clerk profile to copy: keep the stored name, email and photo, and
+        // read the identity mapping, standing and memberships again now, through
+        // the same reader, so the answer is current apart from that display copy.
+        store = await timeRequestPhase("load", async () => hydrateCashWallets(database, hotRead ? await readHotStore() : await load()));
+        auth = await authenticateRequest(req, store, { recordSignIn: false });
+        res.gridgoHomeUser = auth.user;
+        if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
       }
       let user = auth.user;
       const identityProbe = clerkUser ? { users: store.users.map(candidate => candidate.id === user.id ? structuredClone(candidate) : candidate) } : null;
@@ -3987,7 +4102,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
           && /^(payout-reservations\/(reconcile|cancel)|milestones\/[^/]+\/cancel-reservation)$/.test(refundGuard[2]);
         const replacementRoute = guardedOrder?.expressOrder?.fileReplacementRefund
           && /^express\/(reroute|cancel|file-replacement(?:\/respond)?)$/.test(refundGuard[2]);
-        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) assertRefundWorkAllowed(store, guardedOrder);
+        // A receipt under the instant limit already released the shop. While a shop recovery waits on the
+        // client or Operations, or an unsettled refund is open, the client's refund waits for this decision,
+        // and deciding it keeps the order's state. Never after the client chose a shop to pay more for.
+        const reconcileReleasedReceipt = req.method === "POST" && /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
+          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit"
+          && guardedOrder.payments?.initial?.status === "pending_confirmation"
+          && (!recoveryHeld(guardedOrder) || RECEIPT_DECISION_RECOVERY_STATUSES.has(guardedOrder.shopRecovery.status));
+        if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) {
+          assertRefundWorkAllowed(store, guardedOrder, { releasedReceipt: Boolean(reconcileReleasedReceipt) });
+        }
       }
     }
 
@@ -4049,6 +4173,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (shopStatusResponse) {
       if (shopStatusResponse.mutated) await save(store);
       return send(res, shopStatusResponse.status, shopStatusResponse.body);
+    }
+    const clientsWaitingResponse = await routeClientsWaiting({ req, url, store, user, database, now });
+    if (clientsWaitingResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return send(res, clientsWaitingResponse.status, clientsWaitingResponse.body);
     }
     const groupResponse=await routeExpressGroups({req,url,store,user,readBody,id,now,database});
     if(groupResponse){
@@ -5107,6 +5236,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? (body.addProducts && typeof body.addProducts === "object" && !Array.isArray(body.addProducts)
             ? { ...addProductsSettings(store.settings), ...body.addProducts } : body.addProducts)
           : addProductsSettings(store.settings),
+        // Knock, Clients waiting and shop profile switches; a partial object keeps the stored value.
+        ...nextReleaseSwitches(store.settings, body),
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
         homePrinter: Object.hasOwn(body,"homePrinter") ? body.homePrinter : homeSettings(store.settings),
         expressRates: Object.hasOwn(body,"expressRates") ? body.expressRates : expressRates(store.settings),
@@ -9105,6 +9236,33 @@ function dispatchRequest(req, res, expectContinue = false) {
       });
     return;
   }
+  if (req.method === "POST" && pathname === "/express/demand") {
+    // Clients waiting on: the look writes its own table under its own lock, so
+    // the client never waits behind the domain lock. Off: exactly as before.
+    void database.query("SELECT settings FROM platform_settings WHERE singleton")
+      .then(({ rows }) => {
+        const settings = rows[0]?.settings || {};
+        if (!clientsWaitingEnabled(settings)) return dispatchDomainMutation(req, res, pathname);
+        req.gridgoClientsWaitingDemand = true;
+        req.gridgoClientsWaitingSettings = settings;
+        return readBody(req).then(() => verifyClerkBeforeMutation(req, pathname)).then(() => handleRequest(req, res));
+      })
+      .catch((error) => {
+        if (res.headersSent) {
+          res.destroy(error);
+          return;
+        }
+        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+          sendDomainError(res, error);
+          return;
+        }
+        send(res, 500, {
+          error: "server_error",
+          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
+        });
+      });
+    return;
+  }
   if (mutatesStore) {
     dispatchDomainMutation(req, res, pathname);
     return;
@@ -9270,6 +9428,11 @@ async function runLifecycleWork() {
       },
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
+      // Backstop for Clients waiting rows a failed pass left pending, and the 48-hour purge.
+      async () => {
+        await purgeDemandEvents(database, now());
+        if ((await database.query('SELECT 1 FROM express_demand_events WHERE evaluated_at IS NULL LIMIT 1')).rowCount) await kickClientsWaitingAlerts();
+      },
       async () => {if(await shopMoneyWorkDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(sweepShopMoney(s,{at:now(),id}))await save(s);});},
       async () => {
         if (!await riderPayoutWorkDue(database, now())) return;

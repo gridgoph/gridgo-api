@@ -1,6 +1,7 @@
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
@@ -121,7 +122,7 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name", "ready_by_close"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
@@ -543,6 +544,7 @@ function rowsFromStore(store) {
       base_price_minor: money(item.basePriceMinor, "catalogItem.basePriceMinor"),
       pricing_unit: item.pricingUnit || "per_unit", package_qty: item.packageQty ?? null,
       unit_name: item.unitName ?? null,
+      ready_by_close: item.readyByClose === true ? true : null,
       measure_unit: item.measureUnit ?? null,
       minimum_width_milli: item.minimumWidthMilli ?? null,
       minimum_height_milli: item.minimumHeightMilli ?? null,
@@ -998,6 +1000,21 @@ function orderedBy(rows, ...columns) {
 
 export async function loadStore(database) {
   if (!database.inTransaction()) return database.snapshot(() => loadStore(database));
+  return loadCompleteStore(database, false);
+}
+
+/**
+ * The same complete graph as loadStore without the write baseline (two deep
+ * copies of the whole store) that only save() consumes. saveStore refuses such
+ * a store, so a read that later tries to write fails loudly.
+ */
+export async function loadReadOnlyStore(database) {
+  if (!database.inTransaction()) return database.snapshot(() => loadReadOnlyStore(database));
+  return loadCompleteStore(database, true);
+}
+
+/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
+async function loadCompleteStore(database, readOnly) {
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
@@ -1006,7 +1023,9 @@ export async function loadStore(database) {
     legalPenaltyGate: await loadLegalPenaltyGate(database),
     supplierPerformanceLaunchedAt: (await database.query("SELECT launched_at FROM supplier_performance_launch WHERE singleton")).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query("SELECT launched_at FROM survey_launch WHERE singleton")).rows[0]?.launched_at || null,
+    writable: !readOnly,
   });
+  if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
   Object.defineProperty(store, "listOwnCatalogItems", {
     value: (params) => listOwnCatalogItems(database, params),
@@ -1525,6 +1544,13 @@ async function readCatalogueGraph(graph, actorIds, {
   await read('platform_settings', 'WHERE singleton');
 }
 
+/** Shops whose night queue the rider map loads: an Express listing as Express
+ * reads see it, so a switched-off Add products table loads no queue. */
+export function riderExpressOwners(rows, settings) {
+  return new Set(rows.filter(row => expressFlag(settings, { express: row.express, templateData: row.template_data }))
+    .map(row => row.supplier_id));
+}
+
 // Page by a persistent random key so even an empty window can advance without
 // disclosing an excluded supplier's ID. Hydrate at most one window per request.
 export async function readRiderPickupPage(database, rider, cursor, at) {
@@ -1550,7 +1576,7 @@ export async function readRiderPickupPage(database, rider, cursor, at) {
     const graph = readGraph(database);
     // An Express listing can depend on document capabilities declared on a sibling service.
     await readCatalogueGraph(graph, [], { supplierIds: ids, ratings: false, publishedOnly: true });
-    const expressOwners = new Set(graph.loaded.supplier_catalog_items.filter(item => item.express).map(item => item.supplier_id));
+    const expressOwners = riderExpressOwners(graph.loaded.supplier_catalog_items, graph.loaded.platform_settings[0]?.settings);
     const nightShops = graph.loaded.supplier_profiles
       .filter(profile => profile.express_enabled && expressOwners.has(profile.user_id) && nightWindow(profile, at))
       .map(profile => profile.user_id);
@@ -1833,12 +1859,14 @@ const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|resc
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
 // Team home/stats retain the full adapter: their first duplicate acceptance
 // currently depends on unsorted action iteration, which an index can change.
+// The shop app's Home polls. Their targeted graph is readShopHomeGraph.
+export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
 export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
-export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname); }
+export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2970,6 +2998,55 @@ async function readOrderSubresource(database, graph, ids, pathname, { searchPara
  * Shared-device binding needs all sessions for this identity before selecting
  * a shop. No team action or PIN mutation is admitted to this read-only graph.
  */
+/**
+ * Shop app Home: /me/shop-status, /me/home-printer and /me/shop-chats for a
+ * shop owner on their own device. server.js sends team members and bound
+ * devices to the complete (read-only) graph instead, before this runs.
+ *
+ * Rows are read with the complete loader's own query and shape, filtered to:
+ * the shop's profile, service stop, settings and memberships; its money
+ * requests and whatever closes them (shopMoneyPaused); its ready verification
+ * documents (homeVerified); and the orders those handlers count or list:
+ * offers made to the shop (shopJobPerformance), orders it accepted
+ * (homePrinterStatus's weekly jobs) and its sent Express orders (the chat
+ * inbox), with those orders' clients and the chat attachments' files.
+ */
+async function readShopHomeGraph(database, graph, ids) {
+  const { loaded, read } = graph;
+  const rows = async (name, where, values) => {
+    const table = TABLES.find(row => row.name === name);
+    loaded[name] = (await database.query(orderReadQuery(table, where), values)).rows;
+  };
+  await read('platform_settings', 'WHERE singleton');
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($1::text[])', [ids]);
+  // Not read(): its profile projection adds facts the complete graph derives itself.
+  await rows('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
+  await rows('supplier_service_stops', 'WHERE supplier_id = ANY($1::text[])', [ids]);
+  await rows('shop_money_events', `WHERE supplier_id = ANY($1::text[]) OR (kind IN ('pay_confirmed','pay_offset')
+    AND data->>'requestId' IN (SELECT id FROM shop_money_events WHERE kind = 'pay_request' AND supplier_id = ANY($1::text[])))`, [ids]);
+  await rows('files', "WHERE owner_id = ANY($1::text[]) AND purpose = 'verification_document'", [ids]);
+  const accepted = ids.map(supplierId => JSON.stringify([{ state: 'accepted', supplierId }]));
+  // One branch per index: orders_shop_acceptance_supplier_idx,
+  // orders_express_events_checkout_idx and orders_supplier_state_idx.
+  await rows('orders', `WHERE id IN (
+    SELECT id FROM orders WHERE data ? 'shopAcceptance' AND data #>> '{shopAcceptance,supplierId}' = ANY($1::text[])
+    UNION ALL SELECT id FROM orders WHERE data #> '{expressOrder,events}' IS NOT NULL
+      AND data #> '{expressOrder,events}' @> ANY($2::jsonb[])
+    UNION ALL SELECT id FROM orders WHERE supplier_id = ANY($1::text[]) AND data->>'orderType' = 'express'
+      AND data #> '{expressOrder,events}' @> '[{"state":"sending"}]'::jsonb)`, [ids, accepted]);
+  await read('users', 'WHERE id = ANY($1::text[])', [[...new Set([...ids, ...loaded.orders.map(row => row.client_id)])]]);
+  const attachments = (await database.query(`SELECT DISTINCT unnest(attachment_file_ids) AS file_id
+    FROM client_shop_chat_messages WHERE supplier_id = ANY($1::text[])`, [ids])).rows.map(row => row.file_id);
+  if (attachments.length) {
+    const verification = loaded.files;
+    await rows('files', 'WHERE file_id = ANY($1::text[])', [attachments]);
+    const seen = new Set(loaded.files.map(row => row.file_id));
+    loaded.files = [...verification.filter(row => !seen.has(row.file_id)), ...loaded.files];
+  }
+  await rows('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+  return graph.finish();
+}
+
 async function readTeamRoute(graph, ids, pathname) {
   const { loaded, read } = graph;
   await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3030,6 +3107,18 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (ORDER_SUBRESOURCE_READ.test(pathname)) return readOrderSubresource(database, graph, ids, pathname, { searchParams, role });
     if (isTeamReadPath(pathname)) return readTeamRoute(graph, ids, pathname);
+    if (SHOP_HOME_READ_PATHS.has(pathname)) {
+      // The server chose this owner graph from a team/worker preflight taken
+      // before this snapshot. Recheck both here: a device bound or a team
+      // membership added since then needs the complete graph, as before.
+      const { rows: [team] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id = ANY($1::text[]) AND session_hash = $2 AND expires_at IS NOT NULL) AS bound,
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+          AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked`, [ids, sessionHash || '']);
+      if (team.bound || team.linked) return loadReadOnlyStore(database);
+      return readShopHomeGraph(database, graph, ids);
+    }
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {
       if (!loaded.user_role_memberships.some(m => ['ops_admin', 'super_admin'].includes(m.role))) return graph.finish();
       // Legacy approved shops may have no signup or listings at all.
@@ -3622,6 +3711,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     };
     present(item, "templateData", row.template_data);
     present(item, "unitName", row.unit_name);
+    present(item, "readyByClose", row.ready_by_close === true ? true : null);
     present(item, "suspendReason", row.suspend_reason);
     present(item, "suspendedAt", row.suspended_at);
     present(item, "suspendedBy", row.suspended_by);
@@ -4242,7 +4332,7 @@ function catalogHitsCte() {
              item.file_format_mode, item.active, item.sort_order, item.version,
              item.created_at, item.updated_at, item.search_text, item.search_tsv,
              item.printer_max_width_feet, item.print_layouts, item.express, item.production_time_review_reasons, item.review_status, item.review_reason, item.reviewed_at, item.reviewed_by, item.approved_snapshot,
-             item.suspend_reason, item.suspended_at, item.unit_name,
+             item.suspend_reason, item.suspended_at, item.unit_name, item.ready_by_close,
              COALESCE(item.turnaround_minutes / 60.0, item.turnaround_hours, service.standard_turnaround_minutes / 60.0, service.standard_turnaround_hours, service.turnaround_minutes / 60.0, service.turnaround_hours)::double precision
                AS effective_hours
         FROM supplier_catalog_items item
@@ -4321,6 +4411,7 @@ function catalogItemFromListRow(row) {
     pricingUnit: row.pricing_unit,
     packageQty: row.package_qty,
     ...(row.unit_name == null ? {} : { unitName: row.unit_name }),
+    ...(row.ready_by_close === true ? { readyByClose: true } : {}),
     measureUnit: row.measure_unit ?? null,
     minimumWidthMilli: row.minimum_width_milli ?? null,
     minimumHeightMilli: row.minimum_height_milli ?? null,

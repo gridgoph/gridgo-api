@@ -7,8 +7,26 @@
  * on and compares the serialized bytes.
  *
  * Takes its modules as arguments so the capture can run them from a dev copy.
+ *
+ * The routes take `now`, but public reads project shop hours at the wall
+ * clock (`isOpenNow`, `nextOpeningAt`), so the calls run with `Date` frozen at
+ * WALL_CLOCK: the Sunday afternoon in Manila when the baseline was captured,
+ * when the fixture shop is closed until Monday 08:00.
  */
-export async function v1Answers({ fixture, actors, audit, AT, routeSupplierCatalog, publicCatalogItem, defaultTaxonomy, defaultAcceptedFileFormats,
+import { mock } from "node:test";
+
+export const WALL_CLOCK = "2026-12-06T10:53:46.000Z";
+
+export async function v1Answers(modules, options) {
+  mock.timers.enable({ apis: ["Date"], now: Date.parse(WALL_CLOCK) });
+  try {
+    return await answers(modules, options);
+  } finally {
+    mock.timers.reset();
+  }
+}
+
+async function answers({ fixture, actors, audit, AT, routeSupplierCatalog, publicCatalogItem, defaultTaxonomy, defaultAcceptedFileFormats,
   defaultProductTemplates, defaultAddProductsServices }, { addProducts } = {}) {
   const s = fixture();
   s.taxonomy = defaultTaxonomy();

@@ -2970,7 +2970,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
   return createExpressDraft(store,user,{...body,selection:undefined,supplierId:choice.supplierId},id,at,{mode:'just_print_it',fareLimit:body.fareLimit});
  }
  // A printer-list read passes this same list, built once for all its cards.
- const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType},at)).find(s=>s.supplierId===body.supplierId);
+ const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType,acceptFirst},at)).find(s=>s.supplierId===body.supplierId);
  if(!shop)fail(409,'express_shop_unavailable','Choose an open Express shop.');
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
@@ -3032,7 +3032,7 @@ export function expressRouting(body,productType) {
 }
 
 /** Refusals that leave one shop off a printer read instead of failing it. */
-const EXPRESS_UNQUOTED_SHOP_ERRORS=['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit'];
+const EXPRESS_UNQUOTED_SHOP_ERRORS=['express_listing_unavailable','express_listing_configuration_required','document_capability_unavailable','express_night_capacity','express_shop_unavailable','print_layout_not_supported','artwork_file_format_not_accepted','home_printer_order_limit','express_same_day_unavailable'];
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
 export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
@@ -3044,7 +3044,7 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
  // Opted-in map reads list the offering shops while a preparation is pending.
  const pendingPreviews=forMap&&body.allowPendingPreviews===true?pendingExpressPreviews(store,user,body):[];
  const location=expressPoint(body.fulfillmentMode==='delivery'?body.dropoff:body.location);
- const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType,forMap},at);
+ const rows=expressShopList(store,user,{location,fulfillmentMode:body.fulfillmentMode,includeClosed:true,productType:body.productType,forMap,acceptFirst:body.acceptFirst===true},at);
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const quoted=[];
  // Each card is the draft builder's quote. Its shop lookup is the same list
@@ -3060,7 +3060,7 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
   const preview={...store,carts:[],cartLines:[],foundingTesters:[]};let sequence=0;
   try {
    draftShops??=expressShopList(preview,user,{location:body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):expressPoint(body.location),
-    fulfillmentMode:body.fulfillmentMode,productType:body.productType||'documents'},at);
+    fulfillmentMode:body.fulfillmentMode,productType:body.productType||'documents',acceptFirst:body.acceptFirst===true},at);
    const shopRows=()=>draftShops.filter(row=>row.supplierId===shop.supplierId).map(row=>({...row}));
    const privatePoint=store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop;
    if(pendingPreviews.length) {

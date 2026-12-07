@@ -14,6 +14,7 @@ import { productionProjection, displayProductionDayMinutes } from "./production-
 import { approvedCatalogView } from "./catalog-review-state.js";
 import { listingPrintLayouts } from "./print-layout.js";
 import { documentExpressNeedsLayout, listingExpress } from "./express.js";
+import { expressFlag } from "./add-products-express.js";
 import { coverSpineApplies } from "./hardbound-cover.js";
 import { publicShopRating } from "./shop-rating.js";
 import { resolveCategoryCode } from "./taxonomy.js";
@@ -395,7 +396,8 @@ export function catalogItemBlockers(store, item, { publicOnly = false, at, expre
   if (publicOnly) {
     // An Add products Documents or Plans table is Express-only (CEO Q7): never a regular order.
     if (!express && (item.templateData?.expressAskPrice || addProductsExpressOnly(item) || service.expressAskPriceOnly)) blockers.push("express_only");
-    if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||item.express!==true))blockers.push('home_documents_only');
+    // A switched-off Add products table reads as an earlier table (no Express flag), so a home printer shows no pin for it.
+    if(store.supplierProfiles?.some(p=>p.userId===item.supplierId&&p.homePrinter) && (item.subcategoryCode!=='document_printing'||item.pricingUnit!=='per_page'||!expressFlag(store.settings,item)))blockers.push('home_documents_only');
     if (!quoteListingVisible(store, item)) blockers.push("quote_only");
     const owner = (store.users || []).find(row => row.id === item.supplierId);
     if (!supplierAccountIsActive(owner?.accountStatus)) blockers.push("account_inactive");
