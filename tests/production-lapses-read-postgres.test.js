@@ -68,11 +68,13 @@ test('the shop lapse list is a targeted read of the caller\'s own lapses', { ski
 
 // The immutable performance launch row is set by migration. A clock pinned
 // before it and one after it cover both lapse status policies.
-for (const [when, clock] of [['before launch', at], ['after launch', Date.now() + 86400000]]) {
+// Both clocks are pinned: the fixture time and a day after the persisted launch.
+for (const when of ['before launch', 'after launch']) {
   test(`shop lapse HTTP bytes equal the complete-store route (${when})`, { skip }, async t => {
     const database = createDatabase(process.env); t.after(() => database.close());
     await setupLapses(database);
     const launch = (await database.query('SELECT launched_at FROM supplier_performance_launch')).rows[0]?.launched_at;
+    const clock = when === 'before launch' ? at : Date.parse(launch) + 86400000;
     assert.ok(launch && (when === 'before launch') === (clock < Date.parse(launch)), `launch ${launch}`);
     const old = await parityApiForTest(t, true, clock, { stableFixture: true });
     const scoped = await parityApiForTest(t, false, clock, { stableFixture: true,

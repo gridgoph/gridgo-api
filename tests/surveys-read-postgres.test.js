@@ -18,10 +18,12 @@ const answers = { fulfillmentStars: 2, fulfillmentTags: ['late'], easeStars: 4, 
 
 async function setupSurveys(database) {
   await resetDatabase(database, 'TRUNCATE users, platform_settings, voucher_campaigns, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  const store = fixture(), now = Date.now(), at = new Date(now).toISOString();
+  // Pinned to the persisted survey launch, never the host clock (see #592).
+  const launch = (await database.query('SELECT launched_at FROM survey_launch')).rows[0].launched_at;
+  const store = fixture(), now = Date.parse(launch) + 20 * 86400000, at = new Date(now).toISOString();
   const ago = days => new Date(now - days * 86400000).toISOString();
   store.settings.foundingTesterLaunchAt = '2026-01-01T00:00:00.000Z';
-  store.surveyLaunchedAt = (await database.query('SELECT launched_at FROM survey_launch')).rows[0].launched_at;
+  store.surveyLaunchedAt = launch;
   // 'other' joined before the tester launch (founding tester); 'client' after.
   store.users.find(user => user.id === 'other').createdAt = '2025-06-01T00:00:00.000Z';
   store.users.find(user => user.id === 'client').createdAt = '2026-03-01T00:00:00.000Z';
@@ -61,6 +63,7 @@ async function setupSurveys(database) {
     full.orderSurveys.find(row => row.orderId === 'dismissed').dismissedAt = at;
     await saveStore(database, full);
   });
+  return now;
 }
 
 const CALLERS = [null, 'missing', 'client', 'other', 'review_client', 'supplier', 'rider', 'ops', 'admin'];
@@ -69,9 +72,9 @@ const HEADERS = [{}, { 'x-gridgo-role': 'client' }, { 'x-gridgo-role': 'supplier
 test('the client survey list is a targeted read', { skip }, async t => {
   assert.equal(isHotReadPath(PATH), true);
   const database = createDatabase(process.env); t.after(() => database.close());
-  await setupSurveys(database);
+  const now = await setupSurveys(database);
   const { db, queries } = instrument(database);
-  const store = await loadHotReadStore(db, 'clerk_client', PATH, { at: new Date().toISOString() });
+  const store = await loadHotReadStore(db, 'clerk_client', PATH, { at: new Date(now).toISOString() });
   assert.ok(!queries.some(q => /\bFROM (notifications|audit_log|location_pings|notification_push_outbox)\b/.test(q.sql)));
   assert.ok(store.orders.every(row => row.clientId === 'client'));
   assert.ok(store.vouchers.length >= 1, 'the submitted survey reward voucher is read');
@@ -80,8 +83,7 @@ test('the client survey list is a targeted read', { skip }, async t => {
 
 test('client survey HTTP bytes equal the complete-store route', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
-  await setupSurveys(database);
-  const clock = Date.now() + 3600000;
+  const clock = await setupSurveys(database) + 3600000;
   const old = await parityApiForTest(t, true, clock, { stableFixture: true });
   const scoped = await parityApiForTest(t, false, clock, { stableFixture: true,
     planner: '-c enable_seqscan=off -c enable_bitmapscan=off -c jit=off' });
@@ -108,10 +110,10 @@ test('client survey HTTP bytes equal the complete-store route', { skip }, async 
 
 test('the client survey list answers without the complete store', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
-  await setupSurveys(database);
+  const now = await setupSurveys(database);
   // A cash order: its wallets are not part of this answer.
   await database.query(`UPDATE orders SET data = data || '{"cash": true}'::jsonb WHERE id = 'order'`);
-  const scoped = await parityApiForTest(t, false, Date.now() + 3600000, { stableFixture: true, rejectFullLoad: true });
+  const scoped = await parityApiForTest(t, false, now + 3600000, { stableFixture: true, rejectFullLoad: true });
   const response = await scoped('client', 'GET', PATH);
   assert.equal(response.status, 200, JSON.stringify(response.body));
 });
@@ -120,9 +122,9 @@ test('the client survey list answers without the complete store', { skip }, asyn
 // that gap, and home-printer orders, are seen by the snapshot itself.
 test('the client survey read rechecks the caller inside its snapshot', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
-  await setupSurveys(database);
+  const now = await setupSurveys(database);
   const complete = (await loadStore(database)).orders.length;
-  const read = (subject, options = {}) => loadHotReadStore(database, subject, PATH, { at: new Date().toISOString(), ...options });
+  const read = (subject, options = {}) => loadHotReadStore(database, subject, PATH, { at: new Date(now).toISOString(), ...options });
   const scopedCount = (await read('clerk_client')).orders.length;
   assert.ok(scopedCount < complete, 'the plain client reads the scoped graph');
   assert.equal((await read('clerk_other')).orders.length, complete, 'orders from a home printshop');
