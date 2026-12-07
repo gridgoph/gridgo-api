@@ -1884,7 +1884,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -3345,6 +3345,13 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       for (const name of ['taxonomy_categories', 'taxonomy_category_aliases', 'taxonomy_subcategories', 'taxonomy_materials', 'taxonomy_finishes']) await read(name, '');
     } else if (pathname === '/zones') await read('zones', '');
     else if (pathname === '/catalog') await read('catalog_products', '');
+    // /ops/early-access reads its own tables over SQL: the graph is the
+    // caller's identity only. Setup requests are a small table the route
+    // filters itself; review-only operators also need each supplier's row.
+    else if (pathname === '/ops/product-setup-requests') {
+      await read('product_setup_requests', '');
+      await read('users', 'WHERE id = ANY($1::text[])', [[...new Set([...ids, ...loaded.product_setup_requests.map(row => row.supplier_id)])]]);
+    }
     else if (pathname === '/ops/product-type-requests') {
       // The existing route owns validation and the public cursor contract.
       // Review-only operators filter out requests from unmarked suppliers.
