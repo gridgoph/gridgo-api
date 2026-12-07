@@ -63,6 +63,9 @@ async function setupSurveys(database) {
     full.orderSurveys.find(row => row.orderId === 'dismissed').dismissedAt = at;
     await saveStore(database, full);
   });
+  // An in-place update moves an order's row version later in the heap while
+  // its index entry keeps the old position: the list keeps heap order.
+  await database.query(`UPDATE orders SET data = data || '{}'::jsonb WHERE id = 'order'`);
   return now;
 }
 

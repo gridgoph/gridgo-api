@@ -48,6 +48,10 @@ async function setupLapses(database) {
       homePrinter: { barangay: 'Fixture district', street: 'Fixture street', starterApprovedAt: AT }, updatedAt: AT });
     await saveStore(database, store);
   });
+  // An in-place update moves a tied lapse's row version later in the heap,
+  // while its index entry keeps the old position. The complete read returns
+  // rows in heap order; the scoped read must keep that order for the tie.
+  await database.query(`UPDATE production_lapses SET data = data || '{}'::jsonb WHERE id = 'z_tie'`);
 }
 
 const CALLERS = [null, 'missing', 'client', 'other', 'supplier', 'replacement', 'rider', 'ops', 'admin',
@@ -102,7 +106,7 @@ test('the shop lapse list answers without the complete store', { skip }, async t
   const scoped = await parityApiForTest(t, false, at, { stableFixture: true, rejectFullLoad: true });
   const response = await scoped('supplier', 'GET', PATH, null, { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' } });
   assert.equal(response.status, 200, JSON.stringify(response.body));
-  assert.deepEqual(response.body.lapses.map(row => row.id), ['z_tie', 'a_tie', 'history', 'closed', 'exempt']);
+  assert.deepEqual(response.body.lapses.map(row => row.id), ['a_tie', 'z_tie', 'history', 'closed', 'exempt'], 'the tie in heap order');
 });
 
 // The server's team/device preflight ran before this snapshot. Each change made

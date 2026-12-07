@@ -3130,6 +3130,16 @@ const PLAIN_CALLER_READS = new Map([['/me/production-lapses', ['supplier']], ['/
   ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
 export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
 const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
+// The complete read returns each table in heap order and the routes keep it
+// (a stable sort's ties, an unsorted list). An index scan returns a row that
+// was updated in place at its old position, so put scoped rows back in heap
+// order. ctid is not visible through orderReadQuery's active-order view.
+async function inHeapOrder(database, table, rows) {
+  if (rows.length < 2) return;
+  const { rows: order } = await database.query(`SELECT id FROM ${table} WHERE id = ANY($1::text[]) ORDER BY ctid`, [rows.map(row => row.id)]);
+  const rank = new Map(order.map((row, n) => [row.id, n]));
+  rows.sort((a, b) => rank.get(a.id) - rank.get(b.id));
+}
 
 export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, shopId = null, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
@@ -3336,6 +3346,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       await read('orders', 'WHERE id = ANY($1::text[])', [loaded.production_lapses.map(row => row.order_id)]);
       await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
       if (hasHomePrinterFacts(loaded.orders)) return loadReadOnlyStore(database);
+      await inHeapOrder(database, 'production_lapses', loaded.production_lapses);
       return graph.finish({ supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
@@ -3348,6 +3359,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
       if (hasHomePrinterFacts(loaded.orders) || (await database.query(`SELECT 1 FROM supplier_profiles
         WHERE user_id = ANY($1::text[]) AND home_printer IS NOT NULL LIMIT 1`, [suppliers])).rowCount) return loadReadOnlyStore(database);
+      await inHeapOrder(database, 'orders', loaded.orders);
       return graph.finish({ surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');
