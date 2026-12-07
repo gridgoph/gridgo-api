@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { instrument } from './fixtures/order-reads.js';
-import { setupSaveParity, saveParityApi, saveRows } from './fixtures/save-parity.js';
+import { setupSaveParity, saveParityApi, saveRows, SAVE_AT } from './fixtures/save-parity.js';
 import { addCheckoutCart } from './fixtures/route-scope.js';
 import { AT } from './fixtures/reschedule.js';
 
@@ -153,17 +153,29 @@ test('client and selected-shop profile patches stay scoped and preserve audit an
   assert.deepEqual(await compare(false), await compare(true));
 });
 
+// SAVE_AT follows this database's migration time (launch + 2 h), so its time
+// of day is the wall clock's. A deadline in shop working time then depends on
+// when CI migrated: late at night the multi-shop line cannot make it. Pin the
+// original fixture time of day instead, Monday 12:00 Asia/Manila (04:00Z), on
+// the first such Monday not before SAVE_AT, so the launch rule still holds.
+function checkoutClock(after) {
+  let at = Date.UTC(new Date(after).getUTCFullYear(), new Date(after).getUTCMonth(), new Date(after).getUTCDate(), 4);
+  while (at < after || new Date(at).getUTCDay() !== 1) at += 86400000;
+  return at;
+}
+
 test('checkout preflight keeps successful single- and multi-shop checkout responses and money rows identical', { skip }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
+  const clockAt = checkoutClock(SAVE_AT);
   async function compare(legacyRouteScope) {
     await setupSaveParity(db);
     const payments = [
-      await addCheckoutCart(db, 'checkout_single'),
-      await addCheckoutCart(db, 'checkout_multi', { multi: true }),
+      await addCheckoutCart(db, 'checkout_single', { at: clockAt }),
+      await addCheckoutCart(db, 'checkout_multi', { multi: true, at: clockAt }),
     ];
     let log = '';
-    const api = await saveParityApi(t, false, { legacyRouteScope, traceLoads: true, onOutput: text => { log += text; } });
+    const api = await saveParityApi(t, false, { legacyRouteScope, traceLoads: true, clockAt, onOutput: text => { log += text; } });
     const responses = [];
     for (const [index, cartId] of ['checkout_single', 'checkout_multi'].entries()) {
       const path = `/me/carts/${cartId}/checkout`;
