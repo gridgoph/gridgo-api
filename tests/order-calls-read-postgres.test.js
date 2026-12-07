@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
+import { createHash } from 'node:crypto';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { isHotReadPath, isOrderCallsListPath, loadOrderCallsReadStore, loadStore, orderCallsRead, saveStore } from '../src/postgres-store.js';
 import { callSweepNeeded } from '../src/call-sweeps.js';
@@ -79,6 +80,10 @@ test('the call list graph is one bounded snapshot and cannot be saved', { skip }
   assert.deepEqual(orderCallsRead(store).calls.map(call => call.caller_id).sort(), ['rider', 'supplier', 'supplier']);
   assert.equal(orderCallsRead(store).userId, 'supplier');
   await assert.rejects(database.transaction(() => saveStore(database, store)), /read-only/);
+  await database.query(`INSERT INTO shop_worker_sessions(shop_id,user_id,session_hash,failed_attempts,expires_at,updated_at)
+    VALUES ('supplier','supplier',$1,0,$2,$2)`, [createHash('sha256').update('session_bound').digest('hex'), AT]);
+  assert.deepEqual(await loadOrderCallsReadStore(database, 'clerk_supplier', '/orders/a_active/calls',
+    { at: AT, sessionHash: createHash('sha256').update('session_bound').digest('hex'), sweepNeeded: async () => false }), { fallback: true }, 'bound device');
   for (const [subject, why] of [['clerk_teammate', 'team member'], ['clerk_nobody', 'unknown subject']]) {
     assert.deepEqual(await loadOrderCallsReadStore(database, subject, '/orders/a_active/calls',
       { at: AT, sweepNeeded: async () => false }), { fallback: true }, why);
@@ -109,6 +114,15 @@ test('call list HTTP bytes equal the locked complete-store route', { skip }, asy
     count++;
   }
   assert.ok(answered >= 4, `${answered} non-empty call lists compared`);
+  // A bound shop device (worker session for this Clerk session) takes the locked route.
+  await database.query(`INSERT INTO shop_worker_sessions(shop_id,user_id,session_hash,failed_attempts,expires_at,updated_at)
+    VALUES ('supplier','supplier',$1,0,$2,$2)`, [createHash('sha256').update('session_supplier').digest('hex'), AT]);
+  for (const headers of ROLE_HEADERS) {
+    const expected = await old('supplier', 'GET', '/orders/a_active/calls', null, { raw: true, headers });
+    const actual = await scoped('supplier', 'GET', '/orders/a_active/calls', null, { raw: true, headers });
+    assert.deepEqual({ status: actual.status, body: actual.body }, { status: expected.status, body: expected.body }, `bound ${JSON.stringify(headers)}`);
+  }
+  await database.query('DELETE FROM shop_worker_sessions');
   assert.deepEqual(await comparable(database), before, 'neither read wrote anything');
   t.diagnostic(`${count} exact HTTP comparisons, ${answered} with calls`);
 });

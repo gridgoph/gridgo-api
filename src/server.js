@@ -3119,11 +3119,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // is due to end or the caller needs the complete graph (see
     // loadOrderCallsReadStore); then it runs again as the locked mutation.
     if (req.gridgoLockFreeCallsRead) {
-      const sub = (await verifiedClerkClaimsFor(req))?.claims?.sub;
-      if (!sub || req.headers['x-gridgo-worker-token']) throw new RetryUnderDomainLock();
+      const claims = (await verifiedClerkClaimsFor(req))?.claims;
+      if (!claims?.sub || req.headers['x-gridgo-worker-token']) throw new RetryUnderDomainLock();
       const at = now();
-      const callsStore = await timeRequestPhase("load", () => loadOrderCallsReadStore(database, sub, pathname, {
-        at, sessionHash: hotReadOptions.sessionHash, sweepNeeded: () => callSweepNeeded(database, at) }));
+      const sessionHash = claims.sid ? crypto.createHash('sha256').update(claims.sid).digest('hex') : null;
+      const callsStore = await timeRequestPhase("load", () => loadOrderCallsReadStore(database, claims.sub, pathname, {
+        at, sessionHash, sweepNeeded: () => callSweepNeeded(database, at) }));
       if (callsStore.fallback) throw new RetryUnderDomainLock();
       req.gridgoCallsStore = callsStore;
     }
