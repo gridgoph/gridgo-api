@@ -1267,6 +1267,53 @@ export async function loadCallPolicyStore(database, calls) {
   });
 }
 
+const ORDER_CALLS_LIST = /^\/orders\/([^/]+)\/calls$/;
+export const isOrderCallsListPath = pathname => ORDER_CALLS_LIST.test(pathname);
+const ORDER_CALLS_READ = Symbol('orderCallsRead');
+/** The facts a lock-free GET /orders/:id/calls answered from, or null. */
+export const orderCallsRead = store => store?.[ORDER_CALLS_READ] || null;
+
+/** GET /orders/:id/calls without the domain lock or the complete graph.
+ *
+ * One repeatable-read snapshot holds the caller's identity, the order, the
+ * caller's calls on it and every fact callParty needs for each call party
+ * (loadCallPolicyStore's tables), plus `sweepNeeded`: the call timer's own
+ * probe, run in that snapshot. The locked route ends due calls before it
+ * answers; when the probe finds any, or the caller is a team member or a bound
+ * device, the result says `fallback` and the request runs the locked route.
+ */
+export async function loadOrderCallsReadStore(database, clerkSubject, pathname, { at, sessionHash = null, sweepNeeded }) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
+    const ids = loaded.users.map(row => row.id);
+    if (!ids.length) return { fallback: true };
+    const { rows: [team] } = await database.query(`SELECT
+      EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+        AND (shop_id<>user_id OR status<>'active' OR role<>'owner')) AS team,
+      EXISTS (SELECT 1 FROM shop_worker_sessions WHERE user_id = ANY($1::text[])
+        AND session_hash=$2 AND expires_at IS NOT NULL) AS bound`, [ids, sessionHash || '']);
+    if (team.team || team.bound || await sweepNeeded()) return { fallback: true };
+    const [, orderId] = ORDER_CALLS_LIST.exec(pathname);
+    await read('orders', 'WHERE id = $1', [orderId]);
+    await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+    // The route's own query, for the identity the route answers as.
+    const calls = (await database.query(`SELECT * FROM order_calls WHERE order_id = $1
+      AND (caller_id = $2 OR callee_id = $2)
+      ORDER BY (state IN ('ringing','accepted')) DESC, created_at DESC LIMIT 100`, [orderId, ids[0]])).rows;
+    const people = [...new Set([...ids, ...calls.flatMap(call => [call.caller_id, call.callee_id]),
+      ...loaded.orders.flatMap(order => [order.client_id, order.supplier_id, order.rider_id])].filter(Boolean))];
+    await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [people]);
+    const userIds = [...new Set([...people, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await readIdentity(graph, userIds);
+    await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    await read('platform_settings', 'WHERE singleton');
+    const store = graph.finish();
+    store[ORDER_CALLS_READ] = { at, userId: ids[0], calls };
+    return store;
+  });
+}
+
 /** Group timer policy only. All selections inherit the compatibility decoder's
  * removed-order/basket visibility. Terminal groups can still have order-state,
  * replacement, refund or push work, so they are not filtered by group state.

@@ -45,7 +45,7 @@ export async function setupReadParity(database) {
 }
 
 // Test-only dispatcher bypass and clock; production has no baseline switch.
-export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false, rejectFullLoad = false } = {}) {
+export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false, rejectFullLoad = false, callSweep = true } = {}) {
   const hook = `
     import { registerHooks } from 'node:module';
     import { execFileSync } from 'node:child_process';
@@ -68,9 +68,16 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
           .replace('setInterval(sweepDispatchOffers, 1000)', 'setInterval(() => {}, 3600000)')
           .replaceAll('await fileRetention.reconcile();', '').replace('void runFileRetention();', '') };
       }
+      if (${!callSweep} && path === 'src/server.js') {
+        // Due calls stay due until a request ends them.
+        const source = String(result.source).replace('setInterval(sweepCalls, 1000)', 'setInterval(() => {}, 3600000)');
+        if (source === String(result.source)) throw new Error('Call sweep stop was not installed');
+        result = { ...result, source };
+      }
       ${full ? `if (path === 'src/postgres-store.js') {
         const source = String(result.source).replace(/export function isHotReadPath\\(pathname\\) \\{[^}]+\\}/,
           'export function isHotReadPath() { return false; }')
+          .replace(/export const isOrderCallsListPath = [^;]+;/, 'export const isOrderCallsListPath = () => false;')
           .replace(/export function isFilePreviewReadPath\\(method, pathname\\) \\{[^}]+\\}/,
             'export function isFilePreviewReadPath() { return false; }')
           .replace('export async function loadExpressReadStore(database, clerkSubject, pathname, fileInputs, context) {',

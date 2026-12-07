@@ -393,7 +393,7 @@ import {
   loadDeliveryStore,
   loadPushDeliveryStore,
   isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
+  readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -415,7 +415,7 @@ import {
   saveDeviceTokenStore,
   saveStore,
 } from "./postgres-store.js";
-import { sweepCallLifecycle, purgeCallHistory } from './call-sweeps.js';
+import { sweepCallLifecycle, purgeCallHistory, callSweepNeeded } from './call-sweeps.js';
 import { sweepExpressGroups } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
@@ -3115,7 +3115,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
       }
     }
-    let store = await timeRequestPhase("load", async () => uploadIntake
+    // GET /orders/:id/calls answers lock-free from one snapshot unless a call
+    // is due to end or the caller needs the complete graph (see
+    // loadOrderCallsReadStore); then it runs again as the locked mutation.
+    if (req.gridgoLockFreeCallsRead) {
+      const sub = (await verifiedClerkClaimsFor(req))?.claims?.sub;
+      if (!sub || req.headers['x-gridgo-worker-token']) throw new RetryUnderDomainLock();
+      const at = now();
+      const callsStore = await timeRequestPhase("load", () => loadOrderCallsReadStore(database, sub, pathname, {
+        at, sessionHash: hotReadOptions.sessionHash, sweepNeeded: () => callSweepNeeded(database, at) }));
+      if (callsStore.fallback) throw new RetryUnderDomainLock();
+      req.gridgoCallsStore = callsStore;
+    }
+    let store = req.gridgoCallsStore || await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
       : inboxRead ? await loadInboxStore(database, notificationClaims?.claims?.sub || null, {
         limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || clientContext.role,
@@ -3135,7 +3147,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
+    if (!inboxRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3898,7 +3910,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
     }
 
-    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
+    const callsRead = orderCallsRead(store);
+    if (callsRead && callsRead.userId !== user?.id) throw new RetryUnderDomainLock();
+    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now, callsRead })) return;
 
     if (await routeClientShopChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
     if (await routePickupChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) {
@@ -9146,6 +9160,18 @@ function dispatchRequest(req, res, expectContinue = false) {
     void handleRequest(req, res).catch((error) => {
       if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
       req.gridgoLockFreeRead = false;
+      dispatchDomainMutation(req, res, pathname);
+    });
+    return;
+  }
+  // A call list poll answers from one snapshot without the domain lock; one
+  // that finds a call to end runs again, whole, as the locked mutation.
+  if (req.method === "GET" && isOrderCallsListPath(pathname)) {
+    req.gridgoLockFreeCallsRead = true;
+    void handleRequest(req, res).catch((error) => {
+      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+      req.gridgoLockFreeCallsRead = false;
+      req.gridgoCallsStore = null;
       dispatchDomainMutation(req, res, pathname);
     });
     return;

@@ -144,7 +144,9 @@ export function parseCallSignal(body) {
     sdpMid: body.sdpMid ?? null, sdpMLineIndex: body.sdpMLineIndex ?? null } };
 }
 
-export async function routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId, now }) {
+/** `callsRead` (GET list only): the lock-free snapshot it answers from. Its
+ * timer probe found no call to end, so reconcileCalls would change nothing. */
+export async function routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId, now, callsRead = null }) {
   const match = ROUTE.exec(pathname);
   if (!match) return false;
   if (!["GET", "POST"].includes(req.method)) return fail(send, res, 405, "method_not_allowed");
@@ -152,14 +154,14 @@ export async function routeOrderCalls({ req, res, pathname, user, store, databas
   const [, orderId, callId, action] = match;
   const order = store.orders.find(o => o.id === orderId);
   if (!order) return fail(send, res, 404, "order_not_found");
-  // GET also owns the mutation lock: timeout reconciliation must commit before returning state.
-  const at = now();
+  // Otherwise GET also owns the mutation lock: timeout reconciliation must commit before returning state.
+  const at = callsRead?.at ?? now();
   if (!["delivery", "pickup"].some(pair => callParty(user, order, store, pair))) return fail(send, res, 403, "forbidden");
-  if (await reconcileCalls(database, store, { createId, at })) await save(store);
+  if (!callsRead && await reconcileCalls(database, store, { createId, at })) await save(store);
   res.setHeader("Cache-Control", "no-store");
   if (!callId) {
     if (req.method === "GET") {
-      const rows = await database.query(`SELECT * FROM order_calls WHERE order_id = $1
+      const rows = callsRead ? { rows: callsRead.calls } : await database.query(`SELECT * FROM order_calls WHERE order_id = $1
         AND (caller_id = $2 OR callee_id = $2)
         ORDER BY (state IN ('ringing','accepted')) DESC, created_at DESC LIMIT 100`, [order.id, user.id]);
       const calls = rows.rows.filter(c => currentParties(c, order, store) && callParty(user, order, store, c.pair)
