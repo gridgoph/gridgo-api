@@ -54,6 +54,8 @@ import { quoteRequestTables, emptyQuoteRequestStore, quoteRequestRows, loadQuote
 
 const BASELINE = Symbol("postgresStoreBaseline");
 const notificationReadStores = new WeakSet();
+/** True for every projection graph that saveStore refuses. */
+export const isReadOnlyStore = store => notificationReadStores.has(store);
 const completeDomainTransactions = new WeakMap();
 
 function without(record, keys) {
@@ -1277,12 +1279,15 @@ export const orderCallsRead = store => store?.[ORDER_CALLS_READ] || null;
  *
  * One repeatable-read snapshot holds the caller's identity, the order, the
  * caller's calls on it and every fact callParty needs for each call party
- * (loadCallPolicyStore's tables), plus `sweepNeeded`: the call timer's own
+ * (loadCallPolicyStore's tables), plus `sweepProbe`: the call timer's own
  * probe, run in that snapshot. The locked route ends due calls before it
- * answers; when the probe finds any, or the caller is a team member or a bound
- * device, the result says `fallback` and the request runs the locked route.
+ * answers. The result says `fallback`, and the request runs the locked route,
+ * when the probe finds a call due at `at`, or the caller is not plain: a team
+ * member, a bound device, review data or any Operations/Super Admin
+ * membership (review-only views). `due` lets the handler repeat the probe at
+ * its own decision time.
  */
-export async function loadOrderCallsReadStore(database, clerkSubject, pathname, { at, sessionHash = null, sweepNeeded }) {
+export async function loadOrderCallsReadStore(database, clerkSubject, pathname, { at, sessionHash = null, sweepProbe }) {
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
@@ -1292,8 +1297,12 @@ export async function loadOrderCallsReadStore(database, clerkSubject, pathname, 
       EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
         AND (shop_id<>user_id OR status<>'active' OR role<>'owner')) AS team,
       EXISTS (SELECT 1 FROM shop_worker_sessions WHERE user_id = ANY($1::text[])
-        AND session_hash=$2 AND expires_at IS NOT NULL) AS bound`, [ids, sessionHash || '']);
-    if (team.team || team.bound || await sweepNeeded()) return { fallback: true };
+        AND session_hash=$2 AND expires_at IS NOT NULL) AS bound,
+      EXISTS (SELECT 1 FROM user_role_memberships WHERE user_id = ANY($1::text[])
+        AND role IN ('ops_admin','super_admin')) AS staff`, [ids, sessionHash || '']);
+    if (team.team || team.bound || team.staff || loaded.users.some(row => row.review_data)) return { fallback: true };
+    const due = await sweepProbe();
+    if (due(at)) return { fallback: true };
     const [, orderId] = ORDER_CALLS_LIST.exec(pathname);
     await read('orders', 'WHERE id = $1', [orderId]);
     await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
@@ -1309,7 +1318,7 @@ export async function loadOrderCallsReadStore(database, clerkSubject, pathname, 
     await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [userIds]);
     await read('platform_settings', 'WHERE singleton');
     const store = graph.finish();
-    store[ORDER_CALLS_READ] = { at, userId: ids[0], calls };
+    store[ORDER_CALLS_READ] = { due, userId: ids[0], calls };
     return store;
   });
 }
@@ -3112,7 +3121,17 @@ async function readTeamRoute(graph, ids, pathname) {
   return graph.finish();
 }
 
-export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
+// Reads answered from a scoped graph only for the plain caller each one is
+// for: one identity acting in its default role, with no review data, review-only
+// Operations view, shop team or device binding, or home-printer facts. Every
+// other caller reads the complete read-only graph. The server's team/worker
+// preflight ran before this snapshot, so all of these are rechecked inside it.
+const PLAIN_CALLER_READS = new Map([['/me/production-lapses', ['supplier']], ['/me/surveys', ['client']],
+  ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
+export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
+const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
+
+export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, shopId = null, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -3138,6 +3157,23 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
     await readIdentityPolicy(graph, ids);
     if (linkedOwner && loaded.user_role_memberships.some(row => row.role !== 'client')) return loadStore(database);
+    const plainRoles = PLAIN_CALLER_READS.get(pathname);
+    if (plainRoles && ids.length) {
+      const caller = loaded.users[0];
+      const { rows: [facts] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id = ANY($1::text[]) AND session_hash = $2 AND expires_at IS NOT NULL) AS bound,
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+          AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked,
+        EXISTS (SELECT 1 FROM supplier_profiles WHERE user_id = ANY($1::text[]) AND home_printer IS NOT NULL) AS home`,
+      [ids, sessionHash || '']);
+      const plain = ids.length === 1 && !caller.review_data && plainRoles.includes(caller.role) && (!role || role === caller.role)
+        && (!shopId || shopId === caller.id) && !facts.bound && !facts.linked && !facts.home
+        && !isTestOperationsUser(graph.finish(), caller.id);
+      if (!plain) return loadReadOnlyStore(database);
+      // The caller's own active owner row, if any: the shop actor resolves from it.
+      await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
+    }
     if (preview) {
       await read('files', 'WHERE file_id = $1', [pathname.split('/')[2]]);
       // Review-only filtering can follow nested, historical organization
@@ -3299,6 +3335,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       await read('production_lapses', 'WHERE supplier_id = ANY($1::text[])', [ids]);
       await read('orders', 'WHERE id = ANY($1::text[])', [loaded.production_lapses.map(row => row.order_id)]);
       await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+      if (hasHomePrinterFacts(loaded.orders)) return loadReadOnlyStore(database);
       return graph.finish({ supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
@@ -3307,6 +3344,10 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       // (tester missions and rewards) plus every survey row of the client and
       // its reward voucher, and the survey launch time.
       await readClientHomeGraph(graph, ids, { surveys: true });
+      // The response privacy masks names around a home printshop's orders.
+      const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
+      if (hasHomePrinterFacts(loaded.orders) || (await database.query(`SELECT 1 FROM supplier_profiles
+        WHERE user_id = ANY($1::text[]) AND home_printer IS NOT NULL LIMIT 1`, [suppliers])).rowCount) return loadReadOnlyStore(database);
       return graph.finish({ surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');

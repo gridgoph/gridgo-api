@@ -4,7 +4,9 @@ import pg from 'pg';
 import { createHash } from 'node:crypto';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { isHotReadPath, isOrderCallsListPath, loadOrderCallsReadStore, loadStore, orderCallsRead, saveStore } from '../src/postgres-store.js';
-import { callSweepNeeded } from '../src/call-sweeps.js';
+import { callSweepProbe } from '../src/call-sweeps.js';
+import { reconcileCalls } from '../src/order-calls.js';
+import http from 'node:http';
 import { instrument } from './fixtures/order-reads.js';
 import { parityApiForTest } from './fixtures/read-parity.js';
 import { AT } from './fixtures/reschedule.js';
@@ -73,7 +75,7 @@ test('the call list graph is one bounded snapshot and cannot be saved', { skip }
   await setupCalls(database);
   const { db, queries } = instrument(database);
   const store = await loadOrderCallsReadStore(db, 'clerk_supplier', '/orders/a_active/calls',
-    { at: AT, sweepNeeded: () => callSweepNeeded(db, AT) });
+    { at: AT, sweepProbe: () => callSweepProbe(db) });
   assert.ok(!queries.some(q => /\bFROM (notifications|audit_log|location_pings|notification_push_outbox)\b/.test(q.sql)));
   assert.ok(queries.every(q => /\bWHERE\b|^(BEGIN|COMMIT|ROLLBACK)/.test(q.sql.trim())), queries.map(q => q.sql).join('\n'));
   assert.deepEqual(store.orders.map(row => row.id), ['a_active']);
@@ -83,13 +85,21 @@ test('the call list graph is one bounded snapshot and cannot be saved', { skip }
   await database.query(`INSERT INTO shop_worker_sessions(shop_id,user_id,session_hash,failed_attempts,expires_at,updated_at)
     VALUES ('supplier','supplier',$1,0,$2,$2)`, [createHash('sha256').update('session_bound').digest('hex'), AT]);
   assert.deepEqual(await loadOrderCallsReadStore(database, 'clerk_supplier', '/orders/a_active/calls',
-    { at: AT, sessionHash: createHash('sha256').update('session_bound').digest('hex'), sweepNeeded: async () => false }), { fallback: true }, 'bound device');
+    { at: AT, sessionHash: createHash('sha256').update('session_bound').digest('hex'), sweepProbe: async () => () => false }), { fallback: true }, 'bound device');
   for (const [subject, why] of [['clerk_teammate', 'team member'], ['clerk_nobody', 'unknown subject']]) {
     assert.deepEqual(await loadOrderCallsReadStore(database, subject, '/orders/a_active/calls',
-      { at: AT, sweepNeeded: async () => false }), { fallback: true }, why);
+      { at: AT, sweepProbe: async () => () => false }), { fallback: true }, why);
   }
   assert.deepEqual(await loadOrderCallsReadStore(database, 'clerk_supplier', '/orders/a_active/calls',
-    { at: AT, sweepNeeded: async () => true }), { fallback: true }, 'a due call');
+    { at: AT, sweepProbe: async () => () => true }), { fallback: true }, 'a due call');
+  // Review data, and any Operations/Super Admin membership (a review-only view),
+  // are read in the snapshot itself: the server's earlier checks are not trusted.
+  assert.deepEqual(await loadOrderCallsReadStore(database, 'clerk_review_rider', '/orders/review/calls',
+    { at: AT, sweepProbe: async () => () => false }), { fallback: true }, 'review-marked caller');
+  await database.query(`INSERT INTO user_role_memberships(user_id, role, created_at) VALUES ('rider', 'ops_admin', $1)`, [AT]);
+  assert.deepEqual(await loadOrderCallsReadStore(database, 'clerk_rider', '/orders/a_active/calls',
+    { at: AT, sweepProbe: async () => () => false }), { fallback: true }, 'a participant who gained an Operations membership');
+  await database.query(`DELETE FROM user_role_memberships WHERE user_id = 'rider' AND role = 'ops_admin'`);
 });
 
 // Every caller, role header and order: the same status and bytes as the
@@ -123,6 +133,24 @@ test('call list HTTP bytes equal the locked complete-store route', { skip }, asy
     assert.deepEqual({ status: actual.status, body: actual.body }, { status: expected.status, body: expected.body }, `bound ${JSON.stringify(headers)}`);
   }
   await database.query('DELETE FROM shop_worker_sessions');
+  // A body the locked dispatcher refuses is refused the same way.
+  // An oversized upload is answered, then reset, mid-body: keep what arrived.
+  const rawGet = body => (origin, authorization) => new Promise(resolve => {
+    let answer = null;
+    const req = http.request(`${origin}/orders/a_active/calls`, { method: 'GET', headers: { ...authorization, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
+      answer = { status: res.statusCode, body: '' };
+      res.on('data', chunk => { answer.body += chunk; }); res.on('end', () => resolve(answer));
+    });
+    req.on('error', error => resolve(answer || { error: error.code }));
+    req.end(body);
+  });
+  for (const [label, body] of [['invalid JSON', '{'], ['over 1 MiB', JSON.stringify({ pad: 'x'.repeat(1024 * 1024) })]]) {
+    const expected = await old('rider', 'GET', '/orders/a_active/calls', null, { sendRequest: rawGet(body) });
+    const actual = await scoped('rider', 'GET', '/orders/a_active/calls', null, { sendRequest: rawGet(body) });
+    assert.deepEqual(actual, expected, label);
+    assert.equal(JSON.parse(expected.body).error, label === 'invalid JSON' ? 'invalid_json' : 'request_body_too_large', label);
+    t.diagnostic(`${label}: ${expected.status} ${String(expected.body).slice(0, 120)}`);
+  }
   assert.deepEqual(await comparable(database), before, 'neither read wrote anything');
   t.diagnostic(`${count} exact HTTP comparisons, ${answered} with calls`);
 });
@@ -178,4 +206,50 @@ test('a due call is ended under the lock with the same answer and writes', { ski
     assert.deepEqual(await comparable(database), expectedRows, `${who}: committed call state and notices`);
     assert.equal(expectedRows.calls.find(call => call.id === ringing).state, 'missed', who);
   }
+});
+
+// Ending a call updates and deletes rows: reconciliation refuses any read-only
+// graph or snapshot before it writes, whatever path reaches it.
+test('call reconciliation refuses a read-only graph or snapshot before writing', { skip }, async t => {
+  const database = createDatabase(process.env); t.after(() => database.close());
+  await setupCalls(database);
+  await database.query(`INSERT INTO order_calls
+    (order_id,pair,rider_id,caller_id,callee_id,caller_role,callee_role,state,created_at,ring_expires_at,caller_seen_at,callee_seen_at)
+    VALUES ('a_active','pickup','rider','supplier','rider','supplier','rider','ringing',$1,$2,$1,$1)`, [ago(45), ago(15)]);
+  const before = await comparable(database);
+  const scoped = await loadOrderCallsReadStore(database, 'clerk_supplier', '/orders/a_active/calls', { at: AT, sweepProbe: async () => () => false });
+  await assert.rejects(database.transaction(() => reconcileCalls(database, scoped, { createId: () => 'x', at: AT })), /write transaction/);
+  await assert.rejects(database.snapshot(async () => reconcileCalls(database, await loadStore(database), { createId: () => 'x', at: AT })), /write transaction/);
+  assert.deepEqual(await comparable(database), before, 'nothing was ended');
+});
+
+// The handler decides at its own time, after the snapshot: a ringing call whose
+// deadline passes between the snapshot and the handler is ended under the lock,
+// exactly as the original route ends it.
+test('a call that becomes due after the snapshot is ended before the answer', { skip }, async t => {
+  const database = createDatabase(process.env); t.after(() => database.close());
+  await setupCalls(database);
+  const deadline = new Date(at + 50).toISOString();
+  const ringing = (await database.query(`INSERT INTO order_calls
+    (order_id,pair,rider_id,caller_id,callee_id,caller_role,callee_role,state,created_at,ring_expires_at,caller_seen_at,callee_seen_at)
+    VALUES ('a_active','pickup','rider','supplier','rider','supplier','rider','ringing',$1,$2,$1,$1) RETURNING id`, [ago(29), deadline])).rows[0].id;
+  const reset = async () => {
+    await database.query(`UPDATE order_calls SET state='ringing', ended_at=NULL WHERE id=$1`, [ringing]);
+    await database.query(`DELETE FROM notifications WHERE data->>'callId'=$1 OR type='order_call_activity'`, [ringing]);
+  };
+  // Both children: no timer, and the clock moves to +100 ms when the call
+  // handler is entered (after the lock-free snapshot was read at +0 ms).
+  const step = ['src/order-calls.js', '  const match = ROUTE.exec(pathname);\n  if (!match) return false;',
+    `  const match = ROUTE.exec(pathname);\n  if (!match) return false;\n  globalThis.__parityNow = ${at + 100};`];
+  const old = await parityApiForTest(t, true, at, { stableFixture: true, callSweep: false, transforms: [step] });
+  const scoped = await parityApiForTest(t, false, at, { stableFixture: true, callSweep: false, transforms: [step] });
+  await reset();
+  const expected = await old('rider', 'GET', '/orders/a_active/calls', null, { raw: true });
+  const expectedRows = await comparable(database);
+  assert.equal(expectedRows.calls.find(call => call.id === ringing).state, 'missed');
+  await reset();
+  const actual = await scoped('rider', 'GET', '/orders/a_active/calls', null, { raw: true });
+  assert.equal(actual.status, expected.status);
+  assert.equal(actual.body, expected.body);
+  assert.deepEqual(await comparable(database), expectedRows, 'committed call state and notices');
 });

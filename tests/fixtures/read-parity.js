@@ -45,7 +45,9 @@ export async function setupReadParity(database) {
 }
 
 // Test-only dispatcher bypass and clock; production has no baseline switch.
-export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false, rejectFullLoad = false, callSweep = true } = {}) {
+// `transforms`: [path, search, replacement] source edits for a test hook;
+// each must apply. A hook may move the frozen clock with globalThis.__parityNow.
+export function readParityEnv(full, at, { sourceRef = null, planner = null, stableFixture = false, timing = false, rejectFullLoad = false, callSweep = true, transforms = [] } = {}) {
   const hook = `
     import { registerHooks } from 'node:module';
     import { execFileSync } from 'node:child_process';
@@ -53,8 +55,8 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
     import { relative } from 'node:path';
     ${timing ? '' : `const NativeDate = Date;
     globalThis.Date = class extends NativeDate {
-      constructor(...args) { super(...(args.length ? args : [${at}])); }
-      static now() { return ${at}; }
+      constructor(...args) { super(...(args.length ? args : [globalThis.__parityNow ?? ${at}])); }
+      static now() { return globalThis.__parityNow ?? ${at}; }
     };`}
     registerHooks({ load(url, context, next) {
       const path = url.startsWith('file:') ? relative(process.cwd(), fileURLToPath(url)) : '';
@@ -72,6 +74,11 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
         // Due calls stay due until a request ends them.
         const source = String(result.source).replace('setInterval(sweepCalls, 1000)', 'setInterval(() => {}, 3600000)');
         if (source === String(result.source)) throw new Error('Call sweep stop was not installed');
+        result = { ...result, source };
+      }
+      for (const [file, search, replacement] of ${JSON.stringify(transforms)}) if (path === file) {
+        const source = String(result.source).replace(search, replacement);
+        if (source === String(result.source)) throw new Error('Test transform was not installed: ' + search);
         result = { ...result, source };
       }
       ${full ? `if (path === 'src/postgres-store.js') {

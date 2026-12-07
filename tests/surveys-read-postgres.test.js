@@ -7,6 +7,7 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, id } from './fixtures/reschedule.js';
 import { instrument } from './fixtures/order-reads.js';
 import { parityApiForTest } from './fixtures/read-parity.js';
+import { createHash } from 'node:crypto';
 
 // GET /me/surveys reads the client's own orders, surveys, tester facts and
 // reward vouchers instead of the complete store, with the same answer.
@@ -44,8 +45,13 @@ async function setupSurveys(database) {
   order('dismissed', 'client', 'completed', 3);
   order('older', 'client', 'completed', 12);
   order('in_production', 'client', 'production', 0, { issueWindowOpenedAt: undefined, issueWindowExpiresAt: undefined });
-  order('tester_open', 'other', 'issue_window_open', 0);
-  order('tester_submitted', 'other', 'completed', 1);
+  // The founding tester's orders come from a home printshop: the response
+  // privacy masks its names, so that client reads the complete graph.
+  order('tester_open', 'other', 'issue_window_open', 0, { supplierId: 'replacement' });
+  order('tester_submitted', 'other', 'completed', 1, { supplierId: 'replacement' });
+  Object.assign(store.supplierProfiles.find(row => row.userId === 'replacement'), { shopName: 'Fixture home shop',
+    shop: { lat: 7.1, lng: 125.6, label: 'Fixture private address' },
+    homePrinter: { barangay: 'Fixture district', street: 'Fixture street', starterApprovedAt: at } });
   await database.transaction(() => saveStore(database, store));
   await database.transaction(async () => {
     const full = await loadStore(database);
@@ -103,7 +109,38 @@ test('client survey HTTP bytes equal the complete-store route', { skip }, async 
 test('the client survey list answers without the complete store', { skip }, async t => {
   const database = createDatabase(process.env); t.after(() => database.close());
   await setupSurveys(database);
+  // A cash order: its wallets are not part of this answer.
+  await database.query(`UPDATE orders SET data = data || '{"cash": true}'::jsonb WHERE id = 'order'`);
   const scoped = await parityApiForTest(t, false, Date.now() + 3600000, { stableFixture: true, rejectFullLoad: true });
   const response = await scoped('client', 'GET', PATH);
   assert.equal(response.status, 200, JSON.stringify(response.body));
+});
+
+// The server's team/device preflight ran before this snapshot. Changes made in
+// that gap, and home-printer orders, are seen by the snapshot itself.
+test('the client survey read rechecks the caller inside its snapshot', { skip }, async t => {
+  const database = createDatabase(process.env); t.after(() => database.close());
+  await setupSurveys(database);
+  const complete = (await loadStore(database)).orders.length;
+  const read = (subject, options = {}) => loadHotReadStore(database, subject, PATH, { at: new Date().toISOString(), ...options });
+  const scopedCount = (await read('clerk_client')).orders.length;
+  assert.ok(scopedCount < complete, 'the plain client reads the scoped graph');
+  assert.equal((await read('clerk_other')).orders.length, complete, 'orders from a home printshop');
+  const hash = createHash('sha256').update('session_gap').digest('hex');
+  for (const [label, change, undo, options] of [
+    ['joined a shop', "INSERT INTO shop_memberships(shop_id, user_id, role, status, created_at, updated_at) VALUES ('supplier', 'client', 'staff', 'active', now(), now())",
+      "DELETE FROM shop_memberships WHERE user_id = 'client'"],
+    ['device bound', `INSERT INTO shop_worker_sessions(shop_id, user_id, session_hash, failed_attempts, expires_at, updated_at) VALUES ('supplier', 'client', '${hash}', 0, now(), now())`,
+      'DELETE FROM shop_worker_sessions', { sessionHash: hash }],
+    ['review data', "UPDATE users SET review_data = true WHERE id = 'client'", "UPDATE users SET review_data = false WHERE id = 'client'"],
+    ['acting as a shop', null, null, { role: 'supplier' }],
+  ]) {
+    if (change) await database.query(change);
+    try {
+      assert.equal((await read('clerk_client', options)).orders.length, complete, label);
+    } finally {
+      if (undo) await database.query(undo);
+    }
+  }
+  assert.equal((await read('clerk_client')).orders.length, scopedCount, 'plain again');
 });
