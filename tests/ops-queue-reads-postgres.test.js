@@ -25,6 +25,7 @@ async function setupQueues(database) {
     }
     await saveStore(database, store);
   });
+  await database.query('DELETE FROM early_access_email_outbox');
   await database.query('DELETE FROM early_access_signups');
   for (const [n, app, status] of [[1, 'customer', 'pending'], [2, 'shop', 'pending'], [3, 'customer', 'granted'], [4, 'customer', 'pending']]) {
     const stamp = new Date(at - n * 60000).toISOString(), granted = status === 'granted';
