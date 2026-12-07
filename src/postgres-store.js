@@ -1884,7 +1884,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/production-lapses', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -1900,8 +1900,8 @@ export const isPersonalClientReadPath = pathname => ORDER_DETAIL_READ.test(pathn
   || /^\/catalog\/(?:shops(?:\/[^/]+)?|items\/[^/]+)$/.test(pathname)
   || /^\/files\/[^/]+(?:\/preview-url)?$/.test(pathname)
   || /^\/orders\/[^/]+\/(?:acknowledgement-receipt|refund-requests|survey)$/.test(pathname);
-// Exact GET surfaces only. Calls reconcile global state before answering and
-// remain on the complete writable graph; action/preview paths are excluded.
+// Exact GET surfaces only; action/preview paths are excluded. The call list has
+// its own lock-free reader (loadOrderCallsReadStore); call actions stay locked.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
 // Team home/stats retain the full adapter: their first duplicate acceptance
@@ -3302,6 +3302,12 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       return graph.finish({ supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
+    } else if (pathname === '/me/surveys') {
+      // publicSurvey for each of the client's orders: the client Home facts
+      // (tester missions and rewards) plus every survey row of the client and
+      // its reward voucher, and the survey launch time.
+      await readClientHomeGraph(graph, ids, { surveys: true });
+      return graph.finish({ surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');
       for (const name of ['client_profiles', 'supplier_profiles', 'rider_profiles', 'organization_accounts']) await read(name, 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3355,7 +3361,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
  * mission facts plus the vouchers their tester rewards reference. No inbox, audit,
  * ping, push or other clients' history; constant under unrelated growth.
  */
-async function readClientHomeGraph(graph, ids) {
+async function readClientHomeGraph(graph, ids, { surveys = false } = {}) {
   const { loaded, read } = graph;
   await read('platform_settings', 'WHERE singleton');
   await read('client_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3364,12 +3370,15 @@ async function readClientHomeGraph(graph, ids) {
   await read('tester_tracking', 'WHERE client_id = ANY($1::text[])', [ids]);
   await read('orders', 'WHERE client_id = ANY($1::text[])', [ids]);
   const orders = loaded.orders.map(row => row.id);
-  for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements', 'order_surveys']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
+  for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
+  if (surveys) await read('order_surveys', 'WHERE order_id = ANY($1::text[]) OR client_id = ANY($2::text[])', [orders, ids]);
+  else await read('order_surveys', 'WHERE order_id = ANY($1::text[])', [orders]);
   await read('client_carts', 'WHERE client_id = ANY($1::text[])', [ids]);
   await read('client_cart_lines', 'WHERE cart_id = ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
   const voucherIds = [...new Set([
     ...loaded.tester_rewards.flatMap(row => [row.voucher_id, row.inviter_voucher_id]),
     ...loaded.founding_testers.map(row => row.reward_voucher_id),
+    ...(surveys ? loaded.order_surveys.map(row => row.reward_voucher_id) : []),
   ].filter(Boolean))];
   await read('vouchers', 'WHERE id = ANY($1::text[]) AND client_id = ANY($2::text[])', [voucherIds, ids]);
   await read('voucher_campaigns', 'WHERE id = ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
