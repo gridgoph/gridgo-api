@@ -11,7 +11,7 @@ import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { pushMessageFor } from '../src/push.js';
-import { createKnock, expireKnocks, knockAnswerNotice, knockEligibility, readKnock, KNOCK_REFUSALS } from '../src/express-knocks.js';
+import { createKnock, expireKnocks, knockAnswerNotice, knockEligibility, nightKnockQuiet, readKnock, KNOCK_REFUSALS } from '../src/express-knocks.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const skip = !DATABASE_URL;
@@ -23,7 +23,7 @@ const north = meters => ({ lat: SHOP.lat + meters / 111195, lng: SHOP.lng });
 // The draft's shop is open 06:00-22:00 every day; knocked shops 08:00-17:00 Monday to Saturday.
 const LATE_HOURS = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 360, closesMinute: 1320 })) };
 const DAY_HOURS = { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 480, closesMinute: 1020 })) };
-const CLOSED = ['replacement', 'k2', 'k3', 'k4', 'night', 'paused', 'held', 'missed', 'fees', 'suspended', 'banned', 'expressoff', 'hidden', 'noservice'];
+const CLOSED = ['replacement', 'k2', 'k3', 'k4', 'night', 'paused', 'held', 'missed', 'fees', 'suspended', 'banned', 'expressoff', 'hidden', 'noservice', 'hiddenbanned', 'home'];
 
 async function setup(t, { enabled = true, mutate = () => {}, http = false, clock = MON_19 } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
@@ -50,6 +50,16 @@ async function setup(t, { enabled = true, mutate = () => {}, http = false, clock
   Object.assign(store.users.find(u => u.id === 'banned'), { accountStatus: 'suspended', accountStatusAt: AT, accountStatusReason: 'Test hold', accountStatusBy: 'admin' });
   profile('expressoff').expressEnabled = false;
   profile('hidden').mapVisibility = { clients: false, shops: true, riders: true, version: 2 };
+  profile('hiddenbanned').mapVisibility = { clients: false, shops: true, riders: true, version: 2 };
+  Object.assign(store.approvalCases.find(c => c.userId === 'hiddenbanned'), { status: 'suspended', suspensionReason: 'Test suspension' });
+  // An online home printer, delivery only, live by onboarding (no weekly hours unless a test sets them).
+  Object.assign(profile('home'), { pickupAvailable: false, schedule: undefined, barangay: 'Buhangin',
+    homePrinter: { barangay: 'Buhangin', startedAt: AT, starterApprovedAt: AT, online: true, location: { ...profile('home').shop },
+      pinConsent: { accepted: true }, privacyAgreement: { accepted: true } } });
+  store.supplierPayoutAccounts = [...(store.supplierPayoutAccounts || []).filter(a => a.supplierId !== 'home'),
+    { supplierId: 'home', provider: 'gcash', accountName: 'Home', accountNumber: '09171234567', qrFileId: 'qr_home', version: 1, updatedAt: AT }];
+  store.files.push({ fileId: 'qr_home', ownerId: 'home', purpose: 'supplier_payout_qr', state: 'ready', objectKey: 'home/qr.png',
+    declaredContentType: 'image/png', detectedContentType: 'image/png', originalFilename: 'qr.png', size: 100, createdAt: AT, references: [] });
   store.catalogItems.find(i => i.supplierId === 'noservice').active = false;
   for (const owner of ['client', 'other']) store.files.push({ fileId: `art_${owner}`, ownerId: owner, purpose: 'artwork', state: 'ready',
     objectKey: `${owner}/thesis.pdf`, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
@@ -99,31 +109,72 @@ test('a client knocks on a shop closed by its weekly hours: one waiting knock wi
   assert.equal(audit[0].data.actorName, 'Client');
 });
 
-test('each shop that is not closed by its hours refuses with its own reason', { skip }, async t => {
-  const { knock, refused, rows } = await setup(t, { mutate: store => {
-    // A second client, so the daily limit never interferes.
-    for (let n = 0; n < 12; n++) {
-      store.users.push({ id: `x${n}`, role: 'client', email: `x${n}@example.invalid`, name: `x${n}`, clerkUserId: `clerk_x${n}`, createdAt: AT, accountType: 'individual' });
-    }
-  } });
+test('the client hears no more than the map: no pin is shop_not_found, every folded standing is shop_not_knockable', { skip }, async t => {
+  const { knock, rows, store } = await setup(t);
   const at = MON_19;
-  await refused(knock('client', 'supplier', at), 409, 'shop_open');
-  await refused(knock('client', 'paused', at), 409, 'shop_paused');
-  await refused(knock('client', 'held', at), 409, 'shop_paused');
-  await refused(knock('client', 'missed', at), 409, 'shop_paused_missed_jobs');
-  await refused(knock('client', 'fees', at), 409, 'shop_fees_overdue');
-  await refused(knock('client', 'suspended', at), 409, 'shop_suspended');
-  await refused(knock('client', 'banned', at), 409, 'shop_suspended');
-  await refused(knock('client', 'expressoff', at), 409, 'express_off');
-  await refused(knock('client', 'noservice', at), 409, 'service_not_offered');
-  await refused(knock('client', 'hidden', at), 404, 'shop_not_found');
-  await refused(knock('client', 'nobody', at), 404, 'shop_not_found');
+  const answer = promise => promise.then(() => 'created', error => ({ status: error.status, code: error.code, message: error.message, details: error.details }));
+  const folded = { status: 409, code: 'shop_not_knockable', message: 'shop_not_knockable', details: {} };
+  const missing = { status: 404, code: 'shop_not_found', message: 'shop_not_found', details: {} };
+  // No pin on this client's map, whatever the reason.
+  for (const shop of ['suspended', 'banned', 'hidden', 'hiddenbanned', 'noservice', 'nobody']) assert.deepEqual(await answer(knock('client', shop, at)), missing, shop);
+  // Owner pause or close, GRIDGO's missed-jobs pause, fees overdue: one answer, no other field.
+  for (const shop of ['paused', 'held', 'missed', 'fees']) assert.deepEqual(await answer(knock('client', shop, at)), folded, shop);
+  // What the pin itself shows stays distinct.
+  assert.deepEqual(await answer(knock('client', 'supplier', at)), { status: 409, code: 'shop_open', message: 'shop_open', details: {} });
+  assert.deepEqual(await answer(knock('client', 'expressoff', at)), { status: 409, code: 'express_off', message: 'express_off', details: {} });
   // Refusals spend nothing: the client still has all three knocks today.
   assert.equal((await rows()).length, 0);
-  const ok = await knock('client', 'k2', at);
-  assert.equal(ok.knocksLeftToday, 2);
+  assert.equal((await knock('client', 'k2', at)).knocksLeftToday, 2);
+  // The distinct reasons stay inside, for the shop pieces and the closed card.
+  const client = store.users.find(u => u.id === 'client');
+  const reason = supplierId => knockEligibility(store, { client, supplierId, at }).reason;
+  assert.deepEqual(['paused', 'held', 'missed', 'fees', 'suspended', 'banned', 'hiddenbanned', 'hidden', 'noservice', 'expressoff'].map(reason),
+    ['shop_paused', 'shop_paused', 'shop_paused_missed_jobs', 'shop_fees_overdue', 'shop_suspended', 'shop_suspended', 'shop_suspended',
+      'shop_not_found', 'service_not_listed', 'express_off']);
   assert.deepEqual(Object.keys(KNOCK_REFUSALS).sort(), ['express_off', 'night_knocks_off', 'service_coming_soon', 'service_not_offered',
-    'shop_fees_overdue', 'shop_not_found', 'shop_open', 'shop_paused', 'shop_paused_missed_jobs', 'shop_suspended', 'shop_unavailable']);
+    'shop_not_found', 'shop_not_knockable', 'shop_open']);
+});
+
+test('a home printer is knockable only when closed by its own weekly hours', { skip }, async t => {
+  const { store } = await setup(t);
+  const client = store.users.find(u => u.id === 'client');
+  const home = store.supplierProfiles.find(p => p.userId === 'home');
+  const verdict = (at, fulfillmentMode = 'delivery') => knockEligibility(store, { client, supplierId: 'home', fulfillmentMode, at });
+  // Online, delivery only, no weekly hours: open while GRIDGO delivers...
+  assert.equal(verdict(manila(5, '12:00')).reason, 'shop_open');
+  // ...and outside GRIDGO's delivery hours it is closed by GRIDGO's hours, not its own: no knock, no invented opening.
+  assert.deepEqual(verdict(MON_19), { eligible: false, reason: 'home_not_closed_by_hours', nextOpeningAt: null });
+  // Pickup from a printer that offers none is what the pin says.
+  assert.equal(verdict(MON_19, 'pickup').reason, 'service_not_offered');
+  // Offline is the owner's pause.
+  home.homePrinter.online = false;
+  assert.equal(verdict(MON_19).reason, 'shop_paused');
+  home.homePrinter.online = true;
+  // Live by onboarding with its own weekly hours: closed by them at 19:00, knockable until it opens.
+  Object.assign(home.homePrinter, { onboardingLiveAt: AT });
+  home.schedule = structuredClone(DAY_HOURS);
+  assert.deepEqual(verdict(MON_19), { eligible: true, reason: null, nextOpeningAt: manila(6, '08:00') });
+});
+
+test('the route acts as the client: an account that began as a shop cannot knock a shop hidden from clients', { skip }, async t => {
+  const { api, drafts, db } = await setup(t, { http: true });
+  await db.query("UPDATE users SET role='supplier', account_type=NULL, verification_status='approved' WHERE id='client'");
+  const headers = { 'x-gridgo-role': 'client' };
+  const body = supplierId => ({ cartId: drafts.client.cartId, supplierId });
+  const hidden = await api('client', 'POST', '/express/knocks', body('hidden'), { headers });
+  assert.deepEqual([hidden.status, hidden.body.error], [404, 'shop_not_found']);
+  const visible = await api('client', 'POST', '/express/knocks', body('replacement'), { headers });
+  assert.equal(visible.status, 201, JSON.stringify(visible.body));
+  // Over HTTP the folded answers are the same bytes.
+  const paused = await api('client', 'POST', '/express/knocks', body('paused'), { headers });
+  const missed = await api('client', 'POST', '/express/knocks', body('missed'), { headers });
+  assert.equal(paused.status, 409);
+  assert.deepEqual(paused.body, missed.body);
+  assert.deepEqual(Object.keys(paused.body).sort(), ['error', 'message']);
+  // A client whose own account is on hold cannot knock at all.
+  await db.query("UPDATE users SET account_status='suspended', account_status_at=$1, account_status_reason='Test hold', account_status_by='admin' WHERE id='other'", [AT]);
+  const held = await api('other', 'POST', '/express/knocks', { cartId: drafts.other.cartId, supplierId: 'replacement' });
+  assert.equal(held.status, 403);
 });
 
 test('a product shown as SOON cannot be knocked', { skip }, async t => {
@@ -157,6 +208,19 @@ test('night knocks off: allowed at 20:59, refused from 21:00 until the next open
   assert.equal(verdict('night', manila(11, '12:00')).reason, 'night_knocks_off');
   assert.equal(verdict('night', manila(11, '20:59')).reason, 'night_knocks_off');
   assert.equal(verdict('night', manila(12, '07:59')).reason, 'night_knocks_off');
+  // Hours that run through midnight (18:00-02:00 daily, stored as two windows): quiet from the
+  // 02:00 close until the 18:00 opening, never at 3 AM.
+  const late = { availability: { nightKnocks: false }, schedule: { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6]
+    .flatMap(weekday => [{ weekday, opensMinute: 0, closesMinute: 120 }, { weekday, opensMinute: 1080, closesMinute: 1440 }]) } };
+  for (const time of ['02:00', '03:00', '10:00', '17:59']) assert.equal(nightKnockQuiet(late, manila(6, time)), true, time);
+  assert.equal(nightKnockQuiet(late, manila(6, '18:00')), false);
+  // A night shop that opens after 9 PM (22:00-02:00): its night stretch starts that evening, so
+  // it is quiet before it opens and after it closes, until it opens again.
+  const owl = { availability: { nightKnocks: false }, schedule: { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6]
+    .flatMap(weekday => [{ weekday, opensMinute: 0, closesMinute: 120 }, { weekday, opensMinute: 1320, closesMinute: 1440 }]) } };
+  for (const time of ['21:30', '21:59']) assert.equal(nightKnockQuiet(owl, manila(5, time)), true, time);
+  for (const time of ['02:00', '03:00', '21:59']) assert.equal(nightKnockQuiet(owl, manila(6, time)), true, time);
+  // An ordinary shop's next-morning opening is not a night stretch: Tuesday 08:00 ends the quiet (below).
   // On by default: the same hours with no setting can be knocked at night.
   assert.equal(verdict('k2', manila(5, '21:00')).eligible, true);
   assert.equal(verdict('k2', manila(6, '02:00')).eligible, true);

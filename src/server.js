@@ -785,7 +785,8 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   }
   // A client who sends an Express job to any shop ends their waiting knocks
   // in this transaction (CEO answer Q8; docs/EXPRESS_API.md#knock-a-closed-shop).
-  const knockClients = originalDomainStore(store) ? [...new Set((store.orders || []).filter(order => order.orderType === 'express'
+  // Switch off: no statement (a knock left waiting ends by the sweep).
+  const knockClients = originalDomainStore(store) && knockEnabled(store.settings) ? [...new Set((store.orders || []).filter(order => order.orderType === 'express'
     && order.clientId && !before.has(order.id)).map(order => order.clientId))] : [];
   for (const knock of await withdrawKnocks(database, knockClients, now())) {
     audit(store, { actor: { role: 'system' }, action: 'express_knock.withdrawn', entityType: 'express_knock', entityId: knock.id,
@@ -3052,10 +3053,13 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const held = accountHoldDenial(auth.user);
       if (held) return send(res, 403, held);
       const role = req.headers['x-gridgo-role'] || auth.user.role;
-      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) {
-        return send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
-      }
-      const client = identityStore.users.find(user => user.id === auth.user.id);
+      const denied = () => send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) return denied();
+      // The acting client, as every client route builds it: the map's visibility
+      // and review checks read this role, never the legacy users.role.
+      let client;
+      try { client = selectActorRole(identityStore, auth.user, 'client', { restrictMemberships: true }); }
+      catch (error) { if (error?.status === 403) return denied(); throw error; }
       try {
         if (knockId !== undefined) {
           let decoded;

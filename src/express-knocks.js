@@ -16,7 +16,7 @@
 import { releaseSwitch } from './release-switches.js';
 import { shopMoneySettings } from './shop-money-settings.js';
 import { manilaDay, shopPaused, shopOpenForExpress } from './shop-availability.js';
-import { AvailabilityError, addOpeningMilliseconds, defaultShopSchedule } from './availability.js';
+import { AvailabilityError, addOpeningMilliseconds, defaultShopSchedule, isOpenAt, openStretchEnd } from './availability.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { approvedCatalogView } from './catalog-review-state.js';
 import { sameReviewData } from './review-data.js';
@@ -47,20 +47,34 @@ const iso = ms => new Date(ms).toISOString();
 /* Eligibility: the one check every Knock piece shares                  */
 /* ------------------------------------------------------------------ */
 
-/** Each refusal and its HTTP status. Stable codes: apps key their copy on them. */
-export const KNOCK_REFUSALS = Object.freeze({
-  shop_not_found: 404,          // not a shop this client can see on the Express map
-  shop_suspended: 409,          // the shop's account or approval is suspended
-  service_coming_soon: 409,     // the product is shown as SOON (Add products)
-  service_not_offered: 409,     // no live Express listing that can print this job
-  express_off: 409,             // the shop turned Express off
-  shop_paused_missed_jobs: 409, // paused for missed jobs
-  shop_fees_overdue: 409,       // owes GRIDGO fees past the deadline
-  shop_paused: 409,             // the owner pressed Pause or closed the shop (a home printer is offline)
-  shop_open: 409,               // open now: send the job the normal way
-  shop_unavailable: 409,        // another standing gate keeps it off Express
-  night_knocks_off: 409,        // Night knocks off, between 9 PM and the shop's next opening
+/**
+ * Each internal reason, the code the client receives for it, and its HTTP
+ * status. The reasons stay distinct for the shop pieces and the closed card;
+ * the client's wire says no more than the Express map already tells this
+ * client: a shop without a pin on their map is `shop_not_found` whatever the
+ * cause, and every standing the map folds into `closed_now` (owner pause or
+ * close, missed-jobs pause, fees overdue, other standing gates, a home printer
+ * that is not closed by its own hours) is `shop_not_knockable`, with no other
+ * field. Apps key their copy on the wire codes.
+ */
+export const KNOCK_REASONS = Object.freeze({
+  shop_not_found: ['shop_not_found', 404],          // unknown, not approved, hidden from this client, other review data, own shop
+  shop_suspended: ['shop_not_found', 404],          // the shop's account or approval is suspended: no pin
+  service_not_listed: ['shop_not_found', 404],      // no public Express listing for the product: no pin
+  service_coming_soon: ['service_coming_soon', 409], // the product is shown as SOON (Add products), for every shop
+  express_off: ['express_off', 409],                // the shop turned Express off (the pin says so)
+  service_not_offered: ['service_not_offered', 409], // the pin says product_not_offered (home pickup, home plans)
+  shop_paused: ['shop_not_knockable', 409],         // the owner pressed Pause or closed the shop (a home printer is offline or paused)
+  shop_paused_missed_jobs: ['shop_not_knockable', 409],
+  shop_fees_overdue: ['shop_not_knockable', 409],
+  shop_unavailable: ['shop_not_knockable', 409],    // another standing gate keeps it off Express
+  home_not_closed_by_hours: ['shop_not_knockable', 409], // a home printer closed by GRIDGO's delivery hours, not its own
+  shop_open: ['shop_open', 409],                    // open now: send the job the normal way (the pin says open)
+  night_knocks_off: ['night_knocks_off', 409],      // the shop's own choice: 9 PM until its next opening (`nextOpeningAt`)
 });
+/** The client's wire codes and their HTTP status. */
+export const KNOCK_REFUSALS = Object.freeze(Object.fromEntries(Object.values(KNOCK_REASONS)));
+export const knockRefusal = reason => { const [code, status] = KNOCK_REASONS[reason]; return { code, status }; };
 
 const isShopMember = (store, shopId, userId) => shopId === userId
   || (store.shopMemberships || []).some(m => m.userId === userId && m.shopId === shopId && m.status !== 'removed');
@@ -72,10 +86,15 @@ function mapListings(store, supplierId, productType, at) {
     && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
 }
 
+/** The shop's weekly hours, as expressAvailability reads them (a shop without its own uses the default). */
+const knockSchedule = profile => profile.homePrinter ? profile.schedule || null : profile.schedule || defaultShopSchedule();
+
+const never = fn => { try { return fn(); } catch (error) { if (error instanceof AvailabilityError) return null; throw error; } };
+
 /** The shop's next opening by its weekly hours (as shopHoursStatus reads it), or null. */
 export function nextOpeningFrom(profile, from) {
-  try { return addOpeningMilliseconds(profile.schedule || defaultShopSchedule(), from, 0); }
-  catch (error) { if (error instanceof AvailabilityError) return null; throw error; }
+  const schedule = knockSchedule(profile);
+  return schedule ? never(() => addOpeningMilliseconds(schedule, from, 0)) : null;
 }
 
 /** The latest 9 PM Manila at or before `at`. */
@@ -85,26 +104,35 @@ export function lastNightStart(at) {
 }
 
 /**
- * Whether `at` falls between 9 PM and the shop's next opening: the shop has
- * not opened since the latest 9 PM. A window already open at 9 PM (a late
- * extension) is not a new opening; the next day's first opening is.
+ * Whether `at` falls between 9 PM and the shop's next opening. The night's
+ * open stretch is the one open at 9 PM, or one that opens later the same
+ * evening (before midnight); windows that run on through midnight are one
+ * stretch. The quiet lasts from 9 PM to the first opening after that stretch
+ * ends, so a late shop (18:00-02:00) with Night knocks off is quiet from 02:00
+ * until 18:00. A shop with no opening ahead stays quiet.
  */
 export function nightKnockQuiet(profile, at) {
-  const nine = lastNightStart(at), now = Date.parse(at);
-  const first = nextOpeningFrom(profile, iso(nine));
-  if (first !== null && Date.parse(first) > nine && Date.parse(first) <= now) return false;
-  const nextDay = nextOpeningFrom(profile, `${manilaDay(iso(nine + 4 * 3600000))}T00:00:00+08:00`);
-  return !(nextDay !== null && Date.parse(nextDay) <= now);
+  const schedule = knockSchedule(profile);
+  if (!schedule) return true;
+  const nineMs = lastNightStart(at), nine = iso(nineMs);
+  const evening = isOpenAt(schedule, nine) ? nine : never(() => addOpeningMilliseconds(schedule, nine, 0));
+  const lateStart = evening !== null && Date.parse(evening) < nineMs + 3 * 3600000 ? evening : null;
+  const end = lateStart === null ? nine : never(() => openStretchEnd(schedule, lateStart));
+  if (end === null) return false; // never closes: it is open, not knockable at all
+  const reopen = never(() => addOpeningMilliseconds(schedule, end, 0));
+  return reopen === null || Date.parse(at) < Date.parse(reopen);
 }
 
 /**
- * Can `client` knock on `supplierId` for a job of `productType` now? Only a
- * shop closed by its weekly hours or a closed day can be knocked (CEO answer
- * Q3). Returns `{eligible, reason, nextOpeningAt}`; `reason` is a key of
- * KNOCK_REFUSALS. The closed and open facts are the Express map's own:
- * `expressAvailability` (via shopOpenForExpress), its standing gates
- * (supplierMatchBlockersFor) and its listing filter; opening times come from
- * the shop's hours (addOpeningMilliseconds), never a second reading.
+ * Can `client` (the acting client, from selectActorRole) knock on
+ * `supplierId` for a job of `productType` now? Only a shop closed by its
+ * weekly hours or a closed day can be knocked (CEO answer Q3). Returns
+ * `{eligible, reason, nextOpeningAt}`; `reason` is a key of KNOCK_REASONS
+ * (knockRefusal gives the client's code). The checks follow the Express map in
+ * its own order (src/express-unavailable-shops.js): the pin first, then Express
+ * off, the product, the standing it folds into closed_now, then open; opening
+ * times come from the shop's hours (addOpeningMilliseconds), never a second
+ * reading.
  */
 export function knockEligibility(source, { client, supplierId, productType = 'documents', fulfillmentMode = 'pickup', at }) {
   const store = approvedCatalogView(source);
@@ -113,22 +141,30 @@ export function knockEligibility(source, { client, supplierId, productType = 'do
   const owner = (store.users || []).find(u => u.id === supplierId);
   if (!profile || !owner || !client) return refuse('shop_not_found');
   const approval = (store.approvalCases || []).find(c => c.userId === supplierId && c.kind === 'supplier');
-  if (owner.accountStatus === 'suspended' || approval?.status === 'suspended') return refuse('shop_suspended');
-  if (approval?.status !== 'approved' || (owner.accountStatus ?? 'active') !== 'active' || !sameReviewData(client, owner)
+  // The pin: exactly the map's visibility, before any standing. Suspension is
+  // kept as its own reason inside; the client hears shop_not_found either way.
+  const suspended = owner.accountStatus === 'suspended' || approval?.status === 'suspended';
+  if (suspended || approval?.status !== 'approved' || (owner.accountStatus ?? 'active') !== 'active' || !sameReviewData(client, owner)
     || !shopVisibleTo(profile, client) || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
-    || isShopMember(store, supplierId, client.id)) return refuse('shop_not_found');
+    || isShopMember(store, supplierId, client.id)) {
+    return refuse(suspended ? 'shop_suspended' : 'shop_not_found');
+  }
   if (productShownSoon(store, productType)) return refuse('service_coming_soon');
   const listings = mapListings(store, supplierId, productType, at);
-  const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
-  if (!listings.length || (profile.homePrinter && productType !== 'documents')
-    || (home && fulfillmentMode !== 'delivery' && !home.allowHomePickup)) return refuse('service_not_offered');
+  if (!listings.length) return refuse('service_not_listed');
   if (profile.expressEnabled === false || !listings.some(item => expressFlag(store.settings, item))) return refuse('express_off');
+  const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
+  if (home && ((fulfillmentMode !== 'delivery' && !home.allowHomePickup) || productType !== 'documents')) return refuse('service_not_offered');
+  // Standing the map folds into closed_now: every case reaches the same answer.
   const blockers = supplierMatchBlockersFor(store, at)(supplierId, profile);
-  if (blockers.includes('shop_missed_jobs')) return refuse('shop_paused_missed_jobs');
-  if (blockers.includes('shop_payment_overdue')) return refuse('shop_fees_overdue');
-  if (profile.isClosed === true || shopPaused(profile, at) || (profile.homePrinter && (!profile.homePrinter.online || home.newOrdersPaused))) return refuse('shop_paused');
+  const standing = blockers.includes('shop_missed_jobs') ? 'shop_paused_missed_jobs'
+    : blockers.includes('shop_payment_overdue') ? 'shop_fees_overdue'
+      : profile.isClosed === true || shopPaused(profile, at) || (home && (!profile.homePrinter.online || home.newOrdersPaused)) ? 'shop_paused'
+        : blockers.some(code => code !== 'shop_closed') ? 'shop_unavailable' : null;
+  if (standing) return refuse(standing);
   if (shopOpenForExpress(profile, store.settings, at)) return refuse('shop_open');
-  if (blockers.some(code => code !== 'shop_closed')) return refuse('shop_unavailable');
+  // A home printer is closed by its own hours only as expressAvailability reads it.
+  if (home && !(profile.homePrinter.onboardingLiveAt && profile.schedule && !isOpenAt(profile.schedule, at))) return refuse('home_not_closed_by_hours');
   const nextOpeningAt = nextOpeningFrom(profile, at);
   if (!nightKnocksOn(profile) && nightKnockQuiet(profile, at)) return refuse('night_knocks_off', { nextOpeningAt });
   return { eligible: true, reason: null, nextOpeningAt };
@@ -147,6 +183,7 @@ export function knockDraft(store, client, cartId) {
   if (cart.state !== 'draft') fail(409, 'cart_checked_out');
   const lines = (store.cartLines || []).filter(line => line.cartId === cart.id).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
   if (!lines.length) fail(409, 'cart_discarded');
+  if (lines.some(line => !line.expressPrint || typeof line.expressPrint !== 'object')) fail(409, 'express_draft_required');
   if (lines.some(line => line.expressPrint?.groupMemberId)) fail(409, 'group_checkout_required');
   // The client's own artwork, and the prepared copy the preview made from it.
   const ready = (fileId, own = true) => (store.files || []).some(file => file.fileId === fileId && (!own || file.ownerId === client.id)
@@ -221,10 +258,15 @@ const knockAudit = (database, action, knock, at, actor = AUDIT_ACTOR.system) => 
   detail: { supplierId: knock.supplier_id ?? knock.supplierId, status: action === 'created' ? 'waiting' : action },
 }, at);
 
+/** At most this many knocks end per sweep tick, so a backlog after an outage never holds the lock long. */
+export const EXPIRE_BATCH = 100;
+
 /** Ends waiting knocks whose wait is over: at exactly `expires_at`. No push (no approved wording yet). */
-export async function expireKnocks(database, at, { clientId = null } = {}) {
+export async function expireKnocks(database, at, { clientId = null, limit = EXPIRE_BATCH } = {}) {
   const { rows } = await database.query(`UPDATE express_knocks SET status='expired', closed_at=expires_at
-    WHERE status='waiting' AND expires_at <= $1 AND ($2::text IS NULL OR client_id=$2) RETURNING id, supplier_id`, [at, clientId]);
+    WHERE id IN (SELECT id FROM express_knocks WHERE status='waiting' AND expires_at <= $1 AND ($2::text IS NULL OR client_id=$2)
+      ORDER BY expires_at, id LIMIT $3)
+    RETURNING id, supplier_id`, [at, clientId, limit]);
   for (const knock of rows) await knockAudit(database, 'expired', knock, at);
   return rows.length;
 }
@@ -280,7 +322,7 @@ export function knockBody(body) {
 export async function createKnock(database, { client, body, at, id, settings, loadStore }) {
   const { cartId, supplierId } = knockBody(body);
   // A knock whose wait ended is closed first, so the one-waiting rule holds.
-  await expireKnocks(database, at, { clientId: client.id });
+  await expireKnocks(database, at, { clientId: client.id, limit: 1000 });
   // The limits are two indexed counts: refuse before reading the draft and shop.
   const limits = await knockLimits(database, { clientId: client.id, supplierId, at, settings });
   if (limits.nextKnockAt) fail(409, 'knock_too_soon', { nextKnockAt: limits.nextKnockAt, knocksLeftToday: limits.knocksLeftToday });
@@ -289,7 +331,10 @@ export async function createKnock(database, { client, body, at, id, settings, lo
   const { cart, lines } = knockDraft(store, client, cartId);
   const facts = knockFacts(cart, lines);
   const verdict = knockEligibility(store, { client, supplierId, productType: facts.productType, fulfillmentMode: facts.fulfillmentMode, at });
-  if (!verdict.eligible) fail(KNOCK_REFUSALS[verdict.reason], verdict.reason, verdict.nextOpeningAt ? { nextOpeningAt: verdict.nextOpeningAt } : {});
+  if (!verdict.eligible) {
+    const { code, status } = knockRefusal(verdict.reason);
+    fail(status, code, code === 'night_knocks_off' && verdict.nextOpeningAt ? { nextOpeningAt: verdict.nextOpeningAt } : {});
+  }
   const listPriceMinor = knockListPrice(store, client, cart, lines, supplierId, at);
   if (!Number.isSafeInteger(listPriceMinor)) fail(409, 'service_not_offered');
   const profile = store.supplierProfiles.find(p => p.userId === supplierId);

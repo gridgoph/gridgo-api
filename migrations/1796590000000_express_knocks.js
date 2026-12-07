@@ -4,7 +4,9 @@
 // client's identity, point, file or address to anyone but that client. The job
 // snapshot is product, size, colour, quantity and fulfilment only; the list
 // price is the shop's own price for the job; the distance is rounded.
-// A new, empty table: additive, no lock on or rewrite of an existing table.
+// A new, empty table: additive, no rewrite of an existing table. Its two foreign
+// keys take a brief SHARE ROW EXCLUSIVE lock on users while they are created
+// (no scan: the new table is empty), as earlier migrations that reference users.
 export async function up(pgm) {
   pgm.sql(`
     CREATE TABLE express_knocks (
