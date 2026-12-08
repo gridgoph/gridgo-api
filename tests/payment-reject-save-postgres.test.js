@@ -65,7 +65,13 @@ test('rejecting a payment writes, notifies and answers exactly what the original
     await db.transaction(() => saveStore(db, seeded()));
     const api = await apiForTest(t, { ...hook, ...(original ? { GRIDGO_TEST_ORIGINAL_SAVE: '1' } : {}) });
     const claims = { iat: Math.floor(Date.parse(NOW) / 1000) - 5, nbf: Math.floor(Date.parse(NOW) / 1000) - 5, exp: Math.floor(Date.parse(NOW) / 1000) + 300 };
-    // Boot upkeep commits first, under the same domain lock, in both runs.
+    // Boot upkeep commits first, under the same domain lock, in both runs. Its
+    // steps run one after another and hold no lock between them, so a free
+    // advisory lock alone can come before the shop-money sweep: wait for that
+    // sweep's entitlement row for this order, then for the lock.
+    const swept = async () => (await db.query("SELECT 1 FROM shop_money_ledger WHERE kind = 'entitlement' AND order_id = 'pay'")).rowCount > 0;
+    for (let n = 0; n < 400 && !await swept(); n++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(await swept(), 'boot shop-money sweep did not write the entitlement');
     for (let n = 0; n < 400 && (await db.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory'")).rowCount; n++) await new Promise(resolve => setTimeout(resolve, 25));
     const response = await api('ops', 'POST', '/orders/pay/payments/initial/reject', { reason: 'The transfer could not be matched to this order.' },
       { headers: { 'x-gridgo-role': 'ops_admin' }, claims });
