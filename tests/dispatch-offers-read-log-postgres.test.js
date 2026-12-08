@@ -16,14 +16,16 @@ const RIDER = { id: 'rider', clerkUserId: 'clerk_rider', email: 'rider.private@e
   name: 'Private Rider Name', phone: '+639170000260' };
 const TAG = crypto.createHash('sha256').update(RIDER.id).digest('hex').slice(0, 8);
 
-async function setup(t, env = {}) {
+async function setup(t, env = {}, { secondRider = false } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
   Object.assign(store.users.find(u => u.id === RIDER.id), { email: RIDER.email, name: RIDER.name, phone: RIDER.phone });
   // A second rider, so a reservation can belong to someone else.
-  store.users.push({ ...store.users.find(u => u.id === RIDER.id), id: 'rider2', clerkUserId: 'clerk_rider2', email: 'rider2@example.invalid' });
-  store.userRoleMemberships.push({ userId: 'rider2', role: 'rider', createdAt: store.users[0].createdAt });
+  if (secondRider) {
+    store.users.push({ ...store.users.find(u => u.id === RIDER.id), id: 'rider2', clerkUserId: 'clerk_rider2', email: 'rider2@example.invalid' });
+    store.userRoleMemberships.push({ userId: 'rider2', role: 'rider', createdAt: store.users[0].createdAt });
+  }
   store.orders[0].state = 'ready_for_dispatch';
   await db.transaction(() => saveStore(db, store));
   let log = '';
@@ -51,7 +53,7 @@ test('the rider offers read is logged by name with caller tag and offer counts',
 });
 
 test('a read with no offer logs zero, and a held live offer counts as not returned', { skip: !DATABASE_URL }, async t => {
-  const { api, edit, offerLines } = await setup(t);
+  const { api, edit, offerLines } = await setup(t, {}, { secondRider: true });
   // No order is ready: the rider's read answers nothing and holds nothing.
   await edit(s => { s.orders[0].state = 'production'; });
   assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
@@ -60,7 +62,9 @@ test('a read with no offer logs zero, and a held live offer counts as not return
   // but the read no longer answers it.
   await edit(s => { s.orders[0].state = 'ready_for_dispatch'; });
   ok(await api('ops', 'GET', '/dispatch/offers'));
-  await edit(s => { s.orders[0].rescheduleRequest = { status: 'declined' }; });
+  // The scheduler may pick either rider: pin the live reservation to this one.
+  await edit(s => { s.orders[0].rescheduleRequest = { status: 'declined' };
+    Object.assign(s.orders[0].dispatchOffer, { riderId: RIDER.id, status: 'offered' }); });
   assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
   assert.match((await offerLines(3))[2], new RegExp(` caller=${TAG} offers=0 offers_not_returned=1$`));
   // Not live for this rider, so not counted: another rider's reservation, a
