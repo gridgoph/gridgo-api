@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { activeOrderSql } from './order-removal.js';
+import { isReadOnlyStore } from './postgres-store.js';
 import { deliveryChatParty, deliveryChatWindow } from "./delivery-chat.js";
 import { pickupChatParty, pickupChatWindow } from "./pickup-chat.js";
 import { riderCanWork, canAccessOrder, queueInvalidate } from "./notifications.js";
@@ -94,8 +95,10 @@ export function callHistoryClosed(call, store, at) {
   return !currentParties(call, order, store) || window.status === "closed";
 }
 
-/** Called under the domain lock, before save on every mutation and on a 1s tick. */
+/** Called under the domain lock, before save on every mutation and on a 1s tick.
+ * It updates and deletes rows: never from a read-only graph or snapshot. */
 export async function reconcileCalls(database, store, { createId, at, orderIds = null }) {
+  if (isReadOnlyStore(store) || database.inWriteTransaction?.() === false) throw new Error('reconcileCalls requires a write transaction');
   const scope = orderIds && new Set(orderIds);
   const { rows } = await database.query(`SELECT * FROM order_calls WHERE ${activeOrderSql('order_calls.order_id')} AND state IN ('ringing','accepted')${scope ? ' AND order_id = ANY($1::text[])' : ''}`, scope ? [[...scope]] : []);
   let count = 0;
@@ -144,7 +147,11 @@ export function parseCallSignal(body) {
     sdpMid: body.sdpMid ?? null, sdpMLineIndex: body.sdpMLineIndex ?? null } };
 }
 
-export async function routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId, now }) {
+/** `callsRead` (GET list only): the lock-free snapshot it answers from. At
+ * the handler's own decision time its timer probe finds no call to end, so
+ * reconcileCalls would change nothing; otherwise `fallback()` reruns the
+ * request as the locked route. */
+export async function routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId, now, callsRead = null }) {
   const match = ROUTE.exec(pathname);
   if (!match) return false;
   if (!["GET", "POST"].includes(req.method)) return fail(send, res, 405, "method_not_allowed");
@@ -152,14 +159,15 @@ export async function routeOrderCalls({ req, res, pathname, user, store, databas
   const [, orderId, callId, action] = match;
   const order = store.orders.find(o => o.id === orderId);
   if (!order) return fail(send, res, 404, "order_not_found");
-  // GET also owns the mutation lock: timeout reconciliation must commit before returning state.
+  // Otherwise GET also owns the mutation lock: timeout reconciliation must commit before returning state.
   const at = now();
+  if (callsRead?.due(at)) callsRead.fallback();
   if (!["delivery", "pickup"].some(pair => callParty(user, order, store, pair))) return fail(send, res, 403, "forbidden");
-  if (await reconcileCalls(database, store, { createId, at })) await save(store);
+  if (!callsRead && await reconcileCalls(database, store, { createId, at })) await save(store);
   res.setHeader("Cache-Control", "no-store");
   if (!callId) {
     if (req.method === "GET") {
-      const rows = await database.query(`SELECT * FROM order_calls WHERE order_id = $1
+      const rows = callsRead ? { rows: callsRead.calls } : await database.query(`SELECT * FROM order_calls WHERE order_id = $1
         AND (caller_id = $2 OR callee_id = $2)
         ORDER BY (state IN ('ringing','accepted')) DESC, created_at DESC LIMIT 100`, [order.id, user.id]);
       const calls = rows.rows.filter(c => currentParties(c, order, store) && callParty(user, order, store, c.pair)

@@ -10,6 +10,23 @@ async function callBatch(database, cursor, activeOnly) {
     ORDER BY id LIMIT $2`, [cursor || '00000000-0000-0000-0000-000000000000', BATCH_SIZE])).rows;
 }
 
+/** Reads every active call and its policy facts in one snapshot. The result
+ * answers, for any time, whether the call policy would end one of them. */
+export async function callSweepProbe(database) {
+  return database.snapshot(async () => {
+    const batches = [];
+    let cursor = null;
+    while (true) {
+      const calls = await callBatch(database, cursor, true);
+      if (!calls.length) break;
+      batches.push({ calls, store: await loadCallPolicyStore(database, calls) });
+      if (calls.length < BATCH_SIZE) break;
+      cursor = calls.at(-1).id;
+    }
+    return at => batches.some(({ calls, store }) => calls.some(call => callEndState(call, store, at)));
+  });
+}
+
 /** No lock and no writes until the same call policy detects actual work. */
 export async function callSweepNeeded(database, at) {
   return database.snapshot(async () => {

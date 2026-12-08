@@ -393,7 +393,7 @@ import {
   loadDeliveryStore,
   loadPushDeliveryStore,
   isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
+  readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -415,7 +415,7 @@ import {
   saveDeviceTokenStore,
   saveStore,
 } from "./postgres-store.js";
-import { sweepCallLifecycle, purgeCallHistory } from './call-sweeps.js';
+import { sweepCallLifecycle, purgeCallHistory, callSweepProbe } from './call-sweeps.js';
 import { sweepExpressGroups } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
@@ -3095,7 +3095,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     };
     const hotReadOptions = {
       at: now(), after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
-      role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+      role: req.headers['x-gridgo-role'], shopId: req.headers['x-gridgo-shop-id'] || null, includeReviewData: url.searchParams.get('includeReviewData') === '1',
       clientTeamContext: personalRead ? clientContext : null,
       sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
     };
@@ -3115,7 +3115,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
       }
     }
-    let store = await timeRequestPhase("load", async () => uploadIntake
+    // GET /orders/:id/calls answers lock-free from one snapshot unless a call
+    // is due to end or the caller needs the complete graph (see
+    // loadOrderCallsReadStore); then it runs again as the locked mutation.
+    if (req.gridgoLockFreeCallsRead) {
+      const claims = (await verifiedClerkClaimsFor(req))?.claims;
+      if (!claims?.sub || req.headers['x-gridgo-worker-token']) throw new RetryUnderDomainLock();
+      const sessionHash = claims.sid ? crypto.createHash('sha256').update(claims.sid).digest('hex') : null;
+      const callsStore = await timeRequestPhase("load", () => loadOrderCallsReadStore(database, claims.sub, pathname, {
+        at: now(), sessionHash, sweepProbe: () => callSweepProbe(database) }));
+      if (callsStore.fallback) throw new RetryUnderDomainLock();
+      req.gridgoCallsStore = callsStore;
+    }
+    let store = req.gridgoCallsStore || await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
       : inboxRead ? await loadInboxStore(database, notificationClaims?.claims?.sub || null, {
         limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || clientContext.role,
@@ -3135,7 +3147,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
+    // Cash wallets serve only cashCovered (dispatch offers, rider accept);
+    // the plain-caller reads never consult them.
+    if (!inboxRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3898,7 +3912,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
     }
 
-    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
+    const callsRead = orderCallsRead(store);
+    if (callsRead && callsRead.userId !== user?.id) throw new RetryUnderDomainLock();
+    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now,
+      callsRead: callsRead && { ...callsRead, fallback: () => { throw new RetryUnderDomainLock(); } } })) return;
 
     if (await routeClientShopChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
     if (await routePickupChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) {
@@ -9146,6 +9163,22 @@ function dispatchRequest(req, res, expectContinue = false) {
     void handleRequest(req, res).catch((error) => {
       if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
       req.gridgoLockFreeRead = false;
+      dispatchDomainMutation(req, res, pathname);
+    });
+    return;
+  }
+  // A call list poll answers from one snapshot without the domain lock; one
+  // that finds a call to end runs again, whole, as the locked mutation.
+  if (req.method === "GET" && isOrderCallsListPath(pathname)) {
+    // Read the body first, as the locked dispatcher does: a malformed or
+    // oversized body gets that dispatcher's own 400/413 answer.
+    void readBody(req).then(() => {
+      req.gridgoLockFreeCallsRead = true;
+      return handleRequest(req, res);
+    }, (error) => { req.gridgoBodyError = error; throw new RetryUnderDomainLock(); }).catch((error) => {
+      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+      req.gridgoLockFreeCallsRead = false;
+      req.gridgoCallsStore = null;
       dispatchDomainMutation(req, res, pathname);
     });
     return;
