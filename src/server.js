@@ -8409,11 +8409,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // Request-log fields for this read only: a one-way caller tag, the offers
       // answered, and the caller's live offers read but not answered (withheld
       // by the scoped load's policy or by this filter) -- so a log shows
-      // whether a rider's read carried their offer.
-      const answered = new Set(offers.map(order => order.id));
-      const notReturned = (store[DISPATCH_OFFERS_WITHHELD] || 0)
-        + store.orders.filter(order => !answered.has(order.id) && riderOfferVisible(order, user.id)).length;
-      res.gridgoRequestLogFields = `caller=${requestLogCallerTag(user.id)} offers=${offers.length} offers_not_returned=${notReturned}`;
+      // whether a rider's read carried their offer. Logging never fails the
+      // read: on any error the fields are simply left off.
+      try {
+        const answered = new Set(offers.map(order => order.id));
+        const notReturned = (store[DISPATCH_OFFERS_WITHHELD] || 0)
+          + store.orders.filter(order => !answered.has(order.id) && riderOfferVisible(order, user.id)).length;
+        res.gridgoRequestLogFields = `caller=${requestLogCallerTag(user.id)} offers=${offers.length} offers_not_returned=${notReturned}`;
+      } catch {
+        delete res.gridgoRequestLogFields;
+      }
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       return send(res, 200, { serverTime: now(), offers: await Promise.all(offers.map(async order => {
         const projected = await publicOrder(order, user, store);

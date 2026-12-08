@@ -16,15 +16,18 @@ const RIDER = { id: 'rider', clerkUserId: 'clerk_rider', email: 'rider.private@e
   name: 'Private Rider Name', phone: '+639170000260' };
 const TAG = crypto.createHash('sha256').update(RIDER.id).digest('hex').slice(0, 8);
 
-async function setup(t) {
+async function setup(t, env = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
   Object.assign(store.users.find(u => u.id === RIDER.id), { email: RIDER.email, name: RIDER.name, phone: RIDER.phone });
+  // A second rider, so a reservation can belong to someone else.
+  store.users.push({ ...store.users.find(u => u.id === RIDER.id), id: 'rider2', clerkUserId: 'clerk_rider2', email: 'rider2@example.invalid' });
+  store.userRoleMemberships.push({ userId: 'rider2', role: 'rider', createdAt: store.users[0].createdAt });
   store.orders[0].state = 'ready_for_dispatch';
   await db.transaction(() => saveStore(db, store));
   let log = '';
-  const api = await apiForTest(t, {}, { onOutput: output => { log += output; } });
+  const api = await apiForTest(t, env, { onOutput: output => { log += output; } });
   const edit = fn => db.transaction(async () => { const s = await loadStore(db); fn(s); await saveStore(db, s); });
   /** The request-log lines for GET /dispatch/offers, once each has been written. */
   const offerLines = async count => {
@@ -59,8 +62,44 @@ test('a read with no offer logs zero, and a held live offer counts as not return
   ok(await api('ops', 'GET', '/dispatch/offers'));
   await edit(s => { s.orders[0].rescheduleRequest = { status: 'declined' }; });
   assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
-  const lines = await offerLines(3);
-  assert.match(lines[2], new RegExp(` caller=${TAG} offers=0 offers_not_returned=1$`));
+  assert.match((await offerLines(3))[2], new RegExp(` caller=${TAG} offers=0 offers_not_returned=1$`));
+  // Not live for this rider, so not counted: another rider's reservation, a
+  // declined or accepted one, and an expired one.
+  const offerHeld = change => edit(s => { Object.assign(s.orders[0].dispatchOffer, { riderId: RIDER.id, status: 'offered' }, change(s.orders[0].dispatchOffer)); });
+  const cases = [
+    ['another rider', () => ({ riderId: 'rider2' })],
+    ['declined', () => ({ status: 'declined' })],
+    ['accepted', () => ({ status: 'accepted' })],
+    ['expired', () => ({ expiresAt: new Date(Date.now() - 1000).toISOString() })],
+  ];
+  for (const [index, [name, change]] of cases.entries()) {
+    await offerHeld(change);
+    assert.deepEqual(ok(await api('rider', 'GET', '/dispatch/offers')).offers, []);
+    assert.match((await offerLines(4 + index))[3 + index], new RegExp(` caller=${TAG} offers=0 offers_not_returned=0$`), name);
+  }
+  // A refused read is still named, and carries no fields.
+  ok(await api('client', 'GET', '/dispatch/offers'), 403);
+  const refused = (await offerLines(8))[7];
+  assert.match(refused, /GET \/dispatch\/offers 403 /);
+  assert.doesNotMatch(refused, /caller=|offers=|offers_not_returned=/);
+});
+
+test('a failure while building the log fields never fails the read', { skip: !DATABASE_URL }, async t => {
+  // Make the caller tag throw inside the API process.
+  const hook = `import { registerHooks } from 'node:module';
+    registerHooks({ load(url, context, next) { const result = next(url, context);
+      if (!url.endsWith('/src/server.js')) return result;
+      return { ...result, source: String(result.source).replace('function requestLogCallerTag(userId) {',
+        'function requestLogCallerTag(userId) { throw new Error("forced_log_field_failure");') }; } });`;
+  const { api, offerLines } = await setup(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}` });
+  ok(await api('ops', 'GET', '/dispatch/offers'));
+  const response = ok(await api('rider', 'GET', '/dispatch/offers'));
+  assert.equal(response.offers.length, 1);
+  assert.equal(response.offers[0].dispatchOffer.riderId, RIDER.id);
+  assert.ok(response.serverTime);
+  const [, riderLine] = await offerLines(2);
+  assert.match(riderLine, /GET \/dispatch\/offers 200 \d+ms request_id=\S+ .*commit=[\d.]+$/);
+  assert.doesNotMatch(riderLine, /caller=|offers=/);
 });
 
 test('the offers read log names no person', { skip: !DATABASE_URL }, async t => {

@@ -372,6 +372,12 @@ rows the read already loaded, with no extra query. A rider whose app shows no
 card while `offers=1` was answered points at the app; `offers=0` with
 `offers_not_returned` above zero points at server visibility.
 
+To find a user's tag, run this in PostgreSQL:
+`SELECT left(encode(sha256(convert_to(id, 'UTF8')), 'hex'), 8) FROM users WHERE id = '…';`.
+The tag is 32 bits, so two users can share one (about a 1% chance somewhere
+among ten thousand users): use it to join one rider's reads in a known time
+window, not as an identity.
+
 `Server-Timing` reports milliseconds through the first response headers.
 `auth` covers verification and authorization preparation, `pool` and `lock`
 cover transaction connection checkout and advisory lock acquisition, `load`
