@@ -1119,6 +1119,7 @@ function readGraph(database) {
     const store = storeFromRows(loaded, { ...options, writable: false });
     if (graph.staffPage) store[STAFF_LIST_PAGE] = { ...graph.staffPage, ...(graph.rescheduleTotal == null ? {} : { totalRequests: graph.rescheduleTotal }) };
     if (graph.starterOrderFacts) store.starterOrderFacts = graph.starterOrderFacts;
+    if (graph.dispatchOffersWithheld != null) store[DISPATCH_OFFERS_WITHHELD] = graph.dispatchOffersWithheld;
     notificationReadStores.add(store);
     return store;
   }
@@ -1922,6 +1923,8 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
+/** On a scoped `/dispatch/offers` store: the caller's live offers its policy withheld (request log only). */
+export const DISPATCH_OFFERS_WITHHELD = Symbol('dispatchOffersWithheld');
 export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
@@ -2159,6 +2162,9 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
     : pathname === '/jobs'
     ? order.supplierId === raw.id && supplierArtworkReleased(order)
     : canAccessOrder(policyStore, raw.id, order, { role: selected, offer: true })).map(order => order.id));
+  // Request log only (GET /dispatch/offers): the caller's live offers these
+  // rows held but the visibility policy withheld. Counted from rows already read.
+  if (dispatch) graph.dispatchOffersWithheld = policyStore.orders.filter(order => !visible.has(order.id) && riderOfferVisible(order, raw.id)).length;
   loaded.orders = loaded.orders.filter(row => visible.has(row.id));
   orderIds = [...visible];
   for (const name of ['order_jobs', 'refund_requests', 'refund_settlements']) {

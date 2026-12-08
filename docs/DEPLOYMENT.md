@@ -363,6 +363,21 @@ Logs use fixed route names or templates and record timings, status and whether
 the response closed early. Compare the API entry to the caller's time to first
 byte and body completion to isolate time outside the API.
 
+`GET /dispatch/offers` lines end with three more fields:
+`caller=<8 hex>` (the first 8 hex characters of SHA-256 of the caller's user
+id: it joins one caller's reads and names no one), `offers=<n>` (offers in
+the answer), and `offers_not_returned=<n>` (the caller's live offered
+reservations that the read loaded but did not answer). They are counted from
+rows the read already loaded, with no extra query. A rider whose app shows no
+card while `offers=1` was answered points at the app; `offers=0` with
+`offers_not_returned` above zero points at server visibility.
+
+To find a user's tag, run this in PostgreSQL:
+`SELECT left(encode(sha256(convert_to(id, 'UTF8')), 'hex'), 8) FROM users WHERE id = '…';`.
+The tag is 32 bits, so two users can share one (about a 1% chance somewhere
+among ten thousand users): use it to join one rider's reads in a known time
+window, not as an identity.
+
 `Server-Timing` reports milliseconds through the first response headers.
 `auth` covers verification and authorization preparation, `pool` and `lock`
 cover transaction connection checkout and advisory lock acquisition, `load`

@@ -162,7 +162,7 @@ import { enqueueNotificationPushes, createOutboxWorker } from "./push-outbox.js"
 import { createTokenValidator } from "./push-token-validation.js";
 import { pushStats } from "./push-stats.js";
 import { deriveDomainEvents, notifyAdmins } from "./domain-events.js";
-import { originalDomainStore } from "./postgres-store.js";
+import { originalDomainStore, DISPATCH_OFFERS_WITHHELD } from "./postgres-store.js";
 import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceView } from './save-scope.js';
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
@@ -8472,6 +8472,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || (riderOfferVisible(o, user.id) && riderCanReceiveOrder(store, user.id, o)))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
           && o.state === "rider_assigned" && o.riderId === user.id),
       );
+      // Request-log fields for this read only: a one-way caller tag, the offers
+      // answered, and the caller's live offers read but not answered (withheld
+      // by the scoped load's policy or by this filter) -- so a log shows
+      // whether a rider's read carried their offer. Logging never fails the
+      // read: on any error the fields are simply left off.
+      try {
+        const answered = new Set(offers.map(order => order.id));
+        const notReturned = (store[DISPATCH_OFFERS_WITHHELD] || 0)
+          + store.orders.filter(order => !answered.has(order.id) && riderOfferVisible(order, user.id)).length;
+        res.gridgoRequestLogFields = `caller=${requestLogCallerTag(user.id)} offers=${offers.length} offers_not_returned=${notReturned}`;
+      } catch {
+        delete res.gridgoRequestLogFields;
+      }
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       return send(res, 200, { serverTime: now(), offers: await Promise.all(offers.map(async order => {
         const projected = await publicOrder(order, user, store);
@@ -9145,7 +9158,13 @@ const loggedPaths = new Set([
   '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
   '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
   '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/express/ask-price', '/me/carts',
+  '/dispatch/offers',
 ]);
+
+/** First 8 hex of SHA-256 of the user id: joins one caller's log lines, never names them. */
+function requestLogCallerTag(userId) {
+  return crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 8);
+}
 
 function requestLogPath(pathname) {
   if (loggedPaths.has(pathname)) return pathname;
@@ -9161,7 +9180,7 @@ function logHttpRequest(req, res, pathname) {
   const trace = res.requestTrace;
   const log = aborted => {
     const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
-    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${aborted ? ' aborted=1' : ''}`);
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${res.gridgoRequestLogFields ? ` ${res.gridgoRequestLogFields}` : ''}${aborted ? ' aborted=1' : ''}`);
   };
   res.once('finish', () => log(false));
   res.once('close', () => { if (!res.writableFinished) log(true); });
