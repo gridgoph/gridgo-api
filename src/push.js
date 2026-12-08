@@ -526,6 +526,8 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
       ...copy, title: reviewPrefix + copy.title, data, ...presentation,
       ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expressOffer.acceptBy) - Date.parse(at)) / 1000)),
       category: "gridgo_express_offer", expiresAt: notification.expressOffer.acceptBy,
+      // A replacement offer for the same order replaces the earlier one on the handset.
+      ...(notification.orderId ? { collapseKey: `express-offer-${notification.orderId}` } : {}),
     };
   }
   if (notification.type === 'express_ask_price_missed' && notification.appRole === 'supplier') return {
@@ -544,12 +546,19 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
     expiresAt: notification.expiresAt,
   };
   // Fixed offer copy carries no customer, address, or money fields.
+  // One live notification per order: a re-offer replaces the earlier one and
+  // the provider drops it once the offer itself ends (outbox `pushedNotification`).
   if (notification.type === "dispatch_available") return {
     title: `${reviewPrefix}New delivery job`,
     body: "A job is ready for pickup. Open GRIDGO to view it.",
     data,
     androidChannelId: presentation.androidChannelId,
     sound: presentation.sound,
+    ...(notification.orderId ? { collapseKey: `dispatch-offer-${notification.orderId}` } : {}),
+    ...(Number.isFinite(Date.parse(notification.expiresAt)) ? {
+      ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
+      expiresAt: notification.expiresAt,
+    } : {}),
   };
   if (["order_call_incoming", "order_call_missed"].includes(notification.type)) return {
     title: reviewPrefix + (notification.type === "order_call_incoming" ? "Incoming voice call" : "Missed voice call"),
@@ -636,6 +645,8 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
       message: { token, data: {
         title: message.title, message: message.body, body: JSON.stringify(message.data),
         categoryId: 'gridgo_express_offer', channelId: 'gridgo_express', sound: 'default', vibrate: '[0,500,200,500]',
+        // Expo uses `tag` as the tray identity, so the same order replaces its notification.
+        ...(message.collapseKey ? { tag: message.collapseKey } : {}),
       }, android: { priority: 'high', ...(Number.isFinite(message.ttlSeconds) ? { ttl: `${message.ttlSeconds}s` } : {}) } },
     };
   }

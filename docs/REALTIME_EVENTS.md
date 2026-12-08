@@ -116,6 +116,10 @@ notification permission remains the phone's preference. The worker rechecks
 membership, current reservation, expiry and job availability before sending or
 retrying. Push uses fixed customer-free copy and the existing `orderId` deep link
 on `gridgo_default`; no offer metadata, money or signature enters push data.
+Each push is one live notification per order: it carries the collapse key
+`dispatch-offer-<orderId>` (Android `tag`, APNs `apns-collapse-id`), so a
+re-offer replaces the earlier notification, and its FCM `ttl`/`apns-expiration`
+end at the reservation's own `expiresAt`, never a fixed timeout.
 
 Work holds remove dispatch offers and suppress their existing inbox/replay and queued push alerts. Refund-only changes also invalidate the prior rider pool; a stale accept returns `409 dispatch_paused` with a plain message and makes no assignment. Withdrawing or rejecting a refund restores eligibility only when no other work hold remains.
 
