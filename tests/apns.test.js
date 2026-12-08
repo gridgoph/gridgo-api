@@ -260,3 +260,19 @@ test('native APNs Express carries the registered category and exact offer expiry
  assert.equal((await h.delivery.send(message,[{id:'express',userId:'shop',appRole:'supplier',token:'a'.repeat(64)}]))[0].ok,true);
  assert.equal(h.received[0]['apns-expiration'],String(Date.parse(acceptBy)/1000));
 });
+
+test('a rider offer maps its collapse key and expiry to the Android tag, FCM ttl and APNs headers',async t=>{
+ const {pushMessageFor,fcmRequestBody}=await import('../src/push.js');
+ const at='2026-12-08T03:00:00.000Z',expiresAt='2026-12-08T03:01:00.000Z';
+ const message=pushMessageFor({id:'n',type:'dispatch_available',orderId:'job',at,expiresAt},{},{at});
+ const android=fcmRequestBody(message,'test').message.android;
+ assert.equal(android.notification.tag,'dispatch-offer-job');
+ assert.equal(android.ttl,'60s');
+ const ios=fcmRequestBody(message,'test').message.apns.headers;
+ assert.equal(ios['apns-collapse-id'],'dispatch-offer-job');
+ assert.equal(ios['apns-expiration'],String(Date.parse(expiresAt)/1000));
+ const h=await apnsHarness(t,stream=>{stream.respond({':status':200});stream.end();});
+ assert.equal((await h.delivery.send(message,[{id:'rider',userId:'rider',appRole:'rider',token:'b'.repeat(64)}]))[0].ok,true);
+ assert.equal(h.received[0]['apns-collapse-id'],'dispatch-offer-job');
+ assert.equal(h.received[0]['apns-expiration'],String(Date.parse(expiresAt)/1000));
+});

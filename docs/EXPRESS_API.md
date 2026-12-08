@@ -754,7 +754,10 @@ no token, credential, or unauthenticated accept URL is sent. Notes still require
 Android Express uses a high-priority data-only FCM presentation envelope:
 fixed `categoryId`, `channelId`, sound and vibration, plus title/message and a
 JSON `body` containing only the existing application routing fields
-`notificationId`, `type`, `orderId`, `at`. This lets Expo display its category
+`notificationId`, `type`, `orderId`, `at`, and the tray `tag`
+`express-offer-<orderId>`. iOS carries the same key as `apns-collapse-id`, so a
+replacement offer for the same order replaces the earlier notification instead
+of stacking. This lets Expo display its category
 buttons when backgrounded instead of Android displaying an actionless system
 notification. iOS uses `aps.category`; its ordinary application data remains
 unchanged. There are no file URLs, pickup codes, client identity or payout

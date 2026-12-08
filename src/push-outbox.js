@@ -117,6 +117,26 @@ export async function enqueueNotificationPushes(
  * SQL lease (`status='sending'`, `FOR UPDATE SKIP LOCKED`) keeps other
  * processes from double-sending.
  */
+/**
+ * The notification a push is built from, with its delivery-time expiry. The
+ * inbox row itself stays immutable.
+ */
+export function pushedNotification(store, n, deliveryAt) {
+  if (n.type === 'printer_demand'&&!(n.demandVersion>=2)) {
+    const profile = store.supplierProfiles.find(p => p.userId === (n.shopId || n.userId));
+    const { nightWindow } = expressAvailability(profile, store.settings, deliveryAt);
+    // A retry must honor shortened hours without extending the issued
+    // deadline when hours are later expanded.
+    return { ...n, expiresAt: new Date(Math.min(Date.parse(n.expiresAt), Date.parse(nightWindow.endsAt))).toISOString() };
+  }
+  // A rider offer push lives only as long as the reservation it announces.
+  if (n.type === 'dispatch_available') {
+    const expiresAt = (store.orders || []).find(order => order.id === n.orderId)?.dispatchOffer?.expiresAt;
+    if (expiresAt) return { ...n, expiresAt };
+  }
+  return n;
+}
+
 export function createOutboxWorker({
   database,
   loadStore,
@@ -184,14 +204,7 @@ export function createOutboxWorker({
           }
         }
         try {
-          let notification = n;
-          if (n.type === 'printer_demand'&&!(n.demandVersion>=2)) {
-            const profile = store.supplierProfiles.find(p => p.userId === (n.shopId || n.userId));
-            const { nightWindow } = expressAvailability(profile, store.settings, deliveryAt);
-            // A retry must honor shortened hours without extending the issued
-            // deadline when hours are later expanded. Keep the inbox immutable.
-            notification = { ...n, expiresAt: new Date(Math.min(Date.parse(n.expiresAt), Date.parse(nightWindow.endsAt))).toISOString() };
-          }
+          const notification = pushedNotification(store, n, deliveryAt);
           results = await (isWeb ? webDelivery : delivery).send(pushMessageFor(notification, process.env, { at: deliveryAt }), [d]);
         } catch {
           results = [{ deviceId: d.id, ok: false, prune: false, code: "transport_error" }];

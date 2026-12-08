@@ -128,6 +128,7 @@ export function createApnsDelivery(env = process.env, options = {}) {
               "apns-topic": topic,
               "apns-push-type": "alert",
               "apns-priority": "10",
+              ...(message.collapseKey ? { "apns-collapse-id": message.collapseKey } : {}),
               ...(message.transient ? { "apns-expiration": "0" } : Number.isFinite(Date.parse(message.expiresAt))
                 ? { "apns-expiration": String(Math.floor(Date.parse(message.expiresAt) / 1000)) } : {}),
             });

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { notifyOrderParties } from '../src/client-order-notifications.js';
 import { deriveDomainEvents } from '../src/domain-events.js';
-import { enqueueNotificationPushes, deviceAcceptsNotification } from '../src/push-outbox.js';
+import { enqueueNotificationPushes, deviceAcceptsNotification, pushedNotification } from '../src/push-outbox.js';
 import { notificationVisible, takeQueuedInvalidates } from '../src/notifications.js';
 import { pushMessageFor } from '../src/push.js';
 
@@ -135,4 +135,35 @@ test('rejected and withdrawn refunds and payout-only holds leave dispatch availa
     notifyOrderParties(s,s.orders[0],options);
     assert.equal(offers(s).filter(n => n.userId === 'idle').length,1);
   }
+});
+
+test('a rider offer push is one live notification per order that ends with the offer', () => {
+  const at = '2026-12-08T03:00:00.000Z';
+  const offer = (orderId, expiresAt, id = 'n') => pushMessageFor({id, type:'dispatch_available', orderId, at, expiresAt}, {}, {at});
+  const first = offer('job', '2026-12-08T03:01:00.000Z');
+  assert.equal(first.collapseKey, 'dispatch-offer-job');
+  assert.equal(first.ttlSeconds, 60);
+  assert.equal(first.expiresAt, '2026-12-08T03:01:00.000Z');
+  // A re-offer for the same order replaces the earlier notification; another order does not.
+  assert.equal(offer('job', '2026-12-08T03:05:00.000Z', 'n2').collapseKey, first.collapseKey);
+  assert.notEqual(offer('other', '2026-12-08T03:01:00.000Z').collapseKey, first.collapseKey);
+  // A late send never asks the provider for a negative lifetime.
+  assert.equal(offer('job', '2026-12-08T02:59:00.000Z').ttlSeconds, 0);
+  // The fixed copy stays: no customer, address or money.
+  assert.equal(first.title, 'New delivery job');
+  assert.deepEqual(first.data, {notificationId:'n', type:'dispatch_available', orderId:'job', at});
+});
+
+test('the outbox sends a rider offer with the live offer expiry and keeps the inbox row unchanged', () => {
+  const s = fixture();
+  notifyOrderParties(s, s.orders[0], options);
+  const [n] = offers(s);
+  const before = structuredClone(n);
+  const at = new Date().toISOString();
+  const sent = pushedNotification(s, n, at);
+  assert.equal(sent.expiresAt, s.orders[0].dispatchOffer.expiresAt);
+  const message = pushMessageFor(sent, {}, {at});
+  assert.equal(message.ttlSeconds, Math.floor((Date.parse(s.orders[0].dispatchOffer.expiresAt) - Date.parse(at)) / 1000));
+  assert.ok(message.ttlSeconds > 0 && message.ttlSeconds <= 30);
+  assert.deepEqual(n, before);
 });
