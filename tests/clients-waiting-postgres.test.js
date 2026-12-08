@@ -19,7 +19,7 @@ const plans = (quantity = 2) => ({ productType: 'plans', paper: 'a1', quantity, 
 const look = (job, meters = 400, fulfillmentMode = 'pickup') => ({ location: near(meters), fulfillmentMode, job });
 const staff = { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' } };
 
-async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5 } = {}) {
+async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -60,7 +60,13 @@ async function setup(t, { enabled = true, open = false, alertsPerDay, soon = fal
     store.clientProfiles.push({ userId: `c${n}`, clientKind: 'personal', updatedAt: AT });
   }
   await db.transaction(() => saveStore(db, store));
-  return { db, api: await apiForTest(t, ENV) };
+  // The API's boot lifecycle pass kicks an alert pass for any look still pending. A test
+  // that inserts looks to be matched in one pass first waits for that boot pass: a far
+  // look (no shop within the radius) is pending at boot and matched only by it.
+  if (bootLook) await insertLook(db, 'dem_boot', `c${clients}`, docs(1), 500000);
+  const api = await apiForTest(t, ENV);
+  if (bootLook) await settled(db);
+  return { db, api };
 }
 
 /** The alerts follow the response; wait until every look has been matched. */
@@ -350,7 +356,8 @@ test('B2: a shop that cannot work, or a person who is no longer a supplier, cann
 });
 
 test('B3: several clients in one pass make one grouped alert, spend one budget unit, and none re-triggers that day', { skip: !DATABASE_URL }, async t => {
-  const { db, api } = await setup(t);
+  // c5's far look holds nothing; it only proves the boot pass is over before c1 and c2 look.
+  const { db, api } = await setup(t, { bootLook: true });
   await insertLook(db, 'dem_a', 'c1', docs(12, 'bw'), 400);
   await insertLook(db, 'dem_b', 'c2', plans(2), 600);
   await api('c3', 'POST', '/express/demand', look(docs(1, 'colour'), 1200)); // Kicks one pass over all three.
