@@ -536,6 +536,10 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
     ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
     expiresAt: notification.expiresAt,
   };
+  // Knock answers (src/express-knocks.js): the approved words are the whole notice.
+  if (notification.type === 'express_knock_answer') return {
+    title: reviewPrefix + notification.title, body: trimmedString(notification.body), data, ...presentation,
+  };
   if (notification.type === 'printer_demand') return {
     title: reviewPrefix + notification.title, body: notification.body, data, ...presentation,
     // Clients waiting: each counted push replaces the shop's previous one on the lock screen.

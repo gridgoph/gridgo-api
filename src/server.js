@@ -50,6 +50,7 @@ import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmissi
 import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
+import { KNOCK_PATH, createKnock, expireKnocks, knockEnabled, knocksDue, readKnock, withdrawKnocks } from './express-knocks.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
@@ -387,6 +388,7 @@ import {
 import {
   loadDeviceTokenStore,
   loadTesterProgramIdentityStore,
+  loadKnockStore,
   appendTesterProgramAudit,
   loadNotificationStore,
   loadInboxStore,
@@ -780,6 +782,15 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   for(const n of store.notifications||[]) {
     const o=n.orderId&&ordersById.get(n.orderId);
     if(o?.groupOrder&&n.userId===o.clientId&&(!n.appRole||n.appRole==='client')&&['express_order','order_supplier_accepted','order_assignment_changed','order_receipt_ready','order_rate_reminder'].includes(n.type))n.push=false;
+  }
+  // A client who sends an Express job to any shop ends their waiting knocks
+  // in this transaction (CEO answer Q8; docs/EXPRESS_API.md#knock-a-closed-shop).
+  // Switch off: no statement (a knock left waiting ends by the sweep).
+  const knockClients = originalDomainStore(store) && knockEnabled(store.settings) ? [...new Set((store.orders || []).filter(order => order.orderType === 'express'
+    && order.clientId && !before.has(order.id)).map(order => order.clientId))] : [];
+  for (const knock of await withdrawKnocks(database, knockClients, now())) {
+    audit(store, { actor: { role: 'system' }, action: 'express_knock.withdrawn', entityType: 'express_knock', entityId: knock.id,
+      detail: { supplierId: knock.supplier_id, status: 'withdrawn' } });
   }
   const previousNotificationIds = originalNotificationIds(store);
   const createdNotifications = (store.notifications || []).filter(
@@ -3025,6 +3036,44 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const { pending } = await database.transaction(() => recordDemand(database, { client: auth.user, demand, at: now(), waitMinutes }), { lockKey: DEMAND_LOCK });
       if (pending) kickClientsWaitingAlerts();
       return send(res, 200, { ok: true });
+    }
+
+    if (req.gridgoKnockOff) return send(res, 404, { error: 'not_found' });
+    if (req.gridgoKnockSettings) {
+      // Knock (docs/EXPRESS_API.md#knock-a-closed-shop), switch on (dispatchRequest
+      // checked it). A scoped read of one draft and one shop; the create runs
+      // in the domain transaction dispatchDomainMutation opened, the read in none.
+      res.setHeader('Cache-Control', 'private, no-store');
+      const knockId = KNOCK_PATH.exec(pathname)?.[1];
+      if (knockId === undefined ? req.method !== 'POST' : req.method !== 'GET') return send(res, 405, { error: 'method_not_allowed' });
+      const verified = await verifiedClerkClaimsFor(req);
+      const identityStore = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified?.claims?.sub || null));
+      const auth = await authenticateRequest(req, identityStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      const role = req.headers['x-gridgo-role'] || auth.user.role;
+      const denied = () => send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) return denied();
+      // The acting client, as every client route builds it: the map's visibility
+      // and review checks read this role, never the legacy users.role.
+      let client;
+      try { client = selectActorRole(identityStore, auth.user, 'client', { restrictMemberships: true }); }
+      catch (error) { if (error?.status === 403) return denied(); throw error; }
+      try {
+        if (knockId !== undefined) {
+          let decoded;
+          try { decoded = decodeURIComponent(knockId); } catch { return send(res, 404, { error: 'knock_not_found' }); }
+          return send(res, 200, await readKnock(database, { id: decoded, clientId: client.id, at: now(), settings: req.gridgoKnockSettings }));
+        }
+        const at = now();
+        const result = await createKnock(database, { client, body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
+          loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })) });
+        return send(res, 201, result);
+      } catch (error) {
+        if (error?.code === '23505') return send(res, 409, { error: 'knock_too_soon', message: 'knock_too_soon' });
+        throw error;
+      }
     }
 
     if (isTesterProgramRoute(pathname)) {
@@ -9269,6 +9318,33 @@ function dispatchRequest(req, res, expectContinue = false) {
       });
     return;
   }
+  if (pathname === "/express/knocks" || KNOCK_PATH.test(pathname)) {
+    // Knock is behind its release switch: off, both routes are 404 and
+    // nothing else is read. On, the create joins the domain transaction.
+    void database.query("SELECT settings FROM platform_settings WHERE singleton")
+      .then(({ rows }) => {
+        const settings = rows[0]?.settings || {};
+        if (!knockEnabled(settings)) { req.gridgoKnockOff = true; return handleRequest(req, res); }
+        req.gridgoKnockSettings = settings;
+        if (mutatesStore) return dispatchDomainMutation(req, res, pathname);
+        return handleRequest(req, res);
+      })
+      .catch((error) => {
+        if (res.headersSent) {
+          res.destroy(error);
+          return;
+        }
+        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+          sendDomainError(res, error);
+          return;
+        }
+        send(res, 500, {
+          error: "server_error",
+          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
+        });
+      });
+    return;
+  }
   if (req.method === "POST" && pathname === "/express/demand") {
     // Clients waiting on: the look writes its own table under its own lock, so
     // the client never waits behind the domain lock. Off: exactly as before.
@@ -9438,6 +9514,10 @@ async function sweepExpressAcceptFirst() {
   if (acceptFirstBusy) return;
   acceptFirstBusy = true;
   try {
+    // Knocks end at exactly their wait (docs/EXPRESS_API.md#knock-a-closed-shop).
+    try {
+      if (await knocksDue(database, now())) await enqueueMutation(() => expireKnocks(database, now()));
+    } catch (error) { console.warn(`express knock expiry failed: ${error?.code || 'unavailable'}`); }
     if (!await acceptFirstWorkDue(database, now())) return;
     await enqueueMutation(async () => {
       const store = await load();

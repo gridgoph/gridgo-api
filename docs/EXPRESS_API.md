@@ -1137,6 +1137,132 @@ client from elsewhere. No client
 name, id, point, file or time is returned. The app refetches on open and on the
 `notifications` invalidate that comes with each alert.
 
+### Knock a closed shop
+
+Piece S2 of api#583 (the client side), behind the Super Admin release switch
+`knock` (`{enabled:false}` by default). With it off, both routes answer
+`404 {"error":"not_found"}` before anything else is read, and nothing else
+changes. The shop side (its alert, its knock list, Yes and Not today) is a later
+piece; until then a knock waits and ends by expiry or withdrawal.
+
+**`POST /express/knocks`** (client app, the closed-shop card on "Who prints it?").
+A signed-in client in good standing, with the client role and no shop context:
+
+```json
+{"cartId":"cart_…","supplierId":"shop_1"}
+```
+
+`cartId` is the client's Express draft from `POST /express/drafts` (for any
+shop). Returns `201`:
+
+```json
+{"knock":{"id":"knk_…","supplierId":"shop_1","shopName":"Dara Blueprint","status":"waiting",
+  "job":{"productType":"plans","fulfillmentMode":"pickup","items":[{"paper":"a1","colour":"bw","planType":"whiteprint","quantity":2}]},
+  "distanceMeters":8200,"createdAt":"…","expiresAt":"…","answeredAt":null},
+ "nextKnockAt":"…","knocksLeftToday":2}
+```
+
+`expiresAt` is `createdAt` plus `shopMoney.knockWaitMinutes` (15). `nextKnockAt`
+is when this client may knock on this shop again; `knocksLeftToday` counts the
+rest of the Manila day. The app runs its "Waiting 2 of 15 min" and "again in 13
+min" counters on the phone from these; it never polls. `quantity` is pages for
+documents (pages × copies) and sheets for plans. A home printer's `shopName` is
+its barangay.
+
+What the knock stores: the client (for the limits only), the shop, the draft id,
+the job facts above (product, size, colour, quantity, fulfilment), the shop's own
+list price for the job (its listings priced exactly as the draft builder prices
+an Express draft, without the GRIDGO fee or delivery), and the distance rounded
+up to 100 m (500 m for a home printer) from the draft's point (the drop-off for
+delivery). No needed-by time is stored: Express has none yet (CEO question 7).
+No route returns the client's identity, point, file or address to anyone else,
+and the client never receives the list price.
+
+Refusals, each `{error, message}` plus the fields named:
+
+| Status | `error` | When |
+|---|---|---|
+| 400 | `invalid_knock` | Body is not exactly `{cartId, supplierId}` strings |
+| 401 | `unauthorized` | Signed out |
+| 403 | `membership_required` | Not a client, or a shop context / worker token |
+| 403 | `account_suspended`, `account_removed` | The client's own standing |
+| 404 | `cart_not_found` | Not this client's draft |
+| 409 | `express_draft_required`, `cart_discarded`, `cart_checked_out`, `group_checkout_required` | Not an unsent single-client Express draft |
+| 409 | `express_files_not_ready` | A draft file (or its prepared copy) is not ready |
+| 409 | `knock_too_soon` | This shop was knocked within the wait, or its knock still waits. `nextKnockAt`, `knocksLeftToday` |
+| 409 | `knock_daily_limit` | `shopMoney.knocksPerClientPerDay` (3) used this Manila day. `nextKnockAt` (next Manila midnight), `knocksLeftToday: 0` |
+| 404 | `shop_not_found` | No pin for this shop on this client's Express map, whatever the cause: unknown, not approved, suspended, hidden from clients, other review data, the client's own shop, or no public Express listing for the product |
+| 409 | `service_coming_soon` | The product is shown as SOON in Add products (for every shop) |
+| 409 | `express_off` | The shop turned Express off (its pin says so) |
+| 409 | `service_not_offered` | Its pin says `product_not_offered`: pickup from a home printer that offers none, plans from a home printer, or no listing that can price this job |
+| 409 | `shop_not_knockable` | Any standing the map folds into `closed_now`: the owner paused or closed the shop (a home printer offline or paused), GRIDGO paused it for missed jobs, it owes GRIDGO fees, another standing gate, or a home printer closed by GRIDGO's delivery hours rather than its own. No other field |
+| 409 | `shop_open` | Open now (including its night window or Open for a while): send the job the normal way |
+| 409 | `night_knocks_off` | The shop's own choice: Night knocks off, and it is between 9 PM Manila and its next opening. `nextOpeningAt` |
+
+The limits come first, then the draft, then the shop; a refusal stores nothing
+and spends no knock. Only a shop closed by its weekly hours or a closed day can
+be knocked (CEO answer Q3); a home printer only when it is live by onboarding,
+has its own weekly hours and is closed by them, as `expressAvailability` reads
+it. That check is one function, `knockEligibility` in `src/express-knocks.js`,
+which the closed-card facts and the shop app reuse: it follows the Express map
+in its own order (`src/express-unavailable-shops.js`: the pin, Express off, the
+product, the standing folded into `closed_now`, then open) and reads the shop's
+hours (`addOpeningMilliseconds`), never a second reading of opening hours. It
+keeps a distinct internal `reason` (`shop_suspended`, `service_not_listed`,
+`shop_paused`, `shop_paused_missed_jobs`, `shop_fees_overdue`,
+`shop_unavailable`, `home_not_closed_by_hours`, …) for the shop pieces and the
+closed card; `KNOCK_REASONS` maps each to the client's code above, so the
+client never learns more than the map already shows them. The acting client is
+built with `selectActorRole(…, 'client', {restrictMemberships:true})`, so
+visibility reads the client audience even for an account that began as a shop.
+
+**Night knocks** (CEO answer Q5). Each shop has `availability.nightKnocks`
+beside its other alert preferences, on unless it is `false`. Off, the shop
+cannot be knocked from 9 PM Manila until its next opening. A shop open at 9 PM,
+or opening later that evening, is open to the end of that stretch (windows that
+run on through midnight are one stretch), and the quiet lasts until the first
+opening after it: a shop open 18:00-02:00 is quiet from 02:00 to 18:00. A closed
+day after 9 PM the night before stays quiet all day: with Night knocks off, a
+shop closed on Sunday cannot be knocked from Saturday 9 PM to its Monday
+opening. The shop's switch and its route are a later piece.
+
+**Limits** run in the create's transaction under the domain lock: one knock
+per client per shop per `knockWaitMinutes`, `knocksPerClientPerDay` per Manila
+day, and a unique index keeps one waiting knock per client and shop, so a double
+tap makes one knock (the second answers `knock_too_soon`).
+
+**`GET /express/knocks/:id`**: the client who knocked reads `{knock, nextKnockAt,
+knocksLeftToday}` in the same shape. Anyone else gets `404 knock_not_found` (a
+shop or other role `403 membership_required`). The read takes no lock and shows
+`expired` from the exact end of the wait, before the sweep runs.
+
+**Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered;
+later pieces), `expired` (no answer by `expiresAt`), `withdrawn` (the client sent
+an Express job to a shop). The accept-first sweep, which already runs every
+second, ends waiting knocks at exactly `expiresAt` (at most 100 a tick): one
+indexed probe while none is due. When an Express order is created for a client, every waiting knock of
+theirs becomes `withdrawn` in the same transaction (CEO answer Q8), whichever
+shop or draft the order came from (by client, not by draft: a knock from a
+second draft ends too). With the switch off this costs no statement; a knock
+left waiting then ends by the sweep. Audit rows `express_knock.created`,
+`.expired` and `.withdrawn` name the knock and the shop, never the client
+(actor role `client` or `system`, no actor id).
+
+**The client's answer notices** (sent by the shop-side pieces;
+`knockAnswerNotice`): an inbox and push notice of type `express_knock_answer`
+whose title is the approved copy, `<shop> can take it` or
+`<shop> can't take it today`. Push data stays the allowlist (`notificationId`,
+`type`, `at`; `orderId` once an order exists); no knock id, client, location or
+price. A knock that expires unanswered has no approved wording yet: it is
+stored as `expired` and sends no notice.
+
+`shopName` in a read is the shop's live name, not a snapshot: the client keeps
+reading it on their own knock after the shop is later hidden or suspended.
+
+Apply `1796590000000_express_knocks` before deploying: a new, empty table with
+its own indexes, no change to an existing table (its foreign keys take a brief
+lock on `users` while they are created).
+
 ### Supplier app and supplier web calls
 
 - My shop card/status sheet: `GET/PATCH /me/shop-status` as above. Staff get the

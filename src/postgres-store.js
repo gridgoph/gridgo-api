@@ -2619,6 +2619,52 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
   });
 }
 
+/**
+ * Knock (src/express-knocks.js): one client's Express draft and one shop, the
+ * facts its eligibility and list price read, never the whole store. The
+ * shop's catalogue, standing, money pause and (for a home printer) its weekly
+ * jobs and documents are read as the Express map reads them.
+ */
+export async function loadKnockStore(database, clientId, { cartId, supplierId, at }) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await readIdentity(graph, [clientId]);
+    await read('shop_memberships', 'WHERE user_id=$1', [clientId]);
+    await read('client_carts', 'WHERE id=$1 AND client_id=$2', [cartId, clientId]);
+    if (loaded.client_carts.length) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    const artwork = loaded.client_cart_lines.map(row => row.artwork_file_id).filter(Boolean);
+    await read('files', 'WHERE file_id=ANY($1::text[])', [artwork]);
+    const outputs = loaded.files.flatMap(row => (row.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
+    const ownFiles = [...artwork, ...outputs];
+    await read('add_products_services', '');
+    await readCatalogueGraph(graph, [clientId], { supplierIds: [supplierId], ratings: false, recoveryOnly: true, includeShopMedia: false });
+    if (!loaded.supplier_profiles.some(row => row.user_id === supplierId)) {
+      // A graph read replaces its table: read the client's files again.
+      await read('files', 'WHERE file_id=ANY($1::text[])', [ownFiles]);
+      return graph.finish();
+    }
+    const home = loaded.supplier_profiles.some(row => row.user_id === supplierId && row.home_printer);
+    await read('supplier_payout_accounts', 'WHERE supplier_id=$1', [supplierId]);
+    await read('supplier_signups', 'WHERE supplier_id=$1', [supplierId]);
+    await read('shop_money_events', `WHERE supplier_id=$1 AND kind='pay_request'
+      AND NOT EXISTS (SELECT 1 FROM shop_money_events c WHERE c.supplier_id=shop_money_events.supplier_id
+        AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=shop_money_events.id)`, [supplierId]);
+    const media = [...loaded.files.map(row => row.file_id), ...ownFiles, ...loaded.supplier_payout_accounts.map(row => row.qr_file_id)];
+    if (home) {
+      // A home printer's weekly cap counts the jobs it accepted in seven days.
+      const from = new Date(Date.parse(at) - 7 * 86400000).toISOString();
+      await read('orders', `WHERE data #> '{expressOrder,events}' @> $1::jsonb AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(data #> '{expressOrder,events}') e
+        WHERE e->>'state'='accepted' AND e->>'supplierId'=$2
+          AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $3 AND $4)`,
+      [JSON.stringify([{ state: 'accepted', supplierId }]), supplierId, from, at]);
+      await read('files', `WHERE file_id=ANY($1::text[]) OR (owner_id=$2 AND purpose='verification_document' AND state='ready')`, [media, supplierId]);
+    } else await read('files', 'WHERE file_id=ANY($1::text[])', [media]);
+    await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    return graph.finish();
+  });
+}
+
 /** The renderer needs only its selected original's immutable source facts. */
 export async function loadColourSourceStore(database, fileId) {
   const graph = readGraph(database);
@@ -2916,6 +2962,12 @@ export async function loadSaveUpkeepProbe(database) {
 /** Tester administration appends evidence without running domain save hooks. */
 export async function appendTesterProgramAudit(database, entry, at) {
   if (!database.inWriteTransaction()) throw new Error('Tester audit requires a write transaction');
+  await appendDirectAudit(database, entry, at);
+}
+
+/** One audit row written straight to its table, for writers outside the store graph. */
+export async function appendDirectAudit(database, entry, at) {
+  if (!database.inWriteTransaction()) throw new Error('Audit requires a write transaction');
   const store = { users: [entry.actor], auditLog: [] };
   appendAudit(store, entry, { at });
   finalizeAuditEntries(store, null);
