@@ -213,6 +213,12 @@ database with later-numbered migrations already applied, use
 `node-pg-migrate up --no-check-order` (with this repository's migrations directory).
 There is no boot-time DDL. All call writes, notifications and realtime enqueue
 run in the domain-lock transaction, including timeout reconciliation on GET.
+`GET /calls` (the list) answers from one read-only snapshot without that lock
+when no call is due to end at the handler's own time; when one is, it runs as
+the locked request, which ends the call before answering. Team members, bound
+devices, review data and Operations/Super Admin identities always take the
+locked request, as does a request with a body the locked dispatcher refuses.
+Reconciliation refuses to run outside a write transaction.
 
 Call records are private SQL tables, not `orders.data`. The chat lifecycle sweep
 removes them when the corresponding chat closes: one day after delivery/office
