@@ -560,6 +560,11 @@ function notifyMissingJobDetails(store, order) {
 }
 
 async function refreshFoundingTester(store, clientId) {
+  // Probe on a read snapshot first. Almost every /me and /auth/me finds
+  // nothing to write, and need not queue behind every mutation for the
+  // domain lock (seconds at busy times) to learn that.
+  const probe = await loadClientBootstrapStore(database, clientId);
+  if (!testerBootstrapNeedsWrite(probe, clientId, { id, at: now() })) return probe;
   return enqueueMutation(async () => {
     let latest = await loadClientBootstrapStore(database, clientId);
     const ctx = { id, at: now() };
@@ -9180,7 +9185,7 @@ function logHttpRequest(req, res, pathname) {
   const trace = res.requestTrace;
   const log = aborted => {
     const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
-    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${res.gridgoRequestLogFields ? ` ${res.gridgoRequestLogFields}` : ''}${aborted ? ' aborted=1' : ''}`);
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${trace.completeLoads ? ` full=${trace.completeLoads} cached=${trace.cachedLoads || 0}` : ''}${res.gridgoRequestLogFields ? ` ${res.gridgoRequestLogFields}` : ''}${aborted ? ' aborted=1' : ''}`);
   };
   res.once('finish', () => log(false));
   res.once('close', () => { if (!res.writableFinished) log(true); });
