@@ -2619,12 +2619,14 @@ export async function recordUploadKey(database, file, keyHash, requestHash) {
   [file.ownerId, file.createdByUserId, file.purpose, keyHash, requestHash, file.fileId]);
 }
 
+// Uploads append outside the domain lock: the counter row lock serializes the
+// position with every other files append (read committed re-reads it).
 export async function insertPendingUpload(database, file) {
   const { position, ...row } = fileRow(file, null);
   const columns = Object.keys(row);
   const result = await database.query(`INSERT INTO files (${columns.join(',')},position)
     SELECT ${columns.map((_, i) => `$${i + 1}`).join(',')}, row_count
-    FROM store_collection_counts WHERE name='files'`, Object.values(row));
+    FROM store_collection_counts WHERE name='files' FOR UPDATE`, Object.values(row));
   if (!result.rowCount) throw new Error('Missing file append position');
 }
 
@@ -4520,6 +4522,19 @@ export async function saveStore(database, store, { tables: only } = {}) {
           row.position = nextPosition++;
         } else if (!before.has(key)) throw new Error(`Unsupported scoped append: ${table.name}`);
       }
+    }
+  } else if (store[BASELINE]) {
+    // Uploads append files rows outside the domain lock. A complete save that
+    // appends a file (the colour worker's fallback) takes its position from
+    // the same counter row lock, never from its possibly stale array index.
+    const files = TABLES.find((table) => table.name === 'files');
+    const before = rowMap(baselineRows.files, files);
+    let nextPosition;
+    for (const row of currentRows.files) {
+      if (before.has(rowKey(row, files.keys))) continue;
+      if (nextPosition === undefined) nextPosition = (await database.query(
+        "SELECT row_count FROM store_collection_counts WHERE name='files' FOR UPDATE")).rows[0].row_count;
+      row.position = nextPosition++;
     }
   }
   const maps = new Map(written.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));

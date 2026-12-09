@@ -488,6 +488,7 @@ const organizationMailer = createOrganizationMailer(process.env);
 const drainVoucherEmail = createVoucherEmailWorker({ database, env: process.env });
 const drainMemberInvites = createMemberInviteWorker({ database, env: process.env, id });
 const enqueueMutation = (mutation) => database.transaction(mutation);
+const uploadMetadataLock = (ownerId) => `gridgo-upload-metadata:${ownerId}`;
 // The anonymous device routes touch nothing but device_tokens, so they commit
 // under their own advisory lock and can never hold up the domain lock that
 // serializes every credentialed platform mutation.
@@ -4554,11 +4555,21 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
         const { fileId, objectKey, createdAt, detectedContentType } = pending;
         const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
-        const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
+        // Upload metadata touches only its own file row, upload key and (for
+        // the colour/preview queues) rows keyed by that file. It serializes on
+        // its owner's upload lock, not behind every domain mutation's
+        // complete-store save. File positions are taken under the counter's
+        // row lock. Uploads that append audit rows (My files, supplier invoice
+        // scans) or check the shared saved-files quota keep the domain lock.
+        const uploadLock = saveToMyFiles || purpose === 'supplier_invoice' ? undefined : uploadMetadataLock(pending.ownerId);
+        const uploadTransaction = (work) => timeRequestPhase('meta', () => database.transaction(async () => {
+          // Domain-locked uploads also take the owner's upload lock (always in
+          // this order), so one idempotency key is never checked concurrently.
+          if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
           const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);
-        }));
+        }, uploadLock && { lockKey: uploadLock }));
         const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
 
         const replay = await uploadTransaction(async (latestStore, latestUser) => {
