@@ -360,7 +360,10 @@ The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.
 It generates a UUID for missing or invalid values. Send the same opaque ID
 through the client and proxy and use `request_id` to find the API log entry.
 Logs use fixed route names or templates and record timings, status and whether
-the response closed early. Compare the API entry to the caller's time to first
+the response closed early. A route without a fixed name logs as its template:
+each path segment that is not lowercase letters and hyphens (an id, code,
+token or Clerk subject) becomes `:id`, and the query string is never logged;
+a path deeper than eight segments logs as `/:other`. Compare the API entry to the caller's time to first
 byte and body completion to isolate time outside the API.
 
 A request that loaded the complete store (every table, rather than its own
@@ -1002,11 +1005,12 @@ WHERE indexrelid = 'order_change_payouts_order_read_idx'::regclass;
 
 Deadline requests, change-request lists/details, delivery pins, approval proofs
 (including PDF downloads), share state, shop memberships, team settings, working
-members, team invites/members and the Operations shop-team read now use targeted
-repeatable-read graphs. Existing handlers retain their authorization and error
-projections; all mutations and their transaction/audit boundaries are unchanged.
-The team home and stats reads remain full-store because their legacy first
-duplicate acceptance depends on unsorted action iteration. Dispatch and Express
+members, team invites/members, the team home and stats reads and the Operations
+shop-team read now use targeted repeatable-read graphs. Existing handlers retain
+their authorization and error projections; all mutations and their
+transaction/audit boundaries are unchanged. Team stats pick a duplicate
+acceptance by time, then id, so the scoped action rows give the same first
+acceptance as the complete read. Dispatch and Express
 positive-work saves still require full shared-maintenance parity before conversion.
 Checkout, call reads that reconcile timeouts, audited file/preview work and the
 remaining generic mutations also retain their existing full-store boundary.

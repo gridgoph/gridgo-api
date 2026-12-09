@@ -23,7 +23,7 @@ export function isProfileSavePath(method, pathname) {
 
 export function isClientSavePath(method, pathname) {
   if (isProfileSavePath(method, pathname)) return true;
-  return method === 'POST' && ['/me/matches', '/me/matches/next'].includes(pathname)
+  return method === 'POST' && ['/me/matches', '/me/matches/next', '/me/carts'].includes(pathname)
     || method === 'POST' && /^\/me\/carts\/[^/]+\/lines$/.test(pathname)
     || ['PATCH', 'DELETE'].includes(method) && /^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname);
 }
