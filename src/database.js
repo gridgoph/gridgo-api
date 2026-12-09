@@ -228,5 +228,7 @@ export function createDatabase(env = process.env) {
     close: () => Promise.all([pool.end(), authenticationPool?.end()]),
     inTransaction: () => Boolean(current()),
     inWriteTransaction: () => Boolean(current() && !current().readOnly),
+    /** An identity token for the current write transaction, or null. Never assigns a PostgreSQL xid. */
+    writeTransactionToken: () => (current() && !current().readOnly ? current() : null),
   };
 }

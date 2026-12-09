@@ -1,5 +1,6 @@
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
+import { noteCompleteStoreLoad } from "./request-timing.js";
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -961,6 +962,23 @@ function attachBaseline(store, rows) {
   return store;
 }
 
+/** A cached complete load's baselines, shared read-only (see completeRowCache). */
+function shareBaseline(store, baseline) {
+  domainBaselines.set(store, baseline.store);
+  Object.defineProperty(store, BASELINE, { value: baseline.rows, writable: true, enumerable: false });
+  return store;
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Reflect.ownKeys(value)) deepFreeze(value[key]);
+    if (value instanceof Map) for (const [key, entry] of value) { deepFreeze(key); deepFreeze(entry); }
+    if (value instanceof Set) for (const entry of value) deepFreeze(entry);
+  }
+  return value;
+}
+
 function ordered(rows) {
   return [...rows].sort((a, b) => a.position - b.position);
 }
@@ -1015,18 +1033,130 @@ export async function loadReadOnlyStore(database) {
   return loadCompleteStore(database, true);
 }
 
-/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
-async function loadCompleteStore(database, readOnly) {
+/*
+ * Complete-store row cache, one entry per database handle.
+ *
+ * A complete load reads every table (about 140 queries) and decodes them, then
+ * deep-copies the result twice for save()'s baseline. In production that costs
+ * about a second of single-threaded CPU, and concurrent requests queue behind
+ * it. Writes are rare by comparison, so most loads read data that has not
+ * changed since the previous one.
+ *
+ * The entry is keyed by PostgreSQL's own MVCC snapshot. Two snapshots with the
+ * same xmin:xmax:xip list see exactly the same committed transactions, so every
+ * table row the loader would read is identical: from this process, another API
+ * process, a CLI or psql alike. Any commit or rollback since then changes the
+ * key, so nothing has to remember to invalidate. A transaction that has already
+ * written (it has its own xid) sees uncommitted rows of its own and neither
+ * reads nor fills the cache. The legal gate compares effective_at with now(),
+ * so it and the other launch facts are read live on every load, as before.
+ *
+ * Each load still decodes its own mutable store from a private copy of the
+ * cached rows. The write baselines are never mutated by save() or its
+ * consumers, so a writable hit shares one deep-frozen copy of them: a mutation
+ * would throw rather than corrupt a later diff.
+ */
+const completeRowCache = new WeakMap();
+
+async function completeLoadSnapshot(database) {
+  const { rows: [row] } = await database.query(`SELECT pg_current_snapshot()::text AS snapshot,
+    pg_current_xact_id_if_assigned() IS NULL AS unwritten,
+    current_setting('transaction_isolation') AS isolation,
+    current_database() AS name, pg_postmaster_start_time()::text AS started`);
+  return row.unwritten ? { ...row, key: `${row.name}|${row.started}|${row.snapshot}` } : null;
+}
+
+/** True when JSON.parse(JSON.stringify(value)) rebuilds value exactly. */
+function jsonExact(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0);
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      if (!(index in value) || !jsonExact(value[index])) return false;
+    }
+    return Object.getPrototypeOf(value) === Array.prototype;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (Object.getOwnPropertySymbols(value).length) return false;
+  for (const key in value) if (!jsonExact(value[key])) return false;
+  return true;
+}
+
+/** Rows that survive JSON exactly are kept as JSON: parsing is the cheapest deep copy. */
+function cacheableRows(loaded) {
+  return jsonExact(loaded) ? { json: JSON.stringify(loaded) } : { rows: deepFreeze(structuredClone(loaded)) };
+}
+
+function cachedRows(entry) {
+  return entry.json ? JSON.parse(entry.json) : structuredClone(entry.rows);
+}
+
+const completeRowFills = new WeakMap();
+function pendingCompleteRows(database) {
+  if (!completeRowFills.has(database)) completeRowFills.set(database, new Map());
+  return completeRowFills.get(database);
+}
+
+async function readCompleteRows(database) {
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
   }
-  const store = storeFromRows(loaded, {
+  return loaded;
+}
+
+/** Test and benchmark hook: forget every cached complete load for this handle. */
+export function clearCompleteStoreCache(database) {
+  completeRowCache.delete(database);
+}
+
+/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
+async function loadCompleteStore(database, readOnly) {
+  noteCompleteStoreLoad();
+  const snapshot = await completeLoadSnapshot(database);
+  const facts = {
     legalPenaltyGate: await loadLegalPenaltyGate(database),
     supplierPerformanceLaunchedAt: (await database.query("SELECT launched_at FROM supplier_performance_launch WHERE singleton")).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query("SELECT launched_at FROM survey_launch WHERE singleton")).rows[0]?.launched_at || null,
-    writable: !readOnly,
-  });
+  };
+  let entry = snapshot && completeRowCache.get(database);
+  if (entry?.key !== snapshot?.key) entry = null;
+  // Only a repeatable-read snapshot fills the cache: it saw one state
+  // throughout. A write transaction is about to commit anyway, which would
+  // invalidate the entry, so it never pays for filling one. Concurrent
+  // snapshots of the same state share one fill rather than each reading.
+  const fills = snapshot?.isolation === 'repeatable read' ? pendingCompleteRows(database) : null;
+  if (!entry && fills?.has(snapshot.key)) entry = await fills.get(snapshot.key).catch(() => null);
+  let loaded;
+  if (entry) {
+    loaded = cachedRows(entry);
+    noteCompleteStoreLoad({ cached: true });
+  } else if (fills) {
+    let settle;
+    fills.set(snapshot.key, new Promise((resolve, reject) => { settle = { resolve, reject }; }));
+    fills.get(snapshot.key).catch(() => {});
+    try {
+      loaded = await readCompleteRows(database);
+      entry = { key: snapshot.key, ...cacheableRows(loaded), baselines: new Map() };
+      completeRowCache.set(database, entry);
+      settle.resolve(entry);
+    } catch (error) {
+      settle.reject(error);
+      throw error;
+    } finally {
+      fills.delete(snapshot.key);
+    }
+  } else {
+    loaded = await readCompleteRows(database);
+  }
+  const factsKey = JSON.stringify(facts);
+  const baseline = !readOnly && entry?.baselines.get(factsKey);
+  const store = storeFromRows(loaded, { ...facts, writable: !readOnly, baseline });
+  if (!readOnly && entry && !baseline && completeRowCache.get(database) === entry) {
+    entry.baselines.set(factsKey, { rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) });
+  }
   if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
   Object.defineProperty(store, "listOwnCatalogItems", {
@@ -1034,10 +1164,10 @@ async function loadCompleteStore(database, readOnly) {
     enumerable: false,
     writable: true,
   });
-  if (database.inWriteTransaction()) {
-    const { rows } = await database.query('SELECT pg_current_xact_id()::text AS id');
-    completeDomainTransactions.set(store, rows[0].id);
-  }
+  // Remember the loading transaction without asking PostgreSQL for its xid:
+  // pg_current_xact_id() would assign one, so even a mutation that wrote
+  // nothing would end a transaction and invalidate the complete row cache.
+  if (database.inWriteTransaction()) completeDomainTransactions.set(store, database.writeTransactionToken());
   return store;
 }
 
@@ -3661,7 +3791,7 @@ export async function loadNotificationStore(database, clerkSubject, { lastEventI
   });
 }
 
-function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supplierPerformanceLaunchedAt = null, writable = true } = {}) {
+function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supplierPerformanceLaunchedAt = null, writable = true, baseline = null } = {}) {
   const store = emptyStore();
   store.legalPenaltyGate = legalPenaltyGate;
   loadShopTeamRows(store, loaded);
@@ -4169,7 +4299,10 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   store.locationPings = ordered(loaded.location_pings).map((row) => ({ ...row.data, id: row.id, orderId: row.order_id, riderId: row.rider_id, lat: row.lat, lng: row.lng, accuracy: row.accuracy_meters, at: row.at }));
   store.escalations = ordered(loaded.escalations).map((row) => ({ ...row.data, id: row.id, orderId: row.order_id, riderId: row.rider_id, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }));
   store.deviceTokens = ordered(loaded.device_tokens).map(deviceTokenItem);
-  if (writable) attachBaseline(store, rowsFromStore(store));
+  if (writable) {
+    if (baseline) shareBaseline(store, baseline);
+    else attachBaseline(store, rowsFromStore(store));
+  }
   return synchronizeProductionHours(store);
 }
 
@@ -4395,9 +4528,8 @@ export async function saveStore(database, store, { tables: only } = {}) {
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (!only && completeTransaction && productionHoursSynchronized(store)) {
-    await database.query(`UPDATE store_production_normalization SET dirty=false
-      WHERE singleton AND dirty AND pg_current_xact_id()::text=$1`, [completeTransaction]);
+  if (!only && completeTransaction && completeTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
+    await database.query(`UPDATE store_production_normalization SET dirty=false WHERE singleton AND dirty`);
   }
   if (only) {
     // What was not written still stands in the database as the baseline has it.

@@ -17,6 +17,14 @@ export function traceRequest(req, res, run) {
   return requests.run(trace, run);
 }
 
+/** Count complete-store loads, and those served from the row cache, against the request (request log `full=`/`cached=`). */
+export function noteCompleteStoreLoad({ cached = false } = {}) {
+  const trace = requests.getStore();
+  if (!trace) return;
+  if (cached) trace.cachedLoads = (trace.cachedLoads || 0) + 1;
+  else trace.completeLoads = (trace.completeLoads || 0) + 1;
+}
+
 export async function timeRequestPhase(name, run) {
   const trace = requests.getStore();
   if (!trace || trace.timing) return run();
