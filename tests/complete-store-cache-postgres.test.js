@@ -101,42 +101,146 @@ test('a transaction that has written reads its own rows, never the cache', { ski
   assert.equal(name(await loadReadOnlyStore(db), 'client'), 'client');
 });
 
-test('a writable hit shares a frozen baseline, and saving from it writes the change', { skip }, async t => {
+test('a writable hit shares a frozen baseline on a read snapshot', { skip }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await setup(db);
   await loadStore(db);
   const queries = recordQueries(db);
-  await db.transaction(async () => {
-    const store = await cachedLoad(queries, () => loadStore(db));
-    const baseline = originalDomainStore(store);
-    assert.ok(Object.isFrozen(baseline) && Object.isFrozen(baseline.users[0]));
-    assert.throws(() => { baseline.users[0].name = 'changed'; }, TypeError);
-    assert.equal(Object.isFrozen(store.users[0]), false);
-    store.users.find(user => user.id === 'client').name = 'Saved from a hit';
-    await saveStore(db, store);
-  });
-  queries.reset();
-  const after = await loadReadOnlyStore(db);
-  assert.equal(readTables(queries.texts), 1);
-  assert.equal(name(after, 'client'), 'Saved from a hit');
-  assert.equal(name(await loadStore(db), 'supplier'), 'supplier');
+  const store = await cachedLoad(queries, () => loadStore(db));
+  const baseline = originalDomainStore(store);
+  assert.ok(Object.isFrozen(baseline) && Object.isFrozen(baseline.users[0]));
+  assert.throws(() => { baseline.users[0].name = 'changed'; }, TypeError);
+  assert.equal(Object.isFrozen(store.users[0]), false);
+  store.users.find(user => user.id === 'client').name = 'Changed in memory';
+  assert.equal(name(baseline, 'client'), 'client');
 });
 
-test('a domain transaction that writes nothing leaves the cache valid', { skip }, async t => {
+test('a domain write transaction reads live even when the cache is warm, and saves', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  await loadReadOnlyStore(db);
+  const queries = recordQueries(db);
+  queries.reset();
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    assert.equal(readTables(queries.texts), 1, 'a READ COMMITTED load never takes cached rows');
+    assert.equal(queries.texts.some(text => /pg_current_snapshot/.test(text)), false);
+    store.users.find(user => user.id === 'client').name = 'Saved live';
+    await saveStore(db, store);
+  });
+  assert.equal(name(await loadReadOnlyStore(db), 'client'), 'Saved live');
+});
+
+test('a write that races a commit outside the domain lock keeps that commit', { skip }, async t => {
+  // Regression: a READ COMMITTED writer once took rows cached before another
+  // connection committed, while later statements in the same transaction saw
+  // the commit; save() then wrote the stale name back.
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  const other = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await other.connect();
+  t.after(() => other.end());
+  await loadReadOnlyStore(db);
+  const original = db.query;
+  await cachedLoad(recordQueries(db), () => loadReadOnlyStore(db));
+  db.query = original;
+  let raced = false;
+  db.query = async (text, values) => {
+    const result = await original(text, values);
+    // Right after the loader's first statement, before it reads users.
+    if (!raced && /FROM legal_versions/.test(String(text)) && db.inWriteTransaction()) {
+      raced = true;
+      await other.query("UPDATE users SET name = 'Concurrent commit' WHERE id = 'client'");
+    }
+    return result;
+  };
+  try {
+    await db.transaction(async () => {
+      const store = await loadStore(db);
+      assert.equal(name(store, 'client'), 'Concurrent commit');
+      store.users.find(user => user.id === 'client').phone = '+639170000000';
+      await saveStore(db, store);
+    });
+  } finally {
+    db.query = original;
+  }
+  assert.ok(raced);
+  const { rows: [row] } = await other.query("SELECT name, phone FROM users WHERE id = 'client'");
+  assert.deepEqual({ ...row }, { name: 'Concurrent commit', phone: '+639170000000' });
+});
+
+test('a SERIALIZABLE transaction reads its tables even when the cache is warm', { skip }, async t => {
+  // PostgreSQL tracks a serializable transaction's reads only if it runs them.
+  const url = new URL(process.env.DATABASE_URL);
+  url.searchParams.set('options', '-c default_transaction_isolation=serializable');
+  const db = createDatabase({ ...process.env, DATABASE_URL: url.toString() });
+  t.after(() => db.close());
+  await setup(db);
+  await loadReadOnlyStore(db);
+  const queries = recordQueries(db);
+  await cachedLoad(queries, () => loadReadOnlyStore(db));
+  queries.reset();
+  await db.transaction(async () => {
+    assert.equal((await db.query("SELECT current_setting('transaction_isolation') AS level")).rows[0].level, 'serializable');
+    await loadStore(db);
+    db.markRollback();
+  });
+  assert.equal(readTables(queries.texts), 1);
+});
+
+test('a cache hit hydrates a missing legacy shop owner exactly as a miss does', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  // The supplier lost its self-owner row (legacy or SQL-provisioned); the
+  // replacement shop's owner row is marked removed and must stay removed.
+  await db.query("DELETE FROM shop_memberships WHERE shop_id = 'supplier' AND user_id = 'supplier'");
+  await db.query("UPDATE shop_memberships SET status = 'removed' WHERE shop_id = 'replacement' AND user_id = 'replacement'");
+  clearCompleteStoreCache(db);
+  const owners = store => store.shopMemberships
+    .filter(row => ['supplier', 'replacement'].includes(row.shopId))
+    .map(row => `${row.shopId}:${row.userId}:${row.role}:${row.status}`).sort();
+  const queries = recordQueries(db);
+  const miss = await loadStore(db);
+  assert.equal(readTables(queries.texts), 1);
+  const hit = await cachedLoad(queries, () => loadStore(db));
+  assert.deepEqual(owners(miss), ['replacement:replacement:owner:removed', 'supplier:supplier:owner:active']);
+  assert.deepEqual(owners(hit), owners(miss));
+  assert.deepEqual(owners(originalDomainStore(hit)), owners(originalDomainStore(miss)));
+  assert.deepEqual(hit.shopMemberships, miss.shopMemberships);
+});
+
+test('a domain transaction that writes nothing leaves the cache valid and assigns no xid', { skip }, async t => {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await setup(db);
   await loadReadOnlyStore(db);
   const queries = recordQueries(db);
   for (let attempt = 0; ; attempt++) {
+    queries.reset();
     await db.transaction(() => loadStore(db));
+    assert.equal(queries.texts.some(text => /pg_current_xact_id\(\)/.test(text)), false, 'the write transaction never asks for an xid');
     queries.reset();
     await loadReadOnlyStore(db);
     if (readTables(queries.texts) === 0) break;
     assert.ok(attempt < 5, 'a domain transaction that wrote nothing invalidated the cache');
   }
-  assert.equal(queries.texts.some(text => /pg_current_xact_id\(\)/.test(text)), false, 'no xid is assigned to mark the load');
+});
+
+test('GRIDGO_COMPLETE_STORE_CACHE=off reads every load live', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  const previous = process.env.GRIDGO_COMPLETE_STORE_CACHE;
+  process.env.GRIDGO_COMPLETE_STORE_CACHE = 'off';
+  t.after(() => { if (previous === undefined) delete process.env.GRIDGO_COMPLETE_STORE_CACHE; else process.env.GRIDGO_COMPLETE_STORE_CACHE = previous; });
+  const queries = recordQueries(db);
+  await loadReadOnlyStore(db);
+  await loadReadOnlyStore(db);
+  assert.equal(readTables(queries.texts), 2);
 });
 
 test('facts compared with now() are read on every load, including a cache hit', { skip }, async t => {
@@ -167,5 +271,34 @@ test('concurrent snapshots of the same state share one table read', { skip }, as
   for (const store of stores.slice(1)) {
     assert.notEqual(store.users, stores[0].users);
     assert.deepEqual(store.users, stores[0].users);
+  }
+});
+
+test('after a failed shared fill one waiter reads again and the others share it', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  const original = db.query;
+  t.after(() => { db.query = original; });
+  for (let attempt = 0; ; attempt++) {
+    clearCompleteStoreCache(db);
+    let audits = 0, failed = false;
+    db.query = (text, values) => {
+      if (/FROM audit_log\s*$/.test(String(text))) {
+        audits++;
+        if (!failed) { failed = true; return Promise.reject(new Error('injected fill failure')); }
+      }
+      return original(text, values);
+    };
+    const results = await Promise.allSettled(Array.from({ length: 4 }, () => loadReadOnlyStore(db)));
+    db.query = original;
+    const rejected = results.filter(result => result.status === 'rejected');
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /injected fill failure/);
+    if (audits === 2) {
+      for (const result of results.filter(result => result.status === 'fulfilled')) assert.equal(name(result.value, 'client'), 'client');
+      break;
+    }
+    assert.ok(attempt < 5, `a failed fill was retried by ${audits - 1} waiters, not one`);
   }
 });

@@ -1043,27 +1043,44 @@ export async function loadReadOnlyStore(database) {
  * changed since the previous one.
  *
  * The entry is keyed by PostgreSQL's own MVCC snapshot. Two snapshots with the
- * same xmin:xmax:xip list see exactly the same committed transactions, so every
- * table row the loader would read is identical: from this process, another API
- * process, a CLI or psql alike. Any commit or rollback since then changes the
- * key, so nothing has to remember to invalidate. A transaction that has already
- * written (it has its own xid) sees uncommitted rows of its own and neither
- * reads nor fills the cache. The legal gate compares effective_at with now(),
- * so it and the other launch facts are read live on every load, as before.
+ * same xmin:xmax:xip list see the same committed transactions, so for ordinary
+ * row changes (INSERT, UPDATE, DELETE) from any connection, every table row the
+ * loader would read is identical; any commit or rollback changes the key, and
+ * nothing has to remember to invalidate.
  *
- * Each load still decodes its own mutable store from a private copy of the
- * cached rows. The write baselines are never mutated by save() or its
- * consumers, so a writable hit shares one deep-frozen copy of them: a mutation
- * would throw rather than corrupt a later diff.
+ * Only the application's own read-only REPEATABLE READ snapshots
+ * (database.snapshot) serve or fill the cache. They see one state for the whole
+ * transaction, exactly as the cached rows do. A domain write transaction runs
+ * READ COMMITTED: each statement may see a later commit by a connection outside
+ * the domain lock, and save() must diff against what the transaction actually
+ * read, so it always loads live. A SERIALIZABLE transaction must run its reads
+ * for PostgreSQL to track their dependencies, so it loads live too.
+ *
+ * TRUNCATE and table-rewriting ALTER TABLE are not MVCC-safe: a snapshot taken
+ * before such a commit can read the table empty once it commits, while the
+ * cache still holds that snapshot's rows. New snapshots see the commit and miss.
+ * For such maintenance on a live API, set GRIDGO_COMPLETE_STORE_CACHE=off or
+ * restart the API after it (docs/DEPLOYMENT.md).
+ *
+ * The legal gate compares effective_at with now(), so it and the other launch
+ * facts are read live on every load, as before. Each load decodes its own
+ * mutable store from a private copy of the cached rows. A writable load shares
+ * one deep-frozen copy of the save baselines, which save() and its consumers
+ * only read: a mutation would throw rather than corrupt a later diff.
  */
 const completeRowCache = new WeakMap();
 
+/** The cache key, or null when this transaction must load live (see above). */
 async function completeLoadSnapshot(database) {
+  if (process.env.GRIDGO_COMPLETE_STORE_CACHE === 'off') return null;
+  if (!database.inTransaction() || database.inWriteTransaction()) return null;
   const { rows: [row] } = await database.query(`SELECT pg_current_snapshot()::text AS snapshot,
     pg_current_xact_id_if_assigned() IS NULL AS unwritten,
     current_setting('transaction_isolation') AS isolation,
+    current_setting('transaction_read_only') AS read_only,
     current_database() AS name, pg_postmaster_start_time()::text AS started`);
-  return row.unwritten ? { ...row, key: `${row.name}|${row.started}|${row.snapshot}` } : null;
+  if (!row.unwritten || row.isolation !== 'repeatable read' || row.read_only !== 'on') return null;
+  return { key: `${row.name}|${row.started}|${row.snapshot}` };
 }
 
 /** True when JSON.parse(JSON.stringify(value)) rebuilds value exactly. */
@@ -1121,41 +1138,45 @@ async function loadCompleteStore(database, readOnly) {
     supplierPerformanceLaunchedAt: (await database.query("SELECT launched_at FROM supplier_performance_launch WHERE singleton")).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query("SELECT launched_at FROM survey_launch WHERE singleton")).rows[0]?.launched_at || null,
   };
-  let entry = snapshot && completeRowCache.get(database);
-  if (entry?.key !== snapshot?.key) entry = null;
-  // Only a repeatable-read snapshot fills the cache: it saw one state
-  // throughout. A write transaction is about to commit anyway, which would
-  // invalidate the entry, so it never pays for filling one. Concurrent
-  // snapshots of the same state share one fill rather than each reading.
-  const fills = snapshot?.isolation === 'repeatable read' ? pendingCompleteRows(database) : null;
-  if (!entry && fills?.has(snapshot.key)) entry = await fills.get(snapshot.key).catch(() => null);
-  let loaded;
-  if (entry) {
-    loaded = cachedRows(entry);
-    noteCompleteStoreLoad({ cached: true });
-  } else if (fills) {
-    let settle;
-    fills.set(snapshot.key, new Promise((resolve, reject) => { settle = { resolve, reject }; }));
-    fills.get(snapshot.key).catch(() => {});
-    try {
-      loaded = await readCompleteRows(database);
-      entry = { key: snapshot.key, ...cacheableRows(loaded), baselines: new Map() };
-      completeRowCache.set(database, entry);
-      settle.resolve(entry);
-    } catch (error) {
-      settle.reject(error);
-      throw error;
-    } finally {
-      fills.delete(snapshot.key);
-    }
-  } else {
+  let entry = null, loaded;
+  if (!snapshot) {
     loaded = await readCompleteRows(database);
+  } else {
+    // Concurrent snapshots of one state share a single fill. After a failed
+    // fill, one waiter claims the replacement and the rest wait for it.
+    const fills = pendingCompleteRows(database);
+    while (!loaded) {
+      const cached = completeRowCache.get(database);
+      if (cached?.key === snapshot.key) { entry = cached; break; }
+      const pending = fills.get(snapshot.key);
+      if (pending) { await pending.catch(() => null); continue; }
+      let settle;
+      const fill = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+      fill.catch(() => {});
+      fills.set(snapshot.key, fill);
+      try {
+        loaded = await readCompleteRows(database);
+        entry = { key: snapshot.key, ...cacheableRows(loaded), baseline: null };
+        completeRowCache.set(database, entry);
+        settle.resolve(entry);
+      } catch (error) {
+        settle.reject(error);
+        throw error;
+      } finally {
+        if (fills.get(snapshot.key) === fill) fills.delete(snapshot.key);
+      }
+    }
+    if (!loaded) {
+      loaded = cachedRows(entry);
+      noteCompleteStoreLoad({ cached: true });
+    }
   }
+  // Keep only the latest baseline variant: launch facts change with time alone.
   const factsKey = JSON.stringify(facts);
-  const baseline = !readOnly && entry?.baselines.get(factsKey);
+  const baseline = !readOnly && entry?.baseline?.factsKey === factsKey ? entry.baseline : null;
   const store = storeFromRows(loaded, { ...facts, writable: !readOnly, baseline });
-  if (!readOnly && entry && !baseline && completeRowCache.get(database) === entry) {
-    entry.baselines.set(factsKey, { rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) });
+  if (!readOnly && entry && !baseline) {
+    entry.baseline = { factsKey, rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) };
   }
   if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
@@ -1166,7 +1187,8 @@ async function loadCompleteStore(database, readOnly) {
   });
   // Remember the loading transaction without asking PostgreSQL for its xid:
   // pg_current_xact_id() would assign one, so even a mutation that wrote
-  // nothing would end a transaction and invalidate the complete row cache.
+  // nothing would end a transaction, and invalidate the complete row cache
+  // for every later read snapshot.
   if (database.inWriteTransaction()) completeDomainTransactions.set(store, database.writeTransactionToken());
   return store;
 }
@@ -4300,8 +4322,12 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   store.escalations = ordered(loaded.escalations).map((row) => ({ ...row.data, id: row.id, orderId: row.order_id, riderId: row.rider_id, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }));
   store.deviceTokens = ordered(loaded.device_tokens).map(deviceTokenItem);
   if (writable) {
+    // rowsFromStore also hydrates the store (ensureShopOwners adds a missing
+    // legacy self-owner membership). A shared baseline still needs that, and
+    // still before production-hours normalization, as an uncached load.
+    const rows = rowsFromStore(store);
     if (baseline) shareBaseline(store, baseline);
-    else attachBaseline(store, rowsFromStore(store));
+    else attachBaseline(store, rows);
   }
   return synchronizeProductionHours(store);
 }

@@ -366,11 +366,20 @@ byte and body completion to isolate time outside the API.
 A request that loaded the complete store (every table, rather than its own
 targeted rows) adds `full=<n> cached=<n>` after the timings: how many complete
 loads it made, and how many of those the complete-store cache answered without
-reading the tables again. That cache is keyed by PostgreSQL's MVCC snapshot,
-so any commit, from any process, makes the next complete load read again
-(`src/postgres-store.js`, `completeRowCache`). A `load` of hundreds of
-milliseconds with `cached=0` is a full read; one right after a write is
-expected.
+reading the tables again. Only read-only Repeatable Read request snapshots use
+that cache; a mutation (READ COMMITTED) always reads the tables live. It is
+keyed by PostgreSQL's MVCC snapshot, so any committed row change, from any
+process, makes the next complete load read again (`src/postgres-store.js`,
+`completeRowCache`). A `load` of hundreds of milliseconds with `cached=0` is a
+full read; one right after a write is expected.
+
+`TRUNCATE` and table-rewriting `ALTER TABLE` are not MVCC-safe, so a request
+snapshot that began before such a commit could be answered with rows the table
+no longer holds. Ordinary deployments are unaffected: they run `migrate` and
+then replace the API container, which starts with an empty cache. For such
+maintenance against a long-running API, set `GRIDGO_COMPLETE_STORE_CACHE=off`
+in `gridgo-api.env` and recreate the API first, or recreate the API right after
+the DDL commits. Any other value leaves the cache on.
 
 `GET /dispatch/offers` lines end with three more fields:
 `caller=<8 hex>` (the first 8 hex characters of SHA-256 of the caller's user

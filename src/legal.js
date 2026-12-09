@@ -119,7 +119,7 @@ export async function loadLegalPenaltyGate(database) {
   const users = version.penalties ? (await database.query(`SELECT DISTINCT a.user_id FROM legal_acceptances a JOIN legal_versions v ON v.id=a.version_id
     WHERE v.document_id='supplier-agreement' AND v.penalties AND v.effective_at<=now() AND v.version <= $1
     AND v.version >= COALESCE((SELECT max(version) FROM legal_versions WHERE document_id='supplier-agreement' AND material AND effective_at<=now()),1)
-    AND a.purpose IN ('document','enrollment')`, [version.version])).rows.map(r => r.user_id) : [];
+    AND a.purpose IN ('document','enrollment') ORDER BY a.user_id`, [version.version])).rows.map(r => r.user_id) : [];
   return { versionId: version.id, acceptedSupplierIds: users };
 }
 export function legalCsv(rows) {
