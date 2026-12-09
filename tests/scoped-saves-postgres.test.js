@@ -64,6 +64,11 @@ test('HTTP matching and line-edit status/body and all resulting money/event rows
       ['client', 'POST', '/me/matches', { subcategoryCode: 'flyers' }],
       ['client', 'POST', '/me/matches/next', { subcategoryCode: 'flyers', excludedSupplierIds: ['supplier'] }],
       ['client', 'DELETE', '/me/carts/save_cart/lines/save_line'],
+      [null, 'POST', '/me/carts', {}],
+      ['supplier', 'POST', '/me/carts', {}],
+      ['client', 'POST', '/me/carts', { fulfillmentMode: 'teleport' }],
+      ['client', 'POST', '/me/carts', {}],
+      ['client', 'POST', '/me/carts', { fulfillmentMode: 'pickup' }],
     ]) {
       const response = await api(who, method, path, body, { ...opts, raw: true });
       results.push({ status: response.status, body: response.body, rows: await saveRows(db) });
@@ -79,6 +84,20 @@ test('HTTP matching and line-edit status/body and all resulting money/event rows
   assert.equal(scoped[6].status, 200);
   assert.equal(scoped[7].status, 201);
   assert.equal(scoped[8].status, 200);
+  assert.equal(scoped[12].status, 403);
+  assert.equal(scoped[14].status, 201);
+  assert.equal(scoped[15].status, 201);
+});
+
+test('a client creating a cart commits through the scoped graph without a complete load', { skip }, async t => {
+  const { setupSaveParity, saveParityApi } = await import('./fixtures/save-parity.js');
+  const db = createDatabase(process.env); t.after(() => db.close());
+  await setupSaveParity(db);
+  let fullLoads = 0;
+  const api = await saveParityApi(t, false, { traceLoads: true, onOutput: text => { fullLoads += (text.match(/benchmark_full_store_load/g) || []).length; } });
+  const response = await api('client', 'POST', '/me/carts', { fulfillmentMode: 'pickup' }, { raw: true });
+  assert.equal(response.status, 201, response.body);
+  assert.equal(fullLoads, 0);
 });
 
 test('global supplement and pending-payment errors remain identical on a scoped draft edit', { skip }, async t => {

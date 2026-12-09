@@ -9178,7 +9178,18 @@ function requestLogPath(pathname) {
   if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
   if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
   if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
-  return '/:other';
+  return requestLogTemplate(pathname);
+}
+
+/**
+ * Names any other route by its template. Every literal route segment is
+ * lowercase letters and hyphens; anything else (ids, codes, tokens, Clerk
+ * subjects) becomes `:id`, so the log never carries an identifier.
+ */
+function requestLogTemplate(pathname) {
+  const segments = String(pathname).split('/').slice(1);
+  if (segments.length > 8) return '/:other';
+  return '/' + segments.map((segment) => (/^[a-z][a-z-]{0,39}$/.test(segment) ? segment : ':id')).join('/');
 }
 
 function logHttpRequest(req, res, pathname) {

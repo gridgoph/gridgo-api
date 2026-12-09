@@ -117,3 +117,18 @@ test('the offers read log names no person', { skip: !DATABASE_URL }, async t => 
     assert.ok(!log().includes(value), `log must not contain ${value}`);
   }
 });
+
+test('other routes are logged by their template, never by an id or query', { skip: !DATABASE_URL }, async t => {
+  const { api, log } = await setup(t);
+  // Production ids are `<prefix>_<hex>` (or UUIDs and Clerk subjects).
+  const order = 'ord_9f8e7d6c5b4a';
+  await api('client', 'GET', `/orders/${order}/pickup-chat?after=secret_cursor`);
+  await api('client', 'GET', '/me/carts/cart_0a1b2c3d4e5f/lines');
+  await api('client', 'GET', '/taxonomy/subcategories/business_cards');
+  await api('client', 'GET', `/files/file_abc123/download-url`);
+  await api('client', 'GET', '/a/b/c/d/e/f/g/h/i');
+  const paths = () => log().split('\n').filter(line => line.startsWith('[gridgo-api] GET ')).map(line => line.split(' ')[2]).filter(path => path !== '/health');
+  for (let n = 0; paths().length < 5 && n < 200; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(paths(), ['/orders/:id/pickup-chat', '/me/carts/:id/lines', '/taxonomy/subcategories/:id', '/files/:id/download-url', '/:other']);
+  assert.doesNotMatch(log(), new RegExp(`${order}|secret_cursor|cart_0a1b|business_cards|file_abc123`));
+});

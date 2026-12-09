@@ -2077,7 +2077,7 @@ export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.tes
 // currently depends on unsorted action iteration, which an index can change.
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
 export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
-const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
+const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
 export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
@@ -3330,6 +3330,11 @@ async function readTeamRoute(graph, ids, pathname) {
   for (const name of ['shop_team_settings', 'shop_team_member_settings', 'shop_pin_staff']) await read(name, 'WHERE shop_id = ANY($1::text[])', [shops]);
   await read('shop_worker_sessions', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
   if (pathname !== '/me/shop-memberships') await read('shop_invites', 'WHERE shop_id = ANY($1::text[])', [shops]);
+  if (['/me/shop-team', '/me/shop-team/stats'].includes(pathname)) {
+    // Team stats count this week's actions on the shop's orders (teamStats).
+    await read('orders', 'WHERE supplier_id = ANY($1::text[])', [shops]);
+    await read('order_actions', 'WHERE shop_id = ANY($1::text[]) OR order_id = ANY($2::text[])', [shops, loaded.orders.map(row => row.id)]);
+  }
   const people = [...new Set([...ids, ...shops, ...loaded.shop_memberships.map(row => row.user_id)])];
   await readIdentity(graph, people);
   // A teammate may also own a home shop. The common response privacy policy
