@@ -4563,6 +4563,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // scans) or check the shared saved-files quota keep the domain lock.
         const uploadLock = saveToMyFiles || purpose === 'supplier_invoice' ? undefined : uploadMetadataLock(pending.ownerId);
         const uploadTransaction = (work) => timeRequestPhase('meta', () => database.transaction(async () => {
+          // Domain-locked uploads also take the owner's upload lock (always in
+          // this order), so one idempotency key is never checked concurrently.
+          if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
           const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);

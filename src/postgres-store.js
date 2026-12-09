@@ -4523,6 +4523,19 @@ export async function saveStore(database, store, { tables: only } = {}) {
         } else if (!before.has(key)) throw new Error(`Unsupported scoped append: ${table.name}`);
       }
     }
+  } else if (store[BASELINE]) {
+    // Uploads append files rows outside the domain lock. A complete save that
+    // appends a file (the colour worker's fallback) takes its position from
+    // the same counter row lock, never from its possibly stale array index.
+    const files = TABLES.find((table) => table.name === 'files');
+    const before = rowMap(baselineRows.files, files);
+    let nextPosition;
+    for (const row of currentRows.files) {
+      if (before.has(rowKey(row, files.keys))) continue;
+      if (nextPosition === undefined) nextPosition = (await database.query(
+        "SELECT row_count FROM store_collection_counts WHERE name='files' FOR UPDATE")).rows[0].row_count;
+      row.position = nextPosition++;
+    }
   }
   const maps = new Map(written.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));
   for (const table of [...written].reverse()) {

@@ -19,7 +19,7 @@
     "review-data:set": "node --env-file-if-exists=.env src/review-data-cli.js"
   },
   "engines": {
-    "node": ">=20.9.0"
+    "node": ">=20.15.0"
   },
   "dependencies": {
     "@clerk/backend": "3.16.5",

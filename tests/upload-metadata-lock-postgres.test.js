@@ -6,8 +6,8 @@ import { loadStore, saveStore } from '../src/postgres-store.js';
 import { setupSaveParity, saveParityApi, saveRows } from './fixtures/save-parity.js';
 
 const skip = !process.env.DATABASE_URL;
-// The API before upload metadata left the domain lock (PR #601 head).
-const baseline = '3226a0f';
+// The API before upload metadata left the domain lock (dev after PR #601).
+const baseline = '59858304c3';
 const bytes = await fs.readFile(new URL('./fixtures/artwork-check/pixel.jpg', import.meta.url));
 const uploadStorage = (req, res) => {
   if (req.method === 'PUT') {
@@ -107,4 +107,36 @@ test('an upload completes while a long mutation holds the domain lock, and neith
   // The complete store still reads both uploads after the stale save.
   const store = await db.snapshot(() => loadStore(db));
   for (const upload of uploads) assert.ok(store.files.some((file) => file.fileId === upload.body.file.fileId));
+});
+
+test('a complete save that appends a file during an upload takes the next position, not its stale index', { skip }, async (t) => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setupSaveParity(db);
+  const api = await saveParityApi(t, false, { storageHandler: uploadStorage, disableColour: true });
+  const before = Number((await db.query("SELECT row_count FROM store_collection_counts WHERE name='files'")).rows[0].row_count);
+  let release, loaded;
+  const mayCommit = new Promise((resolve) => { release = resolve; });
+  const storeLoaded = new Promise((resolve) => { loaded = resolve; });
+  // The colour worker's complete-store fallback appends its rendered file.
+  const mutation = db.transaction(async () => {
+    const store = await loadStore(db);
+    store.files.push({ ...structuredClone(store.files[0]), fileId: 'file_probe_render', objectKey: 'private/file_probe_render', references: [] });
+    loaded();
+    await mayCommit;
+    await saveStore(db, store);
+  });
+  await storeLoaded;
+  let upload;
+  try { upload = await api('client', 'POST', '/files', form('artwork')); } finally { release(); }
+  assert.equal(upload.status, 201, JSON.stringify(upload.body));
+  await mutation;
+  const rows = (await db.query('SELECT file_id, position FROM files WHERE file_id=ANY($1::text[]) ORDER BY position',
+    [[upload.body.file.fileId, 'file_probe_render']])).rows;
+  assert.deepEqual(rows, [
+    { file_id: upload.body.file.fileId, position: before },
+    { file_id: 'file_probe_render', position: before + 1 },
+  ]);
+  const layout = (await db.query("SELECT row_count, positions_contiguous FROM store_collection_counts WHERE name='files'")).rows[0];
+  assert.deepEqual(layout, { row_count: before + 2, positions_contiguous: true });
 });
