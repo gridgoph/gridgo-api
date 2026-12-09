@@ -1172,11 +1172,18 @@ async function loadCompleteStore(database, readOnly) {
     }
   }
   // Keep only the latest baseline variant: launch facts change with time alone.
+  // Freezing a baseline to share it costs about as much as building one, so
+  // the first writable load of a snapshot keeps its own; the second shares.
+  // A request that commits after its one load (most writes) pays nothing extra.
   const factsKey = JSON.stringify(facts);
   const baseline = !readOnly && entry?.baseline?.factsKey === factsKey ? entry.baseline : null;
   const store = storeFromRows(loaded, { ...facts, writable: !readOnly, baseline });
   if (!readOnly && entry && !baseline) {
-    entry.baseline = { factsKey, rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) };
+    if (entry.writableFacts === factsKey) {
+      entry.baseline = { factsKey, rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) };
+    } else {
+      entry.writableFacts = factsKey;
+    }
   }
   if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });

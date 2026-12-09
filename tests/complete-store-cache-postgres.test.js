@@ -302,3 +302,23 @@ test('after a failed shared fill one waiter reads again and the others share it'
     assert.ok(attempt < 5, `a failed fill was retried by ${audits - 1} waiters, not one`);
   }
 });
+
+test('the first writable load of a snapshot keeps its own baseline; the second shares a frozen one', { skip }, async t => {
+  // A write path that commits after its one load (uploads, attach) must not
+  // pay to freeze a baseline nobody will reuse.
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  const queries = recordQueries(db);
+  for (let attempt = 0; ; attempt++) {
+    clearCompleteStoreCache(db);
+    queries.reset();
+    const first = await loadStore(db);
+    const second = await loadStore(db);
+    if (readTables(queries.texts) !== 1) { assert.ok(attempt < 5); continue; }
+    assert.equal(Object.isFrozen(originalDomainStore(first)), false);
+    assert.equal(Object.isFrozen(originalDomainStore(second)), true);
+    assert.deepEqual(originalDomainStore(second).users, originalDomainStore(first).users);
+    break;
+  }
+});
