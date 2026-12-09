@@ -50,6 +50,7 @@ import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmissi
 import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
+import { KNOCK_PATH, createKnock, expireKnocks, knockEnabled, knocksDue, readKnock, withdrawKnocks } from './express-knocks.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
@@ -161,7 +162,7 @@ import { enqueueNotificationPushes, createOutboxWorker } from "./push-outbox.js"
 import { createTokenValidator } from "./push-token-validation.js";
 import { pushStats } from "./push-stats.js";
 import { deriveDomainEvents, notifyAdmins } from "./domain-events.js";
-import { originalDomainStore } from "./postgres-store.js";
+import { originalDomainStore, DISPATCH_OFFERS_WITHHELD } from "./postgres-store.js";
 import { clientSaveScope, isClientSavePath, isProfileSavePath, saveMaintenanceView } from './save-scope.js';
 import { assertStoredSupplementUnique, assertStoredOrderPaymentGuards } from './save-guards.js';
 import { saveUpkeepNeeded, pruneMatchSelections } from './save-upkeep.js';
@@ -387,13 +388,14 @@ import {
 import {
   loadDeviceTokenStore,
   loadTesterProgramIdentityStore,
+  loadKnockStore,
   appendTesterProgramAudit,
   loadNotificationStore,
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
   isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
-  readRiderPickupPage, loadHotReadStore, loadExpressReadStore,
+  readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
   loadClientSaveStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
@@ -415,7 +417,7 @@ import {
   saveDeviceTokenStore,
   saveStore,
 } from "./postgres-store.js";
-import { sweepCallLifecycle, purgeCallHistory } from './call-sweeps.js';
+import { sweepCallLifecycle, purgeCallHistory, callSweepProbe } from './call-sweeps.js';
 import { sweepExpressGroups } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
@@ -558,6 +560,11 @@ function notifyMissingJobDetails(store, order) {
 }
 
 async function refreshFoundingTester(store, clientId) {
+  // Probe on a read snapshot first. Almost every /me and /auth/me finds
+  // nothing to write, and need not queue behind every mutation for the
+  // domain lock (seconds at busy times) to learn that.
+  const probe = await loadClientBootstrapStore(database, clientId);
+  if (!testerBootstrapNeedsWrite(probe, clientId, { id, at: now() })) return probe;
   return enqueueMutation(async () => {
     let latest = await loadClientBootstrapStore(database, clientId);
     const ctx = { id, at: now() };
@@ -780,6 +787,15 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   for(const n of store.notifications||[]) {
     const o=n.orderId&&ordersById.get(n.orderId);
     if(o?.groupOrder&&n.userId===o.clientId&&(!n.appRole||n.appRole==='client')&&['express_order','order_supplier_accepted','order_assignment_changed','order_receipt_ready','order_rate_reminder'].includes(n.type))n.push=false;
+  }
+  // A client who sends an Express job to any shop ends their waiting knocks
+  // in this transaction (CEO answer Q8; docs/EXPRESS_API.md#knock-a-closed-shop).
+  // Switch off: no statement (a knock left waiting ends by the sweep).
+  const knockClients = originalDomainStore(store) && knockEnabled(store.settings) ? [...new Set((store.orders || []).filter(order => order.orderType === 'express'
+    && order.clientId && !before.has(order.id)).map(order => order.clientId))] : [];
+  for (const knock of await withdrawKnocks(database, knockClients, now())) {
+    audit(store, { actor: { role: 'system' }, action: 'express_knock.withdrawn', entityType: 'express_knock', entityId: knock.id,
+      detail: { supplierId: knock.supplier_id, status: 'withdrawn' } });
   }
   const previousNotificationIds = originalNotificationIds(store);
   const createdNotifications = (store.notifications || []).filter(
@@ -3027,6 +3043,44 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true });
     }
 
+    if (req.gridgoKnockOff) return send(res, 404, { error: 'not_found' });
+    if (req.gridgoKnockSettings) {
+      // Knock (docs/EXPRESS_API.md#knock-a-closed-shop), switch on (dispatchRequest
+      // checked it). A scoped read of one draft and one shop; the create runs
+      // in the domain transaction dispatchDomainMutation opened, the read in none.
+      res.setHeader('Cache-Control', 'private, no-store');
+      const knockId = KNOCK_PATH.exec(pathname)?.[1];
+      if (knockId === undefined ? req.method !== 'POST' : req.method !== 'GET') return send(res, 405, { error: 'method_not_allowed' });
+      const verified = await verifiedClerkClaimsFor(req);
+      const identityStore = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified?.claims?.sub || null));
+      const auth = await authenticateRequest(req, identityStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      const role = req.headers['x-gridgo-role'] || auth.user.role;
+      const denied = () => send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) return denied();
+      // The acting client, as every client route builds it: the map's visibility
+      // and review checks read this role, never the legacy users.role.
+      let client;
+      try { client = selectActorRole(identityStore, auth.user, 'client', { restrictMemberships: true }); }
+      catch (error) { if (error?.status === 403) return denied(); throw error; }
+      try {
+        if (knockId !== undefined) {
+          let decoded;
+          try { decoded = decodeURIComponent(knockId); } catch { return send(res, 404, { error: 'knock_not_found' }); }
+          return send(res, 200, await readKnock(database, { id: decoded, clientId: client.id, at: now(), settings: req.gridgoKnockSettings }));
+        }
+        const at = now();
+        const result = await createKnock(database, { client, body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
+          loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })) });
+        return send(res, 201, result);
+      } catch (error) {
+        if (error?.code === '23505') return send(res, 409, { error: 'knock_too_soon', message: 'knock_too_soon' });
+        throw error;
+      }
+    }
+
     if (isTesterProgramRoute(pathname)) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
@@ -3095,7 +3149,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     };
     const hotReadOptions = {
       at: now(), after: url.searchParams.get('after') || '', status: url.searchParams.get('status'), searchParams: url.searchParams,
-      role: req.headers['x-gridgo-role'], includeReviewData: url.searchParams.get('includeReviewData') === '1',
+      role: req.headers['x-gridgo-role'], shopId: req.headers['x-gridgo-shop-id'] || null, includeReviewData: url.searchParams.get('includeReviewData') === '1',
       clientTeamContext: personalRead ? clientContext : null,
       sessionHash: notificationClaims?.claims?.sid ? crypto.createHash('sha256').update(notificationClaims.claims.sid).digest('hex') : null,
     };
@@ -3115,7 +3169,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
       }
     }
-    let store = await timeRequestPhase("load", async () => uploadIntake
+    // GET /orders/:id/calls answers lock-free from one snapshot unless a call
+    // is due to end or the caller needs the complete graph (see
+    // loadOrderCallsReadStore); then it runs again as the locked mutation.
+    if (req.gridgoLockFreeCallsRead) {
+      const claims = (await verifiedClerkClaimsFor(req))?.claims;
+      if (!claims?.sub || req.headers['x-gridgo-worker-token']) throw new RetryUnderDomainLock();
+      const sessionHash = claims.sid ? crypto.createHash('sha256').update(claims.sid).digest('hex') : null;
+      const callsStore = await timeRequestPhase("load", () => loadOrderCallsReadStore(database, claims.sub, pathname, {
+        at: now(), sessionHash, sweepProbe: () => callSweepProbe(database) }));
+      if (callsStore.fallback) throw new RetryUnderDomainLock();
+      req.gridgoCallsStore = callsStore;
+    }
+    let store = req.gridgoCallsStore || await timeRequestPhase("load", async () => uploadIntake
       ? await loadUploadIntakeStore(database, (await verifiedClerkClaimsFor(req))?.claims?.sub || null, clientContext)
       : inboxRead ? await loadInboxStore(database, notificationClaims?.claims?.sub || null, {
         limit: url.searchParams.get('limit'), role: url.searchParams.get('role') || clientContext.role,
@@ -3135,7 +3201,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
-    if (!inboxRead && !expressRead && !filePreviewRead && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead))) {
+    // Cash wallets serve only cashCovered (dispatch offers, rider accept);
+    // the plain-caller reads never consult them.
+    if (!inboxRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3898,7 +3966,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
     }
 
-    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
+    const callsRead = orderCallsRead(store);
+    if (callsRead && callsRead.userId !== user?.id) throw new RetryUnderDomainLock();
+    if (await routeOrderCalls({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now,
+      callsRead: callsRead && { ...callsRead, fallback: () => { throw new RetryUnderDomainLock(); } } })) return;
 
     if (await routeClientShopChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) return;
     if (await routePickupChat({ req, res, pathname, user, store, database, readBody, send, save, createId: id, now })) {
@@ -8406,6 +8477,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         (o) => (sameReviewData(o, user) && availableDispatch(o, store) && (user.role !== 'rider' || (riderOfferVisible(o, user.id) && riderCanReceiveOrder(store, user.id, o)))) || (!isContainedPickup(o) && !dispatchWorkHeld(store, o)
           && o.state === "rider_assigned" && o.riderId === user.id),
       );
+      // Request-log fields for this read only: a one-way caller tag, the offers
+      // answered, and the caller's live offers read but not answered (withheld
+      // by the scoped load's policy or by this filter) -- so a log shows
+      // whether a rider's read carried their offer. Logging never fails the
+      // read: on any error the fields are simply left off.
+      try {
+        const answered = new Set(offers.map(order => order.id));
+        const notReturned = (store[DISPATCH_OFFERS_WITHHELD] || 0)
+          + store.orders.filter(order => !answered.has(order.id) && riderOfferVisible(order, user.id)).length;
+        res.gridgoRequestLogFields = `caller=${requestLogCallerTag(user.id)} offers=${offers.length} offers_not_returned=${notReturned}`;
+      } catch {
+        delete res.gridgoRequestLogFields;
+      }
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       return send(res, 200, { serverTime: now(), offers: await Promise.all(offers.map(async order => {
         const projected = await publicOrder(order, user, store);
@@ -9079,7 +9163,13 @@ const loggedPaths = new Set([
   '/health', '/me', '/me/supplier-profile', '/me/home-summary', '/auth/me',
   '/orders', '/jobs', '/notifications', '/notifications/stream', '/settings', '/taxonomy',
   '/files', '/me/matches', '/me/matches/next', '/express/preview', '/express/drafts', '/express/ask-price', '/me/carts',
+  '/dispatch/offers',
 ]);
+
+/** First 8 hex of SHA-256 of the user id: joins one caller's log lines, never names them. */
+function requestLogCallerTag(userId) {
+  return crypto.createHash('sha256').update(String(userId)).digest('hex').slice(0, 8);
+}
 
 function requestLogPath(pathname) {
   if (loggedPaths.has(pathname)) return pathname;
@@ -9095,7 +9185,7 @@ function logHttpRequest(req, res, pathname) {
   const trace = res.requestTrace;
   const log = aborted => {
     const durations = Object.entries(requestTiming(trace)).map(([name, value]) => `${name}=${value}`).join(' ');
-    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${aborted ? ' aborted=1' : ''}`);
+    console.log(`[gridgo-api] ${req.method} ${requestLogPath(pathname)} ${aborted ? 0 : res.statusCode} ${Math.round(performance.now() - trace.start)}ms request_id=${trace.id} ${durations}${trace.completeLoads ? ` full=${trace.completeLoads} cached=${trace.cachedLoads || 0}` : ''}${res.gridgoRequestLogFields ? ` ${res.gridgoRequestLogFields}` : ''}${aborted ? ' aborted=1' : ''}`);
   };
   res.once('finish', () => log(false));
   res.once('close', () => { if (!res.writableFinished) log(true); });
@@ -9146,6 +9236,22 @@ function dispatchRequest(req, res, expectContinue = false) {
     void handleRequest(req, res).catch((error) => {
       if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
       req.gridgoLockFreeRead = false;
+      dispatchDomainMutation(req, res, pathname);
+    });
+    return;
+  }
+  // A call list poll answers from one snapshot without the domain lock; one
+  // that finds a call to end runs again, whole, as the locked mutation.
+  if (req.method === "GET" && isOrderCallsListPath(pathname)) {
+    // Read the body first, as the locked dispatcher does: a malformed or
+    // oversized body gets that dispatcher's own 400/413 answer.
+    void readBody(req).then(() => {
+      req.gridgoLockFreeCallsRead = true;
+      return handleRequest(req, res);
+    }, (error) => { req.gridgoBodyError = error; throw new RetryUnderDomainLock(); }).catch((error) => {
+      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+      req.gridgoLockFreeCallsRead = false;
+      req.gridgoCallsStore = null;
       dispatchDomainMutation(req, res, pathname);
     });
     return;
@@ -9220,6 +9326,33 @@ function dispatchRequest(req, res, expectContinue = false) {
     // advisory lock inside the handler rather than the domain lock.
     void readBody(req)
       .then(() => handleRequest(req, res))
+      .catch((error) => {
+        if (res.headersSent) {
+          res.destroy(error);
+          return;
+        }
+        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+          sendDomainError(res, error);
+          return;
+        }
+        send(res, 500, {
+          error: "server_error",
+          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
+        });
+      });
+    return;
+  }
+  if (pathname === "/express/knocks" || KNOCK_PATH.test(pathname)) {
+    // Knock is behind its release switch: off, both routes are 404 and
+    // nothing else is read. On, the create joins the domain transaction.
+    void database.query("SELECT settings FROM platform_settings WHERE singleton")
+      .then(({ rows }) => {
+        const settings = rows[0]?.settings || {};
+        if (!knockEnabled(settings)) { req.gridgoKnockOff = true; return handleRequest(req, res); }
+        req.gridgoKnockSettings = settings;
+        if (mutatesStore) return dispatchDomainMutation(req, res, pathname);
+        return handleRequest(req, res);
+      })
       .catch((error) => {
         if (res.headersSent) {
           res.destroy(error);
@@ -9405,6 +9538,10 @@ async function sweepExpressAcceptFirst() {
   if (acceptFirstBusy) return;
   acceptFirstBusy = true;
   try {
+    // Knocks end at exactly their wait (docs/EXPRESS_API.md#knock-a-closed-shop).
+    try {
+      if (await knocksDue(database, now())) await enqueueMutation(() => expireKnocks(database, now()));
+    } catch (error) { console.warn(`express knock expiry failed: ${error?.code || 'unavailable'}`); }
     if (!await acceptFirstWorkDue(database, now())) return;
     await enqueueMutation(async () => {
       const store = await load();

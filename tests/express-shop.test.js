@@ -200,3 +200,23 @@ test('original-account and invited Staff each receive one safe Express offer whi
   else assert.doesNotMatch(JSON.stringify(visible[0]),/earningsMinor|10000|100\.00/);
  }
 });
+
+test('an Express offer push replaces the earlier one for the same order on Android and iOS',()=>{
+ const store=fixture(),order=express(store);order.state='supplier_assigned';order.updatedAt=AT;
+ order.shopAcceptance={status:'pending',deadlineAt:'2026-10-05T00:05:00.000Z'};
+ const message=pushMessageFor({...shopNotificationDraft(order),id:'offer',at:AT});
+ assert.equal(message.collapseKey,`express-offer-${order.id}`);
+ assert.equal(message.ttlSeconds,300);assert.equal(message.expiresAt,'2026-10-05T00:05:00.000Z');
+ const again=pushMessageFor({...shopNotificationDraft(order),id:'replacement',at:AT});
+ assert.equal(again.collapseKey,message.collapseKey);
+ assert.notEqual(pushMessageFor({...shopNotificationDraft({...order,id:'another'}),id:'other',at:AT}).collapseKey,message.collapseKey);
+ // Expo presents Android Express itself and uses the data `tag` as the tray identity.
+ const android=fcmRequestBody(message,'test',{platform:'android'}).message;
+ assert.equal(android.data.tag,message.collapseKey);
+ assert.deepEqual(JSON.parse(android.data.body),message.data);
+ const ios=fcmRequestBody(message,'test',{platform:'ios'}).message;
+ assert.equal(ios.apns.headers['apns-collapse-id'],message.collapseKey);
+ assert.equal(ios.apns.headers['apns-expiration'],String(Date.parse('2026-10-05T00:05:00.000Z')/1000));
+ // A late retry is not negative.
+ assert.equal(pushMessageFor({...shopNotificationDraft(order),id:'late',at:AT},{},{at:'2026-10-05T00:06:00.000Z'}).ttlSeconds,0);
+});

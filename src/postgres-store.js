@@ -1,5 +1,6 @@
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
+import { noteCompleteStoreLoad } from "./request-timing.js";
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
 import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -54,6 +55,8 @@ import { quoteRequestTables, emptyQuoteRequestStore, quoteRequestRows, loadQuote
 
 const BASELINE = Symbol("postgresStoreBaseline");
 const notificationReadStores = new WeakSet();
+/** True for every projection graph that saveStore refuses. */
+export const isReadOnlyStore = store => notificationReadStores.has(store);
 const completeDomainTransactions = new WeakMap();
 
 function without(record, keys) {
@@ -959,6 +962,23 @@ function attachBaseline(store, rows) {
   return store;
 }
 
+/** A cached complete load's baselines, shared read-only (see completeRowCache). */
+function shareBaseline(store, baseline) {
+  domainBaselines.set(store, baseline.store);
+  Object.defineProperty(store, BASELINE, { value: baseline.rows, writable: true, enumerable: false });
+  return store;
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Reflect.ownKeys(value)) deepFreeze(value[key]);
+    if (value instanceof Map) for (const [key, entry] of value) { deepFreeze(key); deepFreeze(entry); }
+    if (value instanceof Set) for (const entry of value) deepFreeze(entry);
+  }
+  return value;
+}
+
 function ordered(rows) {
   return [...rows].sort((a, b) => a.position - b.position);
 }
@@ -1013,18 +1033,158 @@ export async function loadReadOnlyStore(database) {
   return loadCompleteStore(database, true);
 }
 
-/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
-async function loadCompleteStore(database, readOnly) {
+/*
+ * Complete-store row cache, one entry per database handle.
+ *
+ * A complete load reads every table (about 140 queries) and decodes them, then
+ * deep-copies the result twice for save()'s baseline. In production that costs
+ * about a second of single-threaded CPU, and concurrent requests queue behind
+ * it. Writes are rare by comparison, so most loads read data that has not
+ * changed since the previous one.
+ *
+ * The entry is keyed by PostgreSQL's own MVCC snapshot. Two snapshots with the
+ * same xmin:xmax:xip list see the same committed transactions, so for ordinary
+ * row changes (INSERT, UPDATE, DELETE) from any connection, every table row the
+ * loader would read is identical; any commit or rollback changes the key, and
+ * nothing has to remember to invalidate.
+ *
+ * Only the application's own read-only REPEATABLE READ snapshots
+ * (database.snapshot) serve or fill the cache. They see one state for the whole
+ * transaction, exactly as the cached rows do. A domain write transaction runs
+ * READ COMMITTED: each statement may see a later commit by a connection outside
+ * the domain lock, and save() must diff against what the transaction actually
+ * read, so it always loads live. A SERIALIZABLE transaction must run its reads
+ * for PostgreSQL to track their dependencies, so it loads live too.
+ *
+ * TRUNCATE and table-rewriting ALTER TABLE are not MVCC-safe: a snapshot taken
+ * before such a commit can read the table empty once it commits, while the
+ * cache still holds that snapshot's rows. New snapshots see the commit and miss.
+ * For such maintenance on a live API, set GRIDGO_COMPLETE_STORE_CACHE=off or
+ * restart the API after it (docs/DEPLOYMENT.md).
+ *
+ * The legal gate compares effective_at with now(), so it and the other launch
+ * facts are read live on every load, as before. Each load decodes its own
+ * mutable store from a private copy of the cached rows. A writable load shares
+ * one deep-frozen copy of the save baselines, which save() and its consumers
+ * only read: a mutation would throw rather than corrupt a later diff.
+ */
+const completeRowCache = new WeakMap();
+
+/** The cache key, or null when this transaction must load live (see above). */
+async function completeLoadSnapshot(database) {
+  if (process.env.GRIDGO_COMPLETE_STORE_CACHE === 'off') return null;
+  if (!database.inTransaction() || database.inWriteTransaction()) return null;
+  const { rows: [row] } = await database.query(`SELECT pg_current_snapshot()::text AS snapshot,
+    pg_current_xact_id_if_assigned() IS NULL AS unwritten,
+    current_setting('transaction_isolation') AS isolation,
+    current_setting('transaction_read_only') AS read_only,
+    current_database() AS name, pg_postmaster_start_time()::text AS started`);
+  if (!row.unwritten || row.isolation !== 'repeatable read' || row.read_only !== 'on') return null;
+  return { key: `${row.name}|${row.started}|${row.snapshot}` };
+}
+
+/** True when JSON.parse(JSON.stringify(value)) rebuilds value exactly. */
+function jsonExact(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0);
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      if (!(index in value) || !jsonExact(value[index])) return false;
+    }
+    return Object.getPrototypeOf(value) === Array.prototype;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (Object.getOwnPropertySymbols(value).length) return false;
+  for (const key in value) if (!jsonExact(value[key])) return false;
+  return true;
+}
+
+/** Rows that survive JSON exactly are kept as JSON: parsing is the cheapest deep copy. */
+function cacheableRows(loaded) {
+  return jsonExact(loaded) ? { json: JSON.stringify(loaded) } : { rows: deepFreeze(structuredClone(loaded)) };
+}
+
+function cachedRows(entry) {
+  return entry.json ? JSON.parse(entry.json) : structuredClone(entry.rows);
+}
+
+const completeRowFills = new WeakMap();
+function pendingCompleteRows(database) {
+  if (!completeRowFills.has(database)) completeRowFills.set(database, new Map());
+  return completeRowFills.get(database);
+}
+
+async function readCompleteRows(database) {
   const loaded = {};
   for (const table of TABLES) {
     loaded[table.name] = (await database.query(orderReadQuery(table))).rows;
   }
-  const store = storeFromRows(loaded, {
+  return loaded;
+}
+
+/** Test and benchmark hook: forget every cached complete load for this handle. */
+export function clearCompleteStoreCache(database) {
+  completeRowCache.delete(database);
+}
+
+/** Callers open the snapshot or transaction (see loadStore and loadReadOnlyStore). */
+async function loadCompleteStore(database, readOnly) {
+  noteCompleteStoreLoad();
+  const snapshot = await completeLoadSnapshot(database);
+  const facts = {
     legalPenaltyGate: await loadLegalPenaltyGate(database),
     supplierPerformanceLaunchedAt: (await database.query("SELECT launched_at FROM supplier_performance_launch WHERE singleton")).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query("SELECT launched_at FROM survey_launch WHERE singleton")).rows[0]?.launched_at || null,
-    writable: !readOnly,
-  });
+  };
+  let entry = null, loaded;
+  if (!snapshot) {
+    loaded = await readCompleteRows(database);
+  } else {
+    // Concurrent snapshots of one state share a single fill. After a failed
+    // fill, one waiter claims the replacement and the rest wait for it.
+    const fills = pendingCompleteRows(database);
+    while (!loaded) {
+      const cached = completeRowCache.get(database);
+      if (cached?.key === snapshot.key) { entry = cached; break; }
+      const pending = fills.get(snapshot.key);
+      if (pending) { await pending.catch(() => null); continue; }
+      let settle;
+      const fill = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+      fill.catch(() => {});
+      fills.set(snapshot.key, fill);
+      try {
+        loaded = await readCompleteRows(database);
+        entry = { key: snapshot.key, ...cacheableRows(loaded), baseline: null };
+        completeRowCache.set(database, entry);
+        settle.resolve(entry);
+      } catch (error) {
+        settle.reject(error);
+        throw error;
+      } finally {
+        if (fills.get(snapshot.key) === fill) fills.delete(snapshot.key);
+      }
+    }
+    if (!loaded) {
+      loaded = cachedRows(entry);
+      noteCompleteStoreLoad({ cached: true });
+    }
+  }
+  // Keep only the latest baseline variant: launch facts change with time alone.
+  // Freezing a baseline to share it costs about as much as building one, so
+  // the first writable load of a snapshot keeps its own; the second shares.
+  // A request that commits after its one load (most writes) pays nothing extra.
+  const factsKey = JSON.stringify(facts);
+  const baseline = !readOnly && entry?.baseline?.factsKey === factsKey ? entry.baseline : null;
+  const store = storeFromRows(loaded, { ...facts, writable: !readOnly, baseline });
+  if (!readOnly && entry && !baseline) {
+    if (entry.writableFacts === factsKey) {
+      entry.baseline = { factsKey, rows: deepFreeze(store[BASELINE]), store: deepFreeze(domainBaselines.get(store)) };
+    } else {
+      entry.writableFacts = factsKey;
+    }
+  }
   if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
   Object.defineProperty(store, "listOwnCatalogItems", {
@@ -1032,10 +1192,11 @@ async function loadCompleteStore(database, readOnly) {
     enumerable: false,
     writable: true,
   });
-  if (database.inWriteTransaction()) {
-    const { rows } = await database.query('SELECT pg_current_xact_id()::text AS id');
-    completeDomainTransactions.set(store, rows[0].id);
-  }
+  // Remember the loading transaction without asking PostgreSQL for its xid:
+  // pg_current_xact_id() would assign one, so even a mutation that wrote
+  // nothing would end a transaction, and invalidate the complete row cache
+  // for every later read snapshot.
+  if (database.inWriteTransaction()) completeDomainTransactions.set(store, database.writeTransactionToken());
   return store;
 }
 
@@ -1117,6 +1278,7 @@ function readGraph(database) {
     const store = storeFromRows(loaded, { ...options, writable: false });
     if (graph.staffPage) store[STAFF_LIST_PAGE] = { ...graph.staffPage, ...(graph.rescheduleTotal == null ? {} : { totalRequests: graph.rescheduleTotal }) };
     if (graph.starterOrderFacts) store.starterOrderFacts = graph.starterOrderFacts;
+    if (graph.dispatchOffersWithheld != null) store[DISPATCH_OFFERS_WITHHELD] = graph.dispatchOffersWithheld;
     notificationReadStores.add(store);
     return store;
   }
@@ -1264,6 +1426,60 @@ export async function loadCallPolicyStore(database, calls) {
     await read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [userIds]);
     await read('approval_cases', 'WHERE user_id = ANY($1::text[])', [userIds]);
     return graph.finish();
+  });
+}
+
+const ORDER_CALLS_LIST = /^\/orders\/([^/]+)\/calls$/;
+export const isOrderCallsListPath = pathname => ORDER_CALLS_LIST.test(pathname);
+const ORDER_CALLS_READ = Symbol('orderCallsRead');
+/** The facts a lock-free GET /orders/:id/calls answered from, or null. */
+export const orderCallsRead = store => store?.[ORDER_CALLS_READ] || null;
+
+/** GET /orders/:id/calls without the domain lock or the complete graph.
+ *
+ * One repeatable-read snapshot holds the caller's identity, the order, the
+ * caller's calls on it and every fact callParty needs for each call party
+ * (loadCallPolicyStore's tables), plus `sweepProbe`: the call timer's own
+ * probe, run in that snapshot. The locked route ends due calls before it
+ * answers. The result says `fallback`, and the request runs the locked route,
+ * when the probe finds a call due at `at`, or the caller is not plain: a team
+ * member, a bound device, review data or any Operations/Super Admin
+ * membership (review-only views). `due` lets the handler repeat the probe at
+ * its own decision time.
+ */
+export async function loadOrderCallsReadStore(database, clerkSubject, pathname, { at, sessionHash = null, sweepProbe }) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
+    const ids = loaded.users.map(row => row.id);
+    if (!ids.length) return { fallback: true };
+    const { rows: [team] } = await database.query(`SELECT
+      EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+        AND (shop_id<>user_id OR status<>'active' OR role<>'owner')) AS team,
+      EXISTS (SELECT 1 FROM shop_worker_sessions WHERE user_id = ANY($1::text[])
+        AND session_hash=$2 AND expires_at IS NOT NULL) AS bound,
+      EXISTS (SELECT 1 FROM user_role_memberships WHERE user_id = ANY($1::text[])
+        AND role IN ('ops_admin','super_admin')) AS staff`, [ids, sessionHash || '']);
+    if (team.team || team.bound || team.staff || loaded.users.some(row => row.review_data)) return { fallback: true };
+    const due = await sweepProbe();
+    if (due(at)) return { fallback: true };
+    const [, orderId] = ORDER_CALLS_LIST.exec(pathname);
+    await read('orders', 'WHERE id = $1', [orderId]);
+    await read('order_jobs', 'WHERE order_id = ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+    // The route's own query, for the identity the route answers as.
+    const calls = (await database.query(`SELECT * FROM order_calls WHERE order_id = $1
+      AND (caller_id = $2 OR callee_id = $2)
+      ORDER BY (state IN ('ringing','accepted')) DESC, created_at DESC LIMIT 100`, [orderId, ids[0]])).rows;
+    const people = [...new Set([...ids, ...calls.flatMap(call => [call.caller_id, call.callee_id]),
+      ...loaded.orders.flatMap(order => [order.client_id, order.supplier_id, order.rider_id])].filter(Boolean))];
+    await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [people]);
+    const userIds = [...new Set([...people, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await readIdentity(graph, userIds);
+    await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [userIds]);
+    await read('platform_settings', 'WHERE singleton');
+    const store = graph.finish();
+    store[ORDER_CALLS_READ] = { due, userId: ids[0], calls };
+    return store;
   });
 }
 
@@ -1837,7 +2053,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -1853,8 +2069,8 @@ export const isPersonalClientReadPath = pathname => ORDER_DETAIL_READ.test(pathn
   || /^\/catalog\/(?:shops(?:\/[^/]+)?|items\/[^/]+)$/.test(pathname)
   || /^\/files\/[^/]+(?:\/preview-url)?$/.test(pathname)
   || /^\/orders\/[^/]+\/(?:acknowledgement-receipt|refund-requests|survey)$/.test(pathname);
-// Exact GET surfaces only. Calls reconcile global state before answering and
-// remain on the complete writable graph; action/preview paths are excluded.
+// Exact GET surfaces only; action/preview paths are excluded. The call list has
+// its own lock-free reader (loadOrderCallsReadStore); call actions stay locked.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
 // Team home/stats retain the full adapter: their first duplicate acceptance
@@ -1866,6 +2082,8 @@ export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/o
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
+/** On a scoped `/dispatch/offers` store: the caller's live offers its policy withheld (request log only). */
+export const DISPATCH_OFFERS_WITHHELD = Symbol('dispatchOffersWithheld');
 export function isHotReadPath(pathname) { return EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
@@ -2103,6 +2321,9 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
     : pathname === '/jobs'
     ? order.supplierId === raw.id && supplierArtworkReleased(order)
     : canAccessOrder(policyStore, raw.id, order, { role: selected, offer: true })).map(order => order.id));
+  // Request log only (GET /dispatch/offers): the caller's live offers these
+  // rows held but the visibility policy withheld. Counted from rows already read.
+  if (dispatch) graph.dispatchOffersWithheld = policyStore.orders.filter(order => !visible.has(order.id) && riderOfferVisible(order, raw.id)).length;
   loaded.orders = loaded.orders.filter(row => visible.has(row.id));
   orderIds = [...visible];
   for (const name of ['order_jobs', 'refund_requests', 'refund_settlements']) {
@@ -2563,6 +2784,52 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
   });
 }
 
+/**
+ * Knock (src/express-knocks.js): one client's Express draft and one shop, the
+ * facts its eligibility and list price read, never the whole store. The
+ * shop's catalogue, standing, money pause and (for a home printer) its weekly
+ * jobs and documents are read as the Express map reads them.
+ */
+export async function loadKnockStore(database, clientId, { cartId, supplierId, at }) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await readIdentity(graph, [clientId]);
+    await read('shop_memberships', 'WHERE user_id=$1', [clientId]);
+    await read('client_carts', 'WHERE id=$1 AND client_id=$2', [cartId, clientId]);
+    if (loaded.client_carts.length) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
+    const artwork = loaded.client_cart_lines.map(row => row.artwork_file_id).filter(Boolean);
+    await read('files', 'WHERE file_id=ANY($1::text[])', [artwork]);
+    const outputs = loaded.files.flatMap(row => (row.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
+    const ownFiles = [...artwork, ...outputs];
+    await read('add_products_services', '');
+    await readCatalogueGraph(graph, [clientId], { supplierIds: [supplierId], ratings: false, recoveryOnly: true, includeShopMedia: false });
+    if (!loaded.supplier_profiles.some(row => row.user_id === supplierId)) {
+      // A graph read replaces its table: read the client's files again.
+      await read('files', 'WHERE file_id=ANY($1::text[])', [ownFiles]);
+      return graph.finish();
+    }
+    const home = loaded.supplier_profiles.some(row => row.user_id === supplierId && row.home_printer);
+    await read('supplier_payout_accounts', 'WHERE supplier_id=$1', [supplierId]);
+    await read('supplier_signups', 'WHERE supplier_id=$1', [supplierId]);
+    await read('shop_money_events', `WHERE supplier_id=$1 AND kind='pay_request'
+      AND NOT EXISTS (SELECT 1 FROM shop_money_events c WHERE c.supplier_id=shop_money_events.supplier_id
+        AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=shop_money_events.id)`, [supplierId]);
+    const media = [...loaded.files.map(row => row.file_id), ...ownFiles, ...loaded.supplier_payout_accounts.map(row => row.qr_file_id)];
+    if (home) {
+      // A home printer's weekly cap counts the jobs it accepted in seven days.
+      const from = new Date(Date.parse(at) - 7 * 86400000).toISOString();
+      await read('orders', `WHERE data #> '{expressOrder,events}' @> $1::jsonb AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(data #> '{expressOrder,events}') e
+        WHERE e->>'state'='accepted' AND e->>'supplierId'=$2
+          AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $3 AND $4)`,
+      [JSON.stringify([{ state: 'accepted', supplierId }]), supplierId, from, at]);
+      await read('files', `WHERE file_id=ANY($1::text[]) OR (owner_id=$2 AND purpose='verification_document' AND state='ready')`, [media, supplierId]);
+    } else await read('files', 'WHERE file_id=ANY($1::text[])', [media]);
+    await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    return graph.finish();
+  });
+}
+
 /** The renderer needs only its selected original's immutable source facts. */
 export async function loadColourSourceStore(database, fileId) {
   const graph = readGraph(database);
@@ -2860,6 +3127,12 @@ export async function loadSaveUpkeepProbe(database) {
 /** Tester administration appends evidence without running domain save hooks. */
 export async function appendTesterProgramAudit(database, entry, at) {
   if (!database.inWriteTransaction()) throw new Error('Tester audit requires a write transaction');
+  await appendDirectAudit(database, entry, at);
+}
+
+/** One audit row written straight to its table, for writers outside the store graph. */
+export async function appendDirectAudit(database, entry, at) {
+  if (!database.inWriteTransaction()) throw new Error('Audit requires a write transaction');
   const store = { users: [entry.actor], auditLog: [] };
   appendAudit(store, entry, { at });
   finalizeAuditEntries(store, null);
@@ -3065,7 +3338,28 @@ async function readTeamRoute(graph, ids, pathname) {
   return graph.finish();
 }
 
-export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
+// Reads answered from a scoped graph only for the plain caller each one is
+// for: one identity acting in its default role, with no review data, review-only
+// Operations view, shop team or device binding, or home-printer facts. Every
+// other caller reads the complete read-only graph. The server's team/worker
+// preflight ran before this snapshot, so all of these are rechecked inside it.
+const PLAIN_CALLER_READS = new Map([['/me/surveys', ['client']],
+  ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
+export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
+const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
+// The complete read sorts orders by position (ordered()), so a scoped read
+// matches it for distinct positions. Rows sharing a position (positions are
+// not constrained unique) keep the complete read's scan order, which is heap
+// order only under a sequential plan; heap order is the nearest stand-in.
+// ctid is not visible through orderReadQuery's active-order view.
+async function inHeapOrder(database, table, rows) {
+  if (rows.length < 2) return;
+  const { rows: order } = await database.query(`SELECT id FROM ${table} WHERE id = ANY($1::text[]) ORDER BY ctid`, [rows.map(row => row.id)]);
+  const rank = new Map(order.map((row, n) => [row.id, n]));
+  rows.sort((a, b) => rank.get(a.id) - rank.get(b.id));
+}
+
+export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, shopId = null, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
@@ -3091,6 +3385,23 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
     await readIdentityPolicy(graph, ids);
     if (linkedOwner && loaded.user_role_memberships.some(row => row.role !== 'client')) return loadStore(database);
+    const plainRoles = PLAIN_CALLER_READS.get(pathname);
+    if (plainRoles && ids.length) {
+      const caller = loaded.users[0];
+      const { rows: [facts] } = await database.query(`SELECT
+        EXISTS (SELECT 1 FROM shop_worker_sessions
+          WHERE user_id = ANY($1::text[]) AND session_hash = $2 AND expires_at IS NOT NULL) AS bound,
+        EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
+          AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked,
+        EXISTS (SELECT 1 FROM supplier_profiles WHERE user_id = ANY($1::text[]) AND home_printer IS NOT NULL) AS home`,
+      [ids, sessionHash || '']);
+      const plain = ids.length === 1 && !caller.review_data && plainRoles.includes(caller.role) && (!role || role === caller.role)
+        && (!shopId || shopId === caller.id) && !facts.bound && !facts.linked && !facts.home
+        && !isTestOperationsUser(graph.finish(), caller.id);
+      if (!plain) return loadReadOnlyStore(database);
+      // The caller's own active owner row, if any: the shop actor resolves from it.
+      await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
+    }
     if (preview) {
       await read('files', 'WHERE file_id = $1', [pathname.split('/')[2]]);
       // Review-only filtering can follow nested, historical organization
@@ -3245,6 +3556,17 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       }
     } else if (pathname === '/me/home-summary') {
       await readClientHomeGraph(graph, ids);
+    } else if (pathname === '/me/surveys') {
+      // publicSurvey for each of the client's orders: the client Home facts
+      // (tester missions and rewards) plus every survey row of the client and
+      // its reward voucher, and the survey launch time.
+      await readClientHomeGraph(graph, ids, { surveys: true });
+      // The response privacy masks names around a home printshop's orders.
+      const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
+      if (hasHomePrinterFacts(loaded.orders) || (await database.query(`SELECT 1 FROM supplier_profiles
+        WHERE user_id = ANY($1::text[]) AND home_printer IS NOT NULL LIMIT 1`, [suppliers])).rowCount) return loadReadOnlyStore(database);
+      await inHeapOrder(database, 'orders', loaded.orders);
+      return graph.finish({ surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');
       for (const name of ['client_profiles', 'supplier_profiles', 'rider_profiles', 'organization_accounts']) await read(name, 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3282,6 +3604,13 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       for (const name of ['taxonomy_categories', 'taxonomy_category_aliases', 'taxonomy_subcategories', 'taxonomy_materials', 'taxonomy_finishes']) await read(name, '');
     } else if (pathname === '/zones') await read('zones', '');
     else if (pathname === '/catalog') await read('catalog_products', '');
+    // /ops/early-access reads its own tables over SQL: the graph is the
+    // caller's identity only. Setup requests are a small table the route
+    // filters itself; review-only operators also need each supplier's row.
+    else if (pathname === '/ops/product-setup-requests') {
+      await read('product_setup_requests', '');
+      await read('users', 'WHERE id = ANY($1::text[])', [[...new Set([...ids, ...loaded.product_setup_requests.map(row => row.supplier_id)])]]);
+    }
     else if (pathname === '/ops/product-type-requests') {
       // The existing route owns validation and the public cursor contract.
       // Review-only operators filter out requests from unmarked suppliers.
@@ -3298,7 +3627,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
  * mission facts plus the vouchers their tester rewards reference. No inbox, audit,
  * ping, push or other clients' history; constant under unrelated growth.
  */
-async function readClientHomeGraph(graph, ids) {
+async function readClientHomeGraph(graph, ids, { surveys = false } = {}) {
   const { loaded, read } = graph;
   await read('platform_settings', 'WHERE singleton');
   await read('client_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
@@ -3307,12 +3636,15 @@ async function readClientHomeGraph(graph, ids) {
   await read('tester_tracking', 'WHERE client_id = ANY($1::text[])', [ids]);
   await read('orders', 'WHERE client_id = ANY($1::text[])', [ids]);
   const orders = loaded.orders.map(row => row.id);
-  for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements', 'order_surveys']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
+  for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
+  if (surveys) await read('order_surveys', 'WHERE order_id = ANY($1::text[]) OR client_id = ANY($2::text[])', [orders, ids]);
+  else await read('order_surveys', 'WHERE order_id = ANY($1::text[])', [orders]);
   await read('client_carts', 'WHERE client_id = ANY($1::text[])', [ids]);
   await read('client_cart_lines', 'WHERE cart_id = ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
   const voucherIds = [...new Set([
     ...loaded.tester_rewards.flatMap(row => [row.voucher_id, row.inviter_voucher_id]),
     ...loaded.founding_testers.map(row => row.reward_voucher_id),
+    ...(surveys ? loaded.order_surveys.map(row => row.reward_voucher_id) : []),
   ].filter(Boolean))];
   await read('vouchers', 'WHERE id = ANY($1::text[]) AND client_id = ANY($2::text[])', [voucherIds, ids]);
   await read('voucher_campaigns', 'WHERE id = ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
@@ -3488,7 +3820,7 @@ export async function loadNotificationStore(database, clerkSubject, { lastEventI
   });
 }
 
-function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supplierPerformanceLaunchedAt = null, writable = true } = {}) {
+function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supplierPerformanceLaunchedAt = null, writable = true, baseline = null } = {}) {
   const store = emptyStore();
   store.legalPenaltyGate = legalPenaltyGate;
   loadShopTeamRows(store, loaded);
@@ -3996,7 +4328,14 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   store.locationPings = ordered(loaded.location_pings).map((row) => ({ ...row.data, id: row.id, orderId: row.order_id, riderId: row.rider_id, lat: row.lat, lng: row.lng, accuracy: row.accuracy_meters, at: row.at }));
   store.escalations = ordered(loaded.escalations).map((row) => ({ ...row.data, id: row.id, orderId: row.order_id, riderId: row.rider_id, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }));
   store.deviceTokens = ordered(loaded.device_tokens).map(deviceTokenItem);
-  if (writable) attachBaseline(store, rowsFromStore(store));
+  if (writable) {
+    // rowsFromStore also hydrates the store (ensureShopOwners adds a missing
+    // legacy self-owner membership). A shared baseline still needs that, and
+    // still before production-hours normalization, as an uncached load.
+    const rows = rowsFromStore(store);
+    if (baseline) shareBaseline(store, baseline);
+    else attachBaseline(store, rows);
+  }
   return synchronizeProductionHours(store);
 }
 
@@ -4222,9 +4561,8 @@ export async function saveStore(database, store, { tables: only } = {}) {
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (!only && completeTransaction && productionHoursSynchronized(store)) {
-    await database.query(`UPDATE store_production_normalization SET dirty=false
-      WHERE singleton AND dirty AND pg_current_xact_id()::text=$1`, [completeTransaction]);
+  if (!only && completeTransaction && completeTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
+    await database.query(`UPDATE store_production_normalization SET dirty=false WHERE singleton AND dirty`);
   }
   if (only) {
     // What was not written still stands in the database as the baseline has it.

@@ -250,6 +250,23 @@ export function isOpenAt(schedule, at) {
 }
 
 /**
+ * When the open stretch that holds `at` ends, walking windows that touch end
+ * to start (18:00-24:00 then 00:00-02:00 is one stretch, ending at 02:00).
+ * `at` itself when the shop is closed then. Throws shop_never_open for a shop
+ * that never closes in the year ahead.
+ */
+export function openStretchEnd(schedule, at) {
+  const atMs = instantOf(at, "at");
+  let end = null;
+  const verdict = walkOpenTime(schedule, atMs, ({ openedMs, closesMs }) => {
+    if (end === null ? openedMs > atMs : openedMs > end) return end ?? atMs;
+    end = closesMs;
+    return undefined;
+  });
+  return new Date(verdict).toISOString();
+}
+
+/**
  * When the shop last closes on the calendar day of `at` (its own day), or null
  * when it has no opening time left that day: closed all day, or `at` is at or
  * after its last closing. Used by Same day on an Add products Plans table

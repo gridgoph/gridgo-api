@@ -2,7 +2,10 @@ import { matchTesterInvites, testerInviteNeedsReconciliation } from './tester-in
 import { reconcilePromotionInvites } from './promotions.js';
 import { recordTesterCartStep, foundingTesterNeedsReconciliation } from './founding-testers.js';
 
-/** A conservative probe, under the same domain lock as the actual reconciliation.
+/** A conservative probe. Callers run it first on a read snapshot without the
+ * domain lock, then again under that lock before the actual reconciliation, so
+ * a negative answer can predate a concurrent commit (the next eligible read
+ * reconciles it) and only a positive one under the lock writes.
  * Invitation policies run on a disposable copy; no speculative audit, notification
  * or random identifier reaches persistence. Rewards use their real entry guards.
  */
