@@ -1,24 +1,16 @@
 import { DOCX_CONTENT_TYPE } from "./docx.js";
 import fs from 'node:fs/promises';
+import zlib from 'node:zlib';
 import { inspectArtwork } from './artwork-inspection.js';
 
 const MAX_HEAD = 16 * 1024 * 1024;
-const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
-  let crc = value;
-  for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-  return crc >>> 0;
-});
-function crcUpdate(crc, bytes) {
-  for (const byte of bytes) crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ byte) & 255];
-  return crc >>> 0;
-}
 function pngChunks(bytes) {
   let at = 8, hasData = false;
   while (at + 12 <= bytes.length) {
     const length = bytes.readUInt32BE(at);
     if (at + 12 + length > bytes.length) return false;
     const type = bytes.subarray(at + 4, at + 8).toString();
-    const crc = (crcUpdate(0xffffffff, bytes.subarray(at + 4, at + 8 + length)) ^ 0xffffffff) >>> 0;
+    const crc = zlib.crc32(bytes.subarray(at + 4, at + 8 + length));
     if (crc !== bytes.readUInt32BE(at + 8 + length)) return false;
     if (type === 'IDAT' && length > 0) hasData = true;
     at += 12 + length;
@@ -106,24 +98,26 @@ export async function checkArtworkUpload(file, type, at) {
     if (type === 'image/png' && size > head.length) {
       let offset = 8, hasData = false;
       pngStructure = false;
-      const chunk = Buffer.alloc(64 * 1024);
+      const chunk = Buffer.alloc(4 * 1024 * 1024);
       for (let count = 0; count < 100_000 && offset + 12 <= size; count++) {
         const header = Buffer.alloc(8);
         await handle.read(header, 0, 8, offset);
         const length = header.readUInt32BE(0);
         const kind = header.subarray(4).toString();
         if (offset + 12 + length > size) break;
-        let crc = crcUpdate(0xffffffff, header.subarray(4));
+        // Native CRC-32 over large reads: a byte loop in JavaScript plus a
+        // read per 64 KiB held the event loop for most of a large upload.
+        let crc = zlib.crc32(header.subarray(4));
         for (let position = 0; position < length;) {
           const wanted = Math.min(chunk.length, length - position);
           const { bytesRead } = await handle.read(chunk, 0, wanted, offset + 8 + position);
           if (bytesRead !== wanted) throw new Error('incomplete_artwork');
-          crc = crcUpdate(crc, chunk.subarray(0, bytesRead));
+          crc = zlib.crc32(chunk.subarray(0, bytesRead), crc);
           position += bytesRead;
         }
         const checksum = Buffer.alloc(4);
         await handle.read(checksum, 0, 4, offset + 8 + length);
-        if (((crc ^ 0xffffffff) >>> 0) !== checksum.readUInt32BE(0)) break;
+        if (crc !== checksum.readUInt32BE(0)) break;
         if (kind === 'IDAT' && length > 0) hasData = true;
         offset += 12 + length;
         if (kind === 'IEND') { pngStructure = hasData && length === 0 && offset === size; break; }

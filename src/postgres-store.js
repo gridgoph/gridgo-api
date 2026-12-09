@@ -2619,12 +2619,14 @@ export async function recordUploadKey(database, file, keyHash, requestHash) {
   [file.ownerId, file.createdByUserId, file.purpose, keyHash, requestHash, file.fileId]);
 }
 
+// Uploads append outside the domain lock: the counter row lock serializes the
+// position with every other files append (read committed re-reads it).
 export async function insertPendingUpload(database, file) {
   const { position, ...row } = fileRow(file, null);
   const columns = Object.keys(row);
   const result = await database.query(`INSERT INTO files (${columns.join(',')},position)
     SELECT ${columns.map((_, i) => `$${i + 1}`).join(',')}, row_count
-    FROM store_collection_counts WHERE name='files'`, Object.values(row));
+    FROM store_collection_counts WHERE name='files' FOR UPDATE`, Object.values(row));
   if (!result.rowCount) throw new Error('Missing file append position');
 }
 

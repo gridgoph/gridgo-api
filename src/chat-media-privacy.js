@@ -36,13 +36,21 @@ export async function scanChatMedia(source, contentType) {
       images = (await fs.readdir(directory)).filter(name => /^page-\d+\.png$/.test(name)).map(name => path.join(directory, name));
       if (images.length !== pages) throw new Error('chat_media_scan_incomplete');
     }
+    // Each page's QR and text reads are independent single-threaded children
+    // (OMP_THREAD_LIMIT=1): run them together so the verdict costs the slowest
+    // read, not their sum. Settle every child before the directory goes away.
+    const reads = await Promise.allSettled(images.flatMap(file => [
+      run('zbarimg', ['--quiet', '--raw', '--set', '*.disable', '--set', 'qrcode.enable', file], directory, [0, 4]),
+      run('tesseract', [file, 'stdout', '-l', 'eng', '--psm', '11'], directory),
+    ]));
+    const failed = reads.find(read => read.status === 'rejected');
+    if (failed) throw failed.reason;
     let hasQr = false, hasContacts = false, hasAddress = false;
-    for (const file of images) {
-      const codes = await run('zbarimg', ['--quiet', '--raw', '--set', '*.disable', '--set', 'qrcode.enable', file], directory, [0, 4]);
+    for (let index = 0; index < reads.length; index += 2) {
+      const codes = reads[index].value, text = reads[index + 1].value;
       // A production identifier encoded as a QR is job content. Withhold only
       // recognized payment/contact payloads; do not blanket-hide every barcode.
       hasQr ||= codes.split('\n').some(code => maskOrderChat(code, { orderType: 'express' }).contactAttempt);
-      const text = await run('tesseract', [file, 'stdout', '-l', 'eng', '--psm', '11'], directory);
       const normal = { orderType: 'express' };
       hasContacts ||= maskOrderChat(text, normal).contactAttempt;
       const home = { ...normal, supplierId: 'shop', homePrinter: { supplierId: 'shop' } };
