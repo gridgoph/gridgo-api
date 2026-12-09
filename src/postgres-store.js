@@ -2073,8 +2073,6 @@ export const isPersonalClientReadPath = pathname => ORDER_DETAIL_READ.test(pathn
 // its own lock-free reader (loadOrderCallsReadStore); call actions stay locked.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
-// Team home/stats retain the full adapter: their first duplicate acceptance
-// currently depends on unsorted action iteration, which an index can change.
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
 export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);

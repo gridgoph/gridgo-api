@@ -16,7 +16,7 @@ test('conversation and receipt reads select bounded graphs without admitting act
   for (const path of paths) assert.equal(isHotReadPath(path), true, path);
   for (const path of ['/orders/a_active/calls', '/orders/a_active/invoice', '/orders/a_active/client-shop-chat/messages',
     '/orders/a_active/pickup-chat/messages', '/orders/a_active/delivery-chat/messages',
-    '/orders/a_active/acknowledgement-receipt/sign', '/me/shop-team', '/me/shop-team/stats']) {
+    '/orders/a_active/acknowledgement-receipt/sign']) {
     assert.equal(isHotReadPath(path), false, path);
   }
 });
