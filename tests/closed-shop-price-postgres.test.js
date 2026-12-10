@@ -113,6 +113,55 @@ test('closedShopPrice switch off preserves exact legacy closed_now response and 
   assert.equal(dirById.get('shop_missed').availability, 'closed_now');
 });
 
+test('switch off: A3 delivery map read near an online home printer returns 200, drops the home printer, and lists capable shops', async () => {
+  const { store, profile, call } = unitSetup({ switchOn: false });
+  store.settings.supplierOnboarding = { ...store.settings.supplierOnboarding, unverifiedShopsEnabled: true };
+  store.supplierPayoutAccounts = [{ supplierId: 'shop_b', qrFileId: 'qr_home_online' }];
+  store.files.push({ fileId: 'qr_home_online', ownerId: 'shop_b', purpose: 'supplier_payout_qr', state: 'ready', objectKey: 'shop_b/qr.jpg', references: [] });
+  Object.assign(profile('shop_b'), {
+    supplierType: 'home',
+    barangay: 'Online home barangay',
+    shopName: 'Private online home',
+    pickupAvailable: true,
+    homePrinter: {
+      startedAt: OPEN_AT, starterApprovedAt: OPEN_AT, onboardingLiveAt: OPEN_AT,
+      barangay: 'Online home barangay', street: 'Private street', online: true,
+      location: { ...profile('shop_b').shop, at: OPEN_AT },
+      pinConsent: { accepted: true }, privacyAgreement: { accepted: true },
+    },
+  });
+  // shop_a offers A3; shop_b is an online home printer (short/A4/long only)
+  const itemA = store.catalogItems.find(item => item.supplierId === 'shop_a');
+  store.catalogOptionGroups.push({ id: `size_${itemA.id}`, catalogItemId: itemA.id, name: 'Size', kind: 'spec', required: true });
+  store.catalogOptions.push({ id: `a3_${itemA.id}`, optionGroupId: `size_${itemA.id}`, label: 'A3', specBinding: { fieldCode: 'size', value: 'A3' }, active: true, priceModifierMinor: 0 });
+
+  const a3Delivery = {
+    location: LOCATION,
+    fulfillmentMode: 'delivery',
+    dropoff: { ...LOCATION, label: 'Destination' },
+    acceptFirst: true,
+    files: [{ ...FILES[0], paper: 'a3' }],
+  };
+
+  // Legacy read (no includeUnavailable): 200, home printer dropped, shop_a listed and selectable
+  const legacy = await call(OPEN_AT)('POST', '/express/shops', a3Delivery);
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.body.shops.some(s => s.supplierId === 'shop_b'), false);
+  const openShop = legacy.body.shops.find(s => s.supplierId === 'shop_a');
+  assert.equal(openShop?.selectable, true);
+  assert.ok(Number.isSafeInteger(openShop?.price?.totalMinor));
+
+  // Map read (includeUnavailable: true): 200, shop_a selectable, home printer unpriced product_not_offered
+  const mapRead = await call(OPEN_AT)('POST', '/express/shops', { ...a3Delivery, includeUnavailable: true });
+  assert.equal(mapRead.status, 200);
+  assert.equal(mapRead.body.shops.find(s => s.supplierId === 'shop_a')?.selectable, true);
+  const homePin = mapRead.body.shops.find(s => s.supplierId === 'shop_b');
+  assert.equal(homePin?.selectable, false);
+  assert.equal(homePin?.unavailableReason, 'product_not_offered');
+  assert.equal(Object.hasOwn(homePin, 'price'), false);
+  assert.equal(Object.hasOwn(homePin, 'closedPrice'), false);
+});
+
 test('switch on splits closed_hours and on_hold, prices closed_hours identically to open, and never leaks hold causes', async () => {
   const { store, call } = unitSetup({ switchOn: true });
   assert.equal(closedShopPriceEnabled(store.settings), true);
