@@ -17,7 +17,7 @@ const resourcePaths = [
   '/orders/a_active/change-requests/change', '/orders/a_active/delivery-pin',
   '/orders/a_active/approval-proof', '/orders/a_active/approval-proof/download', '/orders/a_active/share',
 ];
-const teamPaths = ['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members',
+const teamPaths = ['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members',
   '/ops/shops/supplier/team'];
 const skip = !process.env.DATABASE_URL;
 
@@ -25,7 +25,7 @@ test('order subresources and team reads use targeted dispatch without admitting 
   for (const path of [...resourcePaths, ...teamPaths]) assert.equal(isHotReadPath(path), true, path);
   for (const path of ['/orders/a_active/calls', '/orders/a_active/share/prepare',
     '/orders/a_active/reschedule-request/answer', '/me/shop-team/pin-staff',
-    '/orders/a_active/eligible-suppliers', '/me/shop-team', '/me/shop-team/stats']) assert.equal(isHotReadPath(path), false, path);
+    '/orders/a_active/eligible-suppliers']) assert.equal(isHotReadPath(path), false, path);
 });
 
 test('a personal client with a shop membership keeps scoped Browse, Orders, and file reads', { skip }, async t => {
@@ -193,9 +193,9 @@ test('team metrics preserve week boundaries, legacy actions and the first duplic
     ['future', 'multi', 'supplier', 1, '2026-10-05T00:00:00.001Z'],
   ]) await database.query(`INSERT INTO order_actions(id,order_id,actor_user_id,actor_name,actor_role,action,at,shop_id,acceptance_milliseconds)
     VALUES($1,$2,'supplier','Fixture','owner','order.accepted',$3,$4,$5)`, [id, orderId, at, shopId, seconds * 1000]);
-  assert.equal(isHotReadPath('/me/shop-team/stats'), false);
-  assert.equal(isHotReadPath('/me/shop-team'), false);
-  const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true });
+  assert.equal(isHotReadPath('/me/shop-team/stats'), true);
+  assert.equal(isHotReadPath('/me/shop-team'), true);
+  const api = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true, rejectFullLoad: true });
   const check = async () => {
     const before = teamStats(await loadStore(database), 'supplier', 'owner', AT);
     assert.equal(before.members.find(row => row.userId === 'supplier').averageAcceptSeconds, 3);

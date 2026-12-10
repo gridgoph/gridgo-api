@@ -2073,11 +2073,9 @@ export const isPersonalClientReadPath = pathname => ORDER_DETAIL_READ.test(pathn
 // its own lock-free reader (loadOrderCallsReadStore); call actions stay locked.
 const ORDER_SUBRESOURCE_READ = /^\/orders\/([^/]+)\/(refund-requests|survey|reschedule-request|change-requests(?:\/[^/]+)?|delivery-pin|approval-proof(?:\/download)?|share|client-shop-chat|pickup-chat|delivery-chat|physical-invoice|acknowledgement-receipt(?:\/download)?|handover)$/;
 export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.test(pathname);
-// Team home/stats retain the full adapter: their first duplicate acceptance
-// currently depends on unsorted action iteration, which an index can change.
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
 export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
-const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
+const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
 export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
@@ -2619,12 +2617,14 @@ export async function recordUploadKey(database, file, keyHash, requestHash) {
   [file.ownerId, file.createdByUserId, file.purpose, keyHash, requestHash, file.fileId]);
 }
 
+// Uploads append outside the domain lock: the counter row lock serializes the
+// position with every other files append (read committed re-reads it).
 export async function insertPendingUpload(database, file) {
   const { position, ...row } = fileRow(file, null);
   const columns = Object.keys(row);
   const result = await database.query(`INSERT INTO files (${columns.join(',')},position)
     SELECT ${columns.map((_, i) => `$${i + 1}`).join(',')}, row_count
-    FROM store_collection_counts WHERE name='files'`, Object.values(row));
+    FROM store_collection_counts WHERE name='files' FOR UPDATE`, Object.values(row));
   if (!result.rowCount) throw new Error('Missing file append position');
 }
 
@@ -3330,6 +3330,11 @@ async function readTeamRoute(graph, ids, pathname) {
   for (const name of ['shop_team_settings', 'shop_team_member_settings', 'shop_pin_staff']) await read(name, 'WHERE shop_id = ANY($1::text[])', [shops]);
   await read('shop_worker_sessions', 'WHERE user_id = ANY($1::text[]) OR shop_id = ANY($2::text[])', [ids, shops]);
   if (pathname !== '/me/shop-memberships') await read('shop_invites', 'WHERE shop_id = ANY($1::text[])', [shops]);
+  if (['/me/shop-team', '/me/shop-team/stats'].includes(pathname)) {
+    // Team stats count this week's actions on the shop's orders (teamStats).
+    await read('orders', 'WHERE supplier_id = ANY($1::text[])', [shops]);
+    await read('order_actions', 'WHERE shop_id = ANY($1::text[]) OR order_id = ANY($2::text[])', [shops, loaded.orders.map(row => row.id)]);
+  }
   const people = [...new Set([...ids, ...shops, ...loaded.shop_memberships.map(row => row.user_id)])];
   await readIdentity(graph, people);
   // A teammate may also own a home shop. The common response privacy policy
@@ -4520,6 +4525,19 @@ export async function saveStore(database, store, { tables: only } = {}) {
           row.position = nextPosition++;
         } else if (!before.has(key)) throw new Error(`Unsupported scoped append: ${table.name}`);
       }
+    }
+  } else if (store[BASELINE]) {
+    // Uploads append files rows outside the domain lock. A complete save that
+    // appends a file (the colour worker's fallback) takes its position from
+    // the same counter row lock, never from its possibly stale array index.
+    const files = TABLES.find((table) => table.name === 'files');
+    const before = rowMap(baselineRows.files, files);
+    let nextPosition;
+    for (const row of currentRows.files) {
+      if (before.has(rowKey(row, files.keys))) continue;
+      if (nextPosition === undefined) nextPosition = (await database.query(
+        "SELECT row_count FROM store_collection_counts WHERE name='files' FOR UPDATE")).rows[0].row_count;
+      row.position = nextPosition++;
     }
   }
   const maps = new Map(written.map((table) => [table.name, { before: rowMap(baselineRows[table.name] || [], table), current: rowMap(currentRows[table.name], table) }]));

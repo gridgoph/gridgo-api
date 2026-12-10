@@ -488,6 +488,7 @@ const organizationMailer = createOrganizationMailer(process.env);
 const drainVoucherEmail = createVoucherEmailWorker({ database, env: process.env });
 const drainMemberInvites = createMemberInviteWorker({ database, env: process.env, id });
 const enqueueMutation = (mutation) => database.transaction(mutation);
+const uploadMetadataLock = (ownerId) => `gridgo-upload-metadata:${ownerId}`;
 // The anonymous device routes touch nothing but device_tokens, so they commit
 // under their own advisory lock and can never hold up the domain lock that
 // serializes every credentialed platform mutation.
@@ -4554,11 +4555,21 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
         const { fileId, objectKey, createdAt, detectedContentType } = pending;
         const clerkSubject = (await verifiedClerkClaimsFor(req))?.claims?.sub || null;
-        const uploadTransaction = (work) => timeRequestPhase('meta', () => enqueueMutation(async () => {
+        // Upload metadata touches only its own file row, upload key and (for
+        // the colour/preview queues) rows keyed by that file. It serializes on
+        // its owner's upload lock, not behind every domain mutation's
+        // complete-store save. File positions are taken under the counter's
+        // row lock. Uploads that append audit rows (My files, supplier invoice
+        // scans) or check the shared saved-files quota keep the domain lock.
+        const uploadLock = saveToMyFiles || purpose === 'supplier_invoice' ? undefined : uploadMetadataLock(pending.ownerId);
+        const uploadTransaction = (work) => timeRequestPhase('meta', () => database.transaction(async () => {
+          // Domain-locked uploads also take the owner's upload lock (always in
+          // this order), so one idempotency key is never checked concurrently.
+          if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
           const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
           return work(latestStore, latestUser);
-        }));
+        }, uploadLock && { lockKey: uploadLock }));
         const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
 
         const replay = await uploadTransaction(async (latestStore, latestUser) => {
@@ -9178,7 +9189,18 @@ function requestLogPath(pathname) {
   if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
   if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
   if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
-  return '/:other';
+  return requestLogTemplate(pathname);
+}
+
+/**
+ * Names any other route by its template. Every literal route segment is
+ * lowercase letters and hyphens; anything else (ids, codes, tokens, Clerk
+ * subjects) becomes `:id`, so the log never carries an identifier.
+ */
+function requestLogTemplate(pathname) {
+  const segments = String(pathname).split('/').slice(1);
+  if (segments.length > 8) return '/:other';
+  return '/' + segments.map((segment) => (/^[a-z][a-z-]{0,39}$/.test(segment) ? segment : ':id')).join('/');
 }
 
 function logHttpRequest(req, res, pathname) {

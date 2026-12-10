@@ -1,8 +1,8 @@
 # Profile, matching and cart-line save boundaries
 
 Issue 307's hybrid save scope applies to `PATCH /me`, `PATCH /me/supplier-profile`,
-`POST /me/matches`, `POST /me/matches/next`, and `POST`, `PATCH` and `DELETE`
-cart-line mutations. Profile edits use the same version check, account standing,
+`POST /me/matches`, `POST /me/matches/next`, cart creation (`POST /me/carts`),
+and `POST`, `PATCH` and `DELETE` cart-line mutations. Profile edits use the same version check, account standing,
 role selection and audit as the full writer. The supplier edit reads the selected
 shop's profile and private media. Its catalogue and availability invalidations
 look up their full recipient audiences without loading those accounts.
