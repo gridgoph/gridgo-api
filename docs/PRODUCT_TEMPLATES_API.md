@@ -321,7 +321,7 @@ default), or for a `review` service, the save enters the price check. A row
 without `goLive` (one the team saved before this field existed, which the seed
 leaves as it is) is served as `review` on every read (staff list and
 `GET /me/add-products`); the stored row is not changed. Staff edits from the dashboard go live at
-once, audited (also Q10); that belongs to the staff edit release.
+once, audited (also Q10): [Staff edits of Add products data](#staff-edits-of-add-products-data).
 
 Staff routes (Operations and Super Admin):
 
@@ -483,8 +483,8 @@ group, one option per filled box, the cheapest box as the base price, every
 other box as its exact difference), so checkout, the catalogue quote, the
 "from" price, the price check and approved snapshots work unchanged. Accepted
 files, the all-services save and go live are server part 4
-([Files and save and go live](#files-and-save-and-go-live)). Not here: staff
-edits, the Extras table. Express price rows from a
+([Files and save and go live](#files-and-save-and-go-live)). Staff edits are
+[below](#staff-edits-of-add-products-data). Not here: the Extras table. Express price rows from a
 Documents or Plans table are server part 3, below
 ([Express from the table](#express-from-the-table)).
 
@@ -508,7 +508,7 @@ holds dev's answers for the v1 calls and the tests compare them byte for byte.
 | `PUT /me/template-products/:id` | Replace the whole table of a listing saved from a service, with `expectedVersion` (stale: `409 catalog_item_stale`). `200 {item}`. A v1 body on such a listing is `409 add_products_body_required`; a v2 body on a v1 listing, or naming another service, is `400 template_change_not_allowed`. |
 | `GET /me/template-products/:id` | `{item, prices}` where `prices` is `[{optionKey, priceMinor}]`, exactly the filled boxes, to redraw the grid. |
 | `POST /me/template-products/preview` | The same v2 body (plus `itemId` when editing) returns `{item, prices, scheduling, calendar, productionTime}` without saving anything. |
-| `POST /ops/shops/:supplierId/template-products` (and its `PUT`) | Staff cannot prepare or edit these listings yet: `409 add_products_staff_edit_unavailable`. |
+| `POST /ops/shops/:supplierId/template-products` (and its `PUT …/:id`) | Operations and Super Admin save the shop's table with the same body plus a required `reason`; live at once. See [Staff edits of Add products data](#staff-edits-of-add-products-data). |
 
 Flyers (a pack unit with a minimum):
 
@@ -944,6 +944,55 @@ table's `<row>.<column>[.<extra>]` keys.
   other listings are never affected.
 - Each catalogue read of an Add products listing loads its service row in the
   same query, so a scoped read never judges a box without its table.
+
+### Staff edits of Add products data
+
+CEO Q10 (gridgo-supplier#347): staff edits from the dashboard go live at once
+and are audited. Three routes, for `ops_admin` and `super_admin` memberships
+only (anyone else `403 forbidden`, a shop included; no session `401`). Each
+answers `409 add_products_disabled` while `addProducts.enabled` is not `true`,
+needs a `reason` (trimmed, 1–2,000 characters: `400 reason_required` /
+`400 reason_too_long`) and otherwise takes exactly the shop's own body and
+refusals (same codes, fields and statuses), with nothing written on a refusal.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `POST /ops/shops/:supplierId/template-products` | The shop's v2 body ([Calls](#calls)) plus `reason`. | `201 {item, result}` |
+| `PUT /ops/shops/:supplierId/template-products/:id` | The shop's v2 body with `expectedVersion`, plus `reason`. | `200 {item, result}` |
+| `PUT /ops/shops/:supplierId/accepted-formats` | The shop's [Files you accept](#files-you-accept-put-meaccepted-formats) body (`formatCodes`, `expectedVersions`, optional `items`) plus `reason`. | `200 {acceptedFormats, services, items}` |
+
+- `item` is the staff item; `result` is the shop's Review result
+  (`{status: "live" | "held", holds}`): a staff save is approved at once
+  (`reviewStatus: approved`, `reviewedBy` the staff user, no price check,
+  `template.priceCheck.staffEdited: true`) whatever `goLive` or
+  `addProducts.autoApprove` say; a hold (suspended line or shop, take-down)
+  still keeps it off sale.
+- A staff save never approves a change it does not own. A listing with a
+  pending change from the ordinary editor (photos, Extras, rush prices, its own
+  files unless this save sets `files`) is
+  `409 add_products_staff_edit_pending_review` with `catalogItemId` and
+  `changes`; decide that review first. A listing that waits only for the price
+  check of the shop's own table can be edited, and the staff table replaces it.
+  On the accepted-formats route a named `items[i]` listing that is not approved
+  is the same `409` with `field` `items[i].id`.
+- Audit: `template_product.staff_edit` (detail `reason`, `supplierId`,
+  `addProductsServiceId`, `created`, `version`, `before`, `after`, where
+  `before`/`after` hold `prices` by option key, `unit`, `minimumOrderQuantity`,
+  `rowNames`, `readyTime`, `readyByClose`, `supplierServiceId`, `files`,
+  `expressPricing`, `reviewStatus`; `before` is `null` on a create). Staff
+  accepted formats write the usual `supplier_service.formats_update` and
+  `catalog_item.formats_update` rows with `reason`, `staff: true`,
+  `supplierId`, `before` and `after`. The shop's own routes write exactly what
+  they wrote before.
+- Notice: one inbox row of type `add_products_staff_edit` to the
+  shop and to every Operations and Super Admin membership, titled "GRIDGO
+  changed your {service} prices" ("GRIDGO added …" on a create, "GRIDGO changed
+  the files you accept" on the formats route), body `Reason: {reason}`, with
+  `catalogItemId` on a table edit.
+- To redraw a shop's table, read the listing (`GET /ops/catalog/items/:id`):
+  `table` is its layout and each option of its spec group carries its
+  box in `specBinding.value` (`<row>.<column>[.<extra>]`) and its price as
+  `basePriceMinor + priceModifierMinor`.
 
 ### New fields on the listing
 

@@ -9,7 +9,11 @@
  *   the single-service table save (src/add-products-save.js), in one
  *   transaction: all or nothing. A refusal names the service and its step.
  *
- * Both answer `409 add_products_disabled` while `addProducts.enabled` is off.
+ * - `PUT /ops/shops/:supplierId/accepted-formats` is the same write for
+ *   Operations and Super Admin, with a required `reason`; it is live at once,
+ *   audited with before and after, and the shop is told (src/add-products-staff.js).
+ *
+ * All answer `409 add_products_disabled` while `addProducts.enabled` is off.
  * Nothing here writes a listing, line or price the shop did not send.
  */
 import { identityHasMembership } from "./authorization-context.js";
@@ -24,6 +28,7 @@ import {
   saveAddProductsTable,
 } from "./add-products-save.js";
 import { addProductsResult } from "./add-products-holds.js";
+import { listingFiles, staffEditNotice, staffReason } from "./add-products-staff.js";
 
 const MAX_SERVICES = 20;
 const isObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -78,31 +83,42 @@ export function applyAcceptedFormats(store, supplierId, body, args, prefix = "")
     if (entry.expectedVersion !== item.version)
       invalid("catalog_item_stale", "This product changed. Refresh it and try again.", field(`items[${i}].expectedVersion`), 409,
         { catalogItemId: item.id, currentVersion: item.version });
+    // A staff change is live at once, so it never edits a listing waiting for review.
+    if (args.staffEdit && (item.reviewStatus || "approved") !== "approved")
+      invalid("add_products_staff_edit_pending_review", "Decide this listing's pending review first.", field(`items[${i}].id`), 409,
+        { catalogItemId: item.id });
     return item;
   });
   if (new Set(chosen.map((item) => item.id)).size !== chosen.length) invalid("invalid_template_request", "Name each listing once.", field("items"));
 
+  // Staff rows also carry the reason and the before and after values.
+  const staff = args.staffEdit ? { reason: args.staffEdit.reason, staff: true } : null;
   for (const line of lines) {
+    const previous = staff ? lineProjection(store, line).acceptedFormats : null;
     store.supplierServiceFileFormats = (store.supplierServiceFileFormats || []).filter((r) => r.supplierServiceId !== line.id);
     store.supplierServiceFileFormats.push(...formatCodes.map((formatCode) => ({ supplierServiceId: line.id, formatCode })));
     bumpVersion(line, at);
     args.audit?.(store, { actor: args.user, action: "supplier_service.formats_update", entityType: "supplier_service", entityId: line.id,
-      detail: { formatCodes, addProducts: "same_for_all" } });
+      detail: { formatCodes, addProducts: "same_for_all",
+        ...(staff ? { ...staff, supplierId, before: { formatCodes: previous }, after: { formatCodes: [...formatCodes].sort() } } : {}) } });
   }
   for (const item of chosen) {
     const before = listingSnapshot(store, item);
+    const previous = staff ? listingFiles(store, item) : null;
     const priorStatus = item.reviewStatus || "approved";
     store.catalogItemFileFormats = (store.catalogItemFileFormats || []).filter((r) => r.catalogItemId !== item.id);
     item.fileFormatMode = "inherit";
     item.templateData = { ...item.templateData, filesMode: "same_for_all" };
-    // A listing's own files are part of its checked listing, as on the per-listing route.
-    if (sensitiveSnapshot(before) !== sensitiveSnapshot(listingSnapshot(store, item))) {
+    // A listing's own files are part of its checked listing, as on the
+    // per-listing route; a staff change (on an approved listing) is live at once.
+    if (!staff && sensitiveSnapshot(before) !== sensitiveSnapshot(listingSnapshot(store, item))) {
       startListingReview(store, item, before);
       if (priorStatus !== "pending") catalogReviewNotice(store, item, args, "catalog_review_pending");
     }
     bumpVersion(item, at);
     args.audit?.(store, { actor: args.user, action: "catalog_item.formats_update", entityType: "supplier_catalog_item", entityId: item.id,
-      detail: { mode: "inherit", addProducts: "same_for_all" } });
+      detail: { mode: "inherit", addProducts: "same_for_all",
+        ...(staff ? { ...staff, supplierId, before: previous, after: listingFiles(store, item) } : {}) } });
   }
   return { formatCodes, services: lines.map((line) => lineProjection(store, line)), itemIds: chosen.map((item) => item.id) };
 }
@@ -155,6 +171,8 @@ export async function routeAddProductsGoLive(args) {
   const path = url.pathname;
   const files = path === "/me/accepted-formats";
   const save = path === "/me/add-products/save";
+  const staffFiles = path.match(/^\/ops\/shops\/([^/]+)\/accepted-formats$/);
+  if (staffFiles) return staffAcceptedFormats(args, decodeURIComponent(staffFiles[1]));
   if (!files && !save) return null;
   if (!user) fail("unauthorized", "Sign in first.", 401);
   if (!identityHasMembership(user, "supplier")) fail("forbidden", "This role cannot manage products.", 403);
@@ -193,6 +211,31 @@ export async function routeAddProductsGoLive(args) {
       })),
       acceptedFormats: formats ? { formatCodes: formats.formatCodes, services: formats.services } : null,
     },
+    mutated: true,
+  };
+}
+
+/** `PUT /ops/shops/:supplierId/accepted-formats`: the shop's own write, by staff, live at once. */
+async function staffAcceptedFormats(args, supplierId) {
+  const { req, store, user } = args;
+  if (!user) fail("unauthorized", "Sign in first.", 401);
+  if (!["ops_admin", "super_admin"].some((role) => identityHasMembership(user, role)))
+    fail("forbidden", "This role cannot manage a shop's files.", 403);
+  if (req.method !== "PUT") return null;
+  assertAddProductsEnabled(store);
+  const raw = await args.readBody(req);
+  if (!isObject(raw)) invalid("invalid_template_request", "Send a JSON object.");
+  const staffEdit = staffReason(raw);
+  const result = applyAcceptedFormats(store, supplierId, staffEdit.body, { ...args, staffEdit });
+  staffEditNotice(store, args, {
+    supplierId,
+    title: "GRIDGO changed the files you accept",
+    body: `Reason: ${staffEdit.reason}`,
+  });
+  return {
+    status: 200,
+    body: { acceptedFormats: result.formatCodes, services: result.services,
+      items: result.itemIds.map((id) => privateCatalogItem(store, store.catalogItems.find((i) => i.id === id), { staff: true })) },
     mutated: true,
   };
 }
