@@ -402,9 +402,10 @@ does not wait for the domain lock.
 Upload through the existing Files API or reuse an owned ready artwork file.
 The server's document metadata supplies page count; the client cannot override
 PDF counts. For a Drive source, the client must download/export the document and upload its
-bytes through the Files API to obtain readable page metadata. The existing
-`/artwork/link-check` probe does not import bytes or establish page counts; a
-Drive viewer URL alone cannot create an Express draft.
+bytes through the Files API to obtain readable page metadata. A design link is
+never priced: `/artwork/link-check` does not import bytes or establish page
+counts, so every Express file entry still needs its `fileId`. A link can travel
+**beside** the file (see [Design links](#design-links)).
 
 There is no cart **screen**. The app creates an internal draft with
 `POST /express/drafts`:
@@ -472,6 +473,37 @@ errors, payment confirmation, file review and voucher expiry rules remain.
 The result is the normal `{order, invoice}`, with `orderType: "express"` and
 `expressOrder`. Stored line snapshots include the rate and print settings; client
 projections omit internal pricing and pickup credentials before readiness.
+
+### Design links
+
+`GET /settings` returns `settings.expressDesignLinks: true` on a server that
+keeps them. It is a fixed capability, not an editable setting. An older server
+ignores the unknown field and would drop a link, so a client offers links only
+when the flag is `true`.
+
+Each `files[]` entry of `POST /express/drafts` may carry optional
+`artworkLinks: [{formatCode, url, label?}]`, the cart line's own shape and
+validation (`invalid_artwork_links`, `artwork_link_format_not_accepted`, at most
+ten attachments with the file). Express document listings name file types
+only, so every link format is accepted: `canva_link | google_drive | dropbox |
+we_transfer | other_link`. A `canva.link` short link is resolved before the
+draft is saved (`artwork_link_unresolved` when it cannot be); the printer-list
+quote reads that build the same draft accept it unresolved. The link sits
+beside the file: the file's pages are priced and printed, and the price is the
+same with or without a link.
+
+The links are stored on that draft line. The draft `confirmation` covers them
+only when a line has any, so a draft without links keeps the confirmation it had
+before. Change the links by recreating the draft.
+
+Checkout runs the regular cart link check on them: a private or missing link is
+refused with `409 artwork_link_check_failed` and the same message as an ordinary
+cart line. A knock (see [Knock a closed shop](#knock-a-closed-shop)) runs the
+same check when the client sends it. The order projects them as
+`productionItems[].artworkLinks` (and `artworkAttachments`) to the client, the
+shop and Operations, like any order. An accept-first move to another shop and a
+knock the shop accepts keep the links already checked; a replacement file keeps
+its line's links. Group orders and ask-price requests do not take links.
 
 ### Discard an unsubmitted Express draft
 
