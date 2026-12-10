@@ -127,5 +127,9 @@ test('jobs ahead counts only work really in the shop line', () => {
     regular('r_moved_here','production',{shopRecovery:{status:'ops_review',originalSupplierId:'other'}}),
   ];
   assert.equal(shopJobsAhead({orders},'shop'),13);
+  // Test orders stay out of a real shop's line and count at a test shop.
+  const test=[regular('t_paid','production',{reviewData:true}),regular('t_pending','supplier_assigned',{reviewData:true})];
+  assert.equal(shopJobsAhead({orders:[...orders,...test],users:[{id:'shop'}]},'shop'),13);
+  assert.equal(shopJobsAhead({orders:[...orders,...test],users:[{id:'shop',reviewData:true}]},'shop'),2);
   assert.equal(shopJobsAhead({orders:orders.filter(o=>o.id.startsWith('x_timeout')||o.id.startsWith('x_decline'))},'shop'),0);
 });

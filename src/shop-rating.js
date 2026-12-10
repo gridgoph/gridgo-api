@@ -1,6 +1,6 @@
 import { maskChatContacts } from './chat-contact-masking.js';
 import { expressAcceptRate, isAcceptFirst } from './express-checkout-rules.js';
-import { reportOrderAllowed } from './review-data.js';
+import { reportOrderAllowed, sameReviewData } from './review-data.js';
 import { minimumReviewsForRating } from './shop-rating-settings.js';
 export { MIN_REVIEWS_FOR_RATING, minimumReviewsForRating } from './shop-rating-settings.js';
 
@@ -76,10 +76,12 @@ export function visibleReviewComment(comment, privateLabels = []) {
  * still answer it (a legacy assignment without an acceptance record is about to
  * get its window). A timed-out, declined, withdrawn or rerouted offer is not in
  * the line, whatever the accept flow, and neither is work a shop recovery has
- * taken back from this shop until the client accepts it there again.
+ * taken back from this shop until the client accepts it there again. Test
+ * orders count only at test shops, like the production queue.
  */
 export function shopJobsAhead(store, supplierId) {
-  return (store.orders || []).filter(order => order.supplierId === supplierId
+  const supplier = (store.users || []).find(user => user.id === supplierId);
+  return (store.orders || []).filter(order => order.supplierId === supplierId && sameReviewData(order, supplier)
     && ['supplier_assigned', 'payment_authorized', 'production', 'supplier_self_qc'].includes(order.state)
     && !(order.state === 'supplier_assigned' && order.shopAcceptance && !['pending', 'discussing'].includes(order.shopAcceptance.status))
     && !(order.shopRecovery && order.shopRecovery.status !== 'accepted' && order.shopRecovery.originalSupplierId === supplierId)).length;

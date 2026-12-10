@@ -104,7 +104,8 @@ From the fifth review:
   acceptance record yet), payment authorized, production and self-QC. Offers
   that timed out, were declined, withdrawn or given back are excluded on every
   accept flow, and so is work an open shop recovery has taken back from this
-  shop. This is current GRIDGO work, not an estimate of walk-in jobs.
+  shop. Test orders count only at test shops. This is current GRIDGO work,
+  not an estimate of walk-in jobs.
 - Each selected tag counts once per review. `topTags` contains up to three,
   ordered by descending count then label for stable ties.
 - The latest review is ordered by creation time then review ID, newest first.
