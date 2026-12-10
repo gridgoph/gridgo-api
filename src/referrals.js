@@ -41,11 +41,13 @@ export const REFERRAL_ADJUSTMENT_DISPOSITIONS = Object.freeze(['delivery_adjustm
  * runs. A refund after the award is for staff to cancel (docs/INVITE_FRIEND_API.md#award).
  * Mirrored by REFERRAL_AWARD_DUE_SQL in src/save-upkeep.js.
  */
+const selfPaid = order => order.payments?.initial?.status === 'confirmed' && order.payments.initial.confirmationSource !== 'gridgo_voucher';
+/** Rule 3 at sign-up: any self-paid confirmed payment ever, even one later cancelled or refunded. */
+export const hasEverPaid = (store, clientId) => (store.orders || []).some(order => order.clientId === clientId && !isReviewData(order) && selfPaid(order));
 export function firstPaidOrder(store, clientId) {
   const refunded = new Set((store.refundSettlements || []).filter(r => !REFERRAL_ADJUSTMENT_DISPOSITIONS.includes(r.disposition)).map(r => r.orderId));
   const paid = (store.orders || []).filter(order => order.clientId === clientId && !isReviewData(order) && !order.removedAt
-    && order.state !== 'cancelled' && !refunded.has(order.id)
-    && order.payments?.initial?.status === 'confirmed' && order.payments.initial.confirmationSource !== 'gridgo_voucher');
+    && order.state !== 'cancelled' && !refunded.has(order.id) && selfPaid(order));
   const at = order => order.payments.initial.confirmedAt || order.updatedAt || order.createdAt;
   return paid.sort((a, b) => String(at(a)).localeCompare(String(at(b))) || a.id.localeCompare(b.id))[0] || null;
 }
@@ -95,7 +97,7 @@ export function claimReferral(store, clientId, body, ctx) {
   if (owner.clientId === clientId) fail(409, 'referral_own_code');
   if (store.testerInvites.some(i => i.clientId === clientId)) fail(409, 'referral_already_claimed');
   const user = userOf(store, clientId);
-  if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || firstPaidOrder(store, clientId)) fail(409, 'referral_account_not_new');
+  if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || hasEverPaid(store, clientId)) fail(409, 'referral_account_not_new');
   if (body?.installationId == null) fail(400, 'invalid_tester_installation_id');
   recordTesterInstallation(store, clientId, body.installationId, ctx);
   if (earlierAccountOnSamePhone(store, clientId, owner.clientId)) fail(409, 'referral_same_phone');

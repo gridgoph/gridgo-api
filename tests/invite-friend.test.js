@@ -82,6 +82,10 @@ test('rule 3: an account that existed before the link does not count', () => {
   // An account that already paid for an order is not new either, even inside the window.
   confirm(s);
   fails(() => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx), 'referral_account_not_new');
+  // Still not new after that paid order is cancelled or refunded.
+  s.orders[0].state = 'cancelled';
+  s.refundSettlements.push({ id: 'rs_1', orderId: 'order', disposition: 'cancelled' });
+  fails(() => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx), 'referral_account_not_new');
   assert.equal(s.clientReferrals.length, 0);
 });
 
