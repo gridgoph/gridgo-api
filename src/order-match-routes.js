@@ -515,10 +515,14 @@ function syncDocumentPages(store, item, line, body, { required = false, previous
  * price, and showing the last one it had is showing a price nobody will honour.
  */
 function cartLineSubtotal(store, line) {
+  const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
+  // A line on an option the listing no longer offers has no price, whatever
+  // its snapshot says (an Express draft, a sample or a held batch included):
+  // checkout refuses it, so the basket must not total it.
+  if (cartLineOptionsRefusal(store, item, line)) return null;
   if (line.expressPrint) return expressLinePrice(line).lineSubtotalMinor;
   // A sample costs the shop's sample price, whatever the intended batch is.
   if (line.sample) return sampleLinePriceMinor(store, line);
-  const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
   if (!item) return null;
   try {
     if (heldBatchLine(line)) return heldLinePrice(store, item, line).lineSubtotalMinor;

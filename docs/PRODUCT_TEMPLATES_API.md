@@ -897,8 +897,10 @@ table's `<row>.<column>[.<extra>]` keys.
   cart line already on it is refused like any withdrawn option) all skip it.
   On an Express table it also drops the Express rows that box wrote: the map,
   cards, drafts and checkout offer only the other boxes.
-- **The client copy of the listing shows only kept boxes.** Its `table` drops
-  the rows, columns and sheet sizes the service no longer has. When the
+- **The client copy of the listing shows only kept boxes.** On a listing with
+  a hidden box, its `table` drops the rows, columns and sheet sizes the
+  service no longer has (a listing with no hidden box keeps its saved table,
+  where a removed row it never priced shows empty, as before). When the
   cheapest box was dropped, `basePriceMinor` and `clientBasePriceMinor` show
   the cheapest kept box and each box option's `priceModifierMinor` and
   `clientPriceModifierMinor` are lowered by the same amount, so base plus
