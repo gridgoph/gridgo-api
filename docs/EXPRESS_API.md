@@ -299,7 +299,7 @@ An authenticated client can prefetch `GET /express/shops/locations?productType=d
 {"shops":[{"supplierId":"shop_example","name":"Example Print Shop","printerType":"shop","barangay":null,"location":{"lat":7.07,"lng":125.61,"label":"Shop counter"},"availability":"closed_now"}]}
 ```
 
-Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now`, `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now` (or `closed_hours` / `on_hold` when the Super Admin `closedShopPrice` release switch is on), `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
 
 Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
 
@@ -313,21 +313,27 @@ after the Express choices. Send `productType: "plans"` for Plans and
 the default. The client map switch and review-data scope also apply to these
 shops. Older requests receive the existing response.
 
-Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
-`catalogItemIds` array, and one `unavailableReason` value.
+Appended cards carry `expressAvailable: false`, `selectable: false`, and one
+`unavailableReason` value. While the Super Admin `closedShopPrice` release
+switch is off (the default), every appended card has an empty `catalogItemIds`
+array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 
 | Reason | Meaning |
 | --- | --- |
 | `express_off` | The shop or the relevant listing has Express switched off. |
 | `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
-| `closed_now` | The shop or requested service is temporarily unavailable. |
+| `closed_now` | Switch off (`closedShopPrice.enabled === false`): the shop or requested service is temporarily unavailable. |
+| `closed_hours` | Switch on (`closedShopPrice.enabled === true`): the shop is closed only by its weekly hours or a closed day and prices this job like an open shop (`closedPrice: true`, `selectable: false`, `expressAvailable: false`, non-empty `catalogItemIds`, `quote`, `price`, `paymentTiming`, `deliveryMinimumMet`, `paymentMethods`, `deliveryFareMinor`, `nextOpeningAt`, and `hours` for physical shops; home printers omit `hours` and keep barangay/approximate distance privacy). A closed-by-hours shop that cannot price the requested files falls back to `product_not_offered` without `closedPrice`. |
+| `on_hold` | Switch on (`closedShopPrice.enabled === true`): manual temporary close, owner pause, missed-jobs pause, overdue fees, any other standing gate, or a shop/home printer unavailable for delivery outside GRIDGO rider hours. Always returns the minimal unpriced shape (`catalogItemIds: []`, no `quote`, `price`, `closedPrice`, `nextOpeningAt`, or `hours`) and never reveals which hold applies. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 
-Use these cards to show the shop on the map and offer the regular ordering
-path. They carry no Express quote, payment option or fare. The usual home
-printer pin and name privacy applies. Existing Express choices carry
-`expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
-prompt for Deliver where applicable.
+Unpriced unavailable cards (`on_hold`, `express_off`, `product_not_offered`,
+`too_far_for_delivery`, and `closed_now` while the switch is off) carry no
+Express quote, payment option or fare. Open Express choices still sort first
+and alone decide cheapest, shortest line, Nearby expansion, `awayShopCount`, and
+`filterData`. The usual home printer pin and name privacy applies. Existing
+Express choices carry `expressAvailable: true` on opted-in reads, with the
+existing minimum-subtotal prompt for Deliver where applicable.
 
 ### Shops while the preview is preparing
 

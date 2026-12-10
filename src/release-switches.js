@@ -1,13 +1,14 @@
 /**
- * Release switches for Knock, Clients waiting and the shop profile (api#583).
- * Each is `{enabled}`, off by default; absent on an older database means off.
- * Nothing reads them yet except GET /settings. Kept import-free so operational
+ * Release switches for Knock, Clients waiting, the shop profile (api#583) and
+ * closed-shop Express pricing (api#597). Each is `{enabled}`, off by default;
+ * absent on an older database means off. Kept import-free so operational
  * settings can load it without a cycle.
  */
 export const RELEASE_SWITCHES = Object.freeze({
   knock: 'invalid_knock_settings',
   clientsWaiting: 'invalid_clients_waiting_settings',
   shopProfile: 'invalid_shop_profile_settings',
+  closedShopPrice: 'invalid_closed_shop_price_settings',
 });
 
 export const releaseSwitch = (settings, key) => ({ enabled: false, ...settings?.[key] });
