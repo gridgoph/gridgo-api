@@ -38,14 +38,14 @@ Returns `404 { "error": "shop_not_found" }` when the shop does not exist, has an
 
 ## Small photo copies
 
-Generated with `sharp` (`fit: "inside"`, `withoutEnlargement: true`, EXIF auto-oriented and stripped, WebP):
+Generated with `sharp` (`fit: "inside"`, `withoutEnlargement: true`, EXIF auto-oriented and stripped, WebP, 120 MP input pixel cap, 15 s render timeout):
 
 | Variant | Max edge | WebP quality | Deterministic object key |
 | --- | --- | --- | --- |
 | `thumb` | 400 px | 78 | `<objectKey>.thumb-v1.webp` |
 | `medium` | 1200 px | 82 | `<objectKey>.medium-v1.webp` |
 
-- **On upload:** `POST /files` creates both copies for `catalog_item_photo` and `supplier_shop_image` uploads and records `files.data.photoVariants` when the file becomes `ready`. Upload responses are unchanged.
+- **On upload:** While `shopProfile.enabled === true`, `POST /files` creates both copies for `catalog_item_photo` and `supplier_shop_image` uploads and records `files.data.photoVariants` when the file becomes `ready`. When `shopProfile` is off, uploads are completely untouched; the backfill covers photos uploaded while the switch was off. Upload responses are unchanged in both states.
 - **Cleanup:** Failed-upload compensation and file retention (`src/file-retention.js`) remove both deterministic variant keys alongside the original object.
 
 ### Running the one-time backfill
@@ -62,4 +62,4 @@ Execute against existing ready `catalog_item_photo` and `supplier_shop_image` ro
 npm run backfill:photo-variants -- --execute
 ```
 
-Files whose `files.data.photoVariants` already matches version 1 and the deterministic variant keys are skipped. Each row updates individually without taking the global domain lock, and concurrent `saveStore` writes preserve `photoVariants`.
+Files whose `files.data.photoVariants` already matches version 1 and the deterministic variant keys are skipped. Any file that permanently exceeds the 120 MP input pixel limit is marked `skipped_pixel_limit` in `files.data.photoVariants` so subsequent runs (and `--limit N` batches) skip it without retrying, while `GET /shops/:supplierId/profile` falls back to its original signed URL. Each row updates individually without taking the global domain lock, and concurrent `saveStore` writes preserve `photoVariants`. After any roll-forward that follows a rollback to an older binary, re-run `npm run backfill:photo-variants -- --execute` to restore any `photoVariants` descriptors overwritten by the older binary's `saveStore`.

@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import {
+  PHOTO_VARIANT_MAX_INPUT_PIXELS,
+  PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+  PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
   PHOTO_VARIANT_SPECS,
   PHOTO_VARIANT_VERSION,
   hasCurrentPhotoVariants,
+  isPermanentlySkippedPhotoVariants,
   isPhotoVariantEligible,
+  isPixelLimitError,
   photoVariantKey,
   photoVariantKeys,
   renderPhotoVariants,
@@ -100,6 +105,34 @@ test('eligibility, deterministic keys and versioned descriptor validation', () =
   assert.equal(hasCurrentPhotoVariants({ ...goodFile, photoVariants: { ...goodFile.photoVariants, version: 0 } }), false);
   assert.equal(hasCurrentPhotoVariants({ ...goodFile, objectKey: 'other.jpg' }), false);
   assert.equal(hasCurrentPhotoVariants({ objectKey: key }), false);
+});
+
+test('renderPhotoVariants handles 48/50 MP phone photos and classifies pixel-limit refusals', async () => {
+  assert.equal(PHOTO_VARIANT_MAX_INPUT_PIXELS, 120_000_000);
+  const mp50 = await makeImage({ width: 8160, height: 6120, format: 'jpeg' });
+  const variants = await renderPhotoVariants(mp50);
+  assert.equal(variants.thumb.width, 400);
+  assert.equal(variants.thumb.height, 300);
+  assert.equal(variants.medium.width, 1200);
+  assert.equal(variants.medium.height, 900);
+
+  const overCap = await makeImage({ width: 2000, height: 1000, format: 'jpeg' });
+  await assert.rejects(
+    () => renderPhotoVariants(overCap, { maxInputPixels: 1_000_000 }),
+    (error) => error.code === PHOTO_VARIANT_PIXEL_LIMIT_CODE && error.permanent === true && isPixelLimitError(error),
+  );
+
+  const skippedRow = {
+    objectKey: 'catalog_item_photo/2026/12/huge.jpg',
+    photoVariants: {
+      version: PHOTO_VARIANT_VERSION,
+      status: PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
+      reason: PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+      attemptedAt: '2026-12-11T00:00:00.000Z',
+    },
+  };
+  assert.equal(isPermanentlySkippedPhotoVariants(skippedRow), true);
+  assert.equal(hasCurrentPhotoVariants(skippedRow), false, 'skipped rows fall back to original URL on reads');
 });
 
 test('file retention removes deterministic photo variant keys alongside the original object', async () => {

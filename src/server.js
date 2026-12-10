@@ -4750,6 +4750,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }, uploadLock && { lockKey: uploadLock }));
         const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
 
+        let makePhotoVariants = false;
         const replay = await uploadTransaction(async (latestStore, latestUser) => {
           if (!latestUser) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
@@ -4758,6 +4759,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (latestUser.id !== pending.ownerId) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
           }
+          // Only make small photo copies on upload while the shopProfile switch is on;
+          // when off, uploads keep their exact existing behaviour and the backfill
+          // covers photos uploaded before the switch goes on.
+          makePhotoVariants = shopProfileEnabled(latestStore.settings)
+            && isPhotoVariantEligible({ purpose, detectedContentType });
           pending.createdByUserId = actorUserId(latestUser);
           const keyHash = key === undefined ? null : crypto.createHash('sha256')
             .update(JSON.stringify([key, latestUser.actorPinStaffId ?? null])).digest('hex');
@@ -4798,7 +4804,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
           }));
           let photoVariants = null;
-          if (isPhotoVariantEligible({ purpose, detectedContentType })) {
+          if (makePhotoVariants) {
             try {
               photoVariants = await timeRequestPhase('variants', () =>
                 uploadPhotoVariants({ objectKey, input: file.tempPath, storage: objectStorage, now }));

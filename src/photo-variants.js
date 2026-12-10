@@ -22,8 +22,11 @@ export const PHOTO_VARIANT_CONTENT_TYPES = Object.freeze(['image/jpeg', 'image/p
 export const PHOTO_VARIANT_OUTPUT_CONTENT_TYPE = 'image/webp';
 /** Matches the 15 MiB policy cap on both purposes with headroom for legacy rows. */
 export const PHOTO_VARIANT_MAX_SOURCE_BYTES = 20 * 1024 * 1024;
-/** Guard libvips against decompression bombs (e.g. ~6300x6300 px). */
-const MAX_INPUT_PIXELS = 40_000_000;
+/** Allows 48/50 MP phone photos while still guarding libvips against decompression bombs. */
+export const PHOTO_VARIANT_MAX_INPUT_PIXELS = 120_000_000;
+export const PHOTO_VARIANT_TIMEOUT_SECONDS = 15;
+export const PHOTO_VARIANT_PIXEL_LIMIT_CODE = 'photo_input_exceeds_pixel_limit';
+export const PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS = 'skipped_pixel_limit';
 
 export const PHOTO_VARIANT_SPECS = Object.freeze({
   thumb: Object.freeze({ maxEdge: 400, quality: 78, suffix: 'thumb-v1.webp' }),
@@ -51,6 +54,11 @@ export function isPhotoVariantEligible(file) {
   );
 }
 
+export function isPixelLimitError(error) {
+  return error?.code === PHOTO_VARIANT_PIXEL_LIMIT_CODE
+    || /pixel limit/i.test(String(error?.message || ''));
+}
+
 function validVariantDescriptor(descriptor, expectedKey) {
   return Boolean(
     descriptor
@@ -69,34 +77,63 @@ export function hasCurrentPhotoVariants(file) {
     validVariantDescriptor(file.photoVariants[variant], photoVariantKey(file.objectKey, variant)));
 }
 
+/** True when the backfill permanently skipped this row because it exceeded the pixel cap. */
+export function isPermanentlySkippedPhotoVariants(file) {
+  return file?.photoVariants?.version === PHOTO_VARIANT_VERSION
+    && file?.photoVariants?.status === PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS;
+}
+
 /**
- * Render `thumb` and `medium` WebP copies from a file path or Buffer.
- * Auto-orients EXIF rotation, strips metadata by default, preserves aspect
- * ratio and alpha transparency, and never enlarges smaller images.
+ * Render `thumb` and `medium` WebP copies from a file path or Buffer in one
+ * shared decode pipeline. Auto-orients EXIF rotation, strips metadata by
+ * default, preserves aspect ratio and alpha transparency, and never enlarges
+ * smaller images.
  */
-export async function renderPhotoVariants(input) {
-  const out = {};
-  for (const variant of PHOTO_VARIANT_NAMES) {
-    const { maxEdge, quality } = PHOTO_VARIANT_SPECS[variant];
-    const { data, info } = await sharp(input, { limitInputPixels: MAX_INPUT_PIXELS, failOn: 'error' })
-      .rotate()
-      .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality })
-      .toBuffer({ resolveWithObject: true });
-    out[variant] = {
-      buffer: data,
-      width: info.width,
-      height: info.height,
-      size: data.length,
-      contentType: PHOTO_VARIANT_OUTPUT_CONTENT_TYPE,
-    };
+export async function renderPhotoVariants(
+  input,
+  { maxInputPixels = PHOTO_VARIANT_MAX_INPUT_PIXELS, timeoutSeconds = PHOTO_VARIANT_TIMEOUT_SECONDS } = {},
+) {
+  try {
+    const base = sharp(input, { limitInputPixels: maxInputPixels, failOn: 'error' })
+      .timeout({ seconds: timeoutSeconds })
+      .rotate();
+    const entries = await Promise.all(PHOTO_VARIANT_NAMES.map(async (variant) => {
+      const { maxEdge, quality } = PHOTO_VARIANT_SPECS[variant];
+      const { data, info } = await base
+        .clone()
+        .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality })
+        .toBuffer({ resolveWithObject: true });
+      return [variant, {
+        buffer: data,
+        width: info.width,
+        height: info.height,
+        size: data.length,
+        contentType: PHOTO_VARIANT_OUTPUT_CONTENT_TYPE,
+      }];
+    }));
+    return Object.fromEntries(entries);
+  } catch (error) {
+    if (isPixelLimitError(error)) {
+      throw Object.assign(new Error(PHOTO_VARIANT_PIXEL_LIMIT_CODE), {
+        code: PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+        permanent: true,
+      });
+    }
+    throw error;
   }
-  return out;
 }
 
 /** Render and store both copies in MinIO, returning the JSONB descriptor for `files.data`. */
-export async function uploadPhotoVariants({ objectKey, input, storage, now = () => new Date().toISOString() }) {
-  const rendered = await renderPhotoVariants(input);
+export async function uploadPhotoVariants({
+  objectKey,
+  input,
+  storage,
+  maxInputPixels = PHOTO_VARIANT_MAX_INPUT_PIXELS,
+  timeoutSeconds = PHOTO_VARIANT_TIMEOUT_SECONDS,
+  now = () => new Date().toISOString(),
+}) {
+  const rendered = await renderPhotoVariants(input, { maxInputPixels, timeoutSeconds });
   const descriptor = { version: PHOTO_VARIANT_VERSION, generatedAt: now() };
   for (const variant of PHOTO_VARIANT_NAMES) {
     const item = rendered[variant];
@@ -160,7 +197,9 @@ function sanitizeErrorCode(error) {
  * One-time (and safely re-runnable) backfill for existing shop and listing photos.
  *
  * - Default `dryRun: true` inspects PostgreSQL only and writes nothing to MinIO or PostgreSQL.
- * - Already-backfilled files (matching current version and deterministic keys) are skipped.
+ * - Rows with current v1 descriptors or a permanent `skipped_pixel_limit` marker are skipped.
+ * - Rows that hit a permanent pixel-limit refusal during `--execute` are marked
+ *   `skipped_pixel_limit` so later runs (and `--limit N` batches) skip them without retrying.
  * - Never takes the global domain lock; updates each file row individually with a
  *   state/object_key guard so concurrent deletions or replacements are never overwritten.
  */
@@ -169,6 +208,7 @@ export async function backfillPhotoVariants({
   storage,
   dryRun = true,
   limit = null,
+  maxInputPixels = PHOTO_VARIANT_MAX_INPUT_PIXELS,
   now = () => new Date().toISOString(),
 }) {
   if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
@@ -186,13 +226,14 @@ export async function backfillPhotoVariants({
 
   const byPurpose = Object.fromEntries(PHOTO_VARIANT_PURPOSES.map((purpose) => [
     purpose,
-    { scanned: 0, eligible: 0, skipped: 0, processed: 0, failed: 0 },
+    { scanned: 0, eligible: 0, skipped: 0, skippedPixelLimit: 0, processed: 0, failed: 0 },
   ]));
   const report = {
     dryRun: Boolean(dryRun),
     scanned: 0,
     eligible: 0,
     skipped: 0,
+    skippedPixelLimit: 0,
     processed: 0,
     failed: 0,
     bytesOriginal: 0,
@@ -215,9 +256,13 @@ export async function backfillPhotoVariants({
     report.scanned += 1;
     bucket.scanned += 1;
 
-    if (!isPhotoVariantEligible(file) || hasCurrentPhotoVariants(file)) {
+    if (!isPhotoVariantEligible(file) || hasCurrentPhotoVariants(file) || isPermanentlySkippedPhotoVariants(file)) {
       report.skipped += 1;
       bucket.skipped += 1;
+      if (isPermanentlySkippedPhotoVariants(file)) {
+        report.skippedPixelLimit += 1;
+        bucket.skippedPixelLimit += 1;
+      }
       continue;
     }
 
@@ -232,7 +277,13 @@ export async function backfillPhotoVariants({
       }
       const stream = await storage.getObject(file.objectKey);
       const source = await readStreamBounded(stream, PHOTO_VARIANT_MAX_SOURCE_BYTES);
-      const descriptor = await uploadPhotoVariants({ objectKey: file.objectKey, input: source, storage, now });
+      const descriptor = await uploadPhotoVariants({
+        objectKey: file.objectKey,
+        input: source,
+        storage,
+        maxInputPixels,
+        now,
+      });
       const saved = await saveFilePhotoVariants(database, file.fileId, file.objectKey, descriptor);
       if (!saved) {
         // The file transitioned out of ready or changed objectKey mid-flight; remove what we wrote.
@@ -249,6 +300,20 @@ export async function backfillPhotoVariants({
       report.bytesThumb += descriptor.thumb.size;
       report.bytesMedium += descriptor.medium.size;
     } catch (error) {
+      if (isPixelLimitError(error)) {
+        const marker = {
+          version: PHOTO_VARIANT_VERSION,
+          status: PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
+          reason: PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+          attemptedAt: now(),
+        };
+        await saveFilePhotoVariants(database, file.fileId, file.objectKey, marker);
+        report.skipped += 1;
+        bucket.skipped += 1;
+        report.skippedPixelLimit += 1;
+        bucket.skippedPixelLimit += 1;
+        continue;
+      }
       report.failed += 1;
       bucket.failed += 1;
       report.errors.push({ fileId: file.fileId, code: sanitizeErrorCode(error) });

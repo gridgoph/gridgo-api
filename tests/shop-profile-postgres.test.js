@@ -6,6 +6,8 @@ import { loadStore, saveStore } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { defaultAddProductsServices } from '../src/add-products.js';
 import {
+  PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+  PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
   PHOTO_VARIANT_VERSION,
   backfillPhotoVariants,
   photoVariantKey,
@@ -576,23 +578,48 @@ test('closed shop by weekly hours reports closedToday, nextOpeningAt and weekly 
   assert.equal(hours.weekly[0].closesMinute, 1080);
 });
 
-test('POST /files generates small photo copies on upload and backfill command is idempotent with dry-run counts', { skip }, async (t) => {
+test('POST /files gates small photo copies on shopProfile switch and backfill handles pre-switch uploads and permanent pixel-limit skips', { skip }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, TRUNCATE_SQL);
 
-  const store = seedShopProfileStore({ shopProfileEnabled: true, withPhotos: false, reviewCount: 0 });
+  // Start with shopProfile OFF: uploads must not create small copies or touch MinIO beyond the original.
+  const store = seedShopProfileStore({ shopProfileEnabled: false, withPhotos: false, reviewCount: 0 });
   await db.transaction(() => saveStore(db, store));
 
   const mem = createMemoryStorage();
   const api = await apiForTest(t, {}, { storageHandler: mem.handler });
 
-  // 1. Upload a real 1600x1200 JPEG catalog photo and verify both small copies are created on upload.
+  // 1. Upload a 1600x1200 JPEG while shopProfile is OFF: only the original is stored, no photoVariants.
   const jpegBytes = await makePhotoBytes(1600, 1200, 'jpeg');
-  const form = new FormData();
-  form.append('purpose', 'catalog_item_photo');
-  form.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'sample-work.jpg');
-  const uploaded = await api('supplier', 'POST', '/files', form);
+  const offForm = new FormData();
+  offForm.append('purpose', 'catalog_item_photo');
+  offForm.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'before-switch.jpg');
+  const offUploaded = await api('supplier', 'POST', '/files', offForm);
+  assert.equal(offUploaded.status, 201, JSON.stringify(offUploaded.body));
+  const offUploadedId = offUploaded.body.file.fileId;
+  assert.equal(offUploaded.body.file.photoVariants, undefined);
+
+  const offRow = await db.query('SELECT object_key, data FROM files WHERE file_id = $1', [offUploadedId]);
+  const offKey = offRow.rows[0].object_key;
+  assert.equal(offRow.rows[0].data.photoVariants, undefined, 'switch OFF must not write photoVariants');
+  assert.ok(mem.objects.has(offKey));
+  assert.equal(mem.objects.has(photoVariantKey(offKey, 'thumb')), false, 'switch OFF must not write thumb');
+  assert.equal(mem.objects.has(photoVariantKey(offKey, 'medium')), false, 'switch OFF must not write medium');
+
+  // 2. Flip shopProfile ON: new uploads create small copies and persist photoVariants.
+  const settings = await api('admin', 'GET', '/settings');
+  const flipped = await api('admin', 'PATCH', '/settings', {
+    expectedVersion: settings.body.version,
+    reason: 'Enable shopProfile for upload copy test',
+    shopProfile: { enabled: true },
+  });
+  assert.equal(flipped.status, 200, JSON.stringify(flipped.body));
+
+  const onForm = new FormData();
+  onForm.append('purpose', 'catalog_item_photo');
+  onForm.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'sample-work.jpg');
+  const uploaded = await api('supplier', 'POST', '/files', onForm);
   assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
   const uploadedId = uploaded.body.file.fileId;
   // Existing POST /files response shape stays unchanged.
@@ -615,8 +642,20 @@ test('POST /files generates small photo copies on upload and backfill command is
   assert.equal(thumbMeta.width, 400);
   assert.equal(thumbMeta.height, 300);
 
-  // 2. Seed two legacy photos (one catalog_item_photo, one supplier_shop_image) WITHOUT photoVariants,
-  //    plus an artwork image (ineligible) to test the one-time backfill command.
+  // 3. A truncated/corrupt JPEG upload while shopProfile is ON still succeeds (201) without photoVariants.
+  const truncatedJpeg = jpegBytes.subarray(0, 64);
+  const corruptForm = new FormData();
+  corruptForm.append('purpose', 'catalog_item_photo');
+  corruptForm.append('file', new Blob([truncatedJpeg], { type: 'image/jpeg' }), 'truncated.jpg');
+  const corruptRes = await api('supplier', 'POST', '/files', corruptForm);
+  assert.equal(corruptRes.status, 201, JSON.stringify(corruptRes.body));
+  const corruptRow = await db.query('SELECT object_key, data FROM files WHERE file_id = $1', [corruptRes.body.file.fileId]);
+  assert.equal(corruptRow.rows[0].data.photoVariants, undefined);
+  // Remove the truncated test row before backfill dry-run/execute assertions.
+  await db.query('DELETE FROM files WHERE file_id = $1', [corruptRes.body.file.fileId]);
+
+  // 4. Seed two legacy photos (one catalog_item_photo, one supplier_shop_image) WITHOUT photoVariants,
+  //    plus an artwork image (ineligible) to test the one-time backfill command (which also covers offUploadedId).
   const legacyCatalogKey = 'catalog_item_photo/2026/08/legacy_cat.jpg';
   const legacyCoverKey = 'supplier_shop_image/2026/08/legacy_cover.png';
   const legacyArtworkKey = 'artwork/2026/08/client_art.jpg';
@@ -685,29 +724,31 @@ test('POST /files generates small photo copies on upload and backfill command is
   };
 
   // Dry run: counts accurately without writing anything.
-  // 2 fixture photos (supplier + replacement) + 1 uploaded (already has variants) + 2 legacy = 5 scanned.
+  // 2 fixture photos + 1 offUploaded (no variants) + 1 uploadedId (has variants) + 2 legacy = 6 scanned.
   const dry = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: true });
   assert.equal(dry.dryRun, true);
-  assert.equal(dry.scanned, 5);
+  assert.equal(dry.scanned, 6);
   assert.equal(dry.skipped, 1); // uploadedId already has variants
-  assert.equal(dry.eligible, 4);
+  assert.equal(dry.eligible, 5); // 2 fixture + offUploaded + legacy_cat + legacy_cover
   assert.equal(dry.processed, 0);
+  assert.equal(mem.objects.has(photoVariantKey(offKey, 'thumb')), false);
   assert.equal(mem.objects.has(photoVariantKey(legacyCatalogKey, 'thumb')), false);
 
-  // Give both fixture catalog photos real bytes so the execute run succeeds cleanly on all 4 eligible rows.
+  // Give both fixture catalog photos real bytes so the execute run succeeds cleanly on all 5 eligible rows.
   for (const fixturePhoto of currentStore.files.filter((f) => f.purpose === 'catalog_item_photo' && !mem.objects.has(f.objectKey))) {
     mem.objects.set(fixturePhoto.objectKey, { body: await makePhotoBytes(300, 200, 'png'), contentType: 'image/png' });
   }
 
-  // Execute run: creates variants for all 4 eligible legacy photos, skips the already-done upload, ignores artwork.
+  // Execute run: creates variants for all 5 eligible photos (including the pre-switch upload), ignores artwork.
   const exec1 = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false });
   assert.equal(exec1.dryRun, false);
-  assert.equal(exec1.scanned, 5);
-  assert.equal(exec1.eligible, 4);
+  assert.equal(exec1.scanned, 6);
+  assert.equal(exec1.eligible, 5);
   assert.equal(exec1.skipped, 1);
-  assert.equal(exec1.processed, 4);
+  assert.equal(exec1.processed, 5);
   assert.equal(exec1.failed, 0);
   assert.ok(exec1.bytesOriginal > 0 && exec1.bytesThumb > 0 && exec1.bytesMedium > 0);
+  assert.ok(mem.objects.has(photoVariantKey(offKey, 'thumb')), 'backfill covers photos uploaded while switch was off');
   assert.equal(mem.objects.has(photoVariantKey(legacyArtworkKey, 'thumb')), false, 'artwork is never touched');
 
   const catThumb = await sharp(mem.objects.get(photoVariantKey(legacyCatalogKey, 'thumb')).body).metadata();
@@ -717,13 +758,83 @@ test('POST /files generates small photo copies on upload and backfill command is
   assert.equal(coverMedium.width, 900, 'smaller than 1200 is not upscaled');
   assert.equal(coverMedium.height, 900);
 
-  // Second execute run: completely idempotent (0 eligible, 0 processed, 5 skipped).
+  // Second execute run: completely idempotent (0 eligible, 0 processed, 6 skipped).
   const exec2 = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false });
-  assert.equal(exec2.scanned, 5);
+  assert.equal(exec2.scanned, 6);
   assert.equal(exec2.eligible, 0);
-  assert.equal(exec2.skipped, 5);
+  assert.equal(exec2.skipped, 6);
   assert.equal(exec2.processed, 0);
   assert.equal(exec2.failed, 0);
+
+  // 5. Backfill permanent pixel-limit skip: an oversized row is marked skipped_pixel_limit
+  //    instead of failing, and later --limit 1 runs skip it and make progress on the next row.
+  const oversizedKey = 'catalog_item_photo/2026/07/oversized_pixel_limit.jpg';
+  const normalAfterKey = 'catalog_item_photo/2026/07/normal_after_limit.jpg';
+  const oversizedBytes = await makePhotoBytes(2000, 1000, 'jpeg'); // 2 MP (> 1 MP test cap)
+  const smallBytes = await makePhotoBytes(400, 300, 'jpeg');       // 0.12 MP (<= 1 MP test cap)
+  mem.objects.set(oversizedKey, { body: oversizedBytes, contentType: 'image/jpeg' });
+  mem.objects.set(normalAfterKey, { body: smallBytes, contentType: 'image/jpeg' });
+
+  const afterExecStore = await loadStore(db);
+  afterExecStore.files.push(
+    {
+      fileId: 'file_z_oversized',
+      ownerId: 'supplier',
+      purpose: 'catalog_item_photo',
+      originalFilename: 'oversized.jpg',
+      declaredContentType: 'image/jpeg',
+      detectedContentType: 'image/jpeg',
+      size: oversizedBytes.length,
+      state: 'ready',
+      objectKey: oversizedKey,
+      createdAt: '2026-07-01T00:00:00.000Z', // earlier createdAt so it sorts first
+      references: [],
+    },
+    {
+      fileId: 'file_z_after',
+      ownerId: 'supplier',
+      purpose: 'catalog_item_photo',
+      originalFilename: 'normal.jpg',
+      declaredContentType: 'image/jpeg',
+      detectedContentType: 'image/jpeg',
+      size: smallBytes.length,
+      state: 'ready',
+      objectKey: normalAfterKey,
+      createdAt: '2026-07-02T00:00:00.000Z',
+      references: [],
+    },
+  );
+  await db.transaction(() => saveStore(db, afterExecStore));
+
+  // Batch 1 (--limit 1): hits pixel limit on file_z_oversized, marks it permanently skipped, does NOT fail.
+  const batch1 = await backfillPhotoVariants({
+    database: db, storage: storageAdapter, dryRun: false, limit: 1, maxInputPixels: 1_000_000,
+  });
+  assert.equal(batch1.failed, 0);
+  assert.equal(batch1.processed, 0);
+  assert.equal(batch1.skippedPixelLimit, 1);
+  assert.deepEqual(batch1.errors, []);
+  const markedRow = await db.query("SELECT data->'photoVariants' AS pv FROM files WHERE file_id = 'file_z_oversized'");
+  assert.equal(markedRow.rows[0].pv.status, PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS);
+  assert.equal(markedRow.rows[0].pv.reason, PHOTO_VARIANT_PIXEL_LIMIT_CODE);
+
+  // Batch 2 (--limit 1): skips the already-marked row without retrying and processes file_z_after.
+  const batch2 = await backfillPhotoVariants({
+    database: db, storage: storageAdapter, dryRun: false, limit: 1, maxInputPixels: 1_000_000,
+  });
+  assert.equal(batch2.failed, 0);
+  assert.equal(batch2.processed, 1);
+  assert.equal(batch2.skippedPixelLimit, 1);
+  assert.ok(mem.objects.has(photoVariantKey(normalAfterKey, 'thumb')));
+
+  // Batch 3: nothing left eligible.
+  const batch3 = await backfillPhotoVariants({
+    database: db, storage: storageAdapter, dryRun: false, maxInputPixels: 1_000_000,
+  });
+  assert.equal(batch3.eligible, 0);
+  assert.equal(batch3.processed, 0);
+  assert.equal(batch3.failed, 0);
+  assert.equal(batch3.skippedPixelLimit, 1);
 
   // Verify a concurrent domain saveStore with stale files snapshot preserves photoVariants.
   await db.transaction(() => saveStore(db, currentStore));
