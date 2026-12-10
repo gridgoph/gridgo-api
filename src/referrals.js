@@ -145,11 +145,13 @@ export function awardReferral(store, referral, ctx, { resume = false } = {}) {
 /** Save-boundary hook: award every counted referral whose friend has now paid. Switch off: nothing. */
 export function reconcileReferrals(store, ctx, { clientIds = null } = {}) {
   if (!inviteFriendEnabled(store)) return false;
+  const waiting = (store.clientReferrals || []).filter(r => r.status === 'counted' && (!clientIds || clientIds.includes(r.clientId)));
+  if (!waiting.length) return false;
+  // One pass over orders per save, not one per waiting friend.
+  const waitingIds = new Set(waiting.map(r => r.clientId));
+  const paid = new Set((store.orders || []).filter(o => waitingIds.has(o.clientId) && o.payments?.initial?.status === 'confirmed').map(o => o.clientId));
   let changed = false;
-  for (const referral of store.clientReferrals || []) {
-    if (referral.status !== 'counted' || (clientIds && !clientIds.includes(referral.clientId))) continue;
-    changed = awardReferral(store, referral, ctx) || changed;
-  }
+  for (const referral of waiting) if (paid.has(referral.clientId)) changed = awardReferral(store, referral, ctx) || changed;
   return changed;
 }
 
