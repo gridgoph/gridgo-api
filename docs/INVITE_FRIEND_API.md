@@ -112,8 +112,10 @@ code returns 200 again without a second push.
    app already sends; no new device identifier is collected.
 5. **Installs alone earn nothing.** Nothing is awarded until the friend's
    first order has a confirmed first payment that the friend paid: an order
-   settled entirely by a GRIDGO voucher does not count. Review accounts and
-   orders never count.
+   settled entirely by a GRIDGO voucher does not count, nor does an order that
+   is already cancelled or refunded when the award runs. Review accounts and
+   orders never count. A refund after the award does not take the vouchers
+   back by itself; staff cancel the referral if it broke the rules.
 
 ## Award
 

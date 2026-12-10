@@ -33,9 +33,18 @@ const isClient = (store, userId) => { const user = userOf(store, userId);
 export const referralFor = (store, clientId) => (store.clientReferrals || []).find(r => r.clientId === clientId) || null;
 export const normalizeInviteCode = code => typeof code === 'string' ? code.trim().toUpperCase() : '';
 
-/** First order the friend paid for themselves: a confirmed first payment, not a voucher-only settlement. */
+/** Settlements that only adjust a delivery or price are not refunds of the order. */
+export const REFERRAL_ADJUSTMENT_DISPOSITIONS = Object.freeze(['delivery_adjustment', 'price_adjustment']);
+/**
+ * First order the friend paid for themselves: a confirmed first payment, not a
+ * voucher-only settlement, and not already cancelled or refunded when the award
+ * runs. A refund after the award is for staff to cancel (docs/INVITE_FRIEND_API.md#award).
+ * Mirrored by REFERRAL_AWARD_DUE_SQL in src/save-upkeep.js.
+ */
 export function firstPaidOrder(store, clientId) {
+  const refunded = new Set((store.refundSettlements || []).filter(r => !REFERRAL_ADJUSTMENT_DISPOSITIONS.includes(r.disposition)).map(r => r.orderId));
   const paid = (store.orders || []).filter(order => order.clientId === clientId && !isReviewData(order) && !order.removedAt
+    && order.state !== 'cancelled' && !refunded.has(order.id)
     && order.payments?.initial?.status === 'confirmed' && order.payments.initial.confirmationSource !== 'gridgo_voucher');
   const at = order => order.payments.initial.confirmedAt || order.updatedAt || order.createdAt;
   return paid.sort((a, b) => String(at(a)).localeCompare(String(at(b))) || a.id.localeCompare(b.id))[0] || null;

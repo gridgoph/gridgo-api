@@ -10,6 +10,9 @@ export const REFERRAL_AWARD_DUE_SQL = `SELECT 1 FROM client_referrals r
     AND (SELECT settings #>> '{inviteFriend,enabled}' FROM platform_settings WHERE singleton) = 'true'
     AND EXISTS (SELECT 1 FROM orders o JOIN order_payments p ON p.order_id = o.id AND p.code = 'initial'
       WHERE o.client_id = r.client_id AND NOT o.review_data AND ${activeOrderSql('o.id')}
+        AND o.state <> 'cancelled'
+        AND NOT EXISTS (SELECT 1 FROM refund_settlements rs WHERE rs.order_id = o.id
+          AND rs.disposition NOT IN ('delivery_adjustment', 'price_adjustment'))
         AND p.status = 'confirmed' AND p.data->>'confirmationSource' IS DISTINCT FROM 'gridgo_voucher')
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.client_id AND NOT u.review_data)
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.inviter_id AND NOT u.review_data) LIMIT 1`;

@@ -126,6 +126,15 @@ test('installs alone earn nothing: no voucher before a confirmed, client-paid fi
   confirm(s, LATER, { confirmationSource: 'gridgo_voucher' });
   assert.equal(reconcileReferrals(s, ctx), false);
   assert.equal(s.vouchers.length, 0);
+  // Neither does a paid order already cancelled or refunded when the award runs.
+  confirm(s, LATER, { confirmationSource: 'manual_ops' });
+  s.orders[0].state = 'cancelled';
+  assert.equal(reconcileReferrals(s, ctx), false);
+  s.orders[0].state = 'production';
+  s.refundSettlements.push({ id: 'rs_1', orderId: 'order', disposition: 'cancelled' });
+  assert.equal(reconcileReferrals(s, ctx), false);
+  s.refundSettlements[0].disposition = 'price_adjustment';
+  assert.equal(reconcileReferrals(s, ctx), true, 'a price adjustment is not a refund');
 });
 
 test('the first confirmed payment awards both 30-day vouchers once and pushes the inviter', () => {
