@@ -52,11 +52,11 @@ import { availableDispatch, dispatchWorkHeld, riderOfferVisible } from './dispat
 import { deliverySplit, isContainedPickup } from "./operational-model.js";
 import { listingPrintLayouts } from "./print-layout.js";
 import { quoteRequestTables, emptyQuoteRequestStore, quoteRequestRows, loadQuoteRequestRows } from './quote-request-store.js';
+import { readOnlyStores, isReadOnlyStore } from './read-only-stores.js';
 
 const BASELINE = Symbol("postgresStoreBaseline");
-const notificationReadStores = new WeakSet();
-/** True for every projection graph that saveStore refuses. */
-export const isReadOnlyStore = store => notificationReadStores.has(store);
+const notificationReadStores = readOnlyStores;
+export { isReadOnlyStore };
 const completeDomainTransactions = new WeakMap();
 
 function without(record, keys) {

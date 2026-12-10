@@ -591,3 +591,36 @@ test("a box whose column or row left the table is off Express; the rest of the t
   const stored = (await db.transaction(() => loadStore(db))).catalogItems.find((i) => i.id === item.id);
   assert.deepEqual(stored.expressPricing, { a4: { bw: 300, full: 1500 }, short: { bw: 200 } }, "nothing is rewritten");
 });
+
+// Review of gridgo-api#608: an Express draft made before the box left the
+// table must not keep its snapshot price in the basket.
+test("an Express draft on a box that left the table reads unpriced and unavailable, and its checkout is refused", { skip }, async (t) => {
+  const { db, api, check, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 3, "bw.short": 2 }));
+  await approve(item.id);
+  const draft = check(await api("client", "POST", "/express/drafts", { acceptFirst: true, supplierId: "supplier", location, fulfillmentMode: "pickup",
+    productType: "documents", files: [docInput("doc_bw", "short")] }), 201);
+  const read = async () => check(await api("client", "GET", `/me/carts/${draft.cartId}`), 200).cart;
+  const before = await read();
+  assert.equal(before.lines[0].unavailable, null);
+  assert.equal(before.lines[0].lineSubtotalMinor, 200, "control: priced while Short is on the table");
+  assert.notEqual(before.clientQuote.totalMinor, null);
+
+  await db.transaction(async () => {
+    const st = await loadStore(db);
+    const table = st.addProductsServices.find((x) => x.id === "ap_document_printing").table;
+    table.columns = table.columns.filter((c) => c.key !== "short");
+    await saveStore(db, st);
+  });
+  const after = await read();
+  const [line] = after.lines;
+  assert.equal(line.unavailable?.code, "option_not_available");
+  assert.equal(line.lineSubtotalMinor, null, "the snapshot price is not shown");
+  assert.equal(line.clientLineSubtotalMinor, null);
+  assert.equal(after.clientQuote.totalMinor, null, "the basket has no payable total");
+  assert.ok(after.clientQuote.reasons.some((r) => r.lineId === line.id && r.code === "catalog_item_stale"));
+  assert.ok(after.groups.every((g) => g.totalMinor == null), "group totals agree");
+  const checkout = await api("client", "POST", `/me/carts/${draft.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.confirmation });
+  assert.equal(checkout.status, 400, JSON.stringify(checkout.body));
+  assert.equal(checkout.body.error, "invalid_catalog_options");
+});

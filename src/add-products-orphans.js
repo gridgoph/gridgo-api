@@ -100,33 +100,74 @@ function keptExpressPricing(pricing, boxes) {
   return out;
 }
 
+/** The saved table layout without the rows, columns and sheet sizes the service's table no longer has. */
+function keptTable(table, service) {
+  if (!isObject(table)) return table;
+  const current = isObject(service?.table) ? service.table : {};
+  const keys = (entries) => new Set((entries || []).map((entry) => entry?.key));
+  const [rows, columns, values] = [keys(current.rows), keys(current.columns), keys(current.extraAxis?.values)];
+  const kept = (entries, shown) => (entries || []).filter((entry) => shown.has(entry?.key));
+  return {
+    ...table,
+    rows: kept(table.rows, rows),
+    columns: kept(table.columns, columns),
+    extraAxis: isObject(table.extraAxis) && isObject(current.extraAxis)
+      ? { ...table.extraAxis, values: kept(table.extraAxis.values, values) } : null,
+  };
+}
+
+// How far the client copy of a listing's base price moved up to its cheapest kept box.
+const BASE_SHIFT = Symbol("addProductsBaseShift");
+
+/**
+ * What to add to a listing's `basePriceMinor` (and take off each box option's
+ * modifier) when showing it to clients, so the shown base is the cheapest box
+ * the table still shows. Zero unless an orphaned box was the cheapest. Display
+ * only: base plus modifier, and so every price the engine charges, is unchanged.
+ */
+export function clientBaseShiftMinor(item) {
+  return item?.[BASE_SHIFT] ?? 0;
+}
+
 /**
  * The client copy of `view` (already the approved view, or the store itself
  * when nothing is under review): orphaned boxes are removed from the options,
- * and from an Express table's `expressBoxes` and `expressPricing`. A listing
- * left with no box reads as unavailable (`option_group:<id>` blocker; off
- * Express). Rows are copied, never mutated, so the source store is untouched.
- * `copy(view)` makes the writable shell when `view` is the store itself.
+ * and from an Express table's `expressBoxes` and `expressPricing`; the
+ * listing's table drops the rows, columns and sheet sizes the service no
+ * longer shows, and its shown base price moves to the cheapest kept box
+ * (`clientBaseShiftMinor`). A listing left with no box reads as unavailable
+ * (`option_group:<id>` blocker; off Express). Rows are copied, never mutated,
+ * so the source store is untouched. `copy(view)` makes the writable shell when
+ * `view` is the store itself; `orphans` is `orphanedBoxes(view)`.
  */
-export function withoutOrphanedBoxes(view, copy) {
-  const orphans = orphanedBoxes(view);
+export function withoutOrphanedBoxes(view, copy, orphans = orphanedBoxes(view)) {
   if (!orphans.size) return view;
   const out = copy(view);
   const items = new Map((out.catalogItems || []).filter((i) => orphans.has(i.id)).map((i) => [i.id, i]));
   const groups = new Map((out.catalogOptionGroups || []).filter((g) => items.has(g.catalogItemId)).map((g) => [g.id, g.catalogItemId]));
+  const cheapestKept = new Map();
   out.catalogOptions = (out.catalogOptions || []).filter((option) => {
     const itemId = groups.get(option.optionGroupId);
-    return !itemId || !orphans.get(itemId).has(savedBoxKey(items.get(itemId), option));
+    if (!itemId) return true;
+    const key = savedBoxKey(items.get(itemId), option);
+    if (orphans.get(itemId).has(key)) return false;
+    if (key != null && Number.isSafeInteger(option.priceModifierMinor) && !(cheapestKept.get(itemId) <= option.priceModifierMinor)) {
+      cheapestKept.set(itemId, option.priceModifierMinor);
+    }
+    return true;
   });
+  const services = new Map((view.addProductsServices || []).map((s) => [s.id, s]));
   out.catalogItems = out.catalogItems.map((item) => {
     const gone = orphans.get(item.id);
-    if (!gone || !isObject(item.templateData?.expressBoxes)) return item;
-    const expressBoxes = Object.fromEntries(Object.entries(item.templateData.expressBoxes).filter(([key]) => !gone.has(key)));
-    return {
-      ...item,
-      templateData: { ...item.templateData, expressBoxes },
-      expressPricing: keptExpressPricing(item.expressPricing, expressBoxes),
-    };
+    if (!gone) return item;
+    const templateData = { ...item.templateData };
+    if (item.templateData.table) templateData.table = keptTable(item.templateData.table, services.get(item.templateData.addProductsServiceId));
+    const kept = { ...item, templateData };
+    if (cheapestKept.get(item.id) > 0) kept[BASE_SHIFT] = cheapestKept.get(item.id);
+    if (!isObject(item.templateData.expressBoxes)) return kept;
+    templateData.expressBoxes = Object.fromEntries(Object.entries(item.templateData.expressBoxes).filter(([key]) => !gone.has(key)));
+    kept.expressPricing = keptExpressPricing(item.expressPricing, templateData.expressBoxes);
+    return kept;
   });
   return out;
 }
