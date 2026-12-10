@@ -5,6 +5,15 @@ import { reconcilePromotionInvites } from './promotions.js';
 import { syncSurveys } from './surveys.js';
 import { closeUnavailableChanges } from './order-changes.js';
 
+export const REFERRAL_AWARD_DUE_SQL = `SELECT 1 FROM client_referrals r
+  WHERE r.status = 'counted'
+    AND (SELECT settings #>> '{inviteFriend,enabled}' FROM platform_settings WHERE singleton) = 'true'
+    AND EXISTS (SELECT 1 FROM orders o JOIN order_payments p ON p.order_id = o.id AND p.code = 'initial'
+      WHERE o.client_id = r.client_id AND NOT o.review_data AND ${activeOrderSql('o.id')}
+        AND p.status = 'confirmed' AND p.data->>'confirmationSource' IS DISTINCT FROM 'gridgo_voucher')
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.client_id AND NOT u.review_data)
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.inviter_id AND NOT u.review_data) LIMIT 1`;
+
 /** Candidate probes only. Actual upkeep rechecks under the domain lock and
  * uses the same save/audit/outbox boundary as the former incidental work. */
 export async function saveUpkeepNeeded(database, at) {
@@ -19,6 +28,9 @@ export async function saveUpkeepNeeded(database, at) {
   if (direct.rowCount) return true;
   let sequence = 0;
   const ctx = { at, id: prefix => `${prefix}_upkeep_probe_${++sequence}` };
+  // Invite a friend (api#596): a counted friend whose first payment is now confirmed.
+  // A save confirmed by a scoped writer is awarded here; the switch off finds nothing.
+  if ((await database.query(REFERRAL_AWARD_DUE_SQL)).rowCount) return true;
   const invites = await database.query("SELECT 1 FROM tester_invites WHERE client_id IS NULL UNION ALL SELECT 1 FROM promotion_invites WHERE status='invited' LIMIT 1");
   if (invites.rowCount) {
     const probe = await loadClientBootstrapStore(database, null);

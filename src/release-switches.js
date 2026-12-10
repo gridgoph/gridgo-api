@@ -1,13 +1,14 @@
 /**
- * Release switches for Knock, Clients waiting and the shop profile (api#583).
+ * Release switches for Knock, Clients waiting and the shop profile (api#583),
+ * and Invite a friend (api#596, docs/INVITE_FRIEND_API.md).
  * Each is `{enabled}`, off by default; absent on an older database means off.
- * Nothing reads them yet except GET /settings. Kept import-free so operational
- * settings can load it without a cycle.
+ * Kept import-free so operational settings can load it without a cycle.
  */
 export const RELEASE_SWITCHES = Object.freeze({
   knock: 'invalid_knock_settings',
   clientsWaiting: 'invalid_clients_waiting_settings',
   shopProfile: 'invalid_shop_profile_settings',
+  inviteFriend: 'invalid_invite_friend_settings',
 });
 
 export const releaseSwitch = (settings, key) => ({ enabled: false, ...settings?.[key] });

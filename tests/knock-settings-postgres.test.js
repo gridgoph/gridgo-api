@@ -10,7 +10,7 @@ import { fixture } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
-const OFF = { knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false } };
+const OFF = { knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false } };
 
 test('Knock settings: defaults, an explicit stored value wins, and bounds', () => {
   const p = shopMoneySettings({});
