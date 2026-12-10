@@ -46,7 +46,7 @@ import { artworkColorsFor, colorTargetsFor, colorTargetsSnapshot, parseColorTarg
 import { cartGroups, lineDeadline, lineDeliveryKey, sameDelivery, groupDeadline, earliestDate, sharedDeadline, groupSummary } from "./cart-groups.js";
 import { officerSnapshot } from "./client-applications.js";
 import { approvedOrganization, organizationFeeMoney, publicOrganizationDiscount } from "./organization-money.js";
-import { approvedCatalogView, CATALOG_REVIEW_TABLES } from "./catalog-review-state.js";
+import { approvedCatalogView, CATALOG_REVIEW_TABLES, withSettledCatalogView } from "./catalog-review-state.js";
 import { clientInvoice } from "./invoice-projection.js";
 import { basketForOrder, publicBasket, shopLabel, splitBasketFee } from "./baskets.js";
 import { fileCheckProjection } from "./artwork-gates.js";
@@ -618,8 +618,32 @@ function sampleFirstCartKind(lines) {
   return lines.some(line => line.sample || line.sampleBatchDraftId);
 }
 
-function publicCartListingStub(store, item, optionIds) {
-  const selected = selectedCatalogPrice(store, item, optionIds);
+/**
+ * Why a basket line's picked options no longer price, or null when they do.
+ *
+ * A box the shop withdrew, or an Add products price the current table no
+ * longer shows (src/add-products-orphans.js), leaves the line on an option
+ * clients cannot pick. Writes and checkout still refuse it with
+ * `invalid_catalog_options`; a basket being read shows the line as
+ * unavailable instead, so the client can see and remove it.
+ */
+function cartLineOptionsRefusal(store, item, line) {
+  if (!item) return null;
+  try {
+    selectedCatalogPrice(store, item, line.optionIds || []);
+    return null;
+  } catch (error) {
+    if (error?.code !== "invalid_catalog_options") throw error;
+    const fields = error.details?.fields || {};
+    const optionIds = (line.optionIds || []).filter((optionId) => fields[optionId] === "option_not_available");
+    return { code: optionIds.length ? "option_not_available" : "options_changed", optionIds };
+  }
+}
+
+function publicCartListingStub(store, item, optionIds, { refused = false } = {}) {
+  const selected = refused
+    ? { effectiveUnitPriceMinor: null, selectedOptions: approvedCatalogView(store).catalogOptions.filter((option) => optionIds.includes(option.id)) }
+    : selectedCatalogPrice(store, item, optionIds);
   const fromPriceMinor = minimumCatalogPrice(store, item);
   return {
     id: item.id,
@@ -844,7 +868,7 @@ export function clientCartQuote(store, cart, lines, at) {
     const unavailable = !item || item.supplierId !== line.supplierId || !profile?.shop || profile.isClosed || shopPaused(profile, at)
       || catalogItemBlockers(store, item, { publicOnly: true, express: Boolean(line.expressPrint) }).length;
     const amount = unavailable ? null : cartLineSubtotal(store, line);
-    if (amount == null) reasons.push({ lineId: line.id, code: unavailable ? "catalog_item_stale" : "line_unpriced" });
+    if (amount == null) reasons.push({ lineId: line.id, code: unavailable || cartLineOptionsRefusal(store, item, line) ? "catalog_item_stale" : "line_unpriced" });
     return amount;
   });
 
@@ -924,7 +948,8 @@ export function clientCartQuote(store, cart, lines, at) {
 }
 
 function publicCart(store,cart,at,options={}) {
- return homePrinterResponse(store,cartInternal(store,cart,at,options),{id:cart.clientId,role:'client'});
+ // One client catalogue view for the whole basket, not one per nested price read.
+ return homePrinterResponse(store,withSettledCatalogView(store,()=>cartInternal(store,cart,at,options)),{id:cart.clientId,role:'client'});
 }
 function cartInternal(store, cart, at, { compactListings = false } = {}) {
   const lines = (store.cartLines || [])
@@ -932,11 +957,13 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     .sort((left, right) => left.sortOrder - right.sortOrder || left.id.localeCompare(right.id));
   const publicLines = lines.map((line) => {
     const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
+    const optionsRefusal = cartLineOptionsRefusal(store, item, line);
     const listing = item
       ? (compactListings
-        ? publicCartListingStub(store, item, line.optionIds || [])
-        : publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [], express: Boolean(line.expressPrint) }))
+        ? publicCartListingStub(store, item, line.optionIds || [], { refused: Boolean(optionsRefusal) })
+        : publicCatalogItem(store, item, { selectedOptionIds: optionsRefusal ? undefined : line.optionIds || [], express: Boolean(line.expressPrint) }))
       : null;
+    if (listing && optionsRefusal) Object.assign(listing, { effectivePriceMinor: null, clientEffectivePriceMinor: null });
     if (listing) {
       const shop = (store.supplierProfiles || []).find((row) => row.userId === item.supplierId)?.shop;
       const dropoff = cart.requestFulfillment?.dropoff ?? line.dropoff ?? cart.defaultDropoff;
@@ -992,6 +1019,9 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
       sampleBatch: line.sampleBatchDraftId ? publicCartSampleBatch(store, line) : null,
       sortOrder: line.sortOrder,
       listing,
+      // Why this line cannot be ordered as picked (null while it can): a
+      // picked option the listing no longer offers, or a listing that is gone.
+      unavailable: listing ? optionsRefusal : { code: "listing_unavailable", optionIds: [] },
       promiseBy: cartLinePromiseBy(store, cart, line, item, at),
       lineSubtotalMinor,
       clientLineSubtotalMinor: clientMoneyMinor({ settings: groupFeeSettings(store, cart, lines.filter(entry => sameDelivery(entry, line)), at) }, lineSubtotalMinor),

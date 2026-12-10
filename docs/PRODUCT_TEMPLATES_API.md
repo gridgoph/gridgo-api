@@ -897,6 +897,19 @@ table's `<row>.<column>[.<extra>]` keys.
   cart line already on it is refused like any withdrawn option) all skip it.
   On an Express table it also drops the Express rows that box wrote: the map,
   cards, drafts and checkout offer only the other boxes.
+- **The client copy of the listing shows only kept boxes.** Its `table` drops
+  the rows, columns and sheet sizes the service no longer has. When the
+  cheapest box was dropped, `basePriceMinor` and `clientBasePriceMinor` show
+  the cheapest kept box and each box option's `priceModifierMinor` and
+  `clientPriceModifierMinor` are lowered by the same amount, so base plus
+  modifier (what the client pays) is unchanged. Shop and staff reads keep the
+  saved base and table.
+- **A basket holding a line on such a box still reads.** `GET /me/carts/:id`
+  and the line write responses show the line with `unavailable: {code:
+  "option_not_available", optionIds}`, no price, and a `catalog_item_stale`
+  quote reason; adding or updating a line to the box and checkout answer
+  `400 invalid_catalog_options`, and `DELETE` of the line removes it
+  (`docs/ORDER_MATCH_API.md`).
 - **A listing with no box left reads as unavailable**, not priced: not on the
   catalogue (`404`), shop pages, matches or the Express map (its option group
   is empty).

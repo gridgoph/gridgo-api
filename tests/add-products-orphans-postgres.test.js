@@ -61,7 +61,7 @@ test("a removed row hides its boxes from every client read and price, while the 
   const item = await saveApproved(flyers({ "a6.one_side": 300, "a6.two_sides": 400, "a4.one_side": 900 }));
   const [a6, a4] = [box(item, "a6.one_side"), box(item, "a4.one_side")];
   const cart = (await ok(201, "client", "POST", "/me/carts", { fulfillmentMode: "delivery", defaultDropoff: DROPOFF })).cart;
-  await ok(201, "client", "POST", `/me/carts/${cart.id}/lines`, { catalogItemId: item.id, quantity: 1, optionIds: [a6] });
+  const stale = (await ok(201, "client", "POST", `/me/carts/${cart.id}/lines`, { catalogItemId: item.id, quantity: 1, optionIds: [a6] })).cart.lines[0];
   const before = (await ok(200, "client", "GET", `/catalog/items/${item.id}`)).item;
   assert.equal(before.fromPriceMinor, 30000);
 
@@ -73,22 +73,61 @@ test("a removed row hides its boxes from every client read and price, while the 
   assert.deepEqual(pub.optionGroups[0].options.map((o) => o.specBinding.value), ["a4.one_side"]);
   assert.equal(pub.fromPriceMinor, 90000, "the next box the table still shows");
   assert.equal(pub.clientFromPriceMinor, clientMoneyMinor(store, 90000));
+  // The shown base and table are the kept box's too; the box's own price is unchanged.
+  assert.equal(pub.basePriceMinor, 90000);
+  assert.equal(pub.clientBasePriceMinor, clientMoneyMinor(store, 90000));
+  assert.equal(pub.optionGroups[0].options[0].priceModifierMinor, 0);
+  assert.equal(pub.optionGroups[0].options[0].clientPriceModifierMinor, 0);
+  assert.ok(!pub.table.rows.some((r) => r.key === "a6"), "the client table has no A6 row");
+  assert.ok(pub.table.rows.some((r) => r.key === "a4"));
+  assert.ok(!JSON.stringify(pub).includes("a6."), "no client field names an A6 box");
   const board = JSON.stringify(await ok(200, "client", "GET", "/catalog/shops/supplier"));
   assert.ok(board.includes(a4) && !board.includes(a6), "shop board lists only the A4 box");
   // Quotes, cart and checkout refuse the orphaned box; the remaining one prices as before.
   assert.equal((await api("client", "POST", "/me/catalog-quotes", { catalogItemId: item.id, quantity: 1, optionIds: [a6] })).status, 400);
   const quote = await ok(200, "client", "POST", "/me/catalog-quotes", { catalogItemId: item.id, quantity: 1, optionIds: [a4] });
   assert.equal(quote.quote.clientUnitRateMinor, clientMoneyMinor(store, 90000));
-  assert.equal((await api("client", "POST", `/me/carts/${cart.id}/lines`, { catalogItemId: item.id, quantity: 1, optionIds: [a6] })).status, 400);
+  const refusedAdd = await api("client", "POST", `/me/carts/${cart.id}/lines`, { catalogItemId: item.id, quantity: 1, optionIds: [a6] });
+  assert.equal(refusedAdd.status, 400);
+  assert.equal(refusedAdd.body.error, "invalid_catalog_options");
+  const refusedUpdate = await api("client", "PATCH", `/me/carts/${cart.id}/lines/${stale.id}`, { optionIds: [a6], quantity: 2 });
+  assert.equal(refusedUpdate.status, 400);
+  assert.equal(refusedUpdate.body.error, "invalid_catalog_options");
+
+  // The basket still reads: the stale line is unavailable, unpriced and named.
+  const fresh = (await ok(201, "client", "POST", `/me/carts/${cart.id}/lines`, { catalogItemId: item.id, quantity: 1, optionIds: [a4] })).cart;
+  const kept = fresh.lines.find((l) => l.id !== stale.id);
+  assert.deepEqual(fresh.lines.find((l) => l.id === stale.id).unavailable, { code: "option_not_available", optionIds: [a6] }, "a compact line response reads too");
+  const read = (await ok(200, "client", "GET", `/me/carts/${cart.id}`)).cart;
+  const line = read.lines.find((l) => l.id === stale.id);
+  assert.deepEqual(line.unavailable, { code: "option_not_available", optionIds: [a6] });
+  assert.equal(line.lineSubtotalMinor, null);
+  assert.equal(line.clientLineSubtotalMinor, null);
+  assert.equal(line.listing.effectivePriceMinor, null);
+  assert.equal(line.listing.basePriceMinor, 90000);
+  assert.ok(!JSON.stringify(line.listing).includes("a6."), "the stale line's listing shows no A6 box");
+  assert.equal(read.lines.find((l) => l.id === kept.id).unavailable, null);
+  assert.equal(read.lines.find((l) => l.id === kept.id).lineSubtotalMinor, 90000);
+  assert.equal(read.clientQuote.totalMinor, null);
+  assert.ok(read.clientQuote.reasons.some((r) => r.lineId === stale.id && r.code === "catalog_item_stale"));
+  // Checkout refuses it with the real reason, and places nothing.
   const checkout = await api("client", "POST", `/me/carts/${cart.id}/checkout`, { looksRight: true });
-  assert.notEqual(checkout.status, 201, "a cart line on an orphaned box never checks out");
+  assert.equal(checkout.status, 400, JSON.stringify(checkout.body));
+  assert.equal(checkout.body.error, "invalid_catalog_options");
   assert.equal((await db.query("SELECT count(*)::int AS n FROM orders")).rows[0].n, store.orders.length);
+  // Other lines still change, and the client removes the stale line.
+  await ok(200, "client", "PATCH", `/me/carts/${cart.id}/lines/${kept.id}`, { quantity: 2 });
+  const removed = (await ok(200, "client", "DELETE", `/me/carts/${cart.id}/lines/${stale.id}`)).cart;
+  assert.deepEqual(removed.lines.map((l) => l.id), [kept.id]);
 
   // The shop: every saved price, as the app needs to say "No longer on the table".
   const own = await ok(200, "supplier", "GET", `/me/template-products/${item.id}`);
   assert.deepEqual(own.prices.map((p) => p.optionKey).sort(), ["a4.one_side", "a6.one_side", "a6.two_sides"]);
   const listed = (await ok(200, "supplier", "GET", "/me/catalog-items")).items.find((i) => i.id === item.id);
   assert.equal(listed.optionGroups[0].options.length, 3, "the shop's own list is unfiltered");
+  assert.equal(listed.basePriceMinor, 30000, "the shop's own base is as saved");
+  const staff = (await ok(200, "ops", "GET", `/ops/catalog-items/${item.id}`));
+  assert.ok(JSON.stringify(staff).includes("a6.one_side"), "Operations still sees the A6 box");
   // Nothing was rewritten.
   assert.equal((await db.query("SELECT count(*)::int AS n FROM supplier_catalog_options o JOIN supplier_catalog_option_groups g ON g.id = o.option_group_id WHERE g.catalog_item_id = $1", [item.id])).rows[0].n, 3);
 
