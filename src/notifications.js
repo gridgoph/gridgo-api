@@ -96,6 +96,16 @@ export function publicNotification(notification, order) {
   };
   if (notification.type) item.type = notification.type;
   if (notification.type === 'printer_demand') {item.shopId=notification.shopId;item.expiresAt=notification.expiresAt;}
+  if (notification.type === 'express_knock') {
+    item.shopId = notification.shopId;
+    if (notification.knockId) item.knockId = notification.knockId;
+    if (notification.knockCount != null) item.knockCount = notification.knockCount;
+    if (notification.expiresAt) item.expiresAt = notification.expiresAt;
+  }
+  if (notification.type === 'express_knock_answer') {
+    if (notification.knockId) item.knockId = notification.knockId;
+    if (notification.knockStatus) item.knockStatus = notification.knockStatus;
+  }
   if (notification.groupId) item.groupId = notification.groupId;
   if (notification.type === 'shop_invite_claimed') item.shopId = notification.shopId;
   if (notification.type === "support_message" && notification.threadId) item.threadId = notification.threadId;
@@ -465,9 +475,16 @@ const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_
 
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;
-  if (['shop_job_assigned','shop_express_offer'].includes(notification.type)) {
+  if (['shop_job_assigned','shop_express_offer','express_knock'].includes(notification.type)) {
     const shop=notification.shopId || orderFromNotification(store,notification)?.supplierId || notification.userId;
     if ((store.shopTeamMemberSettings || []).some(m=>m.shopId===shop && m.userId===userId && m.jobAlerts===false))return false;
+  }
+  if (notification.type === 'express_knock') {
+    const knockShopId = notification.shopId || notification.userId;
+    const person = (store.users || []).find(row => row.id === userId);
+    if ((shopId && shopId !== knockShopId)
+      || (person?.accountStatus ?? 'active') !== 'active'
+      || !activeShopMemberIds(store, knockShopId).includes(userId)) return false;
   }
   if (notification.type === 'shop_express_offer') {
     // The domain shop ID is also the original account ID. It is not proof of
@@ -503,7 +520,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   }
   const staffContext = (store.shopMemberships || []).find(m => m.userId === userId && m.shopId === (shopId || notification.shopId || userId) && m.role === 'staff');
   if (staffContext && (!requiredRole || requiredRole === 'supplier') && (!role || role === 'supplier')) {
-    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))
+    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'express_knock', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))
       || (notification.shopId || orderFromNotification(store, notification)?.supplierId) !== staffContext.shopId) return false;
   }
 

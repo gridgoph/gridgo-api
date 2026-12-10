@@ -4,7 +4,8 @@ import { playBelowTargetSql } from './play-optin.js';
 import { knownPlayInstallSql } from './play-install.js';
 import { listWebSubscriptions } from "./web-push.js";
 import { seasonPushAllowed } from "./season-windows.js";
-import { notificationVisible } from "./notifications.js";
+import { activeShopMemberIds, notificationVisible } from "./notifications.js";
+import { supplierCanWork } from "./supplier-verification.js";
 import { installChannelOf, pushMessageFor } from "./push.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 export function retryAt(attempts, at) {
@@ -30,6 +31,24 @@ export function deviceAcceptsNotification(store, device, notification, at) {
     // Clients waiting (version 3) is for a closed shop: once it opens, the push is moot.
     if (notification.demandVersion === 3 && shopOpenForExpress(profile, store.settings, instant)) return false;
   }
+  if (notification.type === 'express_knock') {
+    const instant = at || new Date().toISOString();
+    const instantMs = Date.parse(instant);
+    const shopId = notification.shopId || notification.userId;
+    if (!Number.isFinite(Date.parse(notification.expiresAt)) || Date.parse(notification.expiresAt) <= instantMs) return false;
+    if (!Array.isArray(store.expressKnocks)) return false;
+    const waiting = store.expressKnocks.filter(k => k.supplierId === shopId && k.status === 'waiting' && Date.parse(k.expiresAt) > instantMs);
+    if (notification.knockId) {
+      if (!waiting.some(k => k.id === notification.knockId)) return false;
+    } else if (Array.isArray(notification.knockIds) && notification.knockIds.length) {
+      if (!waiting.some(k => notification.knockIds.includes(k.id))) return false;
+    } else if (!waiting.length) return false;
+    const person = (store.users || []).find(u => u.id === notification.userId);
+    if ((person?.accountStatus ?? 'active') !== 'active'
+      || !supplierCanWork(store, shopId)
+      || !activeShopMemberIds(store, shopId).includes(notification.userId)
+      || (store.shopTeamMemberSettings || []).some(m => m.shopId === shopId && m.userId === notification.userId && m.jobAlerts === false)) return false;
+  }
   if (notification.type === 'shop_express_offer') {
     const order = store.orders?.find(order => order.id === notification.orderId);
     if (!order || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
@@ -50,7 +69,7 @@ export function deviceAcceptsNotification(store, device, notification, at) {
   if (notification.type === "dispatch_available"
       && (!availableDispatch((store.orders || []).find(order => order.id === notification.orderId), store)
         || !riderOfferVisible((store.orders || []).find(order => order.id === notification.orderId), notification.userId, at || new Date().toISOString()))) return false;
-  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at)) return false;
+  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at || undefined)) return false;
   // A Play or TestFlight install must not hear about an APK before its store has it, and vice versa.
   if (notification.releaseChannel && installChannelOf(device) !== notification.releaseChannel) return false;
   // A removed membership must not strand the only installed app without the
@@ -84,19 +103,20 @@ export async function enqueueNotificationPushes(
   database,
   store,
   notifications,
+  at = undefined,
 ) {
   let queued = 0;
   const webSubscriptions = notifications.length ? await listWebSubscriptions(database, { userIds: [...new Set(notifications.map(row => row.userId))] }) : [];
   for (const n of notifications) {
     if (n.push === false || !notificationVisible(store, n, n.userId)) continue;
     for (const d of webSubscriptions)
-      if (deviceAcceptsNotification(store, d, n))
+      if (deviceAcceptsNotification(store, d, n, at))
         queued += (await database.query(
           `INSERT INTO notification_push_outbox(notification_id,web_subscription_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
           [n.id, d.id, n.userId],
         ))?.rowCount || 0;
     for (const d of store.deviceTokens || [])
-      if (deviceAcceptsNotification(store, d, n))
+      if (deviceAcceptsNotification(store, d, n, at))
         queued += (
           await database.query(
             `INSERT INTO notification_push_outbox(notification_id,device_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,

@@ -167,6 +167,8 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
     if (status === 'pending' && order.state === 'supplier_assigned' && Date.parse(offer.deadlineAt) <= cutoff) status = 'timed_out';
     if (status === 'timed_out') answerAt = offer.deadlineAt;
     if (!['accepted', 'declined', 'timed_out'].includes(status)) continue;
+    // CEO Q11: an unanswered knock to a closed shop never counts as a missed job or triggers the missed-job pause.
+    if (order.expressOrder?.knock && status === 'timed_out') continue;
     // Historical legacy rows sometimes have no answer timestamp. They still
     // count in acceptance; missing timing evidence earns no speed credit.
     if (answerAt && Date.parse(answerAt) > cutoff) continue;

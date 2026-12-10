@@ -13,7 +13,7 @@ export function staffExpressProjection(express) {
     ...(express.shopExtras ? { shopExtras: structuredClone(express.shopExtras) } : {}),
     // Price history is shop money: work-only teammates never receive it.
     ...(express.priceDiscussion ? { priceDiscussion: (({ priceChanges, ...work }) => work)(express.priceDiscussion) } : {}),
-    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'askPrice', 'fileReplacementResend', 'product', 'pickedUpAt', 'pickupHandover', 'onMyWay',
+    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'askPrice', 'fromKnock', 'fileReplacementResend', 'product', 'pickedUpAt', 'pickupHandover', 'onMyWay',
       'pickupPinIssued', 'pickupPinLocked', 'pickupPinRetryAfter', 'riderPin']),
     // Counter staff take the client's cash at hand-over, so they see that one
     // amount (never shop earnings) and what was recorded.
