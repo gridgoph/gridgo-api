@@ -50,7 +50,23 @@ import { expressRates, expressEvent, expressStatus, assertExpressPaymentSubmissi
 import { expressAskPriceDefaults, expressCheckoutSettings, expressPriceLoweringDefaults, nextExpressCheckoutSettings } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './express-display-settings.js';
 import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
-import { KNOCK_PATH, createKnock, expireKnocks, knockEnabled, knocksDue, readKnock, withdrawKnocks } from './express-knocks.js';
+import {
+  KNOCK_PATH,
+  SHOP_KNOCKS_PATH,
+  SHOP_KNOCK_PATH,
+  SHOP_KNOCK_ACTION_PATH,
+  isKnockRoute,
+  createKnock,
+  expireKnocks,
+  knockEnabled,
+  knocksDue,
+  readKnock,
+  withdrawKnocks,
+  listShopKnocks,
+  readShopKnock,
+  declineShopKnock,
+  acceptShopKnock,
+} from './express-knocks.js';
 import { discussionActive, resolvePriceDiscussion } from './express-price-discussion.js';
 import { routeExpressOrders } from './express-routes.js';
 import { routeOrderTracking, ratingAllowed } from './order-tracker.js';
@@ -389,6 +405,9 @@ import {
   loadDeviceTokenStore,
   loadTesterProgramIdentityStore,
   loadKnockStore,
+  loadShopKnockAuthStore,
+  loadKnockAcceptStore,
+  appendDirectNotifications,
   appendTesterProgramAudit,
   loadNotificationStore,
   loadInboxStore,
@@ -634,6 +653,17 @@ function firstById(rows) {
   return byId;
 }
 
+async function deliverDirectNotifications(deliveryStore, notifications, at = now()) {
+  if (!notifications?.length) {
+    await realtimeTransport.enqueue(deliveryStore, []);
+    return;
+  }
+  await appendDirectNotifications(database, notifications);
+  const queued = await enqueueNotificationPushes(database, deliveryStore, notifications, at);
+  if (queued > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
+  await realtimeTransport.enqueue(deliveryStore, notifications);
+}
+
 function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
@@ -648,7 +678,7 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
     const previousIds = originalNotificationIds(store);
     const created = store.notifications.filter(notification => !previousIds.has(notification.id));
     await saveStore(database, store);
-    const queued = await enqueueNotificationPushes(database, store, created);
+    const queued = await enqueueNotificationPushes(database, store, created, now());
     if (queued > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
     await realtimeTransport.enqueue(store, created);
     return;
@@ -789,21 +819,37 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
     const o=n.orderId&&ordersById.get(n.orderId);
     if(o?.groupOrder&&n.userId===o.clientId&&(!n.appRole||n.appRole==='client')&&['express_order','order_supplier_accepted','order_assignment_changed','order_receipt_ready','order_rate_reminder'].includes(n.type))n.push=false;
   }
-  // A client who sends an Express job to any shop ends their waiting knocks
-  // in this transaction (CEO answer Q8; docs/EXPRESS_API.md#knock-a-closed-shop).
+  // A client who sends an Express job to any shop (or whose account is removed)
+  // ends their waiting knocks in this transaction (CEO answer Q8; docs/EXPRESS_API.md#knock-a-closed-shop).
   // Switch off: no statement (a knock left waiting ends by the sweep).
-  const knockClients = originalDomainStore(store) && knockEnabled(store.settings) ? [...new Set((store.orders || []).filter(order => order.orderType === 'express'
-    && order.clientId && !before.has(order.id)).map(order => order.clientId))] : [];
-  for (const knock of await withdrawKnocks(database, knockClients, now())) {
+  const previousUsers = new Map((originalDomainStore(store)?.users || []).map(user => [user.id, user]));
+  const knockClients = originalDomainStore(store) && knockEnabled(store.settings) ? [...new Set([
+    ...(store.orders || []).filter(order => order.orderType === 'express' && order.clientId && !before.has(order.id)).map(order => order.clientId),
+    ...(store.users || []).filter(user => user.accountStatus === 'removed' && previousUsers.get(user.id)?.accountStatus !== 'removed').map(user => user.id),
+  ])] : [];
+  const withdrawnKnocks = await withdrawKnocks(database, knockClients, now());
+  for (const knock of withdrawnKnocks) {
     audit(store, { actor: { role: 'system' }, action: 'express_knock.withdrawn', entityType: 'express_knock', entityId: knock.id,
       detail: { supplierId: knock.supplier_id, status: 'withdrawn' } });
+  }
+  if (withdrawnKnocks.length) {
+    const withdrawnShops = [...new Set(withdrawnKnocks.map(knock => knock.supplier_id))];
+    const { rows: memberRows } = await database.query(
+      `SELECT DISTINCT user_id FROM (
+         SELECT user_id FROM shop_memberships WHERE shop_id = ANY($1::text[]) AND status = 'active'
+         UNION
+         SELECT user_id FROM user_role_memberships WHERE user_id = ANY($1::text[]) AND role = 'supplier'
+       ) members`,
+      [withdrawnShops],
+    );
+    queueInvalidate(store, { resource: 'notifications', userIds: memberRows.map(row => row.user_id) });
   }
   const previousNotificationIds = originalNotificationIds(store);
   const createdNotifications = (store.notifications || []).filter(
     (notification) => !previousNotificationIds.has(notification.id),
   );
   await saveStore(database, store);
-  const queuedPushes = await enqueueNotificationPushes(database,store,createdNotifications);
+  const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
 }
@@ -3045,6 +3091,61 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (req.gridgoKnockOff) return send(res, 404, { error: 'not_found' });
+    if (req.gridgoKnockSettings && (pathname === SHOP_KNOCKS_PATH || SHOP_KNOCK_PATH.test(pathname) || SHOP_KNOCK_ACTION_PATH.test(pathname))) {
+      // Knock, shop side (pieces S3 & S4; docs/EXPRESS_API.md#knock-a-closed-shop).
+      // Owner and active staff/managers may list, read, decline and accept;
+      // never loads the complete domain store.
+      res.setHeader('Cache-Control', 'private, no-store');
+      const actionMatch = SHOP_KNOCK_ACTION_PATH.exec(pathname);
+      const detailMatch = !actionMatch ? SHOP_KNOCK_PATH.exec(pathname) : null;
+      const expectedMethod = actionMatch ? 'POST' : 'GET';
+      if (req.method !== expectedMethod) return send(res, 405, { error: 'method_not_allowed' });
+      const verified = await verifiedClerkClaimsFor(req);
+      const authStore = await timeRequestPhase('load', () => loadShopKnockAuthStore(database, verified?.claims?.sub || null));
+      const auth = await authenticateRequest(req, authStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      let user;
+      try { user = requestActor(req, authStore, auth.user, req.headers['x-gridgo-role']); }
+      catch (error) {
+        if (error && Number.isInteger(error.status) && error.code) return sendDomainError(res, error);
+        throw error;
+      }
+      if (!user || user.role !== 'supplier' || !supplierCanWork(authStore, user.id)) {
+        return send(res, 403, { error: 'forbidden', message: 'Active shop access is required.' });
+      }
+      const at = now();
+      if (pathname === SHOP_KNOCKS_PATH) {
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam == null ? 50 : Number(limitParam);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) return send(res, 400, { error: 'invalid_limit' });
+        return send(res, 200, await listShopKnocks(database, { supplierId: user.id, at, limit }));
+      }
+      let decoded;
+      try { decoded = decodeURIComponent((actionMatch || detailMatch)[1]); } catch { return send(res, 404, { error: 'knock_not_found' }); }
+      if (!decoded || decoded.includes('\0') || decoded.length > 200) return send(res, 404, { error: 'knock_not_found' });
+      if (detailMatch) {
+        return send(res, 200, await readShopKnock(database, { id: decoded, supplierId: user.id, at }));
+      }
+      const body = await readBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length > 0) {
+        return send(res, 400, { error: 'invalid_request' });
+      }
+      if (actionMatch[2] === 'decline') {
+        return send(res, 200, await declineShopKnock(database, {
+          id: decoded, user, at, createId: id, onNotifications: deliverDirectNotifications,
+        }));
+      }
+      return send(res, 201, await acceptShopKnock(database, {
+        id: decoded,
+        user,
+        at,
+        createId: id,
+        loadAcceptStore: params => timeRequestPhase('load', () => loadKnockAcceptStore(database, params)),
+        save,
+      }));
+    }
     if (req.gridgoKnockSettings) {
       // Knock (docs/EXPRESS_API.md#knock-a-closed-shop), switch on (dispatchRequest
       // checked it). A scoped read of one draft and one shop; the create runs
@@ -3074,7 +3175,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         const at = now();
         const result = await createKnock(database, { client, body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
-          loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })) });
+          loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })),
+          onNotifications: deliverDirectNotifications });
         return send(res, 201, result);
       } catch (error) {
         if (error?.code === '23505') return send(res, 409, { error: 'knock_too_soon', message: 'knock_too_soon' });
@@ -9364,9 +9466,9 @@ function dispatchRequest(req, res, expectContinue = false) {
       });
     return;
   }
-  if (pathname === "/express/knocks" || KNOCK_PATH.test(pathname)) {
-    // Knock is behind its release switch: off, both routes are 404 and
-    // nothing else is read. On, the create joins the domain transaction.
+  if (isKnockRoute(pathname)) {
+    // Knock is behind its release switch: off, every client and shop route is
+    // 404 and nothing else is read. On, mutations join the domain transaction.
     void database.query("SELECT settings FROM platform_settings WHERE singleton")
       .then(({ rows }) => {
         const settings = rows[0]?.settings || {};
@@ -9562,7 +9664,9 @@ async function sweepExpressAcceptFirst() {
   try {
     // Knocks end at exactly their wait (docs/EXPRESS_API.md#knock-a-closed-shop).
     try {
-      if (await knocksDue(database, now())) await enqueueMutation(() => expireKnocks(database, now()));
+      if (await knocksDue(database, now())) {
+        await enqueueMutation(() => expireKnocks(database, now(), { id, onNotifications: deliverDirectNotifications }));
+      }
     } catch (error) { console.warn(`express knock expiry failed: ${error?.code || 'unavailable'}`); }
     if (!await acceptFirstWorkDue(database, now())) return;
     await enqueueMutation(async () => {

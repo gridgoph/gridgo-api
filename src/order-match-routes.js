@@ -91,7 +91,7 @@ import {
   deadlineDays,
   matchShop,
   multiplyMinor,
-  projectListingGroup, listingTiming,
+  projectListingGroup, projectKnockFinish, listingTiming,
   validatePreferenceRanking,
 } from "./order-match.js";
 import {
@@ -1241,7 +1241,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1470,8 +1470,10 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   // Snapshot the same queue/calendar projection used by matching and the cart,
   // before adding this order's own jobs to the committed queue.
   const [job] = jobs;
-  const projection = offeredProjection && offeredGroupProjection(store, cart, cartLines, at)
-    ? offeredProjection : projectListingGroup(store, cartLines, { now: at, deadline: order.deadline }).projection;
+  const projection = knock
+    ? projectKnockFinish(store, job.supplierId, cartLines, at).projection
+    : offeredProjection && offeredGroupProjection(store, cart, cartLines, at)
+      ? offeredProjection : projectListingGroup(store, cartLines, { now: at, deadline: order.deadline }).projection;
   if (order.deadline && !fitsDeadline(projection, order.deadline)) {
     fail(409, "deadline_not_met", "This cart can no longer make the requested deadline; match again.", { lineIds: cartLines.map(line => line.id) });
   }
@@ -1813,16 +1815,16 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
   notifyAdmins(store, "sample_batch_ordered", "Batch ordered from an approved sample", order, `sample_batch_ordered:${draft.id}`, { createId, at });
 }
 
-export function checkoutBasket(store, user, cart, body, createId, at, req) {
+export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null } = {}) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
     const minimum=lines[0]?.expressPrint?.deliveryMinimumMinor;
-    if(cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
+    if(!knock&&cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
       fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
     }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
-    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType},at).find(s=>s.supplierId===lines[0]?.supplierId);
+    const shop=expressShopList(store,user,{location:cart.expressLocation,fulfillmentMode:cart.fulfillmentMode,productType,includeClosed:Boolean(knock)},at).find(s=>s.supplierId===lines[0]?.supplierId);
     if(!shop || lines.some(line=>!line.expressPrint || !shop.catalogItemIds.includes(line.catalogItemId) || line.supplierId!==shop.supplierId)) fail(409,'express_shop_unavailable','Choose an open Express shop.');
     const permission=lines[0]?.expressPrint?.selection;
     if(permission) {
@@ -1831,7 +1833,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
       fastestPermittedPrinter({shops:[{...shop,zone:{...shop.zone,code:({nearby:'A',away:'B',long_distance:'C'})[distanceZoneForDistance(distance,store.settings).key]||null},
         deliveryFareMinor:deliveryFeeForDistance(distance,store.settings)}]},permission.fareLimit);
     }
-    assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
+    if(!knock)assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
     for(const line of lines) {
       const item=store.catalogItems.find(row=>row.id===line.catalogItemId);
       if(!isDeepStrictEqual(documentPagesFor(store,line.expressPrint?.productType==='plans'?{...item,pricingUnit:'per_page'}:item,line,undefined,{required:true}),line.documentPages)) fail(409,'express_preview_required','The detected pages changed. Review a new draft.');
@@ -1870,7 +1872,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
   }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
   if (groups.length < 2) {
-    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary });
+    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
     if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, [store.orders.find(o => o.id === result.order.id)], { id: createId, at });
     if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: [result.order.id], amountMinor: plan.voucherDiscountMinor });
@@ -1886,6 +1888,10 @@ export function checkoutBasket(store, user, cart, body, createId, at, req) {
       result.order = publicMatchedOrder(store, placed);
     }
     if (placed.expressOrder?.acceptFlow === 2) {
+      if (knock) {
+        placed.expressOrder.knock = { id: knock.id, supplierId: knock.supplierId };
+        placed.expressOrder.routing.shopsPerRound = 1;
+      }
       assertAcceptFirstPayable(store, placed, user, at);
       beginAcceptFirst(store, placed, { at, createId });
       result.order = publicMatchedOrder(store, placed);
@@ -2977,8 +2983,8 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    return line;
  });
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null}={}) {
- const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null}={}) {
+ const minimum=allowClosedKnock?0:(body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings));
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
  if(!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400,'invalid_fulfillment_mode','Choose pickup or delivery.');
@@ -3000,14 +3006,39 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
   return createExpressDraft(store,user,{...body,selection:undefined,supplierId:choice.supplierId},id,at,{mode:'just_print_it',fareLimit:body.fareLimit});
  }
  // A printer-list read passes this same list, built once for all its cards.
- const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType,acceptFirst},at)).find(s=>s.supplierId===body.supplierId);
+ const shop=askPriceShop ?? (shopRows ?? expressShopList(store,user,{location:matchingPoint,fulfillmentMode:body.fulfillmentMode,productType,acceptFirst,includeClosed:allowClosedKnock},at)).find(s=>s.supplierId===body.supplierId);
  if(!shop)fail(409,'express_shop_unavailable','Choose an open Express shop.');
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
  const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop});
- assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
- const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+ if(allowClosedKnock&&Number.isSafeInteger(knockListPriceMinor)) {
+  const current=lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0);
+  if(current!==knockListPriceMinor) {
+   if(Array.isArray(knockPricingSnapshot)&&knockPricingSnapshot.length===lines.length) {
+    lines.forEach((line,index)=>{
+     const snap=knockPricingSnapshot[index];
+     if(snap?.pagePricing) {
+      line.expressPrint.pagePricing=structuredClone(snap.pagePricing);
+      if(Number.isSafeInteger(snap.rateMinor))line.expressPrint.rateMinor=snap.rateMinor;
+     } else if(Number.isSafeInteger(snap?.rateMinor)) {
+      delete line.expressPrint.pagePricing;
+      line.expressPrint.rateMinor=snap.rateMinor;
+     }
+     expressLinePrice(line);
+    });
+   } else if(lines.length===1&&!lines[0].expressPrint.pagePricing) {
+    const units=(lines[0].documentPages?.printed||1)*lines[0].quantity;
+    if(units>0&&knockListPriceMinor%units===0) {
+     lines[0].expressPrint.rateMinor=knockListPriceMinor/units;
+     expressLinePrice(lines[0]);
+    }
+   }
+   if(lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0)!==knockListPriceMinor)fail(409,'knock_price_changed');
+  }
+ }
+ if(!allowClosedKnock)assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
+ const deliveryMinimumMet=allowClosedKnock||cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
  if(!quoteOnly&&!askPriceShop&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
  if(askPriceShop)return {cart,lines};
  store.carts.push(cart);store.cartLines.push(...lines);
@@ -3023,7 +3054,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
   fail(409,'home_printer_order_limit','Home printers take orders up to the manual payment limit.');
  }
  delete quote.voucherGroups; delete quote.downpaymentPercent;
- shop.readyAt=projectListingGroup(store,lines,{now:at}).projection.promiseBy;
+ shop.readyAt=(allowClosedKnock?projectKnockFinish(store,shop.supplierId,lines,at):projectListingGroup(store,lines,{now:at})).projection.promiseBy;
  return {status:201,body:{cartId:cart.id,confirmation:expressConfirmation(cart,lines),paymentTiming:acceptFirst||lines.some(({ expressPrint: print })=>expressProductSettings(print.productType,print.paper).requiresManualSelection)?'after_acceptance':'checkout',
   ...(acceptFirst?{acceptFirst:true}:{}),quote,shop,printPreview:lines.map(l=>publicExpressPrint(l.expressPrint))},mutated:true};
 }

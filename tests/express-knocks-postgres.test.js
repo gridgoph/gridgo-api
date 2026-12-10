@@ -268,8 +268,15 @@ test('a knock expires at exactly its wait, in the sweep and in the read', { skip
   assert.deepEqual([row.status, new Date(row.closed_at).toISOString()], ['expired', end]);
   const audit = (await db.query("SELECT action, actor_role FROM audit_log WHERE action='express_knock.expired'")).rows;
   assert.deepEqual(audit, [{ action: 'express_knock.expired', actor_role: 'system' }]);
-  // No notice exists for an expired knock (its wording is not approved yet).
-  assert.equal((await db.query("SELECT count(*)::int AS n FROM notifications WHERE type LIKE '%knock%'")).rows[0].n, 0);
+  // CEO Q11: an expired knock tells the client using the approved words.
+  const answers = (await db.query("SELECT user_id, type, data->>'title' AS title, data->>'body' AS body, data->>'knockStatus' AS knock_status FROM notifications WHERE type='express_knock_answer'")).rows;
+  assert.deepEqual(answers, [{
+    user_id: 'client',
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+    knock_status: 'expired',
+  }]);
   assert.equal(await db.transaction(() => expireKnocks(db, end)), 0);
 });
 
@@ -371,7 +378,16 @@ test('HTTP: the accept-first sweep ends a knock whose wait is over', { skip }, a
 test('the client\'s answer notices use the approved words, and push data stays the allowlist', () => {
   assert.deepEqual(knockAnswerNotice({ status: 'accepted', shopName: 'Dara Blueprint' }), { type: 'express_knock_answer', title: 'Dara Blueprint can take it', body: '' });
   assert.deepEqual(knockAnswerNotice({ status: 'declined', shopName: 'Dara Blueprint' }), { type: 'express_knock_answer', title: "Dara Blueprint can't take it today", body: '' });
-  assert.equal(knockAnswerNotice({ status: 'expired', shopName: 'Dara Blueprint' }), null);
+  assert.deepEqual(knockAnswerNotice({ status: 'expired', shopName: 'Dara Blueprint' }), {
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+  });
+  assert.deepEqual(knockAnswerNotice({ status: 'missed', shopName: 'Dara Blueprint' }), {
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+  });
   assert.equal(knockAnswerNotice({ status: 'withdrawn', shopName: 'Dara Blueprint' }), null);
   const notice = { id: 'ntf_1', userId: 'client', appRole: 'client', at: AT, read: false, knockId: 'knk_secret', ...knockAnswerNotice({ status: 'declined', shopName: 'Dara Blueprint' }) };
   const message = pushMessageFor(notice);

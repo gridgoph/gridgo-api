@@ -16,7 +16,7 @@ export function apnsPayload(message) {
     aps: {
       alert: { title: message.title, body: message.body },
       sound: message.sound || "default",
-      ...(message.category === "gridgo_express_offer" ? { category: message.category } : {}),
+      ...(["gridgo_express_offer", "gridgo_express_knock"].includes(message.category) ? { category: message.category } : {}),
     },
     ...message.data,
   };

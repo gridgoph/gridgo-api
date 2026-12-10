@@ -232,6 +232,7 @@ export function stateOccurrence(order) {
 export function clientNotificationDraft(order) {
   if (order?.groupOrder) return null;
   if (!order?.clientId || !order.id || !order.state) return null;
+  if (order.state === 'cancelled' && order.expressOrder?.knock && ['knock_missed', 'knock_declined'].includes(order.expressOrder?.reroute?.reason)) return null;
   const collecting = order.fulfillmentMode === "pickup";
   const expressPickup = collecting && order.orderType === "express";
   const copy = resolveCopy(

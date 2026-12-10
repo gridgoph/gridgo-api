@@ -1405,16 +1405,36 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
       await read('order_basket_groups', 'WHERE basket_id = $1', [subjectId]);
       orderIds.push(...loaded.order_basket_groups.map(row => row.order_id));
     }
+    const knockNotes = loaded.notifications.filter(row => row.type === 'express_knock');
+    const knockShopIds = [...new Set(knockNotes.map(row => row.data?.shopId || row.user_id).filter(Boolean))];
+    const knockIds = [...new Set(knockNotes.flatMap(row => [row.data?.knockId, ...(Array.isArray(row.data?.knockIds) ? row.data.knockIds : [])]).filter(Boolean))];
+    if (knockShopIds.length) {
+      await readIdentity(graph, [...new Set([...userIds, ...knockShopIds])]);
+    }
     await readNotificationContext(database, graph, { orderIds, caseIds, activeRiderIds: activeRiders ? userIds : [] });
     const ownerIds = [...new Set([...loaded.users.map(row => row.id), ...loaded.supplier_catalog_items.map(row => row.supplier_id), ...loaded.supplier_services.map(row => row.supplier_id)])];
     await read('users', 'WHERE id = ANY($1::text[])', [ownerIds]);
     const demandShops = loaded.notifications.filter(row => row.type === 'printer_demand').map(row => row.data?.shopId || row.user_id);
     const pendingDemandShops=demandShops.filter(id=>loaded.approval_cases.some(c=>c.user_id===id&&c.kind==='supplier'&&c.status==='pending'));
     if(pendingDemandShops.length)await readCatalogueGraph(graph,ownerIds,{supplierIds:pendingDemandShops,ratings:false});
-    if (demandShops.length) await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [demandShops]);
+    const profileShops = [...new Set([...demandShops, ...knockShopIds])];
+    if (profileShops.length) await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [profileShops]);
     const seasonIds = loaded.notifications.map(row => row.data?.seasonWindowId).filter(Boolean);
     if (seasonIds.length) await read('season_windows', 'WHERE id = ANY($1::text[])', [seasonIds]);
     const store = graph.finish();
+    if (knockShopIds.length) {
+      const { rows: knockRows } = await database.query(
+        `SELECT id, supplier_id, status, expires_at FROM express_knocks
+         WHERE id = ANY($1::text[]) OR (supplier_id = ANY($2::text[]) AND status = 'waiting')`,
+        [knockIds, knockShopIds],
+      );
+      store.expressKnocks = knockRows.map(row => ({
+        id: row.id,
+        supplierId: row.supplier_id,
+        status: row.status,
+        expiresAt: new Date(row.expires_at).toISOString(),
+      }));
+    }
     if (subjectId) await attachOrderRemovalContext(database, store, { subjectId });
     return store;
   });
@@ -2805,7 +2825,8 @@ export async function loadKnockStore(database, clientId, { cartId, supplierId, a
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
     await readIdentity(graph, [clientId]);
-    await read('shop_memberships', 'WHERE user_id=$1', [clientId]);
+    await read('shop_memberships', 'WHERE user_id=$1 OR shop_id=$2', [clientId, supplierId]);
+    await read('shop_team_member_settings', 'WHERE shop_id=$1', [supplierId]);
     await read('client_carts', 'WHERE id=$1 AND client_id=$2', [cartId, clientId]);
     if (loaded.client_carts.length) await read('client_cart_lines', 'WHERE cart_id=$1', [cartId]);
     const artwork = loaded.client_cart_lines.map(row => row.artwork_file_id).filter(Boolean);
@@ -2837,8 +2858,201 @@ export async function loadKnockStore(database, clientId, { cartId, supplierId, a
       await read('files', `WHERE file_id=ANY($1::text[]) OR (owner_id=$2 AND purpose='verification_document' AND state='ready')`, [media, supplierId]);
     } else await read('files', 'WHERE file_id=ANY($1::text[])', [media]);
     await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    const adminRows = (await database.query(
+      `SELECT user_id FROM user_role_memberships WHERE role IN ('ops_admin','super_admin')`,
+    )).rows;
+    const people = [...new Set([
+      ...loaded.users.map(row => row.id),
+      ...loaded.shop_memberships.map(row => row.user_id),
+      ...adminRows.map(row => row.user_id),
+    ])];
+    await readIdentity(graph, people, { recoveryOnly: true });
+    const pushTargets = [...new Set([
+      supplierId,
+      ...loaded.shop_memberships.filter(row => row.shop_id === supplierId).map(row => row.user_id),
+      ...adminRows.map(row => row.user_id),
+    ])];
+    await read('device_tokens', 'WHERE user_id=ANY($1::text[])', [pushTargets]);
     return graph.finish();
   });
+}
+
+/** Scoped auth and shop-team graph for /me/knocks* routes (never loads the full store). */
+export async function loadShopKnockAuthStore(database, clerkSubject) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('platform_settings', 'WHERE singleton');
+    if (!clerkSubject) return graph.finish();
+    await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
+    const userId = loaded.users[0]?.id;
+    if (!userId) return graph.finish();
+    await read('shop_memberships', 'WHERE user_id=$1', [userId]);
+    await read('shop_team_member_settings', 'WHERE user_id=$1', [userId]);
+    await read('shop_worker_sessions', 'WHERE user_id=$1', [userId]);
+    const pinIds = loaded.shop_worker_sessions.map(row => row.pin_staff_id).filter(Boolean);
+    if (pinIds.length) await read('shop_pin_staff', 'WHERE id=ANY($1::text[])', [pinIds]);
+    const shopIds = [...new Set([userId, ...loaded.shop_memberships.map(row => row.shop_id)])];
+    await readIdentity(graph, shopIds, { recoveryOnly: true });
+    await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [shopIds]);
+    return graph.finish();
+  });
+}
+
+/** Tiny scoped delivery graph for direct Knock notifications (expiry and shop decline). */
+export async function loadKnockNotificationStore(database, { clientIds = [], supplierIds = [] } = {}) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    await read('platform_settings', 'WHERE singleton');
+    if (supplierIds.length) {
+      await read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [supplierIds]);
+      await read('shop_team_member_settings', 'WHERE shop_id=ANY($1::text[])', [supplierIds]);
+    }
+    const adminRows = (await database.query(
+      `SELECT user_id FROM user_role_memberships WHERE role IN ('ops_admin','super_admin')`,
+    )).rows;
+    const people = [...new Set([
+      ...clientIds,
+      ...supplierIds,
+      ...loaded.shop_memberships.map(row => row.user_id),
+      ...adminRows.map(row => row.user_id),
+    ].filter(Boolean))];
+    if (people.length) await readIdentity(graph, people, { recoveryOnly: true });
+    if (supplierIds.length) await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [supplierIds]);
+    const pushTargets = [...new Set([...clientIds, ...adminRows.map(row => row.user_id)].filter(Boolean))];
+    if (pushTargets.length) await read('device_tokens', 'WHERE user_id=ANY($1::text[])', [pushTargets]);
+    return graph.finish();
+  });
+}
+
+/**
+ * Scoped writable graph for POST /me/knocks/:id/accept (piece S4): loads one
+ * client's draft/vouchers/perks/orders, one shop's catalogue/standing/team/queue,
+ * and admins — never the full domain store.
+ */
+export async function loadKnockAcceptStore(database, { clientId, cartId, supplierId, callerUserId, at }) {
+  const graph = readGraph(database), { loaded, read } = graph;
+  await read('zones', '');
+  await read('add_products_services', '');
+  await read('client_carts', 'WHERE client_id=$1', [clientId]);
+  const cartIds = [...new Set([cartId, ...loaded.client_carts.map(row => row.id)].filter(Boolean))];
+  if (cartIds.length) await read('client_cart_lines', 'WHERE cart_id=ANY($1::text[])', [cartIds]);
+  await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
+  await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
+  const artwork = loaded.client_cart_lines.map(row => row.artwork_file_id).filter(Boolean);
+  await read('files', 'WHERE file_id=ANY($1::text[])', [artwork]);
+  const outputs = loaded.files.flatMap(row => (row.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
+  const ownFiles = [...new Set([...artwork, ...outputs])];
+
+  await readCatalogueGraph(graph, [clientId], { supplierIds: [supplierId], ratings: true, recoveryOnly: true, includeShopMedia: false });
+  const home = loaded.supplier_profiles.some(row => row.user_id === supplierId && row.home_printer);
+  const reviewOrderIds = loaded.shop_reviews.map(row => row.order_id).filter(Boolean);
+  const thirtyDaysAgo = new Date(Date.parse(at) - 30 * 86400000).toISOString();
+  const homeFrom = new Date(Date.parse(at) - 7 * 86400000).toISOString();
+  await read('orders', `WHERE client_id=$1
+    OR id=ANY($4::text[])
+    OR (supplier_id=$2 AND (
+      state NOT IN ('draft','cancelled','delivered','issue_window_open','completed','payout_released')
+      OR (data->>'orderType'='express' AND created_at >= $3)
+    ))
+    ${home ? `OR (data #> '{expressOrder,events}' @> $5::jsonb AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(data #> '{expressOrder,events}') e
+      WHERE e->>'state'='accepted' AND e->>'supplierId'=$2
+        AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $6 AND $7))` : ''}`,
+  home
+    ? [clientId, supplierId, thirtyDaysAgo, reviewOrderIds, JSON.stringify([{ state: 'accepted', supplierId }]), homeFrom, at]
+    : [clientId, supplierId, thirtyDaysAgo, reviewOrderIds]);
+
+  const allOrderIds = loaded.orders.map(row => row.id);
+  const ownOrders = loaded.orders.filter(row => row.client_id === clientId).map(row => row.id);
+  if (allOrderIds.length) {
+    await read('order_jobs', 'WHERE order_id=ANY($1::text[])', [allOrderIds]);
+    await read('order_line_items', 'WHERE order_id=ANY($1::text[])', [allOrderIds]);
+  }
+  if (ownOrders.length) {
+    for (const name of ['order_payments', 'order_payment_allocations', 'payout_milestones', 'claims', 'issues',
+      'escalations', 'refund_requests', 'refund_supplier_payouts', 'refund_settlements', 'order_change_requests',
+      'order_change_payments', 'order_change_payouts', 'delivery_pin_payments', 'supplier_invoices', 'order_surveys']) {
+      await read(name, 'WHERE order_id=ANY($1::text[])', [ownOrders]);
+    }
+    const ownLineIds = loaded.order_line_items.filter(row => ownOrders.includes(row.order_id)).map(row => row.id);
+    if (ownLineIds.length) await read('order_line_item_options', 'WHERE order_line_item_id=ANY($1::text[])', [ownLineIds]);
+    const refundIds = loaded.refund_requests.map(row => row.id);
+    if (refundIds.length) {
+      for (const name of ['refund_attempts', 'refund_payments', 'refund_events']) await read(name, 'WHERE request_id=ANY($1::text[])', [refundIds]);
+    }
+  }
+  await read('order_baskets', 'WHERE client_id=$1', [clientId]);
+  if (loaded.order_baskets.length) await read('order_basket_groups', 'WHERE basket_id=ANY($1::text[])', [loaded.order_baskets.map(row => row.id)]);
+
+  const suppliers = [...new Set([supplierId, ...loaded.orders.filter(row => row.client_id === clientId).map(row => row.supplier_id).filter(Boolean)])];
+  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [suppliers]);
+  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
+  await read('supplier_payout_accounts', 'WHERE supplier_id=$1', [supplierId]);
+  await read('supplier_signups', 'WHERE supplier_id=$1', [supplierId]);
+  await read('shop_money_events', "WHERE supplier_id=$1 AND kind IN ('policy','pay_request','pay_confirmed','pay_offset')", [supplierId]);
+
+  await read('client_profiles', 'WHERE user_id=$1', [clientId]);
+  await read('organization_accounts', 'WHERE user_id=$1', [clientId]);
+  await read('founding_testers', 'WHERE client_id=$1', [clientId]);
+  await read('tester_rewards', 'WHERE client_id=$1 OR inviter_id=$1', [clientId]);
+  await read('tester_tracking', 'WHERE client_id=$1', [clientId]);
+  await read('vouchers', 'WHERE client_id=$1', [clientId]);
+  if (loaded.vouchers.length) await read('voucher_campaigns', 'WHERE id=ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
+  await read('voucher_reservations', 'WHERE client_id=$1', [clientId]);
+  await read('voucher_redemptions', 'WHERE client_id=$1', [clientId]);
+  if (loaded.client_carts.length) await read('voucher_cart_choices', 'WHERE id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
+  await readMemberPerkContext(graph, clientId);
+  await read('promotion_settings', "WHERE id='launch'");
+  await read('tester_invites', 'WHERE client_id=$1', [clientId]);
+  await read('promotion_invites', 'WHERE client_id=$1', [clientId]);
+
+  const adminRows = (await database.query(
+    `SELECT user_id FROM user_role_memberships WHERE role IN ('ops_admin','super_admin')`,
+  )).rows;
+  await read('shop_memberships', 'WHERE shop_id=ANY($1::text[]) OR user_id=ANY($2::text[])', [suppliers, [clientId, callerUserId].filter(Boolean)]);
+  await read('shop_team_member_settings', 'WHERE shop_id=$1', [supplierId]);
+  const people = [...new Set([
+    clientId,
+    supplierId,
+    callerUserId,
+    ...suppliers,
+    ...loaded.shop_memberships.map(row => row.user_id),
+    ...adminRows.map(row => row.user_id),
+    ...loaded.shop_reviews.map(row => row.client_id),
+    ...loaded.orders.flatMap(row => [row.client_id, row.supplier_id, row.rider_id]),
+  ].filter(Boolean))];
+  await readIdentity(graph, people, { recoveryOnly: true });
+  await read('shop_memberships', 'WHERE user_id=ANY($1::text[]) OR shop_id=ANY($1::text[])', [loaded.users.map(row => row.id)]);
+
+  const media = [...new Set([...loaded.files.map(row => row.file_id), ...ownFiles, ...loaded.supplier_payout_accounts.map(row => row.qr_file_id)].filter(Boolean))];
+  await read('files', `WHERE file_id=ANY($1::text[])
+    OR (owner_id=$2 AND (data ? 'savedAt' OR data ? 'saveToMyFilesRequestedAt'))
+    OR file_id IN (SELECT file_id FROM file_references WHERE reference_type='order' AND reference_id=ANY($3::text[]))
+    ${home ? "OR (owner_id=$4 AND purpose='verification_document' AND state='ready')" : ''}`,
+  home ? [media, clientId, ownOrders, supplierId] : [media, clientId, ownOrders]);
+  await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+  if (ownOrders.length) {
+    await read('notifications', "WHERE order_id=ANY($1::text[]) AND (type IN ('order_call_incoming','order_ready_for_pickup') OR data ? 'occurrenceKey')", [ownOrders]);
+  }
+  const pushTargets = [...new Set([
+    clientId,
+    supplierId,
+    ...loaded.shop_memberships.filter(row => row.shop_id === supplierId).map(row => row.user_id),
+    ...adminRows.map(row => row.user_id),
+  ])];
+  await read('device_tokens', 'WHERE user_id=ANY($1::text[])', [pushTargets]);
+
+  const store = storeFromRows(loaded, {
+    writable: true,
+    surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null,
+    supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null,
+  });
+  // Re-attach baseline after production-hours synchronization so unchanged
+  // legacy catalog rows never trigger unrelated writes in saveStore.
+  const postSync = rowsFromStore(store);
+  store[BASELINE] = structuredClone(postSync);
+  domainBaselines.set(store, structuredClone(store));
+  return bindClientSaveScope(store, { clientId, allowOrderAppend: true, rawRows: structuredClone(loaded) });
 }
 
 /** The renderer needs only its selected original's immutable source facts. */
@@ -3151,6 +3365,25 @@ export async function appendDirectAudit(database, entry, at) {
   await database.query(`INSERT INTO audit_log(id,at,actor_id,actor_role,action,entity_type,entity_id,order_id,position,data)
     SELECT $1,$2,$3,$4,$5,$6,$7,$8,COALESCE(max(position),-1)+1,$9 FROM audit_log`,
   [id, eventAt, actorId, actorRole, action, entityType, entityId, orderId, data]);
+}
+
+/** Notification rows written straight to their table, for writers outside the store graph. */
+export async function appendDirectNotifications(database, notifications) {
+  if (!notifications?.length) return;
+  if (!database.inWriteTransaction()) throw new Error('Notifications require a write transaction');
+  let nextPosition = Number((await database.query(
+    `SELECT GREATEST(c.row_count, COALESCE((SELECT max(position)+1 FROM notifications), 0)) AS next_position
+     FROM store_collection_counts c WHERE c.name='notifications' FOR UPDATE`,
+  )).rows[0].next_position);
+  for (const item of notifications) {
+    const data = without(item, ['id', 'userId', 'type', 'orderId', 'at', 'createdAt', 'read', 'readAt', 'deletedAt']);
+    await database.query(
+      `INSERT INTO notifications(id,user_id,type,order_id,created_at,read_at,deleted_at,position,data)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [item.id, item.userId, item.type || 'general', item.orderId ?? null, item.at || item.createdAt,
+        item.readAt ?? (item.read ? (item.at || item.createdAt) : null), item.deletedAt ?? null, nextPosition++, data],
+    );
+  }
 }
 
 /** The handlers keep their own existence/party checks, including historical
@@ -3812,10 +4045,11 @@ export async function loadNotificationStore(database, clerkSubject, { lastEventI
       }
       const orderIds = [...new Set(loaded.notifications.map(row => row.order_id).filter(Boolean))];
       const caseIds = [...new Set(loaded.notifications.map(row => row.data?.approvalCaseId).filter(Boolean))];
-      await read('user_role_memberships', 'WHERE user_id = $1', [userId]);
       await read('shop_memberships', 'WHERE user_id = $1', [userId]);
       await read('shop_team_member_settings','WHERE user_id=$1',[userId]);
-      await read('approval_cases', 'WHERE user_id = $1 OR id = ANY($2::text[])', [userId, caseIds]);
+      const roleUserIds = [...new Set([userId, ...loaded.shop_memberships.map(row => row.shop_id)])];
+      await read('user_role_memberships', 'WHERE user_id = ANY($1::text[])', [roleUserIds]);
+      await read('approval_cases', 'WHERE user_id = ANY($1::text[]) OR id = ANY($2::text[])', [roleUserIds, caseIds]);
       if (loaded.users[0].review_data) {
         // Test operations inbox visibility checks each case owner's review mark.
         const owners = loaded.approval_cases.map(row => row.user_id).filter(id => id !== userId);
@@ -4517,6 +4751,7 @@ export async function saveStore(database, store, { tables: only } = {}) {
   finalizeAuditEntries(store, originalDomainStore(store));
   const currentRows = rowsFromStore(store);
   const baselineRows = store[BASELINE] || Object.fromEntries(TABLES.map(({ name }) => [name, []]));
+  const PER_PARENT_POSITIONED = new Set(['order_basket_groups', 'order_payments', 'payout_milestones', 'file_references']);
   const scope = clientSaveScope(store);
   if (scope) {
     for (const table of TABLES) {
@@ -4524,16 +4759,31 @@ export async function saveStore(database, store, { tables: only } = {}) {
       const raw = rowMap(scope.rawRows[table.name], table);
       const before = rowMap(baselineRows[table.name], table);
       let nextPosition;
+      const nextRefPositions = new Map();
       for (const row of currentRows[table.name]) {
         const key = rowKey(row, table.keys), original = raw.get(key);
         if (original) {
           // Hydration uses array indices; SQL must retain the original ordinal.
           row.position = original.position;
           if (before.has(key)) before.get(key).position = original.position;
-        } else if (['notifications', 'audit_log'].includes(table.name) || table.name === 'files' && scope.allowFileAppend) {
-          if (nextPosition === undefined) nextPosition = (await database.query(
-            'SELECT row_count FROM store_collection_counts WHERE name=$1 FOR UPDATE', [table.name])).rows[0].row_count;
+        } else if (['notifications', 'audit_log'].includes(table.name)
+          || (table.name === 'files' && scope.allowFileAppend)
+          || (table.name === 'orders' && scope.allowOrderAppend)) {
+          if (nextPosition === undefined) nextPosition = Number((await database.query(
+            `SELECT GREATEST(c.row_count, COALESCE((SELECT max(position)+1 FROM ${table.name}), 0)) AS next_position
+             FROM store_collection_counts c WHERE c.name=$1 FOR UPDATE`, [table.name])).rows[0].next_position);
           row.position = nextPosition++;
+        } else if (scope.allowOrderAppend && PER_PARENT_POSITIONED.has(table.name)) {
+          if (table.name === 'file_references') {
+            let nextRef = nextRefPositions.get(row.file_id);
+            if (nextRef === undefined) {
+              nextRef = (scope.rawRows.file_references || [])
+                .filter(r => r.file_id === row.file_id)
+                .reduce((m, r) => Math.max(m, r.position), -1) + 1;
+            }
+            row.position = nextRef;
+            nextRefPositions.set(row.file_id, nextRef + 1);
+          }
         } else if (!before.has(key)) throw new Error(`Unsupported scoped append: ${table.name}`);
       }
     }

@@ -1142,11 +1142,11 @@ name, id, point, file or time is returned. The app refetches on open and on the
 
 ### Knock a closed shop
 
-Piece S2 of api#583 (the client side), behind the Super Admin release switch
-`knock` (`{enabled:false}` by default). With it off, both routes answer
+Pieces S2–S4 of api#583 (client side, shop side, and Yes → 60-second accept),
+behind the Super Admin release switch `knock` (`{enabled:false}` by default).
+With it off, every client and shop knock route answers
 `404 {"error":"not_found"}` before anything else is read, and nothing else
-changes. The shop side (its alert, its knock list, Yes and Not today) is a later
-piece; until then a knock waits and ends by expiry or withdrawal.
+changes.
 
 **`POST /express/knocks`** (client app, the closed-shop card on "Who prints it?").
 A signed-in client in good standing, with the client role and no shop context:
@@ -1172,14 +1172,15 @@ min" counters on the phone from these; it never polls. `quantity` is pages for
 documents (pages × copies) and sheets for plans. A home printer's `shopName` is
 its barangay.
 
-What the knock stores: the client (for the limits only), the shop, the draft id,
-the job facts above (product, size, colour, quantity, fulfilment), the shop's own
-list price for the job (its listings priced exactly as the draft builder prices
-an Express draft, without the GRIDGO fee or delivery), and the distance rounded
-up to 100 m (500 m for a home printer) from the draft's point (the drop-off for
-delivery). No needed-by time is stored: Express has none yet (CEO question 7).
-No route returns the client's identity, point, file or address to anyone else,
-and the client never receives the list price.
+What the knock stores: the client (for the limits and order creation only), the
+shop, the draft id, the job facts above (product, size, colour, quantity,
+fulfilment), the shop's own list price and per-line rate snapshot (`pricing_snapshot`)
+for the job (its listings priced exactly as the draft builder prices an Express
+draft, without the GRIDGO fee or delivery), the distance rounded up to 100 m
+(500 m for a home printer) from the draft's point (the drop-off for delivery),
+and `order_id` once accepted. Express jobs always show `"now"` as the needed-by
+label (`needed: "now"`, CEO answer Q7). No route returns the client's identity,
+point, file or address to the shop, and the client never receives the list price.
 
 Refusals, each `{error, message}` plus the fields named:
 
@@ -1235,36 +1236,108 @@ day, and a unique index keeps one waiting knock per client and shop, so a double
 tap makes one knock (the second answers `knock_too_soon`).
 
 **`GET /express/knocks/:id`**: the client who knocked reads `{knock, nextKnockAt,
-knocksLeftToday}` in the same shape. Anyone else gets `404 knock_not_found` (a
-shop or other role `403 membership_required`). The read takes no lock and shows
-`expired` from the exact end of the wait, before the sweep runs.
+knocksLeftToday}` in the same shape (`knock.orderId` is included once accepted).
+Anyone else gets `404 knock_not_found` (a shop or other role `403 membership_required`).
+The read takes no lock and shows `expired` from the exact end of the wait,
+before the sweep runs.
 
-**Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered;
-later pieces), `expired` (no answer by `expiresAt`), `withdrawn` (the client sent
-an Express job to a shop). The accept-first sweep, which already runs every
-second, ends waiting knocks at exactly `expiresAt` (at most 100 a tick): one
-indexed probe while none is due. When an Express order is created for a client, every waiting knock of
-theirs becomes `withdrawn` in the same transaction (CEO answer Q8), whichever
-shop or draft the order came from (by client, not by draft: a knock from a
-second draft ends too). With the switch off this costs no statement; a knock
-left waiting then ends by the sweep. Audit rows `express_knock.created`,
-`.expired` and `.withdrawn` name the knock and the shop, never the client
-(actor role `client` or `system`, no actor id).
+**Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered),
+`expired` (no answer by `expiresAt`), `withdrawn` (the client sent an Express
+job to a shop or closed their account). The accept-first sweep, which already
+runs every second, ends waiting knocks at exactly `expiresAt` (at most 100 a
+tick): one indexed probe while none is due. When an Express order is created for
+a client, every other waiting knock of theirs becomes `withdrawn` in the same
+transaction (CEO answer Q8), whichever shop or draft the order came from (by
+client, not by draft: a knock from a second draft ends too). With the switch off
+this costs no statement; a knock left waiting then ends by the sweep. Audit rows
+`express_knock.created`, `.accepted`, `.declined`, `.expired` and `.withdrawn`
+never expose client identity.
 
-**The client's answer notices** (sent by the shop-side pieces;
-`knockAnswerNotice`): an inbox and push notice of type `express_knock_answer`
-whose title is the approved copy, `<shop> can take it` or
-`<shop> can't take it today`. Push data stays the allowlist (`notificationId`,
-`type`, `at`; `orderId` once an order exists); no knock id, client, location or
-price. A knock that expires unanswered has no approved wording yet: it is
-stored as `expired` and sends no notice.
+**Shop alert (`express_knock`, piece S3)**: when a knock is created, an inbox
+and push notice of type `express_knock` is written to the shop owner and every
+active staff member (including managers) whose `jobAlerts` preference is not
+`false` (CEO answer Q1 B), plus generic `ops_express_knock` rows to `ops_admin`
+and `super_admin` without client identity. All notices for one shop share the
+collapse key `express-knock-<shopId>` (`android.collapse_key`, Android Expo
+`data.tag`, APNs `apns-collapse-id`) so unanswered knocks replace one notice on
+the lock screen:
+
+- **One waiting knock**: title `"A client is knocking: can you take this job?"`,
+  body `"<job summary> · <pick up|delivery> now · <distance> away. You're closed, so only you got this."`,
+  with registered action category `gridgo_express_knock` (Android Expo
+  `data.categoryId`, iOS `aps.category`).
+- **Two or more waiting knocks**: title `"<N> clients are knocking"`, body
+  `"<Plans|Documents|Plans and documents>, <all pick up|all delivery|pick up and delivery>. Open GRIDGO to see each job."`,
+  under the same collapse key and with action buttons dropped (no `category`).
+
+Push `data` stays strictly `{notificationId, type, at}` (never client identity,
+phone, location, file, knock id or price). Before delivery or retry, the push
+outbox rechecks that the knock is still `waiting` and unexpired, the recipient
+is still an active member with `jobAlerts !== false`, and the shop can still
+work; otherwise the push is suppressed.
+
+**Shop knock routes (pieces S3 & S4)** — available to the shop owner and active
+staff/managers (allowed in `staffRouteAllowed`, `x-gridgo-role: supplier`,
+optional `x-gridgo-shop-id`), all behind `knock.enabled` and all using scoped
+queries without loading the complete domain store:
+
+- **`GET /me/knocks`** (`?limit=1..100`, default 50, lock-free): returns
+  `{count, knocks}` for this shop's waiting unexpired knocks, newest first. Each
+  knock contains `{id, status, job, needed: "now", listPriceMinor, distanceMeters, createdAt, expiresAt, answeredAt}`
+  (plus `orderId` when accepted). Both owner and staff see `listPriceMinor`
+  (CEO answer Q1 B). No client name, id, phone, email, location or file details
+  ever appear.
+- **`GET /me/knocks/:id`** (lock-free): returns `{knock}` for this shop in any
+  status (`404 knock_not_found` for another shop). When `status` is `withdrawn`,
+  `knock.statusMessage` is `"This client found another shop"` (CEO answer Q8).
+- **`POST /me/knocks/:id/decline`** ("Not today"): ends a waiting knock as
+  `declined`, writes `express_knock.declined`, notifies the client with
+  `express_knock_answer` (`"<shop> can't take it today"`), charges nothing, and
+  never counts as a missed job. Returns `200 {knock}`. Refusals: `404 knock_not_found`,
+  `409 knock_expired`, `409 knock_withdrawn` (`statusMessage`),
+  `409 knock_already_answered` (`status`, optional `orderId`).
+- **`POST /me/knocks/:id/accept`** ("Yes, I'll take it", piece S4): under the
+  domain lock and row `FOR UPDATE`, loads a scoped single-client + single-shop
+  graph (`loadKnockAcceptStore`) and creates a normal accept-first Express order
+  for **this shop only** (`routing.shopsPerRound: 1`, `expressOrder.fromKnock: true`,
+  no automatic reroute), bypassing `shop_closed` for this order only while the
+  shop stays closed to every other client (CEO answer Q2 A). Pricing uses the
+  knock's `list_price_minor` / `pricing_snapshot` even if the shop later edited
+  its catalog prices; ready time is counted from now (`projectKnockFinish`),
+  never tomorrow's opening. Marks this knock `accepted` with `order_id`,
+  withdraws the client's other waiting knocks in the same transaction, sends
+  `express_knock_answer` (`"<shop> can take it"`, `orderId`) to the client, and
+  returns `201 {knock, orderId, order}` (role-projected via `publicOrderFor`).
+  Two staff accepting concurrently serialize so only one order is created (the
+  second gets `409 knock_already_answered` with `orderId`). The shop then
+  confirms within the normal 60-second window via `POST /orders/:id/express/accept`
+  while still closed.
+
+**Miss or decline during the 60-second window (CEO Q2 A, Q8, Q11)**: if a knock
+order is declined or times out during the 60-second acceptance window, it is
+**never rerouted** to another shop. It closes immediately as `cancelled`
+(`reroute.status: "closed"`, `reroute.reason: "knock_missed" | "knock_declined"`,
+`repickRequired: true`), charges nothing, sends the client `express_knock_answer`
+(without a duplicate `order_cancelled` notice), and **never counts as a missed
+job and never triggers the missed-job pause**.
+
+**The client's answer notices** (`knockAnswerNotice`, type `express_knock_answer`,
+CEO answers Q8 & Q11):
+
+- Accepted: title `"<shop> can take it"`, body `""`, `orderId` set.
+- Declined (knock or 60s order): title `"<shop> can't take it today"`, body `""`.
+- Unanswered (15-min knock expiry or 60s order miss): title `"<shop> didn't answer in time"`,
+  body `"Try another shop or order the regular way. Nothing was charged."`.
+
+Push data stays the allowlist (`notificationId`, `type`, `at`; `orderId` once an
+order exists); no knock id, client, location or price.
 
 `shopName` in a read is the shop's live name, not a snapshot: the client keeps
 reading it on their own knock after the shop is later hidden or suspended.
 
-Apply `1796590000000_express_knocks` before deploying: a new, empty table with
-its own indexes, no change to an existing table (its foreign keys take a brief
-lock on `users` while they are created).
+Apply `1796590000000_express_knocks` and `1796600000000_express_knocks_accept`
+before deploying: additive table and columns (`order_id`, `pricing_snapshot`),
+safe while `knock.enabled` is off.
 
 ### Supplier app and supplier web calls
 

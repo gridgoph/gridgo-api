@@ -25,6 +25,7 @@ import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProdu
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
   expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
  * Accept-first Express (expressOrder.acceptFlow 2). The client sends, the shop has
@@ -391,6 +392,32 @@ function refusal(store, order, { at, id, kind, actorId }) {
     actor: actorId ? { id: actorId, role: 'supplier' } : null });
   // The timeout transition already applied the missed-offer availability policy.
   audit(store, order, kind, { at, id, actorId, detail: { supplierId: order.supplierId } });
+  // CEO Q2 A / Q8 / Q11: a knock order is for this shop only (no reroute). A refusal or
+  // miss closes the request without charge and tells the client using the approved words.
+  if (order.expressOrder.knock) {
+    const profile = (store.supplierProfiles || []).find(p => p.userId === order.supplierId);
+    const shopName = knockShopName(profile);
+    const knockStatus = kind === 'timed_out' ? 'missed' : 'declined';
+    const notice = knockAnswerNotice({ status: knockStatus, shopName });
+    order.expressOrder.repickRequired = true;
+    closeAttempt(store, order, { at, id }, {
+      reason: notice.body || notice.title,
+      reroute: { status: 'closed', at, reason: kind === 'timed_out' ? 'knock_missed' : 'knock_declined' },
+    });
+    for (const recipient of [{ userId: order.clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
+      (store.notifications ||= []).push({
+        id: id('ntf'), at, userId: recipient.userId, appRole: recipient.role,
+        type: recipient.role === 'client' ? notice.type : 'ops_express_knock_closed',
+        orderId: order.id, knockId: order.expressOrder.knock.id, knockStatus,
+        title: recipient.role === 'client' ? notice.title : (kind === 'timed_out' ? 'Knock order missed' : 'Knock order declined'),
+        body: recipient.role === 'client' ? notice.body : 'The closed shop did not accept the knock order. Nothing was charged.',
+        occurrenceKey: `express-knock-order-${knockStatus}:${order.id}:${recipient.userId}:${recipient.role}`,
+        read: false,
+      });
+    }
+    queueOrderInvalidate(store, order, ['orders', 'notifications']);
+    return null;
+  }
   if (order.expressOrder.fileReplacementResend) {
     return openDisagreeChoices(store, order, { at, id }, order.expressOrder.product.requiresManualSelection,
       kind === 'timed_out' ? order.shopAcceptance.deadlineAt : at);

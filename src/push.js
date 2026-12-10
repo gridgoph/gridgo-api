@@ -44,7 +44,7 @@ export const PRODUCTION_NUDGE_SOUND = "notification_alert.mp3";
 const PRODUCTION_NUDGE_TYPES = new Set(["shop_production_inactive", "ops_production_inactive"]);
 
 export function pushPresentation(notification) {
-  if (notification?.type === "shop_express_offer") return { androidChannelId: "gridgo_express", sound: "default" };
+  if (notification?.type === "shop_express_offer" || notification?.type === "express_knock") return { androidChannelId: "gridgo_express", sound: "default" };
   if (PRODUCTION_NUDGE_TYPES.has(notification?.type)) {
     return { androidChannelId: PRODUCTION_NUDGE_CHANNEL_ID, sound: PRODUCTION_NUDGE_SOUND };
   }
@@ -538,6 +538,21 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
     ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
     expiresAt: notification.expiresAt,
   };
+  // Knock (src/express-knocks.js): one grouped notice per shop; single knocks carry actions.
+  if (notification.type === 'express_knock') {
+    const single = notification.knockCount === 1 || (!notification.knockCount && Boolean(notification.knockId));
+    return {
+      title: reviewPrefix + notification.title,
+      body: trimmedString(notification.body),
+      data, ...presentation,
+      collapseKey: `express-knock-${notification.shopId || notification.userId}`,
+      ...(single ? { category: 'gridgo_express_knock' } : {}),
+      ...(Number.isFinite(Date.parse(notification.expiresAt)) ? {
+        ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
+        expiresAt: notification.expiresAt,
+      } : {}),
+    };
+  }
   // Knock answers (src/express-knocks.js): the approved words are the whole notice.
   if (notification.type === 'express_knock_answer') return {
     title: reviewPrefix + notification.title, body: trimmedString(notification.body), data, ...presentation,
@@ -641,17 +656,22 @@ export function assertStrangerSafeMessage(message) {
  * stale-token sweep uses it; nothing reaches the handset.
  */
 export function fcmRequestBody(message, token, { validateOnly = false, platform = null } = {}) {
-  // Expo must present Android Express itself to attach its registered actions.
+  // Expo must present Android Express itself to attach its registered actions
+  // and keep a single knock and its grouped update on the same tray tag.
   // The application body remains the ordinary routing allowlist.
-  if (platform === 'android' && message.category === 'gridgo_express_offer' && message.data?.type === 'shop_express_offer') {
+  if (platform === 'android' && (
+    (message.category === 'gridgo_express_offer' && message.data?.type === 'shop_express_offer')
+    || message.data?.type === 'express_knock'
+  )) {
     return {
       ...(validateOnly ? { validate_only: true } : {}),
       message: { token, data: {
         title: message.title, message: message.body, body: JSON.stringify(message.data),
-        categoryId: 'gridgo_express_offer', channelId: 'gridgo_express', sound: 'default', vibrate: '[0,500,200,500]',
-        // Expo uses `tag` as the tray identity, so the same order replaces its notification.
+        ...(message.category ? { categoryId: message.category } : {}),
+        channelId: 'gridgo_express', sound: 'default', vibrate: '[0,500,200,500]',
+        // Expo uses `tag` as the tray identity, so the same order or shop knock replaces its notification.
         ...(message.collapseKey ? { tag: message.collapseKey } : {}),
-      }, android: { priority: 'high', ...(Number.isFinite(message.ttlSeconds) ? { ttl: `${message.ttlSeconds}s` } : {}) } },
+      }, android: { priority: 'high', ...(message.data?.type === 'express_knock' && message.collapseKey ? { collapse_key: message.collapseKey } : {}), ...(Number.isFinite(message.ttlSeconds) ? { ttl: `${message.ttlSeconds}s` } : {}) } },
     };
   }
   const notification = { title: message.title, body: message.body };
@@ -660,7 +680,7 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
     sound: message.sound || "default",
   };
   const aps = { sound: message.sound || "default" };
-  if (message.category === "gridgo_express_offer") {
+  if (["gridgo_express_offer", "gridgo_express_knock"].includes(message.category)) {
     aps.category = message.category;
     androidNotification.click_action = message.category;
     androidNotification.visibility = "PUBLIC";
