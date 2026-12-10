@@ -615,8 +615,10 @@ re-snapshotted.
   release has none and stays off the Express map until the shop saves it again.
   Existing regular Documents and Plans listings are untouched. Only the
   classification stored at the shop's save counts: a later Operations edit of
-  the service never changes whether a saved listing sells until the shop saves
-  it again, and a listing with no stored classification is regular.
+  the service never changes whether a saved listing sells as Express or regular
+  until the shop saves it again, and a listing with no stored classification is
+  regular. (Boxes no longer on the table stop selling either way:
+  [Prices no longer on the table](#prices-no-longer-on-the-table).)
 - One required option group holds one option per filled box, in table order.
   An option keeps its ID while its box stays filled; a cleared box removes its
   option, and orders already placed keep their frozen lines. Each option's
@@ -669,7 +671,9 @@ rewritten either way.
   as an Ask price listing has), and records `template.expressBoxes`
   (`{<optionKey>: {papers, tiers} | {planType, sizes, tiers}}`): which Express
   rows each box writes, as saved, so a later Operations edit of the service
-  never changes what the saved listing sells until the shop saves again.
+  never changes what the saved listing sells until the shop saves again, except
+  that a box no longer on the table stops selling
+  ([Prices no longer on the table](#prices-no-longer-on-the-table)).
   The shop's and staff item carry `expressPricing`; the audit
   `template_product.save` detail carries it too.
 - **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
@@ -877,6 +881,35 @@ ordinary listing routes (Owner and Manager alike, switch on or off) answer
 
 The same routes still change the name, description, visibility (`active`),
 photos, accepted files, prep steps, ready time and rush (`speedTiers`).
+
+### Prices no longer on the table
+
+Decided 8 December 2026 (gridgo-supplier#347, answer 2). A saved box is
+**no longer on the table** when the listing's service, as it stands now, cannot
+show it: Operations (or a seed revision) removed its row, column or sheet size,
+or the service is hidden (`active: false`), back to SOON, or has no table. This
+is the shop app's rule: a saved `optionKey` that is not one of the current
+table's `<row>.<column>[.<extra>]` keys.
+
+- **Clients never see, match on or pay such a box.** Every client read goes
+  through the approved catalogue view, which drops the box's option, so the
+  listing, shop pages, "from" price, quotes, carts, matching and checkout (a
+  cart line already on it is refused like any withdrawn option) all skip it.
+  On an Express table it also drops the Express rows that box wrote: the map,
+  cards, drafts and checkout offer only the other boxes.
+- **A listing with no box left reads as unavailable**, not priced: not on the
+  catalogue (`404`), shop pages, matches or the Express map (its option group
+  is empty).
+- **The shop keeps every saved price.** `GET /me/template-products/:id`
+  `prices`, `/me/catalog-items` and staff reads are unchanged, so the app can
+  show "No longer on the table: … Contact GRIDGO support to change these
+  prices." The next table save drops the box (the app does not send it); if
+  Operations puts the row or column back first, the box sells again.
+- Nothing is rewritten: no option, price, Express row or snapshot changes, and
+  orders already placed keep their frozen lines. Extras (addon groups) and
+  other listings are never affected.
+- Each catalogue read of an Add products listing loads its service row in the
+  same query, so a scoped read never judges a box without its table.
 
 ### New fields on the listing
 

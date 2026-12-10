@@ -2,6 +2,7 @@ import { inheritShopMoneyDeadlines } from './shop-money-policy.js';
 /** Approved composite snapshots isolate supplier drafts from every client price path. */
 import { canonicalColourPricing } from './colour-pricing.js';
 import { inheritQuoteViewer } from './quote-listings.js';
+import { withoutOrphanedBoxes } from './add-products-orphans.js';
 export const CATALOG_REVIEW_TABLES = [
   "catalogItems", "catalogOptionGroups", "catalogOptions", "catalogItemPhotos",
   "catalogPriceTiers", "catalogSpeedTiers", "catalogItemFileFormats",
@@ -70,13 +71,23 @@ export function retainApprovedPhotos(store, item) {
 }
 
 const APPROVED_VIEW = Symbol("approvedCatalogView");
-export function approvedCatalogView(store) {
-  if (store[APPROVED_VIEW]) return store;
-  const revisions = (store.catalogItems || []).filter(item => item.approvedSnapshot);
-  if (!revisions.length) return store;
+function catalogView(store) {
   const view = inheritQuoteViewer(store, { ...store, [APPROVED_VIEW]: true });
   inheritShopMoneyDeadlines(store, view);
   for (const key of CATALOG_REVIEW_TABLES) view[key] = [...(store[key] || [])];
+  return view;
+}
+
+/**
+ * What clients see: approved versions of listings under review, without the
+ * Add products prices the current table can no longer show
+ * (src/add-products-orphans.js).
+ */
+export function approvedCatalogView(store) {
+  if (store[APPROVED_VIEW]) return store;
+  const revisions = (store.catalogItems || []).filter(item => item.approvedSnapshot);
+  if (!revisions.length) return withoutOrphanedBoxes(store, catalogView);
+  const view = catalogView(store);
   for (const draft of revisions) {
     const snapshot = draft.approvedSnapshot;
     const item = { ...snapshot.item, reviewStatus: "approved" };
@@ -96,5 +107,5 @@ export function approvedCatalogView(store) {
       }));
     }
   }
-  return view;
+  return withoutOrphanedBoxes(view, (own) => own);
 }
