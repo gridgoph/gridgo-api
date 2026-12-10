@@ -5523,14 +5523,23 @@ test("release tracks: production installs never hear testing notices, and each t
       devices: ["dev_prod", "dev_oldbuild", "dev_both_prod", "dev_anon_prod"], users: ["user_prod", "user_oldbuild", "user_both"],
       title: "GRIDGO Rider 1.0.115 is on the Play Store", track: "production", storeTarget: "play_store",
     }, "/firstmate/release-announcements");
-    // Closed testing 121: only installs whose build production never carried. A
+    // Production was then promoted to 118 in the store and nothing recorded it.
+    // A testing notice must now say where production is, or it is refused: a
+    // stale record would count the production phone on 118 as a tester.
+    await database.query("UPDATE device_tokens SET data = data || '{\"buildNumber\":118}' WHERE id = 'dev_prod'");
+    for (const body of [{ channel: "play" }, { channel: "play", track: "alpha", buildNumber: 121 },
+      { channel: "play", track: "alpha", buildNumber: 121, storeTracks: [{ track: "alpha", carriedBuild: 121, availableBuild: 121 }] }]) {
+      const refused = await post({ app: "rider", version: "1.0.121", ...body }, "/firstmate/release-announcements", "firstmate-test-secret");
+      assert.deepEqual([refused.status, refused.body], [400, { error: "invalid_release_announcement" }], JSON.stringify(body));
+    }
+    assert.equal((await database.query("SELECT count(*)::int AS count FROM release_announcements WHERE version='1.0.121'")).rows[0].count, 0);
+    // Closed testing 121 with the store's state: only installs whose build production never carried. A
     // two-phone account gets one inbox row, pushed only to the tester phone.
-    await expectNotice({ app: "rider", version: "1.0.121", ...play("alpha", 121, [115, 115], [121, 121]) }, {
+    await expectNotice({ app: "rider", version: "1.0.121", ...play("alpha", 121, [118, 118], [121, 121]) }, {
       devices: ["dev_tester", "dev_both_tester", "dev_anon_tester"], users: ["user_tester", "user_both"],
       title: "GRIDGO Rider 1.0.121 is ready for Play testers", track: "alpha", storeTarget: "play_store",
     });
-    // The tooling that predates tracks: same safe audience from the recorded tracks.
-    await expectNotice({ app: "rider", version: "1.0.122", channel: "play" }, {
+    await expectNotice({ app: "rider", version: "1.0.122", ...play("alpha", 122, [118, 118], [122, 122]) }, {
       devices: ["dev_tester", "dev_both_tester", "dev_anon_tester"], users: ["user_tester", "user_both"],
       title: "GRIDGO Rider 1.0.122 is ready for Play testers", track: "alpha", storeTarget: "play_store",
     });
@@ -5544,14 +5553,16 @@ test("release tracks: production installs never hear testing notices, and each t
     // A stale snapshot never lowers what a track has carried or made available.
     assert.equal((await post({ app: "rider", version: "1.0.124", ...play("alpha", 124, [110, 110], [124, 124]) })).status, 200);
     assert.deepEqual((await database.query("SELECT track, carried_build, available_build FROM release_store_tracks WHERE app='rider' AND channel='play' ORDER BY track")).rows,
-      [{ track: "alpha", carried_build: 124, available_build: 124 }, { track: "production", carried_build: 121, available_build: 115 }]);
+      [{ track: "alpha", carried_build: 124, available_build: 124 }, { track: "production", carried_build: 121, available_build: 118 }]);
 
     // iOS: the App Store reaches every iPhone below it; TestFlight only builds the App Store never carried.
     await expectNotice({ app: "rider", version: "1.0.41", channel: "ios", track: "app_store", buildNumber: 41,
       storeTracks: [{ track: "app_store", carriedBuild: 41, availableBuild: 41 }, { track: "testflight", carriedBuild: 42, availableBuild: 42 }] }, {
       devices: ["dev_appstore"], users: ["user_appstore"], title: "GRIDGO Rider 1.0.41 is on the App Store", track: "app_store", storeTarget: "app_store",
     });
-    await expectNotice({ app: "rider", version: "1.0.43", channel: "ios", track: "testflight", buildNumber: 43 }, {
+    assert.equal((await post({ app: "rider", version: "1.0.43", channel: "ios", track: "testflight", buildNumber: 43 })).status, 400, "the App Store is recorded: a TestFlight notice must name it");
+    await expectNotice({ app: "rider", version: "1.0.43", channel: "ios", track: "testflight", buildNumber: 43,
+      storeTracks: [{ track: "app_store", carriedBuild: 41, availableBuild: 41 }] }, {
       devices: ["dev_tf"], users: ["user_tf"], title: "GRIDGO Rider 1.0.43 is in TestFlight", track: "testflight", storeTarget: "testflight",
     });
     // Each (version, channel, track) is its own notice: the same build reaching production later is sent again.

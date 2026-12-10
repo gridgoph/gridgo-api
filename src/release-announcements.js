@@ -85,6 +85,14 @@ export async function routeReleaseAnnouncement({ req, res, pathname, send, readB
   }
   const { app, version, channel, track, buildNumber } = release;
   const result = await enqueueMutation(async () => {
+    // Once production (or the App Store) is recorded, a testing notice must
+    // say where production is now: a stale record would count a production
+    // install on a newer build as a tester.
+    const publicTrack = PUBLIC_RELEASE_TRACK[channel];
+    if (publicTrack && track !== publicTrack && !release.storeTracks.some(entry => entry.track === publicTrack)
+        && (await database.query("SELECT 1 FROM release_store_tracks WHERE app=$1 AND channel=$2 AND track=$3", [app, channel, publicTrack])).rowCount) {
+      return { status: 400, error: "invalid_release_announcement" };
+    }
     // A retry still refreshes the track snapshot; it never sends twice.
     const tracks = channel === "apk" ? new Map() : await recordStoreTracks(database, release);
     const previous = await database.query("SELECT announcement FROM release_announcements WHERE app=$1 AND version=$2 AND channel=$3 AND track=$4", [app, version, channel, track ?? ""]);
@@ -98,6 +106,7 @@ export async function routeReleaseAnnouncement({ req, res, pathname, send, readB
     await database.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ($1,$2,$3,$4,$5::jsonb)", [app, version, channel, track ?? "", JSON.stringify(record)]);
     return { status: 201, announcement: record };
   });
-  send(res, result.status, { announcement: result.announcement });
+  if (result.error) send(res, result.status, { error: result.error });
+  else send(res, result.status, { announcement: result.announcement });
   return true;
 }

@@ -39,7 +39,11 @@ of its users in any rollout state (a staged or halted rollout counts) and
 completed, fully rolled-out release); either may be `null`, and
 `availableBuild` never exceeds `carriedBuild`. A notice is the caller's claim
 that its track now gives everyone `buildNumber`, so a snapshot entry for the
-notice's own track must not say less. Invalid bodies return
+notice's own track must not say less. Once a `production` (Play) or
+`app_store` (iOS) record exists for the app, a testing notice must include a
+`storeTracks` entry for that public track; without one it is refused, because a
+promotion the server has not seen would make a production install on a newer
+build look like a tester. Invalid bodies return
 `400 invalid_release_announcement`. Other methods return `405` after auth.
 
 The first call returns `201 { announcement }`. Later calls for the same
@@ -145,7 +149,19 @@ build keeps hearing testing notices until production passes that build.
 
 The rule is only as fresh as the recorded production state. Every store notice
 from the tooling carries `storeTracks`, read from the store right before the
-call, so the decision uses the store as it is at send time.
+call, so the decision uses the store as it is at send time; once production is
+recorded, a testing notice without the public track's entry is refused.
+
+Recorded builds only ever rise: a stale or retried snapshot can never hide a
+newer build. The cost is that a wrong value (a tooling bug, or a staged
+rollout that was halted and withdrawn) stays too high, which errs towards
+silence: installs up to that build count as possibly production and miss
+testing notices. No route lowers it. The repair is a reviewed manual statement
+against the API database, for example
+`UPDATE release_store_tracks SET carried_build = 115, updated_at = now() WHERE app = 'rider' AND channel = 'play' AND track = 'production';`
+(keep `available_build` at or below `carried_build`), recorded with its reason
+in the operations log; the next store call then raises it again from the
+store's real state.
 
 Fan-out cost: one primary-key read of at most four track rows per notice, one
 pass over the app's memberships and device registrations, and outbox rows
@@ -214,7 +230,9 @@ The client, supplier and rider apps implement the same contract:
 
 1. **Report the build.** Every `POST /devices` body (signed in or not) adds
    `buildNumber`: the installed store build as a string of digits, from
-   `expo-application`'s `nativeBuildVersion` (Android `versionCode`, iOS
+   `expo-application`'s `nativeBuildVersion` (add `expo-application` to the
+   app's `package.json` as a direct dependency; today it is only present
+   transitively, and adding it needs a new native build) (Android `versionCode`, iOS
    `CFBundleVersion`). Omit it on web, in development builds whose value is
    not a release build number, and whenever it does not match
    `^[1-9][0-9]{0,8}$`; never send `0`. `installChannel` stays `apk`, `play`
@@ -277,8 +295,18 @@ and `gridgo-rider`. Keep the existing API `FIRSTMATE_TRACKER_TOKEN` for manual
 calls. Deploy the API migration/code and configure the tokens before promoting
 the mobile workflows. This feature does not configure any secret itself.
 
+**Promotion checklist step.** Before the first Play production promotion of
+an app, and before its first App Store release, send one store call for that
+app whose `storeTracks` includes the `production` (or `app_store`) entry, as
+the store reports it — through the updated tooling or by hand through the
+firstmate route (a testing notice for the current testing build, which
+deduplicates if already sent, records its snapshot). Until a production record
+exists every Play install counts as a tester, which is today's behaviour; the
+server cannot see a promotion on its own.
+
 Rollout order: deploy this API first; it keeps every existing body's meaning.
 Then ship the app builds that report `buildNumber` and the tooling that sends
 `storeTracks`, **before the first Play production promotion or App Store
-release**. A testing notice from the old tooling after production exists still
-follows the rule, but only against the production state recorded so far.
+release**. Once a production record exists, a testing notice from the old tooling
+(no `storeTracks`) is refused rather than sent against a possibly stale
+production state.
