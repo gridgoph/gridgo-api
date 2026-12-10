@@ -1,6 +1,6 @@
 import { maskChatContacts } from './chat-contact-masking.js';
 import { expressAcceptRate, isAcceptFirst } from './express-checkout-rules.js';
-import { reportOrderAllowed } from './review-data.js';
+import { reportOrderAllowed, sameReviewData } from './review-data.js';
 import { minimumReviewsForRating } from './shop-rating-settings.js';
 export { MIN_REVIEWS_FOR_RATING, minimumReviewsForRating } from './shop-rating-settings.js';
 
@@ -70,11 +70,32 @@ export function visibleReviewComment(comment, privateLabels = []) {
   return text;
 }
 
-/** Keep the queue identical to the Express printer cards. */
-export function shopJobsAhead(store, supplierId) {
-  return (store.orders || []).filter(order => order.supplierId === supplierId
-    && ['supplier_assigned', 'payment_authorized', 'production', 'supplier_self_qc'].includes(order.state)
-    && !(order.state === 'supplier_assigned' && order.expressOrder?.acceptFlow === 2 && !['pending', 'discussing'].includes(order.shopAcceptance?.status))).length;
+const IN_LINE_STATES = new Set(['supplier_assigned', 'payment_authorized', 'production', 'supplier_self_qc']);
+// An accepted Express job keeps its slot while the client pays and while GRIDGO checks the receipt.
+const EXPRESS_PAYMENT_HOLD_STATES = new Set(['awaiting_initial_payment', 'initial_payment_review']);
+
+/**
+ * Orders really ahead in this shop's line; shared by the Express printer cards
+ * and the ratings summary. An assigned offer counts only while this shop can
+ * still answer it (a legacy assignment without an acceptance record is about to
+ * get its window). A timed-out, declined, withdrawn or given-back offer is not
+ * in the line, whatever the accept flow. An acceptance record left by another
+ * shop does not remove a job reassigned here (a recovery move waiting for the
+ * client's top-up). An accepted Express job counts through its payment hold.
+ * Work a shop recovery has taken back from this shop does not count until the
+ * client accepts it there again. Test orders count only at test shops, like
+ * the production queue.
+ */
+export function shopJobsAhead(store, supplierId, supplier = (store.users || []).find(user => user.id === supplierId)) {
+  return (store.orders || []).filter(order => {
+    if (order.supplierId !== supplierId || !sameReviewData(order, supplier)) return false;
+    const acceptance = order.shopAcceptance, ownAcceptance = acceptance && (acceptance.supplierId ?? supplierId) === supplierId;
+    const inLine = IN_LINE_STATES.has(order.state) || (EXPRESS_PAYMENT_HOLD_STATES.has(order.state)
+      && order.orderType === 'express' && ownAcceptance && acceptance.status === 'accepted');
+    if (!inLine) return false;
+    if (order.state === 'supplier_assigned' && ownAcceptance && !['pending', 'discussing'].includes(acceptance.status)) return false;
+    return !(order.shopRecovery && order.shopRecovery.status !== 'accepted' && order.shopRecovery.originalSupplierId === supplierId);
+  }).length;
 }
 
 export function reviewPrivateLabels(store, supplierId) {
