@@ -69,7 +69,7 @@ export function deviceAcceptsNotification(store, device, notification, at) {
   if (notification.type === "dispatch_available"
       && (!availableDispatch((store.orders || []).find(order => order.id === notification.orderId), store)
         || !riderOfferVisible((store.orders || []).find(order => order.id === notification.orderId), notification.userId, at || new Date().toISOString()))) return false;
-  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at)) return false;
+  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at || undefined)) return false;
   // A Play or TestFlight install must not hear about an APK before its store has it, and vice versa.
   if (notification.releaseChannel && installChannelOf(device) !== notification.releaseChannel) return false;
   // A removed membership must not strand the only installed app without the
@@ -103,7 +103,7 @@ export async function enqueueNotificationPushes(
   database,
   store,
   notifications,
-  at = null,
+  at = undefined,
 ) {
   let queued = 0;
   const webSubscriptions = notifications.length ? await listWebSubscriptions(database, { userIds: [...new Set(notifications.map(row => row.userId))] }) : [];
