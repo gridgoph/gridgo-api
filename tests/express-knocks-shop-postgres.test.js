@@ -480,7 +480,16 @@ test('S4 accept: creates one-shop order at list price snapshot, ready from now, 
   assert.equal(order.supplierId, 'replacement');
   assert.equal(order.supplierSubtotalMinor, 6000);
   assert.equal(order.expressOrder.routing.shopsPerRound, 1);
-  assert.deepEqual(order.expressOrder.knock, { id: k1.body.knock.id, supplierId: 'replacement' });
+  assert.deepEqual(order.expressOrder.knock, { id: k1.body.knock.id, supplierId: 'replacement', sourceCartId: drafts.client.cartId });
+  // F2: original Express draft is closed while the knock order is live so it cannot be sent to another shop.
+  const origCart = full.carts.find(c => c.id === drafts.client.cartId);
+  assert.equal(origCart.state, 'discarded');
+  const doubleCheckout = await api('client', 'POST', `/me/carts/${drafts.client.cartId}/checkout`, { looksRight: true, expressConfirmation: drafts.client.confirmation });
+  assert.equal(doubleCheckout.status, 409);
+  assert.equal(doubleCheckout.body.error, 'cart_discarded');
+  const doubleKnock = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'k3' });
+  assert.equal(doubleKnock.status, 409);
+  assert.equal(doubleKnock.body.error, 'cart_discarded');
   // MON_19 is 19:00 Manila; readyBy must be Monday evening (within 30 minutes), NOT Tuesday 08:00.
   assert.ok(Date.parse(order.readyBy) > Date.parse(MON_19));
   assert.ok(Date.parse(order.readyBy) < Date.parse(manila(5, '20:00')), `expected same-evening readyBy, got ${order.readyBy}`);
@@ -608,8 +617,12 @@ test('S4 miss or decline during 60s window: no reroute, Q11/Q8 client copy, noth
   const profileAfterMiss = storeAfterMiss.supplierProfiles.find(p => p.userId === 'replacement');
   assert.notEqual(profileAfterMiss.availability?.missedJobPause?.active, true);
   assert.equal(expressOfferOutcomes(storeAfterMiss, 'replacement', after61s).filter(o => o.status === 'timed_out').length, 0);
+  // F2: after a knock order is missed, the original Express draft reopens so "Try another shop" works.
+  assert.equal(storeAfterMiss.carts.find(c => c.id === drafts.client.cartId).state, 'draft');
+  const retryOpenShop = await api('client', 'POST', `/me/carts/${drafts.client.cartId}/checkout`, { looksRight: true, expressConfirmation: drafts.client.confirmation });
+  assert.equal(retryOpenShop.status, 201, JSON.stringify(retryOpenShop.body));
 
-  // 2) Second client knocks -> shop accepts knock -> declines during 60s window: no reroute, Q8 declined copy.
+  // 2) Second client knocks -> shop accepts knock -> declines during 60s window: no reroute, Q8 declined copy, draft reopens.
   const k2 = await api('other', 'POST', '/express/knocks', { cartId: drafts.other.cartId, supplierId: 'replacement' });
   assert.equal(k2.status, 201);
   const acc2 = await api('staff_on', 'POST', `/me/knocks/${k2.body.knock.id}/accept`, {}, shopHeaders);
@@ -619,8 +632,8 @@ test('S4 miss or decline during 60s window: no reroute, Q11/Q8 client copy, noth
   const decl2 = await api('staff_on', 'POST', `/orders/${order2Id}/express/decline`, { reason: 'Machine jammed' }, shopHeaders);
   assert.equal(decl2.status, 200, JSON.stringify(decl2.body));
   const storeAfterDecline = await loadStore(db);
-  // Still strictly 2 orders — NO reroute to `supplier`!
-  assert.equal(storeAfterDecline.orders.length, 2);
+  // Still strictly 3 orders (missed knock + client's Try another shop + declined knock) — NO reroute!
+  assert.equal(storeAfterDecline.orders.length, 3);
   const declinedOrder = storeAfterDecline.orders.find(o => o.id === order2Id);
   assert.equal(declinedOrder.state, 'cancelled');
   assert.equal(declinedOrder.expressOrder.reroute.reason, 'knock_declined');
@@ -629,6 +642,10 @@ test('S4 miss or decline during 60s window: no reroute, Q11/Q8 client copy, noth
   assert.ok(declAnswer);
   assert.equal(declAnswer.title, "Dara Blueprint can't take it today");
   assert.equal(declNotes.some(n => n.type === 'order_cancelled'), false);
+  // F2: original draft reopened on decline too -> client can immediately knock another closed shop.
+  assert.equal(storeAfterDecline.carts.find(c => c.id === drafts.other.cartId).state, 'draft');
+  const tryAnother = await api('other', 'POST', '/express/knocks', { cartId: drafts.other.cartId, supplierId: 'k2' });
+  assert.equal(tryAnother.status, 201, JSON.stringify(tryAnother.body));
 });
 
 test('S4 Sunday closed day + plans knock + scoped loader never loads unrelated shops', { skip }, async t => {
@@ -717,4 +734,67 @@ test('S3 grouping at 3 knocks with mixed fulfilment and delivery knock accept', 
   assert.equal(deliveryOrder.fulfillmentMode, 'delivery');
   assert.equal(deliveryOrder.supplierSubtotalMinor, 12000);
   assert.ok(Date.parse(deliveryOrder.readyBy) < Date.parse(manila(5, '13:00')), `expected before 13:00 opening, got ${deliveryOrder.readyBy}`);
+});
+
+test('F3 delivery minimum, F4 missing pricing_snapshot refusal, and F7 grouped inbox-only admin expiry alert', { skip }, async t => {
+  const MON_10 = manila(5, '10:00');
+  const { api, db, drafts, shopHeaders } = await setup(t, {
+    http: true,
+    clock: MON_10,
+    mutate(store) {
+      // Open shop charges 500 minor/page (10 pages = 5000 >= 5000 delivery minimum);
+      // closed shop `replacement` charges 300 minor/page (10 pages = 3000 < 5000 minimum) and opens at 13:00.
+      const supItem = store.catalogItems.find(i => i.supplierId === 'supplier' && i.subcategoryCode === 'document_printing');
+      supItem.basePriceMinor = 500;
+      const rep = store.supplierProfiles.find(p => p.userId === 'replacement');
+      rep.schedule = { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 780, closesMinute: 1020 })) };
+      store.files.push({
+        fileId: 'art_ten', ownerId: 'client', purpose: 'artwork', state: 'ready',
+        objectKey: 'client/ten.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+        originalFilename: 'ten.pdf', size: 100, createdAt: AT, detected: { pageCount: 10 }, artworkCheck: { status: 'passed' }, references: [],
+      });
+      // Register admin device token to confirm expiry sweep does NOT enqueue pushes for admins (F7).
+      store.deviceTokens.push({ id: 'dev_ops_android', userId: 'ops', token: 'tok_ops_android', platform: 'android', appRole: 'ops_admin', createdAt: AT, updatedAt: AT });
+    },
+  });
+
+  // F3: delivery draft passes open shop's 5000 minimum, but closed shop's 3000 list price is below minimum -> refused at knock time!
+  const deliveryDraft = await api('client', 'POST', '/express/drafts', {
+    acceptFirst: true, supplierId: 'supplier', location: SHOP, fulfillmentMode: 'delivery',
+    dropoff: { lat: 7.065, lng: 125.605, label: 'Office Gate' },
+    files: [{ fileId: 'art_ten', copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }],
+  });
+  assert.equal(deliveryDraft.status, 201, JSON.stringify(deliveryDraft.body));
+  const belowMin = await api('client', 'POST', '/express/knocks', { cartId: deliveryDraft.body.cartId, supplierId: 'replacement' });
+  assert.equal(belowMin.status, 409);
+  assert.equal(belowMin.body.error, 'express_delivery_minimum_not_met');
+  assert.equal(belowMin.body.message, 'Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM express_knocks')).rows[0].n, 0);
+
+  // F4: knock row missing pricing_snapshot refuses accept with 409 knock_price_changed (no invented fallback rate).
+  const kMissingSnap = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'replacement' });
+  assert.equal(kMissingSnap.status, 201);
+  await db.query(`UPDATE express_knocks SET pricing_snapshot = NULL WHERE id = $1`, [kMissingSnap.body.knock.id]);
+  const refusedAccept = await api('replacement', 'POST', `/me/knocks/${kMissingSnap.body.knock.id}/accept`, {}, shopHeaders);
+  assert.equal(refusedAccept.status, 409);
+  assert.equal(refusedAccept.body.error, 'knock_price_changed');
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM orders')).rows[0].n, 0);
+
+  // F7: expiring 2 knocks in one sweep writes at most ONE grouped inbox-only row per admin (push: false, 0 admin outbox rows).
+  const kSecond = await api('other', 'POST', '/express/knocks', { cartId: drafts.other.cartId, supplierId: 'replacement' });
+  assert.equal(kSecond.status, 201);
+  const end = manila(5, '10:15');
+  assert.equal(await db.transaction(() => expireKnocks(db, end)), 2);
+  const adminExpired = (await db.query(
+    `SELECT user_id, data->>'title' AS title, (data->>'knockCount')::int AS count, (data->>'push')::boolean AS push
+     FROM notifications WHERE type='ops_express_knock_expired' ORDER BY user_id`,
+  )).rows;
+  assert.deepEqual(adminExpired, [
+    { user_id: 'admin', title: '2 knocks expired without answer', count: 2, push: false },
+    { user_id: 'ops', title: '2 knocks expired without answer', count: 2, push: false },
+  ]);
+  const adminOutbox = (await db.query(
+    `SELECT o.id FROM notification_push_outbox o JOIN notifications n ON n.id=o.notification_id WHERE n.type='ops_express_knock_expired'`,
+  )).rows;
+  assert.equal(adminOutbox.length, 0);
 });

@@ -1193,6 +1193,7 @@ Refusals, each `{error, message}` plus the fields named:
 | 404 | `cart_not_found` | Not this client's draft |
 | 409 | `express_draft_required`, `cart_discarded`, `cart_checked_out`, `group_checkout_required` | Not an unsent single-client Express draft |
 | 409 | `express_files_not_ready` | A draft file (or its prepared copy) is not ready |
+| 409 | `express_delivery_minimum_not_met` | Delivery knock whose list price on the closed shop is below the Express delivery minimum (`"Delivery needs the minimum printing subtotal. Switch to pickup for no minimum."`) |
 | 409 | `knock_too_soon` | This shop was knocked within the wait, or its knock still waits. `nextKnockAt`, `knocksLeftToday` |
 | 409 | `knock_daily_limit` | `shopMoney.knocksPerClientPerDay` (3) used this Manila day. `nextKnockAt` (next Manila midnight), `knocksLeftToday: 0` |
 | 404 | `shop_not_found` | No pin for this shop on this client's Express map, whatever the cause: unknown, not approved, suspended, hidden from clients, other review data, the client's own shop, or no public Express listing for the product |
@@ -1303,23 +1304,29 @@ queries without loading the complete domain store:
   no automatic reroute), bypassing `shop_closed` for this order only while the
   shop stays closed to every other client (CEO answer Q2 A). Pricing uses the
   knock's `list_price_minor` / `pricing_snapshot` even if the shop later edited
-  its catalog prices; ready time is counted from now (`projectKnockFinish`),
-  never tomorrow's opening. Marks this knock `accepted` with `order_id`,
-  withdraws the client's other waiting knocks in the same transaction, sends
-  `express_knock_answer` (`"<shop> can take it"`, `orderId`) to the client, and
-  returns `201 {knock, orderId, order}` (role-projected via `publicOrderFor`).
-  Two staff accepting concurrently serialize so only one order is created (the
-  second gets `409 knock_already_answered` with `orderId`). The shop then
-  confirms within the normal 60-second window via `POST /orders/:id/express/accept`
-  while still closed.
+  its catalog prices (a missing or mismatched `pricing_snapshot` refuses with
+  `409 knock_price_changed`); ready time is counted from now (`projectKnockFinish`),
+  never tomorrow's opening. Marks this knock `accepted` with `order_id`, closes
+  the client's original Express draft so it cannot be checked out at another
+  shop while the knock order is live, withdraws the client's other waiting
+  knocks in the same transaction, sends `express_knock_answer` (`"<shop> can take it"`,
+  `orderId`) to the client, and returns `201 {knock, orderId, order}`
+  (role-projected via `publicOrderFor`). Two staff accepting concurrently
+  serialize so only one order is created (the second gets
+  `409 knock_already_answered` with `orderId`). The shop then confirms within
+  the normal 60-second window via `POST /orders/:id/express/accept` while still
+  closed.
 
 **Miss or decline during the 60-second window (CEO Q2 A, Q8, Q11)**: if a knock
 order is declined or times out during the 60-second acceptance window, it is
 **never rerouted** to another shop. It closes immediately as `cancelled`
 (`reroute.status: "closed"`, `reroute.reason: "knock_missed" | "knock_declined"`,
-`repickRequired: true`), charges nothing, sends the client `express_knock_answer`
+`repickRequired: true`), reopens the client's original Express draft so "Try
+another shop" still works, charges nothing, sends the client `express_knock_answer`
 (without a duplicate `order_cancelled` notice), and **never counts as a missed
-job and never triggers the missed-job pause**.
+job and never triggers the missed-job pause**. When an expiry sweep closes one
+or more unanswered knocks, Operations and Super Admin receive at most one
+grouped inbox-only `ops_express_knock_expired` row (`push: false`) per sweep.
 
 **The client's answer notices** (`knockAnswerNotice`, type `express_knock_answer`,
 CEO answers Q8 & Q11):

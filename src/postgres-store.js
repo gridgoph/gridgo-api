@@ -3372,9 +3372,8 @@ export async function appendDirectNotifications(database, notifications) {
   if (!notifications?.length) return;
   if (!database.inWriteTransaction()) throw new Error('Notifications require a write transaction');
   let nextPosition = Number((await database.query(
-    `SELECT GREATEST(c.row_count, COALESCE((SELECT max(position)+1 FROM notifications), 0)) AS next_position
-     FROM store_collection_counts c WHERE c.name='notifications' FOR UPDATE`,
-  )).rows[0].next_position);
+    "SELECT row_count FROM store_collection_counts WHERE name='notifications' FOR UPDATE",
+  )).rows[0].row_count);
   for (const item of notifications) {
     const data = without(item, ['id', 'userId', 'type', 'orderId', 'at', 'createdAt', 'read', 'readAt', 'deletedAt']);
     await database.query(
@@ -4770,8 +4769,7 @@ export async function saveStore(database, store, { tables: only } = {}) {
           || (table.name === 'files' && scope.allowFileAppend)
           || (table.name === 'orders' && scope.allowOrderAppend)) {
           if (nextPosition === undefined) nextPosition = Number((await database.query(
-            `SELECT GREATEST(c.row_count, COALESCE((SELECT max(position)+1 FROM ${table.name}), 0)) AS next_position
-             FROM store_collection_counts c WHERE c.name=$1 FOR UPDATE`, [table.name])).rows[0].next_position);
+            'SELECT row_count FROM store_collection_counts WHERE name=$1 FOR UPDATE', [table.name])).rows[0].row_count);
           row.position = nextPosition++;
         } else if (scope.allowOrderAppend && PER_PARENT_POSITIONED.has(table.name)) {
           if (table.name === 'file_references') {

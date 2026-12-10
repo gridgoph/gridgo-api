@@ -1820,7 +1820,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
     const minimum=lines[0]?.expressPrint?.deliveryMinimumMinor;
-    if(!knock&&cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
+    if(cart.fulfillmentMode==='delivery'&&minimum!=null&&lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)<BigInt(minimum)) {
       fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
     }
     const productType=lines.some(line=>line.expressPrint?.productType==='plans')?'plans':'documents';
@@ -1889,7 +1889,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     }
     if (placed.expressOrder?.acceptFlow === 2) {
       if (knock) {
-        placed.expressOrder.knock = { id: knock.id, supplierId: knock.supplierId };
+        placed.expressOrder.knock = { id: knock.id, supplierId: knock.supplierId, ...(knock.sourceCartId ? { sourceCartId: knock.sourceCartId } : {}) };
         placed.expressOrder.routing.shopsPerRound = 1;
       }
       assertAcceptFirstPayable(store, placed, user, at);
@@ -2984,7 +2984,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
  });
 }
 export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null}={}) {
- const minimum=allowClosedKnock?0:(body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings));
+ const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
  if(!['pickup','delivery'].includes(body.fulfillmentMode)) fail(400,'invalid_fulfillment_mode','Choose pickup or delivery.');
@@ -3013,32 +3013,25 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
  const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop});
  if(allowClosedKnock&&Number.isSafeInteger(knockListPriceMinor)) {
+  if(!Array.isArray(knockPricingSnapshot)||knockPricingSnapshot.length!==lines.length)fail(409,'knock_price_changed');
   const current=lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0);
   if(current!==knockListPriceMinor) {
-   if(Array.isArray(knockPricingSnapshot)&&knockPricingSnapshot.length===lines.length) {
-    lines.forEach((line,index)=>{
-     const snap=knockPricingSnapshot[index];
-     if(snap?.pagePricing) {
-      line.expressPrint.pagePricing=structuredClone(snap.pagePricing);
-      if(Number.isSafeInteger(snap.rateMinor))line.expressPrint.rateMinor=snap.rateMinor;
-     } else if(Number.isSafeInteger(snap?.rateMinor)) {
-      delete line.expressPrint.pagePricing;
-      line.expressPrint.rateMinor=snap.rateMinor;
-     }
-     expressLinePrice(line);
-    });
-   } else if(lines.length===1&&!lines[0].expressPrint.pagePricing) {
-    const units=(lines[0].documentPages?.printed||1)*lines[0].quantity;
-    if(units>0&&knockListPriceMinor%units===0) {
-     lines[0].expressPrint.rateMinor=knockListPriceMinor/units;
-     expressLinePrice(lines[0]);
+   lines.forEach((line,index)=>{
+    const snap=knockPricingSnapshot[index];
+    if(snap?.pagePricing) {
+     line.expressPrint.pagePricing=structuredClone(snap.pagePricing);
+     if(Number.isSafeInteger(snap.rateMinor))line.expressPrint.rateMinor=snap.rateMinor;
+    } else if(Number.isSafeInteger(snap?.rateMinor)) {
+     delete line.expressPrint.pagePricing;
+     line.expressPrint.rateMinor=snap.rateMinor;
     }
-   }
+    expressLinePrice(line);
+   });
    if(lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0)!==knockListPriceMinor)fail(409,'knock_price_changed');
   }
  }
  if(!allowClosedKnock)assertExpressNightJob(store,shop.supplierId,lines,cart.fulfillmentMode,at);
- const deliveryMinimumMet=allowClosedKnock||cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
+ const deliveryMinimumMet=cart.fulfillmentMode!=='delivery'||lines.reduce((sum,line)=>sum+BigInt(expressLinePrice(line).lineSubtotalMinor),0n)>=BigInt(minimum);
  if(!quoteOnly&&!askPriceShop&&!deliveryMinimumMet)fail(409,'express_delivery_minimum_not_met','Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
  if(askPriceShop)return {cart,lines};
  store.carts.push(cart);store.cartLines.push(...lines);

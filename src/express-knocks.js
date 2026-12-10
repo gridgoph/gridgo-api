@@ -37,6 +37,7 @@ import { actorUserId } from './shop-team.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { publicOrderFor } from './operational-model.js';
 import { selectActorRole } from './authorization-context.js';
+import { expressDeliveryMinimumMinor } from './express-display-settings.js';
 import { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName } from './express-knock-copy.js';
 
 export { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName };
@@ -50,7 +51,7 @@ export const knockEnabled = settings => releaseSwitch(settings, 'knock').enabled
 /** The shop's switch sits with its other alert preferences (`availability`); absent means on. */
 export const nightKnocksOn = profile => profile?.availability?.nightKnocks !== false;
 
-const fail = (status, code, details = {}) => { throw Object.assign(new Error(code), { status, code, details }); };
+const fail = (status, code, details = {}, message = code) => { throw Object.assign(new Error(message), { status, code, details }); };
 const iso = ms => new Date(ms).toISOString();
 
 /* ------------------------------------------------------------------ */
@@ -323,10 +324,12 @@ export async function expireKnocks(database, at, {
     for (const supplierId of supplierIds) {
       for (const memberId of activeShopMemberIds(deliveryStore, supplierId)) invalidateUsers.add(memberId);
     }
+    const adminCounts = { live: [], review: [] };
     for (const knock of rows) {
       const shopName = knockShopName(profiles.get(knock.supplier_id));
       const notice = knockAnswerNotice({ status: 'expired', shopName });
       const review = users.get(knock.client_id)?.reviewData === true;
+      (review ? adminCounts.review : adminCounts.live).push(knock.id);
       notifications.push({
         id: id('ntf'),
         userId: knock.client_id,
@@ -341,17 +344,28 @@ export async function expireKnocks(database, at, {
         read: false,
         at,
       });
+    }
+    // At most one inbox-only grouped notice per admin per expiry sweep (no push flood).
+    for (const [bucket, ids] of [['live', adminCounts.live], ['review', adminCounts.review]]) {
+      if (!ids.length) continue;
+      const review = bucket === 'review';
+      const title = ids.length === 1 ? 'Knock expired without answer' : `${ids.length} knocks expired without answer`;
+      const body = ids.length === 1
+        ? 'A closed shop did not answer a knock before the wait ended.'
+        : `${ids.length} knocks expired without an answer before their wait ended.`;
       for (const admin of admins) {
         notifications.push({
           id: id('ntf'),
           userId: admin.userId,
           appRole: admin.role,
           type: 'ops_express_knock_expired',
-          knockId: knock.id,
-          title: 'Knock expired without answer',
-          body: 'A closed shop did not answer a knock before the wait ended.',
-          occurrenceKey: `ops-express-knock-expired:${knock.id}:${admin.userId}:${admin.role}`,
+          ...(ids.length === 1 ? { knockId: ids[0] } : { knockIds: ids }),
+          knockCount: ids.length,
+          title,
+          body,
+          occurrenceKey: `ops-express-knock-expired:${bucket}:${ids[0]}:${ids.length}:${admin.userId}:${admin.role}`,
           ...(review ? { reviewData: true } : {}),
+          push: false,
           read: false,
           at,
         });
@@ -454,6 +468,10 @@ export async function createKnock(database, { client, body, at, id, settings, lo
   }
   const priced = knockPricing(store, client, cart, lines, supplierId, at);
   if (!priced || !Number.isSafeInteger(priced.listPriceMinor)) fail(409, 'service_not_offered');
+  const deliveryMinimum = lines[0]?.expressPrint?.deliveryMinimumMinor ?? expressDeliveryMinimumMinor(store.settings);
+  if (cart.fulfillmentMode === 'delivery' && BigInt(priced.listPriceMinor) < BigInt(deliveryMinimum)) {
+    fail(409, 'express_delivery_minimum_not_met', {}, 'Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+  }
   const profile = store.supplierProfiles.find(p => p.userId === supplierId);
   const point = cart.fulfillmentMode === 'delivery' && cart.defaultDropoff ? cart.defaultDropoff : cart.expressLocation;
   const knock = { id: id('knk'), client_id: client.id, supplier_id: supplierId, cart_id: cart.id, facts,
@@ -741,12 +759,18 @@ export async function acceptShopKnock(database, {
       createId,
       at,
       { method: 'POST', headers: {} },
-      { knock: { id: row.id, supplierId: row.supplier_id } },
+      { knock: { id: row.id, supplierId: row.supplier_id, sourceCartId: origCart.id } },
     );
     return store.orders.find(o => o.id === result.order.id);
   });
 
   if (!order || order.supplierSubtotalMinor !== expectedListPriceMinor) fail(409, 'knock_price_changed');
+
+  // Close the client's original Express draft while the knock order is live so
+  // it cannot be sent to another shop; refusal/miss reopens it for Try another shop.
+  origCart.state = 'discarded';
+  origCart.updatedAt = at;
+  origCart.version = (origCart.version || 1) + 1;
 
   // Mark THIS knock accepted before save() runs withdrawKnocks, so save()
   // withdraws only the client's other waiting knocks on other shops.

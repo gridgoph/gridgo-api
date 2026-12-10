@@ -404,6 +404,16 @@ function refusal(store, order, { at, id, kind, actorId }) {
       reason: notice.body || notice.title,
       reroute: { status: 'closed', at, reason: kind === 'timed_out' ? 'knock_missed' : 'knock_declined' },
     });
+    // Reopen the client's original Express draft so "Try another shop" works immediately.
+    const sourceCart = order.expressOrder.knock.sourceCartId
+      && (store.carts || []).find(cart => cart.id === order.expressOrder.knock.sourceCartId
+        && cart.clientId === order.clientId && cart.orderType === 'express');
+    if (sourceCart && sourceCart.state === 'discarded'
+      && (store.cartLines || []).some(line => line.cartId === sourceCart.id)) {
+      sourceCart.state = 'draft';
+      sourceCart.updatedAt = at;
+      sourceCart.version = (sourceCart.version || 1) + 1;
+    }
     for (const recipient of [{ userId: order.clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
       (store.notifications ||= []).push({
         id: id('ntf'), at, userId: recipient.userId, appRole: recipient.role,
