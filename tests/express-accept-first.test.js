@@ -540,3 +540,35 @@ test('after a checked receipt, a cash choice that would release the shop is refu
   await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'cash_at_pickup' }, later(70)), e => e.code === 'express_cash_unavailable');
   assert.equal(order.expressOrder.paymentRelease ?? null, null);
 });
+
+test('the card line keeps an accepted job through its payment hold, busy at three, and drops it on cancellation', async () => {
+  const ctx = setup({ pages: 120 });
+  const card = async () => (await ctx.call('POST', '/express/shops', { location, fulfillmentMode: 'pickup', files, sort: 'all_davao' }))
+    .body.shops.find(s => s.supplierId === 'shop_a');
+  const base = (await card()).jobsAhead;
+  assert.equal(base, 0);
+  assert.equal((await card()).busy, false);
+  for (const n of [1, 2]) ctx.store.orders.push({ id: `other_${n}`, supplierId: 'shop_a', clientId: 'someone', state: 'production', orderType: 'express' });
+  const { order } = await send(ctx);
+  const line = async () => { const row = await card(); return [row.jobsAhead - base, row.busy]; };
+  assert.deepEqual(await line(), [3, true]);
+  await ctx.express('accept', ctx.shop('shop_a'), order.id, {}, later(20));
+  assert.equal(order.state, 'awaiting_initial_payment');
+  assert.deepEqual(await line(), [3, true]);
+  await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-H', proofFileId: 'file_qr' }, later(40));
+  assert.equal(order.state, 'initial_payment_review');
+  assert.deepEqual(await line(), [3, true]);
+  // Released to print: still in the line. Cancelled: out of it.
+  order.state = 'payment_authorized';
+  assert.deepEqual(await line(), [3, true]);
+  order.state = 'cancelled';
+  assert.deepEqual(await line(), [2, false]);
+  // An unpaid accepted job leaves the line when the pay window closes.
+  const { order: unpaid } = await send(ctx);
+  await ctx.express('accept', ctx.shop('shop_a'), unpaid.id, {}, later(20));
+  assert.equal((await line())[0], 3);
+  const { expireExpressPayments } = await import('../src/express-orders.js');
+  assert.equal(expireExpressPayments(ctx.store, { at: later(400), id: ctx.id }), true);
+  assert.equal(unpaid.state, 'cancelled');
+  assert.equal((await line())[0], 2);
+});

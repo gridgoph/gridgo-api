@@ -133,3 +133,28 @@ test('jobs ahead counts only work really in the shop line', () => {
   assert.equal(shopJobsAhead({orders:[...orders,...test],users:[{id:'shop',reviewData:true}]},'shop'),2);
   assert.equal(shopJobsAhead({orders:orders.filter(o=>o.id.startsWith('x_timeout')||o.id.startsWith('x_decline'))},'shop'),0);
 });
+test('a replacement shop keeps a job moved to it while the client pays the top-up; the failed shop does not', () => {
+  // As the recovery route leaves it: the parent and job at the replacement, the failed shop's closed acceptance kept.
+  const order={id:'moved',supplierId:'new_shop',state:'supplier_assigned',
+    shopAcceptance:{supplierId:'old_shop',status:'timed_out'},shopRecovery:{status:'awaiting_payment',originalSupplierId:'old_shop'}};
+  const store={orders:[order],users:[{id:'new_shop'},{id:'old_shop'}]};
+  assert.equal(shopJobsAhead(store,'new_shop'),1);
+  assert.equal(shopJobsAhead(store,'old_shop'),0);
+  // Top-up confirmed: the recovery is accepted and the replacement gets a fresh window.
+  Object.assign(order,{shopAcceptance:{supplierId:'new_shop',status:'pending'},shopRecovery:{status:'accepted',originalSupplierId:'old_shop'}});
+  assert.equal(shopJobsAhead(store,'new_shop'),1);
+  assert.equal(shopJobsAhead(store,'old_shop'),0);
+  // The replacement then lets it lapse: out of its line too.
+  order.shopAcceptance.status='timed_out';
+  assert.equal(shopJobsAhead(store,'new_shop'),0);
+});
+test('an accepted Express job counts through its payment hold; regular and unaccepted holds do not', () => {
+  const hold=(id,state,extra={})=>({id,supplierId:'shop',state,orderType:'express',shopAcceptance:{supplierId:'shop',status:'accepted'},...extra});
+  const orders=[hold('wait','awaiting_initial_payment'),hold('review','initial_payment_review'),
+    hold('other_shop_accept','awaiting_initial_payment',{shopAcceptance:{supplierId:'other',status:'accepted'}}),
+    hold('not_accepted','awaiting_initial_payment',{shopAcceptance:{supplierId:'shop',status:'withdrawn'}}),
+    {id:'regular_wait',supplierId:'shop',state:'awaiting_initial_payment'},{id:'regular_review',supplierId:'shop',state:'initial_payment_review'}];
+  assert.equal(shopJobsAhead({orders,users:[{id:'shop'}]},'shop'),2);
+  orders[0].state='payment_authorized'; orders[1].state='cancelled';
+  assert.equal(shopJobsAhead({orders,users:[{id:'shop'}]},'shop'),1);
+});

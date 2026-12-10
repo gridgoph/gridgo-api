@@ -101,11 +101,14 @@ From the fifth review:
   answers means null. Later production/payment events never stand in for an answer.
 - `jobsAhead` shares the Express printer-card queue: assigned offers the shop
   can still answer (`pending` or `discussing`, or a legacy assignment with no
-  acceptance record yet), payment authorized, production and self-QC. Offers
-  that timed out, were declined, withdrawn or given back are excluded on every
-  accept flow, and so is work an open shop recovery has taken back from this
-  shop. Test orders count only at test shops. This is current GRIDGO work,
-  not an estimate of walk-in jobs.
+  acceptance record yet), accepted Express jobs waiting for payment
+  (`awaiting_initial_payment`, `initial_payment_review`), payment authorized,
+  production and self-QC. Offers that timed out, were declined, withdrawn or
+  given back are excluded on every accept flow. An acceptance record left by
+  another shop does not remove a job reassigned to this one, such as a recovery
+  move waiting for the client's top-up. Work an open shop recovery has taken
+  back from this shop is excluded. Test orders count only at test shops. This
+  is current GRIDGO work, not an estimate of walk-in jobs.
 - Each selected tag counts once per review. `topTags` contains up to three,
   ordered by descending count then label for stable ties.
 - The latest review is ordered by creation time then review ID, newest first.

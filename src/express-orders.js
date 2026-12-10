@@ -115,7 +115,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listings=tableFirstExpressListings(store.settings,(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item,store.settings)
       && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true})));
     if(!listings.length) continue;
-    const jobsAhead=shopJobsAhead(store,supplierId);
+    const jobsAhead=shopJobsAhead(store,supplierId,supplier);
     // The card's ready time is the table's Express ready time when the shop has one.
     const isTable=item=>expressTableListing(store.settings,item);
     const timed=listings.some(isTable)?listings.filter(isTable):listings;
