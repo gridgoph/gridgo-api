@@ -1238,14 +1238,25 @@ function readGraph(database) {
     if(name==='supplier_catalog_items') {
       // Tier facts share the parent read and snapshot; keep catalogue reads in
       // their fixed query budget rather than adding a round trip per request.
+      // An Add products listing carries its service definition in the same read:
+      // client views drop prices its current table can no longer show
+      // (src/add-products-orphans.js), so they must never read one without it.
       const rows=(await database.query(`SELECT item.*,
         (SELECT jsonb_agg(to_jsonb(price)) FROM supplier_catalog_express_prices price
-          WHERE price.catalog_item_id=item.id) AS express_price_facts
+          WHERE price.catalog_item_id=item.id) AS express_price_facts,
+        (SELECT jsonb_agg(to_jsonb(service)) FROM add_products_services service
+          WHERE service.id IN (item.template_data->>'addProductsServiceId',
+            item.approved_snapshot #>> '{item,templateData,addProductsServiceId}')) AS add_products_service_facts
         FROM (${sql}) item`,values)).rows;
       const ids=new Set(rows.map(row=>row.id));
       loaded.supplier_catalog_express_prices=loaded.supplier_catalog_express_prices.filter(row=>!ids.has(row.catalog_item_id));
-      loaded[name]=rows.map(({express_price_facts,...item})=>{
+      const services=new Set(loaded.add_products_services.map(row=>row.id));
+      loaded[name]=rows.map(({express_price_facts,add_products_service_facts,...item})=>{
         loaded.supplier_catalog_express_prices.push(...(express_price_facts||[]));
+        for(const service of add_products_service_facts||[])if(!services.has(service.id)) {
+          services.add(service.id);
+          loaded.add_products_services.push(service);
+        }
         return item;
       });
       return;

@@ -1491,6 +1491,12 @@ the one place the shop enters those prices. Only that listing is written.
   once, but a table listing is on Express only while its approved version has
   price rows. A hidden or suspended listing, a service line that is not live, or
   an account hold keeps it off Express as for every listing.
+- **A box no longer on the table:** when the service's current table no longer
+  has a saved box's row or column (or the service is hidden or back to SOON),
+  that box's Express rows are not offered, quoted or charged; the other boxes
+  keep selling, and a table with no box left is off Express. The shop's own
+  reads keep the box until the shop saves again. Contract:
+  `docs/PRODUCT_TEMPLATES_API.md#prices-no-longer-on-the-table`.
 
 #### Same day on Plans
 
