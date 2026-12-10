@@ -40,6 +40,19 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
+import {
+  PHOTO_VARIANT_PURPOSES,
+  deletePhotoVariants,
+  isPhotoVariantEligible,
+  uploadPhotoVariants,
+} from './photo-variants.js';
+import {
+  SHOP_PROFILE_PATH,
+  buildShopProfile,
+  isShopProfileRoute,
+  shopProfileEnabled,
+  signShopProfilePhotos,
+} from './shop-profile.js';
 import { categoryAddProductsFields } from './add-products.js';
 import { supplierPayoutStatus } from './supplier-payout-policy.js';
 import { supplierSupportsDocumentOrder } from './document-capabilities.js';
@@ -407,6 +420,7 @@ import {
   loadKnockStore,
   loadShopKnockAuthStore,
   loadKnockAcceptStore,
+  loadShopProfileStore,
   appendDirectNotifications,
   appendTesterProgramAudit,
   loadNotificationStore,
@@ -998,6 +1012,9 @@ async function compensatePendingFile(fileId, objectKey) {
     // A commit may have reached PostgreSQL even if the connection lost its reply.
     const pending = await readFileRecord(database, fileId);
     if (pending?.state !== 'pending_upload') return;
+    if (PHOTO_VARIANT_PURPOSES.includes(pending.purpose)) {
+      await deletePhotoVariants(objectStorage, objectKey).catch(() => {});
+    }
     await objectStorage.deleteObject(objectKey);
     await enqueueMutation(async () => {
       const latestFile = await readFileRecord(database, fileId);
@@ -3104,6 +3121,51 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true });
     }
 
+    if (req.gridgoShopProfileOff) return send(res, 404, { error: 'not_found' });
+    if (req.gridgoShopProfileSettings) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (req.method !== 'GET') return send(res, 405, { error: 'method_not_allowed' });
+      const rawSupplierId = SHOP_PROFILE_PATH.exec(pathname)?.[1];
+      let supplierId;
+      try { supplierId = decodeURIComponent(rawSupplierId || ''); } catch { return send(res, 404, { error: 'shop_not_found' }); }
+      if (!supplierId || supplierId.includes('\0') || supplierId.length > 200) {
+        return send(res, 404, { error: 'shop_not_found' });
+      }
+      let location = null;
+      const hasLat = url.searchParams.has('lat');
+      const hasLng = url.searchParams.has('lng');
+      if (hasLat || hasLng) {
+        const lat = Number(url.searchParams.get('lat'));
+        const lng = Number(url.searchParams.get('lng'));
+        if (!hasLat || !hasLng || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+          return send(res, 400, { error: 'invalid_location' });
+        }
+        location = { lat, lng };
+      }
+      const at = now();
+      const verified = await verifiedClerkClaimsFor(req);
+      const profileStore = await timeRequestPhase('load', () =>
+        loadShopProfileStore(database, verified?.claims?.sub || null, supplierId, { at }));
+      const auth = await authenticateRequest(req, profileStore);
+      if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
+      const held = accountHoldDenial(auth.user);
+      if (held) return send(res, 403, held);
+      const role = req.headers['x-gridgo-role'] || auth.user.role;
+      if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(profileStore, auth.user.id, 'client')) {
+        return send(res, 403, { error: 'forbidden' });
+      }
+      let client;
+      try { client = selectActorRole(profileStore, auth.user, 'client', { restrictMemberships: true }); }
+      catch (error) { if (error?.status === 403) return send(res, 403, { error: 'forbidden' }); throw error; }
+      const body = buildShopProfile(profileStore, supplierId, { viewer: client, location, at });
+      if (!body) return send(res, 404, { error: 'shop_not_found' });
+      await signShopProfilePhotos(profileStore, body, {
+        findFile: (s, fileId) => (s.files || []).find((row) => row.fileId === fileId),
+        presignGet: (key) => objectStorage.presignGet(key),
+      });
+      return send(res, 200, homePrinterResponse(profileStore, body, client));
+    }
+
     if (req.gridgoKnockOff) return send(res, 404, { error: 'not_found' });
     if (req.gridgoKnockSettings && (pathname === SHOP_KNOCKS_PATH || SHOP_KNOCK_PATH.test(pathname) || SHOP_KNOCK_ACTION_PATH.test(pathname))) {
       // Knock, shop side (pieces S3 & S4; docs/EXPRESS_API.md#knock-a-closed-shop).
@@ -4688,6 +4750,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }, uploadLock && { lockKey: uploadLock }));
         const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
 
+        let makePhotoVariants = false;
         const replay = await uploadTransaction(async (latestStore, latestUser) => {
           if (!latestUser) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
@@ -4696,6 +4759,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (latestUser.id !== pending.ownerId) {
             throw new AttachmentError(401, "unauthorized", "Your sign-in expired. Sign in and upload the file again.");
           }
+          // Only make small photo copies on upload while the shopProfile switch is on;
+          // when off, uploads keep their exact existing behaviour and the backfill
+          // covers photos uploaded before the switch goes on.
+          makePhotoVariants = shopProfileEnabled(latestStore.settings)
+            && isPhotoVariantEligible({ purpose, detectedContentType });
           pending.createdByUserId = actorUserId(latestUser);
           const keyHash = key === undefined ? null : crypto.createHash('sha256')
             .update(JSON.stringify([key, latestUser.actorPinStaffId ?? null])).digest('hex');
@@ -4735,6 +4803,17 @@ async function handleAuditedRequest(req, res, expectContinue) {
             size: file.size,
             privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
           }));
+          let photoVariants = null;
+          if (makePhotoVariants) {
+            try {
+              photoVariants = await timeRequestPhase('variants', () =>
+                uploadPhotoVariants({ objectKey, input: file.tempPath, storage: objectStorage, now }));
+            } catch (variantError) {
+              const reason = String(variantError?.code || variantError?.name || 'photo_variants_failed')
+                .replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
+              console.warn(JSON.stringify({ event: 'photo_variants_failed', fileId, purpose, reason }));
+            }
+          }
           const ready = await uploadTransaction(async (latestStore, latestUser) => {
             const latestFile = await readFileRecord(database, fileId);
             if (!latestUser || latestUser.id !== pending.ownerId || !latestFile) {
@@ -4747,6 +4826,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             authorizeFileUpload(latestUser, purpose);
             const previous = purpose === 'supplier_invoice' ? { ...latestFile } : null;
             markFileReady(latestFile, now());
+            if (photoVariants) latestFile.photoVariants = photoVariants;
             const colour = queueColourRequest(latestFile, sourceColourRequest(latestStore.settings), now());
             await finishPendingUpload(database, latestFile);
             if (isPreviewDocument(latestFile)) {
@@ -9306,6 +9386,7 @@ function requestLogPath(pathname) {
   if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
   if (/^\/me\/carts\/[^/]+\/lines$/.test(pathname)) return '/me/carts/:id/lines';
   if (/^\/me\/carts\/[^/]+\/lines\/[^/]+$/.test(pathname)) return '/me/carts/:id/lines/:lineId';
+  if (isShopProfileRoute(pathname)) return '/shops/:id/profile';
   return requestLogTemplate(pathname);
 }
 
@@ -9465,6 +9546,32 @@ function dispatchRequest(req, res, expectContinue = false) {
     // advisory lock inside the handler rather than the domain lock.
     void readBody(req)
       .then(() => handleRequest(req, res))
+      .catch((error) => {
+        if (res.headersSent) {
+          res.destroy(error);
+          return;
+        }
+        if (error instanceof AttachmentError || (error && Number.isInteger(error.status) && error.code)) {
+          sendDomainError(res, error);
+          return;
+        }
+        send(res, 500, {
+          error: "server_error",
+          message: "GRIDGO could not read that request. Try again, or check the API log if the problem continues.",
+        });
+      });
+    return;
+  }
+  if (isShopProfileRoute(pathname)) {
+    // Shop profile read is behind its release switch (off: 404, nothing loaded)
+    // and always runs lock-free against a single-shop snapshot.
+    void database.query("SELECT settings FROM platform_settings WHERE singleton")
+      .then(({ rows }) => {
+        const settings = rows[0]?.settings || {};
+        if (!shopProfileEnabled(settings)) { req.gridgoShopProfileOff = true; return handleRequest(req, res); }
+        req.gridgoShopProfileSettings = settings;
+        return handleRequest(req, res);
+      })
       .catch((error) => {
         if (res.headersSent) {
           res.destroy(error);

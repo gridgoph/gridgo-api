@@ -108,7 +108,7 @@ export function reviewPrivateLabels(store, supplierId) {
     ...(store.orders || []).filter(row => row.supplierId === supplierId).map(row => row.pickup?.label)];
 }
 
-function reviewerName(store, clientId) {
+export function reviewerName(store, clientId) {
   const name = (store.users || []).find(row => row.id === clientId)?.name || '';
   // Letters only: malformed profile names cannot smuggle contact or address text.
   const parts = name.trim().split(/\s+/u);
