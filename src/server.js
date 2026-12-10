@@ -1188,6 +1188,19 @@ function readyPaymentQrFile(store) {
   return file;
 }
 
+/**
+ * Shop builds released before the 8 December Add products answers open the new
+ * flow on `enabled === true` and dead-end there, and the server cannot tell
+ * builds apart. So `enabled` reads `false` to everyone but Operations and Super
+ * Admin, and `shopFlowEnabled` carries the real switch for the builds that read
+ * it. The stored switch still governs every server behaviour.
+ */
+function projectedAddProductsSwitch(settings, user) {
+  const real = addProductsSettings(settings);
+  const staff = ['ops_admin', 'super_admin'].includes(user?.role);
+  return { enabled: staff ? real.enabled : false, autoApprove: real.autoApprove, shopFlowEnabled: real.enabled };
+}
+
 function publicOperationalSettings(settings, store = null, user = null) {
   const {
     paymentQrFileId: _paymentQrFileId,
@@ -1225,6 +1238,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     operatingHours: operatingHours(settings),
     homePrinter: homeSettings(settings),
     shopMoney: shopMoneySettings(settings),
+    addProducts: projectedAddProductsSwitch(settings, user),
     ...releaseSwitches(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
     riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
@@ -5314,9 +5328,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         supplierVerification: Object.hasOwn(body,"supplierVerification") ? body.supplierVerification : verificationSettings(store.settings),
         supplierOnboarding: Object.hasOwn(body,"supplierOnboarding") ? body.supplierOnboarding : supplierOnboardingSettings(store.settings),
         // Partial patches keep the other switch; validation rejects anything but the two booleans.
+        // `shopFlowEnabled` is a read-only projection of `enabled`, so an editor's round trip drops it.
         addProducts: Object.hasOwn(body,"addProducts")
           ? (body.addProducts && typeof body.addProducts === "object" && !Array.isArray(body.addProducts)
-            ? { ...addProductsSettings(store.settings), ...body.addProducts } : body.addProducts)
+            ? (({ shopFlowEnabled: _shopFlow, ...sent }) => ({ ...addProductsSettings(store.settings), ...sent }))(body.addProducts) : body.addProducts)
           : addProductsSettings(store.settings),
         // Knock, Clients waiting and shop profile switches; a partial object keeps the stored value.
         ...nextReleaseSwitches(store.settings, body),

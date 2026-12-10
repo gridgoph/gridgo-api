@@ -240,12 +240,31 @@ taxonomy categories (`GET /taxonomy`, flat and tree, and the category
 
 ### The switch
 
-`GET /settings` carries `addProducts: {enabled, autoApprove}`; both default
-`false` (absent on an older database means off). The shop app shows the new flow
-only when `enabled === true` and keeps the v1 flow otherwise. `autoApprove` is
-read by the save ([Files and save and go live](#files-and-save-and-go-live)). Super Admin writes it through `PATCH /settings`
+The stored switch is `addProducts: {enabled, autoApprove}`; both default
+`false` (absent on an older database means off). `enabled` governs every server
+behaviour below, and `autoApprove` is read by the save
+([Files and save and go live](#files-and-save-and-go-live)).
+
+`GET /settings` (and every other settings projection: `PATCH /settings`,
+`POST /settings/payment-qr`) always carries
+`addProducts: {enabled, autoApprove, shopFlowEnabled}`:
+
+- `shopFlowEnabled` is the real `enabled` value, for every caller. The shop app
+  opens the new flow only when `shopFlowEnabled === true` and keeps the v1 flow
+  otherwise (absent means off).
+- `enabled` is the real value only for an Operations or Super Admin caller. Every
+  other caller reads `enabled: false` whatever the switch says. Shop builds
+  released before the 8 December 2026 Add products answers (1.0.623 and
+  1.0.633 to 1.0.658) open the flow on `enabled === true` and cannot add a
+  product there, and the server cannot tell builds apart, so those builds must
+  keep today's add flow.
+- `autoApprove` is the real value for every caller.
+
+Super Admin writes the switch through `PATCH /settings`
 (`expectedVersion`, `reason`); a partial object keeps the other switch, and
 anything other than those two booleans is `400 invalid_add_products_settings`.
+A `shopFlowEnabled` key sent back from a read is ignored, so an editor may send
+the object it read with `enabled` changed.
 A change writes an extra audit row `settings.add_products_update` with
 `detail: {previous, current}` beside the usual `settings.operational_update`.
 The server routes below answer whatever the switch says, so the server ships
