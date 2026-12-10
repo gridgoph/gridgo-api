@@ -2,6 +2,8 @@ import { inheritShopMoneyDeadlines } from './shop-money-policy.js';
 /** Approved composite snapshots isolate supplier drafts from every client price path. */
 import { canonicalColourPricing } from './colour-pricing.js';
 import { inheritQuoteViewer } from './quote-listings.js';
+import { orphanedBoxes, withoutOrphanedBoxes } from './add-products-orphans.js';
+import { isReadOnlyStore } from './read-only-stores.js';
 export const CATALOG_REVIEW_TABLES = [
   "catalogItems", "catalogOptionGroups", "catalogOptions", "catalogItemPhotos",
   "catalogPriceTiers", "catalogSpeedTiers", "catalogItemFileFormats",
@@ -70,13 +72,54 @@ export function retainApprovedPhotos(store, item) {
 }
 
 const APPROVED_VIEW = Symbol("approvedCatalogView");
-export function approvedCatalogView(store) {
-  if (store[APPROVED_VIEW]) return store;
-  const revisions = (store.catalogItems || []).filter(item => item.approvedSnapshot);
-  if (!revisions.length) return store;
+
+// A read-only store cannot change, so its orphaned boxes are found once: the
+// many nested view calls of one read stop rescanning every option.
+const readOnlyOrphans = new WeakMap();
+function orphansFor(store, view) {
+  if (!isReadOnlyStore(store)) return orphanedBoxes(view);
+  let found = readOnlyOrphans.get(store);
+  if (!found) readOnlyOrphans.set(store, (found = orphanedBoxes(view)));
+  return found;
+}
+
+// Views taken once for the length of one projection (withSettledCatalogView).
+const settledViews = new WeakMap();
+
+/**
+ * Run `read(view)` with `approvedCatalogView(store)` taken once: every nested
+ * call on `store` inside `read` returns that same view instead of rebuilding
+ * it. `read` must only project; the view is released when it returns, so a
+ * writable store that changes afterwards is judged afresh.
+ */
+export function withSettledCatalogView(store, read) {
+  if (store[APPROVED_VIEW] || settledViews.has(store)) return read(approvedCatalogView(store));
+  const view = approvedCatalogView(store);
+  settledViews.set(store, view);
+  try {
+    return read(view);
+  } finally {
+    settledViews.delete(store);
+  }
+}
+function catalogView(store) {
   const view = inheritQuoteViewer(store, { ...store, [APPROVED_VIEW]: true });
   inheritShopMoneyDeadlines(store, view);
   for (const key of CATALOG_REVIEW_TABLES) view[key] = [...(store[key] || [])];
+  return view;
+}
+
+/**
+ * What clients see: approved versions of listings under review, without the
+ * Add products prices the current table can no longer show
+ * (src/add-products-orphans.js).
+ */
+export function approvedCatalogView(store) {
+  if (store[APPROVED_VIEW]) return store;
+  if (settledViews.has(store)) return settledViews.get(store);
+  const revisions = (store.catalogItems || []).filter(item => item.approvedSnapshot);
+  if (!revisions.length) return withoutOrphanedBoxes(store, catalogView, orphansFor(store, store));
+  const view = catalogView(store);
   for (const draft of revisions) {
     const snapshot = draft.approvedSnapshot;
     const item = { ...snapshot.item, reviewStatus: "approved" };
@@ -96,5 +139,5 @@ export function approvedCatalogView(store) {
       }));
     }
   }
-  return view;
+  return withoutOrphanedBoxes(view, (own) => own, orphansFor(store, view));
 }

@@ -376,6 +376,33 @@ export function readyByCloseProjection(store, supplierId, projection, now) {
     earliestReadyBy: closesAt, securedReadyBy: closesAt, readyBy: closesAt, sameDay: true, tightDeadline: false, label: null, readyByClose: true } };
 }
 
+/**
+ * Knock (CEO Q2 A): a closed shop explicitly said "Yes, I'll take it" for this
+ * single Express order, so ready time is counted from now (after the elapsed
+ * accept-and-pay allowance plus queue and turnaround), never from tomorrow's
+ * scheduled opening. The shop's saved schedule and closed status stay untouched.
+ */
+export function projectKnockFinish(store, supplierId, lines, now) {
+  const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
+  const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
+  const hours = Math.max(...timing.map(row => row.maximum));
+  const queue = queueMinutesFor(store, supplierId, hours);
+  const dayMinutes = displayProductionDayMinutes(store, supplierId) ?? 600;
+  const sameDay = hours * 60 < dayMinutes;
+  const startsAt = new Date(Date.parse(now) + acceptFirstAcceptAndPayAllowanceMs(store.settings, { sameDay })).toISOString();
+  const readyBy = new Date(Date.parse(startsAt) + Math.round((queue.minutes + hours * 60) * 60000)).toISOString();
+  return {
+    queue,
+    projection: {
+      startsAt, readyBy, promiseBy: readyBy, express: false, queueMinutes: queue.minutes, review: null,
+      scheduling: {
+        version: 1, status: 'secured', reason: null, sameDay: true, tightDeadline: false,
+        earliestReadyBy: readyBy, securedReadyBy: readyBy, readyBy, rushTier: null, expressListing: true,
+      },
+    },
+  };
+}
+
 export function projectListingGroup(store, lines, { now, deadline = null } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));

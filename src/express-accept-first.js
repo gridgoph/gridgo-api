@@ -25,6 +25,7 @@ import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProdu
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
   expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
  * Accept-first Express (expressOrder.acceptFlow 2). The client sends, the shop has
@@ -391,6 +392,42 @@ function refusal(store, order, { at, id, kind, actorId }) {
     actor: actorId ? { id: actorId, role: 'supplier' } : null });
   // The timeout transition already applied the missed-offer availability policy.
   audit(store, order, kind, { at, id, actorId, detail: { supplierId: order.supplierId } });
+  // CEO Q2 A / Q8 / Q11: a knock order is for this shop only (no reroute). A refusal or
+  // miss closes the request without charge and tells the client using the approved words.
+  if (order.expressOrder.knock) {
+    const profile = (store.supplierProfiles || []).find(p => p.userId === order.supplierId);
+    const shopName = knockShopName(profile);
+    const knockStatus = kind === 'timed_out' ? 'missed' : 'declined';
+    const notice = knockAnswerNotice({ status: knockStatus, shopName });
+    order.expressOrder.repickRequired = true;
+    closeAttempt(store, order, { at, id }, {
+      reason: notice.body || notice.title,
+      reroute: { status: 'closed', at, reason: kind === 'timed_out' ? 'knock_missed' : 'knock_declined' },
+    });
+    // Reopen the client's original Express draft so "Try another shop" works immediately.
+    const sourceCart = order.expressOrder.knock.sourceCartId
+      && (store.carts || []).find(cart => cart.id === order.expressOrder.knock.sourceCartId
+        && cart.clientId === order.clientId && cart.orderType === 'express');
+    if (sourceCart && sourceCart.state === 'discarded'
+      && (store.cartLines || []).some(line => line.cartId === sourceCart.id)) {
+      sourceCart.state = 'draft';
+      sourceCart.updatedAt = at;
+      sourceCart.version = (sourceCart.version || 1) + 1;
+    }
+    for (const recipient of [{ userId: order.clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
+      (store.notifications ||= []).push({
+        id: id('ntf'), at, userId: recipient.userId, appRole: recipient.role,
+        type: recipient.role === 'client' ? notice.type : 'ops_express_knock_closed',
+        orderId: order.id, knockId: order.expressOrder.knock.id, knockStatus,
+        title: recipient.role === 'client' ? notice.title : (kind === 'timed_out' ? 'Knock order missed' : 'Knock order declined'),
+        body: recipient.role === 'client' ? notice.body : 'The closed shop did not accept the knock order. Nothing was charged.',
+        occurrenceKey: `express-knock-order-${knockStatus}:${order.id}:${recipient.userId}:${recipient.role}`,
+        read: false,
+      });
+    }
+    queueOrderInvalidate(store, order, ['orders', 'notifications']);
+    return null;
+  }
   if (order.expressOrder.fileReplacementResend) {
     return openDisagreeChoices(store, order, { at, id }, order.expressOrder.product.requiresManualSelection,
       kind === 'timed_out' ? order.shopAcceptance.deadlineAt : at);
@@ -562,6 +599,9 @@ function pay(store, user, order, body, ctx) {
     fail(400, 'invalid_express_payment_amount');
   }
   const mismatch = body.expectedAmountMinor !== undefined && body.expectedAmountMinor !== installment.amountMinor;
+  // A client too old to send the amount may still show the price from before the shop lowered it.
+  const unconfirmedLowered = body.expectedAmountMinor === undefined
+    && (e.priceChanges || []).some(change => change.direction === 'lowered');
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
@@ -596,6 +636,13 @@ function pay(store, user, order, body, ctx) {
       e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
         expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
+      order.state = 'initial_payment_review';
+    } else if (unconfirmedLowered) {
+      // The receipt says nothing about which price the client saw: it may be the old, higher one.
+      // Operations checks the transfer by hand, whatever the instant limit is.
+      e.receiptReviewRequired ||= { at };
+      e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'lowered_price_unconfirmed',
+        expectedAmountMinor: null, payableAmountMinor: installment.amountMinor };
       order.state = 'initial_payment_review';
     } else if (!e.receiptReviewRequired && (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor)) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };

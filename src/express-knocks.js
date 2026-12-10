@@ -1,18 +1,20 @@
 /**
- * Knock, the client side (api#583, piece S2; docs/EXPRESS_API.md#knock-a-closed-shop).
+ * Knock, client and shop sides (api#583, pieces S2–S4; docs/EXPRESS_API.md#knock-a-closed-shop).
  *
  * A client with an Express draft asks one shop that is closed by its weekly
  * hours (or a closed day) to take the job. The knock is a row in
- * `express_knocks`, outside the domain store graph: the route reads one
- * client's draft and one shop (loadKnockStore), checks the limits in SQL under
- * the domain lock and writes the row plus its audit entry. Everything sits
- * behind the Super Admin release switch `knock` (off: the routes answer 404).
+ * `express_knocks`, outside the domain store graph: client and shop reads/declines
+ * use scoped SQL and direct audit/notification writes; accepting a knock loads
+ * a scoped single-client + single-shop graph (`loadKnockAcceptStore`) to create
+ * an accept-first Express order for that shop only, bypassing `shop_closed` for
+ * that order only while the shop stays closed to every other client. Everything
+ * sits behind the Super Admin release switch `knock` (off: all knock routes 404).
  *
- * Privacy: the row keeps the client for the limits only. The job facts are
- * product, size, colour, quantity and fulfilment; the distance is rounded as
- * Clients waiting rounds it; Express has no needed-by time yet (CEO question
- * 7 is open), so none is stored.
+ * Privacy: the row keeps the client for the limits and order creation only.
+ * The shop sees only product, size, colour, quantity, fulfilment, needed ("now"),
+ * list price and rounded distance — never client identity, location, or files.
  */
+import { randomUUID } from 'node:crypto';
 import { releaseSwitch } from './release-switches.js';
 import { shopMoneySettings } from './shop-money-settings.js';
 import { manilaDay, shopPaused, shopOpenForExpress } from './shop-availability.js';
@@ -26,10 +28,19 @@ import { expressFlag } from './add-products-express.js';
 import { isQuoteListing } from './quote-listings.js';
 import { catalogItemBlockers } from './supplier-catalog.js';
 import { createExpressSnapshot, expressLinePrice, expressProductListing, expressShopList } from './express-orders.js';
-import { expressDraftLines, withClientCatalog } from './order-match-routes.js';
+import { checkoutBasket, createExpressDraft, expressDraftLines, withClientCatalog } from './order-match-routes.js';
 import { draftBody } from './express-accept-first.js';
 import { productShownSoon, shopDistance } from './clients-waiting.js';
-import { appendDirectAudit } from './postgres-store.js';
+import { appendDirectAudit, appendDirectNotifications, loadKnockNotificationStore } from './postgres-store.js';
+import { activeShopMemberIds, privilegedAdminMemberships, queueInvalidate } from './notifications.js';
+import { actorUserId } from './shop-team.js';
+import { supplierCanWork } from './supplier-verification.js';
+import { publicOrderFor } from './operational-model.js';
+import { selectActorRole } from './authorization-context.js';
+import { expressDeliveryMinimumMinor } from './express-display-settings.js';
+import { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName } from './express-knock-copy.js';
+
+export { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName };
 
 export const KNOCK_STATUSES = Object.freeze(['waiting', 'accepted', 'declined', 'expired', 'withdrawn']);
 /** Night knocks (CEO answer Q5): a shop that turned them off is not knocked from 9 PM Manila until it next opens. */
@@ -40,7 +51,7 @@ export const knockEnabled = settings => releaseSwitch(settings, 'knock').enabled
 /** The shop's switch sits with its other alert preferences (`availability`); absent means on. */
 export const nightKnocksOn = profile => profile?.availability?.nightKnocks !== false;
 
-const fail = (status, code, details = {}) => { throw Object.assign(new Error(code), { status, code, details }); };
+const fail = (status, code, details = {}, message = code) => { throw Object.assign(new Error(message), { status, code, details }); };
 const iso = ms => new Date(ms).toISOString();
 
 /* ------------------------------------------------------------------ */
@@ -204,11 +215,12 @@ export function knockFacts(cart, lines) {
 }
 
 /**
- * The shop's own price for this job from its list, as its Express map card
- * would price it if it were open: the draft builder's lines on the shop's
- * listings, without the GRIDGO fee or delivery. Null when it cannot print it.
+ * The shop's own price and per-line rate snapshot for this job from its list,
+ * as its Express map card would price it if it were open: the draft builder's
+ * lines on the shop's listings, without the GRIDGO fee or delivery. Null when
+ * the shop cannot print it.
  */
-export function knockListPrice(store, client, cart, lines, supplierId, at) {
+export function knockPricing(store, client, cart, lines, supplierId, at) {
   const facts = { fulfillmentMode: cart.fulfillmentMode, dropoff: cart.defaultDropoff,
     expressOrder: createExpressSnapshot(cart, lines, at) };
   const body = draftBody(facts);
@@ -223,12 +235,33 @@ export function knockListPrice(store, client, cart, lines, supplierId, at) {
       const preview = { ...store, carts: [], cartLines: [], foundingTesters: [] };
       const priced = expressDraftLines(preview, client, row, body, { cartId: 'knock_price', id: prefix => `${prefix}_knock_${++sequence}`, at,
         productType, acceptFirst: true, routing: null, minimum: 0 });
-      return priced.reduce((sum, line) => sum + expressLinePrice(line).lineSubtotalMinor, 0);
+      const listPriceMinor = priced.reduce((sum, line) => sum + expressLinePrice(line).lineSubtotalMinor, 0);
+      const pricingSnapshot = priced.map(line => ({
+        rateMinor: line.expressPrint.rateMinor,
+        ...(line.expressPrint.pagePricing ? { pagePricing: structuredClone(line.expressPrint.pagePricing) } : {}),
+      }));
+      return { listPriceMinor, pricingSnapshot };
     });
   } catch (error) {
     if (error.status) return null;
     throw error;
   }
+}
+
+export function knockListPrice(store, client, cart, lines, supplierId, at) {
+  return knockPricing(store, client, cart, lines, supplierId, at)?.listPriceMinor ?? null;
+}
+
+/** Active owner and staff members (with job alerts on) who receive `express_knock` (CEO Q1 B). */
+export function expressKnockRecipients(store, shopId) {
+  if (!supplierCanWork(store, shopId)) return [];
+  const users = new Map((store.users || []).map(row => [row.id, row]));
+  return activeShopMemberIds(store, shopId).filter(userId => {
+    const person = users.get(userId);
+    if (!person || (person.accountStatus ?? 'active') !== 'active') return false;
+    if ((store.shopTeamMemberSettings || []).some(row => row.shopId === shopId && row.userId === userId && row.jobAlerts === false)) return false;
+    return true;
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -253,21 +286,95 @@ export async function knockLimits(database, { clientId, supplierId, at, settings
 }
 
 const AUDIT_ACTOR = { client: { role: 'client', actorName: 'Client' }, system: { role: 'system' } };
-const knockAudit = (database, action, knock, at, actor = AUDIT_ACTOR.system) => appendDirectAudit(database, {
+const knockAudit = (database, action, knock, at, actor = AUDIT_ACTOR.system, extraDetail = {}) => appendDirectAudit(database, {
   actor, action: `express_knock.${action}`, entityType: 'express_knock', entityId: knock.id,
-  detail: { supplierId: knock.supplier_id ?? knock.supplierId, status: action === 'created' ? 'waiting' : action },
+  ...(extraDetail.orderId ? { orderId: extraDetail.orderId } : {}),
+  detail: { supplierId: knock.supplier_id ?? knock.supplierId, status: action === 'created' ? 'waiting' : action, ...extraDetail },
 }, at);
 
 /** At most this many knocks end per sweep tick, so a backlog after an outage never holds the lock long. */
 export const EXPIRE_BATCH = 100;
 
-/** Ends waiting knocks whose wait is over: at exactly `expires_at`. No push (no approved wording yet). */
-export async function expireKnocks(database, at, { clientId = null, limit = EXPIRE_BATCH } = {}) {
+/**
+ * Ends waiting knocks whose wait is over at `expires_at`, writing audit and
+ * the approved Q11 client notice ("<shop> didn't answer in time"). Never counts
+ * as a missed job and never triggers the missed-job pause.
+ */
+export async function expireKnocks(database, at, {
+  clientId = null,
+  limit = EXPIRE_BATCH,
+  id = prefix => `${prefix}_${randomUUID()}`,
+  loadNotificationStore = loadKnockNotificationStore,
+  onNotifications = null,
+} = {}) {
   const { rows } = await database.query(`UPDATE express_knocks SET status='expired', closed_at=expires_at
     WHERE id IN (SELECT id FROM express_knocks WHERE status='waiting' AND expires_at <= $1 AND ($2::text IS NULL OR client_id=$2)
       ORDER BY expires_at, id LIMIT $3)
-    RETURNING id, supplier_id`, [at, clientId, limit]);
+    RETURNING id, client_id, supplier_id, expires_at`, [at, clientId, limit]);
   for (const knock of rows) await knockAudit(database, 'expired', knock, at);
+  if (rows.length) {
+    const clientIds = [...new Set(rows.map(row => row.client_id))];
+    const supplierIds = [...new Set(rows.map(row => row.supplier_id))];
+    const deliveryStore = await loadNotificationStore(database, { clientIds, supplierIds });
+    const profiles = new Map((deliveryStore.supplierProfiles || []).map(p => [p.userId, p]));
+    const users = new Map((deliveryStore.users || []).map(u => [u.id, u]));
+    const admins = privilegedAdminMemberships(deliveryStore);
+    const notifications = [];
+    const invalidateUsers = new Set([...clientIds, ...admins.map(a => a.userId)]);
+    for (const supplierId of supplierIds) {
+      for (const memberId of activeShopMemberIds(deliveryStore, supplierId)) invalidateUsers.add(memberId);
+    }
+    const adminCounts = { live: [], review: [] };
+    for (const knock of rows) {
+      const shopName = knockShopName(profiles.get(knock.supplier_id));
+      const notice = knockAnswerNotice({ status: 'expired', shopName });
+      const review = users.get(knock.client_id)?.reviewData === true;
+      (review ? adminCounts.review : adminCounts.live).push(knock.id);
+      notifications.push({
+        id: id('ntf'),
+        userId: knock.client_id,
+        appRole: 'client',
+        type: notice.type,
+        knockId: knock.id,
+        knockStatus: 'expired',
+        title: notice.title,
+        body: notice.body,
+        occurrenceKey: `express-knock-answer:${knock.id}`,
+        ...(review ? { reviewData: true } : {}),
+        read: false,
+        at,
+      });
+    }
+    // At most one inbox-only grouped notice per admin per expiry sweep (no push flood).
+    for (const [bucket, ids] of [['live', adminCounts.live], ['review', adminCounts.review]]) {
+      if (!ids.length) continue;
+      const review = bucket === 'review';
+      const title = ids.length === 1 ? 'Knock expired without answer' : `${ids.length} knocks expired without answer`;
+      const body = ids.length === 1
+        ? 'A closed shop did not answer a knock before the wait ended.'
+        : `${ids.length} knocks expired without an answer before their wait ended.`;
+      for (const admin of admins) {
+        notifications.push({
+          id: id('ntf'),
+          userId: admin.userId,
+          appRole: admin.role,
+          type: 'ops_express_knock_expired',
+          ...(ids.length === 1 ? { knockId: ids[0] } : { knockIds: ids }),
+          knockCount: ids.length,
+          title,
+          body,
+          occurrenceKey: `ops-express-knock-expired:${bucket}:${ids[0]}:${ids.length}:${admin.userId}:${admin.role}`,
+          ...(review ? { reviewData: true } : {}),
+          push: false,
+          read: false,
+          at,
+        });
+      }
+    }
+    queueInvalidate(deliveryStore, { resource: 'notifications', userIds: [...invalidateUsers] });
+    if (onNotifications) await onNotifications(deliveryStore, notifications, at);
+    else await appendDirectNotifications(database, notifications);
+  }
   return rows.length;
 }
 
@@ -288,7 +395,7 @@ export async function withdrawKnocks(database, clientIds, at) {
   return rows;
 }
 
-const projectionSql = `SELECT k.id, k.supplier_id, k.facts, k.distance_meters, k.status, k.created_at, k.expires_at, k.answered_at,
+const projectionSql = `SELECT k.id, k.supplier_id, k.facts, k.distance_meters, k.status, k.created_at, k.expires_at, k.answered_at, k.order_id,
     CASE WHEN p.home_printer IS NOT NULL THEN COALESCE(NULLIF(p.home_printer->>'barangay',''),'Barangay unavailable')
       ELSE COALESCE(NULLIF(p.shop_name,''),'Shop') END AS shop_name
   FROM express_knocks k LEFT JOIN supplier_profiles p ON p.user_id=k.supplier_id`;
@@ -298,7 +405,31 @@ export function publicKnock(row, at) {
   const expired = row.status === 'waiting' && Date.parse(row.expires_at) <= Date.parse(at);
   return { id: row.id, supplierId: row.supplier_id, shopName: row.shop_name, status: expired ? 'expired' : row.status,
     job: row.facts, distanceMeters: row.distance_meters, createdAt: iso(Date.parse(row.created_at)),
-    expiresAt: iso(Date.parse(row.expires_at)), answeredAt: row.answered_at ? iso(Date.parse(row.answered_at)) : null };
+    expiresAt: iso(Date.parse(row.expires_at)), answeredAt: row.answered_at ? iso(Date.parse(row.answered_at)) : null,
+    ...(row.order_id ? { orderId: row.order_id } : {}) };
+}
+
+/**
+ * The shop's view (owner and staff alike, CEO Q1 B & Q7 & Q8): job facts,
+ * `needed: "now"`, shop's own `listPriceMinor`, rounded distance, and expiry.
+ * Never carries client identity, phone, email, location, or file details.
+ */
+export function shopKnock(row, at) {
+  const expired = row.status === 'waiting' && Date.parse(row.expires_at) <= Date.parse(at);
+  const status = expired ? 'expired' : row.status;
+  return {
+    id: row.id,
+    status,
+    job: row.facts,
+    needed: 'now',
+    listPriceMinor: Number(row.list_price_minor),
+    distanceMeters: row.distance_meters,
+    createdAt: iso(Date.parse(row.created_at)),
+    expiresAt: iso(Date.parse(row.expires_at)),
+    answeredAt: row.answered_at ? iso(Date.parse(row.answered_at)) : null,
+    ...(row.order_id ? { orderId: row.order_id } : {}),
+    ...(status === 'withdrawn' ? { statusMessage: 'This client found another shop' } : {}),
+  };
 }
 
 export async function readKnock(database, { id, clientId, at, settings }) {
@@ -319,10 +450,10 @@ export function knockBody(body) {
  * POST /express/knocks, inside the caller's transaction under the domain lock.
  * `loadStore(cartId, supplierId)` returns the scoped graph (loadKnockStore).
  */
-export async function createKnock(database, { client, body, at, id, settings, loadStore }) {
+export async function createKnock(database, { client, body, at, id, settings, loadStore, onNotifications = null }) {
   const { cartId, supplierId } = knockBody(body);
   // A knock whose wait ended is closed first, so the one-waiting rule holds.
-  await expireKnocks(database, at, { clientId: client.id, limit: 1000 });
+  await expireKnocks(database, at, { clientId: client.id, limit: 1000, id, onNotifications });
   // The limits are two indexed counts: refuse before reading the draft and shop.
   const limits = await knockLimits(database, { clientId: client.id, supplierId, at, settings });
   if (limits.nextKnockAt) fail(409, 'knock_too_soon', { nextKnockAt: limits.nextKnockAt, knocksLeftToday: limits.knocksLeftToday });
@@ -335,37 +466,377 @@ export async function createKnock(database, { client, body, at, id, settings, lo
     const { code, status } = knockRefusal(verdict.reason);
     fail(status, code, code === 'night_knocks_off' && verdict.nextOpeningAt ? { nextOpeningAt: verdict.nextOpeningAt } : {});
   }
-  const listPriceMinor = knockListPrice(store, client, cart, lines, supplierId, at);
-  if (!Number.isSafeInteger(listPriceMinor)) fail(409, 'service_not_offered');
+  const priced = knockPricing(store, client, cart, lines, supplierId, at);
+  if (!priced || !Number.isSafeInteger(priced.listPriceMinor)) fail(409, 'service_not_offered');
+  const deliveryMinimum = lines[0]?.expressPrint?.deliveryMinimumMinor ?? expressDeliveryMinimumMinor(store.settings);
+  if (cart.fulfillmentMode === 'delivery' && BigInt(priced.listPriceMinor) < BigInt(deliveryMinimum)) {
+    fail(409, 'express_delivery_minimum_not_met', {}, 'Delivery needs the minimum printing subtotal. Switch to pickup for no minimum.');
+  }
   const profile = store.supplierProfiles.find(p => p.userId === supplierId);
   const point = cart.fulfillmentMode === 'delivery' && cart.defaultDropoff ? cart.defaultDropoff : cart.expressLocation;
   const knock = { id: id('knk'), client_id: client.id, supplier_id: supplierId, cart_id: cart.id, facts,
-    list_price_minor: listPriceMinor, distance_meters: shopDistance(profile, point), status: 'waiting',
+    list_price_minor: priced.listPriceMinor, pricing_snapshot: priced.pricingSnapshot,
+    distance_meters: shopDistance(profile, point), status: 'waiting',
     created_at: at, expires_at: iso(Date.parse(at) + limits.waitMinutes * 60000) };
-  await database.query(`INSERT INTO express_knocks (id, client_id, supplier_id, cart_id, facts, list_price_minor, distance_meters, status, created_at, expires_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [knock.id, knock.client_id, knock.supplier_id, knock.cart_id, knock.facts,
-    knock.list_price_minor, knock.distance_meters, knock.status, knock.created_at, knock.expires_at]);
+  await database.query(`INSERT INTO express_knocks (id, client_id, supplier_id, cart_id, facts, list_price_minor, pricing_snapshot, distance_meters, status, created_at, expires_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)`, [knock.id, knock.client_id, knock.supplier_id, knock.cart_id, knock.facts,
+    knock.list_price_minor, JSON.stringify(knock.pricing_snapshot), knock.distance_meters, knock.status, knock.created_at, knock.expires_at]);
   await knockAudit(database, 'created', knock, at, AUDIT_ACTOR.client);
+
+  // Piece S3: one grouped notice per shop while knocks are unanswered, to the
+  // owner and every active staff member with job alerts on (CEO Q1 B).
+  const { rows: waitingRows } = await database.query(
+    `SELECT id, supplier_id, facts, distance_meters, status, created_at, expires_at
+     FROM express_knocks
+     WHERE supplier_id=$1 AND status='waiting' AND expires_at > $2
+     ORDER BY created_at DESC, id DESC`,
+    [supplierId, at],
+  );
+  const recipients = expressKnockRecipients(store, supplierId);
+  const admins = privilegedAdminMemberships(store);
+  const copy = expressKnockCopy(waitingRows);
+  const knockIds = waitingRows.map(r => r.id);
+  const maxExpiresAt = iso(Math.max(...waitingRows.map(r => Date.parse(r.expires_at))));
+  const review = client.reviewData === true;
+  const notifications = [];
+  for (const userId of recipients) {
+    notifications.push({
+      id: id('ntf'),
+      userId,
+      appRole: 'supplier',
+      shopId: supplierId,
+      type: 'express_knock',
+      ...(waitingRows.length === 1 ? { knockId: waitingRows[0].id } : {}),
+      knockIds,
+      knockCount: waitingRows.length,
+      expiresAt: maxExpiresAt,
+      title: copy.title,
+      body: copy.body,
+      occurrenceKey: `express-knock:${knock.id}:${userId}`,
+      ...(review ? { reviewData: true } : {}),
+      read: false,
+      at,
+    });
+  }
+  for (const admin of admins) {
+    notifications.push({
+      id: id('ntf'),
+      userId: admin.userId,
+      appRole: admin.role,
+      type: 'ops_express_knock',
+      knockId: knock.id,
+      title: 'Closed shop knocked',
+      body: 'A client knocked on a closed shop for an Express job.',
+      occurrenceKey: `ops-express-knock:${knock.id}:${admin.userId}:${admin.role}`,
+      ...(review ? { reviewData: true } : {}),
+      read: false,
+      at,
+    });
+  }
+  store.expressKnocks = waitingRows.map(r => ({
+    id: r.id,
+    supplierId: r.supplier_id,
+    status: r.status,
+    expiresAt: iso(Date.parse(r.expires_at)),
+  }));
+  queueInvalidate(store, { resource: 'notifications', userIds: [...new Set([...recipients, ...admins.map(a => a.userId)])] });
+  if (onNotifications) await onNotifications(store, notifications, at);
+  else await appendDirectNotifications(database, notifications);
+
   const { rows: [row] } = await database.query(`${projectionSql} WHERE k.id=$1`, [knock.id]);
   // The next knock on this shop is possible when this one's wait ends.
   return { knock: publicKnock(row, at), nextKnockAt: knock.expires_at, knocksLeftToday: limits.knocksLeftToday - 1 };
 }
 
 /* ------------------------------------------------------------------ */
-/* The client's answer notices (approved copy, CEO answer Q8)           */
+/* Shop-side reads and answers (pieces S3 & S4)                         */
 /* ------------------------------------------------------------------ */
 
-/**
- * The inbox/push notice the client gets when the shop answers (sent by the
- * shop-side pieces). Approved words only. An expired knock has no approved
- * wording yet, so it gets no notice: the client app reads `expired` from the
- * knock. Push data stays the allowlist; nothing about the knock is in it.
- */
-export function knockAnswerNotice({ status, shopName }) {
-  if (status === 'accepted') return { type: 'express_knock_answer', title: `${shopName} can take it`, body: '' };
-  if (status === 'declined') return { type: 'express_knock_answer', title: `${shopName} can't take it today`, body: '' };
-  return null;
+const shopSelectSql = `SELECT id, supplier_id, facts, list_price_minor, distance_meters, status, created_at, expires_at, answered_at, order_id
+  FROM express_knocks`;
+
+/** GET /me/knocks: waiting unexpired knocks for this shop, newest first. */
+export async function listShopKnocks(database, { supplierId, at, limit = 50 }) {
+  const bounded = Math.max(1, Math.min(100, Number(limit) || 50));
+  const [{ rows }, { rows: [tally] }] = await Promise.all([
+    database.query(
+      `${shopSelectSql} WHERE supplier_id=$1 AND status='waiting' AND expires_at > $2
+       ORDER BY created_at DESC, id DESC LIMIT $3`,
+      [supplierId, at, bounded],
+    ),
+    database.query(
+      `SELECT count(*)::int AS total FROM express_knocks WHERE supplier_id=$1 AND status='waiting' AND expires_at > $2`,
+      [supplierId, at],
+    ),
+  ]);
+  return { count: tally?.total ?? rows.length, knocks: rows.map(row => shopKnock(row, at)) };
 }
 
-/** GET /express/knocks/:id; POST is /express/knocks. */
+/** GET /me/knocks/:id: one knock for this shop (any status so closed/withdrawn copy renders). */
+export async function readShopKnock(database, { id, supplierId, at }) {
+  const { rows: [row] } = await database.query(`${shopSelectSql} WHERE id=$1 AND supplier_id=$2`, [id, supplierId]);
+  if (!row) fail(404, 'knock_not_found');
+  return { knock: shopKnock(row, at) };
+}
+
+function assertKnockWaiting(row, at) {
+  if (!row) fail(404, 'knock_not_found');
+  if (row.status === 'expired' || (row.status === 'waiting' && Date.parse(row.expires_at) <= Date.parse(at))) {
+    fail(409, 'knock_expired');
+  }
+  if (row.status === 'withdrawn') {
+    fail(409, 'knock_withdrawn', { statusMessage: 'This client found another shop' });
+  }
+  if (row.status !== 'waiting') {
+    fail(409, 'knock_already_answered', { status: row.status, ...(row.order_id ? { orderId: row.order_id } : {}) });
+  }
+}
+
+/**
+ * POST /me/knocks/:id/decline ("Not today"): ends the knock without charge,
+ * notifies the client with CEO Q8 wording, and never counts as a missed job.
+ */
+export async function declineShopKnock(database, {
+  id: knockId,
+  user,
+  at,
+  createId,
+  loadNotificationStore = loadKnockNotificationStore,
+  onNotifications = null,
+}) {
+  const { rows: [row] } = await database.query(
+    `SELECT id, client_id, supplier_id, facts, list_price_minor, distance_meters, status, created_at, expires_at, answered_at, order_id
+     FROM express_knocks WHERE id=$1 AND supplier_id=$2 FOR UPDATE`,
+    [knockId, user.id],
+  );
+  assertKnockWaiting(row, at);
+  const actorId = actorUserId(user);
+  const { rows: [updated] } = await database.query(
+    `UPDATE express_knocks SET status='declined', answered_at=$2, answered_by=$3, closed_at=$2
+     WHERE id=$1 AND status='waiting'
+     RETURNING id, client_id, supplier_id, facts, list_price_minor, distance_meters, status, created_at, expires_at, answered_at, order_id`,
+    [row.id, at, actorId],
+  );
+  if (!updated) fail(409, 'knock_already_answered');
+  await knockAudit(database, 'declined', updated, at, { id: actorId, role: 'supplier', actorName: user.name || 'Shop' });
+
+  const deliveryStore = await loadNotificationStore(database, { clientIds: [updated.client_id], supplierIds: [updated.supplier_id] });
+  const profile = (deliveryStore.supplierProfiles || []).find(p => p.userId === updated.supplier_id);
+  const shopName = knockShopName(profile);
+  const notice = knockAnswerNotice({ status: 'declined', shopName });
+  const review = (deliveryStore.users || []).find(u => u.id === updated.client_id)?.reviewData === true;
+  const admins = privilegedAdminMemberships(deliveryStore);
+  const notifications = [{
+    id: createId('ntf'),
+    userId: updated.client_id,
+    appRole: 'client',
+    type: notice.type,
+    knockId: updated.id,
+    knockStatus: 'declined',
+    title: notice.title,
+    body: notice.body,
+    occurrenceKey: `express-knock-answer:${updated.id}`,
+    ...(review ? { reviewData: true } : {}),
+    read: false,
+    at,
+  }];
+  for (const admin of admins) {
+    notifications.push({
+      id: createId('ntf'),
+      userId: admin.userId,
+      appRole: admin.role,
+      type: 'ops_express_knock_declined',
+      knockId: updated.id,
+      title: 'Closed shop declined knock',
+      body: 'A closed shop declined a knock for today.',
+      occurrenceKey: `ops-express-knock-declined:${updated.id}:${admin.userId}:${admin.role}`,
+      ...(review ? { reviewData: true } : {}),
+      read: false,
+      at,
+    });
+  }
+  const invalidateUsers = [...new Set([
+    updated.client_id,
+    ...activeShopMemberIds(deliveryStore, updated.supplier_id),
+    ...admins.map(a => a.userId),
+  ])];
+  queueInvalidate(deliveryStore, { resource: 'notifications', userIds: invalidateUsers });
+  if (onNotifications) await onNotifications(deliveryStore, notifications, at);
+  else await appendDirectNotifications(database, notifications);
+
+  return { knock: shopKnock(updated, at) };
+}
+
+/**
+ * POST /me/knocks/:id/accept ("Yes, I'll take it", piece S4):
+ * Creates the normal accept-first Express order for this shop only (no reroute),
+ * bypassing `shop_closed` for this order only while the shop stays closed to
+ * every other client, priced at the knock's `list_price_minor` snapshot, and
+ * opens the normal 60-second Express acceptance window.
+ */
+export async function acceptShopKnock(database, {
+  id: knockId,
+  user,
+  at,
+  createId,
+  loadAcceptStore,
+  save,
+}) {
+  const { rows: [row] } = await database.query(
+    `SELECT id, client_id, supplier_id, cart_id, facts, list_price_minor, pricing_snapshot, distance_meters, status, created_at, expires_at, answered_at, order_id
+     FROM express_knocks WHERE id=$1 AND supplier_id=$2 FOR UPDATE`,
+    [knockId, user.id],
+  );
+  assertKnockWaiting(row, at);
+
+  const actorId = actorUserId(user);
+  const store = await loadAcceptStore({
+    clientId: row.client_id,
+    cartId: row.cart_id,
+    supplierId: row.supplier_id,
+    callerUserId: actorId,
+    at,
+  });
+  if (!supplierCanWork(store, row.supplier_id)) fail(403, 'supplier_not_approved');
+  const profile = (store.supplierProfiles || []).find(p => p.userId === row.supplier_id);
+  const blockers = supplierMatchBlockersFor(store, at)(row.supplier_id, profile);
+  if (blockers.some(code => ['shop_payment_overdue', 'shop_missed_jobs'].includes(code))) fail(409, 'shop_new_jobs_paused');
+  if (!profile || profile.expressEnabled === false || profile.isClosed === true || shopPaused(profile, at)
+    || blockers.some(code => code !== 'shop_closed')) {
+    fail(409, 'express_shop_unavailable');
+  }
+
+  const clientUser = (store.users || []).find(u => u.id === row.client_id);
+  if (!clientUser || (clientUser.accountStatus ?? 'active') !== 'active') fail(409, 'knock_unavailable');
+  let clientActor;
+  try { clientActor = selectActorRole(store, clientUser, 'client', { restrictMemberships: true }); }
+  catch { fail(409, 'knock_unavailable'); }
+
+  let origCart, origLines;
+  try { ({ cart: origCart, lines: origLines } = knockDraft(store, clientActor, row.cart_id)); }
+  catch (error) {
+    if (error?.code === 'cart_checked_out') fail(409, 'knock_withdrawn', { statusMessage: 'This client found another shop' });
+    if (error?.status) fail(409, 'knock_unavailable');
+    throw error;
+  }
+
+  const expectedListPriceMinor = Number(row.list_price_minor);
+  const facts = {
+    fulfillmentMode: origCart.fulfillmentMode,
+    dropoff: origCart.defaultDropoff,
+    expressOrder: createExpressSnapshot(origCart, origLines, at),
+  };
+  const body = draftBody(facts);
+  const productType = body.productType || 'documents';
+  const location = origCart.fulfillmentMode === 'delivery' && origCart.defaultDropoff ? origCart.defaultDropoff : origCart.expressLocation;
+
+  const order = withClientCatalog(store, clientActor, () => {
+    const shopRow = expressShopList(store, clientActor, {
+      location,
+      fulfillmentMode: origCart.fulfillmentMode,
+      includeClosed: true,
+      productType,
+      acceptFirst: true,
+    }, at).find(shop => shop.supplierId === row.supplier_id);
+    if (!shopRow) fail(409, 'express_shop_unavailable');
+
+    const draft = createExpressDraft(store, clientActor, { ...body, supplierId: row.supplier_id }, createId, at, null, null, {
+      allowClosedKnock: true,
+      shopRows: [shopRow],
+      knockPricingSnapshot: Array.isArray(row.pricing_snapshot) ? row.pricing_snapshot : null,
+      knockListPriceMinor: expectedListPriceMinor,
+    }).body;
+    const knockCart = store.carts.find(c => c.id === draft.cartId);
+    const origChoice = (store.voucherCartChoices || []).find(c => c.id === origCart.id);
+    if (origChoice?.voucherId && !origChoice.removed) {
+      (store.voucherCartChoices ||= []).push({ id: knockCart.id, voucherId: origChoice.voucherId, removed: false });
+    }
+    const result = checkoutBasket(
+      store,
+      clientActor,
+      knockCart,
+      { looksRight: true, expressConfirmation: draft.confirmation },
+      createId,
+      at,
+      { method: 'POST', headers: {} },
+      { knock: { id: row.id, supplierId: row.supplier_id, sourceCartId: origCart.id } },
+    );
+    return store.orders.find(o => o.id === result.order.id);
+  });
+
+  if (!order || order.supplierSubtotalMinor !== expectedListPriceMinor) fail(409, 'knock_price_changed');
+
+  // Close the client's original Express draft while the knock order is live so
+  // it cannot be sent to another shop; refusal/miss reopens it for Try another shop.
+  origCart.state = 'discarded';
+  origCart.updatedAt = at;
+  origCart.version = (origCart.version || 1) + 1;
+
+  // Mark THIS knock accepted before save() runs withdrawKnocks, so save()
+  // withdraws only the client's other waiting knocks on other shops.
+  const { rows: [updated] } = await database.query(
+    `UPDATE express_knocks SET status='accepted', answered_at=$2, answered_by=$3, closed_at=$2, order_id=$4
+     WHERE id=$1 AND status='waiting' AND expires_at > $2
+     RETURNING id, supplier_id, facts, list_price_minor, distance_meters, status, created_at, expires_at, answered_at, order_id`,
+    [row.id, at, actorId, order.id],
+  );
+  if (!updated) fail(409, 'knock_already_answered');
+
+  const shopName = knockShopName(profile);
+  const notice = knockAnswerNotice({ status: 'accepted', shopName });
+  (store.notifications ||= []).push({
+    id: createId('ntf'),
+    at,
+    userId: row.client_id,
+    appRole: 'client',
+    type: notice.type,
+    orderId: order.id,
+    knockId: row.id,
+    knockStatus: 'accepted',
+    title: notice.title,
+    body: notice.body,
+    occurrenceKey: `express-knock-answer:${row.id}`,
+    read: false,
+  });
+  for (const admin of privilegedAdminMemberships(store)) {
+    store.notifications.push({
+      id: createId('ntf'),
+      at,
+      userId: admin.userId,
+      appRole: admin.role,
+      type: 'ops_express_knock_accepted',
+      orderId: order.id,
+      knockId: row.id,
+      title: 'Closed shop accepted knock',
+      body: 'A closed shop accepted a knock and opened the Express acceptance window.',
+      occurrenceKey: `ops-express-knock-accepted:${row.id}:${admin.userId}:${admin.role}`,
+      read: false,
+    });
+  }
+  // Append the shop actor's audit entry LAST so deriveDomainEvents attributes
+  // this transaction to the shop member, never silencing the client's push.
+  (store.auditLog ||= []).push({
+    id: createId('aud'),
+    at,
+    actorId,
+    actorRole: 'supplier',
+    action: 'express_knock.accepted',
+    entityType: 'express_knock',
+    entityId: row.id,
+    orderId: order.id,
+    detail: { supplierId: row.supplier_id, status: 'accepted', orderId: order.id },
+  });
+  queueInvalidate(store, { resource: 'notifications', userIds: activeShopMemberIds(store, row.supplier_id) });
+
+  await save(store);
+  return { knock: shopKnock(updated, at), orderId: order.id, order: publicOrderFor(order, user, store) };
+}
+
+/** Client routes: POST /express/knocks, GET /express/knocks/:id. */
 export const KNOCK_PATH = /^\/express\/knocks\/([^/]+)$/;
+/** Shop routes: GET /me/knocks, GET /me/knocks/:id, POST /me/knocks/:id/{accept,decline}. */
+export const SHOP_KNOCKS_PATH = '/me/knocks';
+export const SHOP_KNOCK_PATH = /^\/me\/knocks\/([^/]+)$/;
+export const SHOP_KNOCK_ACTION_PATH = /^\/me\/knocks\/([^/]+)\/(accept|decline)$/;
+export const isKnockRoute = pathname => pathname === '/express/knocks' || KNOCK_PATH.test(pathname)
+  || pathname === SHOP_KNOCKS_PATH || SHOP_KNOCK_PATH.test(pathname) || SHOP_KNOCK_ACTION_PATH.test(pathname);

@@ -194,7 +194,7 @@ test('lower prices repeat in the Pay window without using the one higher card', 
   const chat = (await api('supplier', 'GET', `${path}/client-shop-chat`)).body.messages;
   assert.equal(chat.filter(row => row.systemEvent === 'price_lowered').length, 3);
   // Payment at the latest price locks it in both directions.
-  ok(await post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-1', proofFileId: 'lower_qr' }));
+  ok(await post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-1', proofFileId: 'lower_qr', expectedAmountMinor: current.totalMinor }));
   const paid = await order();
   assert.equal(paid.payments.initial.amountMinor, paid.totalMinor);
   assert.equal(paid.state, 'payment_authorized');
@@ -432,6 +432,42 @@ test('starting to pay locks the price; a receipt for another amount goes to manu
   assert.notEqual(shown, current.totalMinor);
   assert.equal((await stale.post('supplier', 'price-offer', lower(1200))).body.error, 'express_price_payment_started');
   assert.equal((await stale.api('supplier', 'POST', `${stale.path}/transition`, { state: 'production' })).status >= 400, true);
+});
+
+test('a receipt without the expected amount on a lowered order goes to Operations; unlowered orders release as before', { skip }, async t => {
+  // An older client sends no expectedAmountMinor and may still show the price from before the lower.
+  const old = await setup(t);
+  ok(await old.post('supplier', 'accept'));
+  ok(await old.post('supplier', 'price-offer', lower(2400)));
+  const sent = ok(await old.post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-OLD', proofFileId: 'lower_qr' }));
+  assert.equal(sent.state, 'initial_payment_review');
+  assert.equal(sent.expressOrder.payment.review.reason, 'lowered_price_unconfirmed');
+  const held = await old.order();
+  assert.equal(held.expressOrder.paymentRelease, undefined, 'never released to print');
+  assert.deepEqual({ ...held.expressOrder.paymentReview, requestedAt: undefined, dueAt: undefined },
+    { requestedAt: undefined, dueAt: undefined, reason: 'lowered_price_unconfirmed', expectedAmountMinor: null, payableAmountMinor: held.totalMinor });
+  assert.ok(held.expressOrder.receiptReviewRequired, 'a replacement receipt is checked too');
+  assert.equal(held.payments.initial.status, 'pending_confirmation');
+  assert.equal('expectedAmountMinor' in held.payments.initial, false);
+  assert.ok(held.payments.initial.amountMinor <= 30_000, 'under the instant limit: only the lower holds it');
+  assert.equal((await old.api('supplier', 'POST', `${old.path}/transition`, { state: 'production' })).status >= 400, true);
+
+  // The same lowered order with the amount the client showed releases at once, as today.
+  const confirmed = await setup(t);
+  ok(await confirmed.post('supplier', 'accept'));
+  ok(await confirmed.post('supplier', 'price-offer', lower(2400)));
+  const payable = (await confirmed.order()).payments.initial.amountMinor;
+  assert.equal(ok(await confirmed.post('client', 'pay', { method: 'qr_ph', reference: 'LOWER-NEW', proofFileId: 'lower_qr', expectedAmountMinor: payable })).state,
+    'payment_authorized');
+  assert.equal((await confirmed.order()).expressOrder.paymentRelease.kind, 'receipt_under_limit');
+
+  // An order never lowered: an older client's receipt releases at once, exactly as before.
+  const plain = await setup(t);
+  ok(await plain.post('supplier', 'accept'));
+  assert.equal(ok(await plain.post('client', 'pay', { method: 'qr_ph', reference: 'PLAIN-OLD', proofFileId: 'lower_qr' })).state, 'payment_authorized');
+  const released = await plain.order();
+  assert.equal(released.expressOrder.paymentRelease.kind, 'receipt_under_limit');
+  assert.equal(released.expressOrder.paymentReview, undefined);
 });
 
 test('an order with a voucher cannot be lowered below its reserved fee credit', { skip }, async t => {

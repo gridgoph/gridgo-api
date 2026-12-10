@@ -173,7 +173,9 @@ test("switch off: existing template and catalogue routes answer as before; new r
 
   // The switch: visible to shops, default off, Super Admin writes with audit.
   const settings = await api("supplier", "GET", "/settings");
-  assert.equal(settings.body.settings.addProducts, undefined, "absent until written; the app treats absent as off");
+  const off = { enabled: false, autoApprove: false, shopFlowEnabled: false };
+  assert.deepEqual(settings.body.settings.addProducts, off, "never written: off for everyone");
+  assert.deepEqual((await api("admin", "GET", "/settings")).body.settings.addProducts, off);
   let version = settings.body.version;
   const patch = (actor, body) => api(actor, "PATCH", "/settings", { expectedVersion: version, reason: "Add products rollout", ...body });
   assert.equal((await patch("ops", { addProducts: { enabled: true } })).status, 403);
@@ -182,19 +184,32 @@ test("switch off: existing template and catalogue routes answer as before; new r
   }
   const unrelated = await patch("admin", { approvalProofRequired: false });
   assert.equal(unrelated.status, 200);
-  assert.deepEqual(unrelated.body.settings.addProducts, { enabled: false, autoApprove: false });
+  assert.deepEqual(unrelated.body.settings.addProducts, off);
   version = unrelated.body.version;
   let audit = (await db.transaction(() => loadStore(db))).auditLog.filter((a) => a.action === "settings.add_products_update");
   assert.equal(audit.length, 0, "writing the defaults is not a change");
   const on = await patch("admin", { addProducts: { enabled: true } });
   assert.equal(on.status, 200, JSON.stringify(on.body));
-  assert.deepEqual(on.body.settings.addProducts, { enabled: true, autoApprove: false });
-  assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts, { enabled: true, autoApprove: false });
+  // Super Admin and Operations read the real switch; every other caller, including every
+  // released shop build, still reads `enabled: false` and only `shopFlowEnabled` is real.
+  assert.deepEqual(on.body.settings.addProducts, { enabled: true, autoApprove: false, shopFlowEnabled: true });
+  assert.deepEqual((await api("ops", "GET", "/settings")).body.settings.addProducts, { enabled: true, autoApprove: false, shopFlowEnabled: true });
+  for (const actor of ["supplier", "client", "rider"]) {
+    assert.deepEqual((await api(actor, "GET", "/settings")).body.settings.addProducts, { enabled: false, autoApprove: false, shopFlowEnabled: true }, actor);
+  }
+  assert.equal((await db.transaction(() => loadStore(db))).settings.addProducts.enabled, true, "the stored switch is real");
   audit = (await db.transaction(() => loadStore(db))).auditLog.filter((a) => a.action === "settings.add_products_update");
   assert.equal(audit.length, 1);
   assert.equal(audit[0].actorId ?? audit[0].actor?.id ?? audit[0].userId, "admin");
   assert.deepEqual(audit[0].detail, { previous: { enabled: false, autoApprove: false }, current: { enabled: true, autoApprove: false } });
   assert.equal(audit[0].reason, "Add products rollout");
+
+  // An editor that sends back what it read (with the read-only shopFlowEnabled) saves only the switch.
+  version = on.body.version;
+  const roundTrip = await patch("admin", { addProducts: { ...on.body.settings.addProducts, enabled: false } });
+  assert.equal(roundTrip.status, 200, JSON.stringify(roundTrip.body));
+  assert.deepEqual((await db.transaction(() => loadStore(db))).settings.addProducts, { enabled: false, autoApprove: false });
+  assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts, off);
 });
 
 test("a service never blocks an older binary's taxonomy delete, and a missing subcategory only hides it", { skip: !DATABASE_URL }, async (t) => {
@@ -322,7 +337,7 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
   assert.deepEqual(again.addProductsServices, { updated: [], skipped: revised.skipped });
   assert.deepEqual(await serviceRows(), rows, "idempotent");
   assert.deepEqual(await untouched(), beforeTables);
-  assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts ?? { enabled: false, autoApprove: false }, { enabled: false, autoApprove: false });
+  assert.deepEqual((await api("supplier", "GET", "/settings")).body.settings.addProducts, { enabled: false, autoApprove: false, shopFlowEnabled: false });
 
   // A preserved row reads as review for staff too, and an S1-shaped staff PUT
   // (no goLive) still saves it without inventing a policy.

@@ -89,7 +89,9 @@ export function expressPricingFromTable(service, rows) {
 /**
  * Which Express rows each saved box writes, kept on the listing
  * (`template.expressBoxes`) so a later edit of the service definition never
- * changes what an already saved listing sells until the shop saves again.
+ * changes what an already saved listing sells until the shop saves again,
+ * except that client views drop a box no longer on the table
+ * (src/add-products-orphans.js).
  */
 export function expressBoxes(service, rows) {
   const tableRows = new Map(service.table.rows.map((r) => [r.key, r]));

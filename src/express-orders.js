@@ -198,6 +198,10 @@ export function publicExpress(order,user) {
   if (e.acceptFlow === 2 && (own || staff || shop)) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
+    if (e.knock) {
+      result.fromKnock = true;
+      if (own || staff) result.knockId = e.knock.id;
+    }
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
     if (e.priceChanges?.length) result.priceChanges = publicPriceChanges(order, { staff });
     // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
@@ -309,7 +313,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   if(e.acceptFlow!==2)recordHomeOffer(store,previous,kind,at);
   e.declines++;e.declinedSupplierIds=[...new Set([...(e.declinedSupplierIds||[]),previous])];
   order.shopAcceptance.status=kind;
-  if(kind==='timed_out' && !e.askPrice)recordMissedOffer(store,order,{at,id});
+  if(kind==='timed_out' && !e.askPrice && !e.knock)recordMissedOffer(store,order,{at,id});
   e.events.push({state:kind,at,supplierId:previous,reason:kind==='timed_out'?(e.acceptFlow===2?`No response within ${order.shopAcceptance.windowSeconds||60} seconds.`:'No response within five minutes.'):reason});
   // Declines affect acceptance only; missed offers also drive availability.
   if(e.acceptFlow===2&&['declined','timed_out'].includes(kind)) {

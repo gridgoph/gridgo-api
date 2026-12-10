@@ -240,12 +240,31 @@ taxonomy categories (`GET /taxonomy`, flat and tree, and the category
 
 ### The switch
 
-`GET /settings` carries `addProducts: {enabled, autoApprove}`; both default
-`false` (absent on an older database means off). The shop app shows the new flow
-only when `enabled === true` and keeps the v1 flow otherwise. `autoApprove` is
-read by the save ([Files and save and go live](#files-and-save-and-go-live)). Super Admin writes it through `PATCH /settings`
+The stored switch is `addProducts: {enabled, autoApprove}`; both default
+`false` (absent on an older database means off). `enabled` governs every server
+behaviour below, and `autoApprove` is read by the save
+([Files and save and go live](#files-and-save-and-go-live)).
+
+`GET /settings` (and every other settings projection: `PATCH /settings`,
+`POST /settings/payment-qr`) always carries
+`addProducts: {enabled, autoApprove, shopFlowEnabled}`:
+
+- `shopFlowEnabled` is the real `enabled` value, for every caller. The shop app
+  opens the new flow only when `shopFlowEnabled === true` and keeps the v1 flow
+  otherwise (absent means off).
+- `enabled` is the real value only for an Operations or Super Admin caller. Every
+  other caller reads `enabled: false` whatever the switch says. Shop builds
+  released before the 8 December 2026 Add products answers (1.0.623 and
+  1.0.633 to 1.0.658) open the flow on `enabled === true` and cannot add a
+  product there, and the server cannot tell builds apart, so those builds must
+  keep today's add flow.
+- `autoApprove` is the real value for every caller.
+
+Super Admin writes the switch through `PATCH /settings`
 (`expectedVersion`, `reason`); a partial object keeps the other switch, and
 anything other than those two booleans is `400 invalid_add_products_settings`.
+A `shopFlowEnabled` key sent back from a read is ignored, so an editor may send
+the object it read with `enabled` changed.
 A change writes an extra audit row `settings.add_products_update` with
 `detail: {previous, current}` beside the usual `settings.operational_update`.
 The server routes below answer whatever the switch says, so the server ships
@@ -615,8 +634,10 @@ re-snapshotted.
   release has none and stays off the Express map until the shop saves it again.
   Existing regular Documents and Plans listings are untouched. Only the
   classification stored at the shop's save counts: a later Operations edit of
-  the service never changes whether a saved listing sells until the shop saves
-  it again, and a listing with no stored classification is regular.
+  the service never changes whether a saved listing sells as Express or regular
+  until the shop saves it again, and a listing with no stored classification is
+  regular. (Boxes no longer on the table stop selling either way:
+  [Prices no longer on the table](#prices-no-longer-on-the-table).)
 - One required option group holds one option per filled box, in table order.
   An option keeps its ID while its box stays filled; a cleared box removes its
   option, and orders already placed keep their frozen lines. Each option's
@@ -669,7 +690,9 @@ rewritten either way.
   as an Ask price listing has), and records `template.expressBoxes`
   (`{<optionKey>: {papers, tiers} | {planType, sizes, tiers}}`): which Express
   rows each box writes, as saved, so a later Operations edit of the service
-  never changes what the saved listing sells until the shop saves again.
+  never changes what the saved listing sells until the shop saves again, except
+  that a box no longer on the table stops selling
+  ([Prices no longer on the table](#prices-no-longer-on-the-table)).
   The shop's and staff item carry `expressPricing`; the audit
   `template_product.save` detail carries it too.
 - **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
@@ -877,6 +900,50 @@ ordinary listing routes (Owner and Manager alike, switch on or off) answer
 
 The same routes still change the name, description, visibility (`active`),
 photos, accepted files, prep steps, ready time and rush (`speedTiers`).
+
+### Prices no longer on the table
+
+Decided 8 December 2026 (gridgo-supplier#347, answer 2). A saved box is
+**no longer on the table** when the listing's service, as it stands now, cannot
+show it: Operations (or a seed revision) removed its row, column or sheet size,
+or the service is hidden (`active: false`), back to SOON, or has no table. This
+is the shop app's rule: a saved `optionKey` that is not one of the current
+table's `<row>.<column>[.<extra>]` keys.
+
+- **Clients never see, match on or pay such a box.** Every client read goes
+  through the approved catalogue view, which drops the box's option, so the
+  listing, shop pages, "from" price, quotes, carts, matching and checkout (a
+  cart line already on it is refused like any withdrawn option) all skip it.
+  On an Express table it also drops the Express rows that box wrote: the map,
+  cards, drafts and checkout offer only the other boxes.
+- **The client copy of the listing shows only kept boxes.** On a listing with
+  a hidden box, its `table` drops the rows, columns and sheet sizes the
+  service no longer has (a listing with no hidden box keeps its saved table,
+  where a removed row it never priced shows empty, as before). When the
+  cheapest box was dropped, `basePriceMinor` and `clientBasePriceMinor` show
+  the cheapest kept box and each box option's `priceModifierMinor` and
+  `clientPriceModifierMinor` are lowered by the same amount, so base plus
+  modifier (what the client pays) is unchanged. Shop and staff reads keep the
+  saved base and table.
+- **A basket holding a line on such a box still reads.** `GET /me/carts/:id`
+  and the line write responses show the line with `unavailable: {code:
+  "option_not_available", optionIds}`, no price, and a `catalog_item_stale`
+  quote reason; adding or updating a line to the box and checkout answer
+  `400 invalid_catalog_options`, and `DELETE` of the line removes it
+  (`docs/ORDER_MATCH_API.md`).
+- **A listing with no box left reads as unavailable**, not priced: not on the
+  catalogue (`404`), shop pages, matches or the Express map (its option group
+  is empty).
+- **The shop keeps every saved price.** `GET /me/template-products/:id`
+  `prices`, `/me/catalog-items` and staff reads are unchanged, so the app can
+  show "No longer on the table: … Contact GRIDGO support to change these
+  prices." The next table save drops the box (the app does not send it); if
+  Operations puts the row or column back first, the box sells again.
+- Nothing is rewritten: no option, price, Express row or snapshot changes, and
+  orders already placed keep their frozen lines. Extras (addon groups) and
+  other listings are never affected.
+- Each catalogue read of an Add products listing loads its service row in the
+  same query, so a scoped read never judges a box without its table.
 
 ### New fields on the listing
 

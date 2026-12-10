@@ -554,3 +554,73 @@ test("B4 replay: switched off after on, a table-only shop reads exactly as its e
   const form = check(await api("supplier", "GET", `/orders/${asked.id}/express/ask-price`), 200);
   assert.deepEqual(form.priceGroups.map((g) => g.valuesMinor), [{ bwMinor: null, colourMinor: null }]);
 });
+
+// Decided 8 December 2026 (gridgo-supplier#347): a box the current table can no
+// longer show is not offered, quoted or charged on Express until the shop saves
+// again. The shop's own read keeps it.
+test("a box whose column or row left the table is off Express; the rest of the table keeps selling", { skip }, async (t) => {
+  const { db, api, check, card, charged, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 3, "full.a4": 15, "bw.short": 2 }));
+  await approve(item.id);
+  assert.equal((await card(docInput("doc_bw", "short"))).price.perPageMinor, 200, "control: Short is offered");
+  const editService = (change) => db.transaction(async () => {
+    const st = await loadStore(db);
+    change(st.addProductsServices.find((x) => x.id === "ap_document_printing").table);
+    await saveStore(db, st);
+  });
+  const directory = async () => check(await api("client", "GET", `/express/shops?lat=${location.lat}&lng=${location.lng}`), 200)
+    .shops.find((shop) => shop.supplierId === "supplier");
+
+  await editService((table) => { table.columns = table.columns.filter((c) => c.key !== "short"); });
+  assert.equal(await card(docInput("doc_bw", "short")), null, "Short is no longer on the table");
+  assert.equal((await charged(docInput("doc_bw", "short"))).status, 409);
+  assert.equal((await card(docInput("doc_bw", "a4"))).price.perPageMinor, 300);
+  assert.equal((await charged(docInput("doc_full", "a4"))).supplierSubtotalMinor, 1500);
+  assert.deepEqual((await directory()).catalogItemIds, [item.id], "still on the map");
+
+  await editService((table) => { table.rows = table.rows.filter((r) => r.key !== "bw"); });
+  assert.equal(await card(docInput("doc_bw", "a4")), null, "B&W is no longer on the table");
+  assert.equal((await charged(docInput("doc_full", "a4"))).supplierSubtotalMinor, 1500, "Full colour A4 still sells");
+
+  await editService((table) => { table.rows = table.rows.filter((r) => r.key !== "full"); });
+  assert.equal(await card(docInput("doc_full", "a4")), null);
+  assert.equal(await directory(), undefined, "no box left: the shop's only Express listing is off the map");
+  // The shop still reads every saved box, to show "No longer on the table".
+  const own = check(await api("supplier", "GET", `/me/template-products/${item.id}`), 200);
+  assert.deepEqual(own.prices.map((p) => p.optionKey).sort(), ["bw.a4", "bw.short", "full.a4"]);
+  const stored = (await db.transaction(() => loadStore(db))).catalogItems.find((i) => i.id === item.id);
+  assert.deepEqual(stored.expressPricing, { a4: { bw: 300, full: 1500 }, short: { bw: 200 } }, "nothing is rewritten");
+});
+
+// Review of gridgo-api#608: an Express draft made before the box left the
+// table must not keep its snapshot price in the basket.
+test("an Express draft on a box that left the table reads unpriced and unavailable, and its checkout is refused", { skip }, async (t) => {
+  const { db, api, check, save, approve } = await setup(t);
+  const item = await save(documents({ "bw.a4": 3, "bw.short": 2 }));
+  await approve(item.id);
+  const draft = check(await api("client", "POST", "/express/drafts", { acceptFirst: true, supplierId: "supplier", location, fulfillmentMode: "pickup",
+    productType: "documents", files: [docInput("doc_bw", "short")] }), 201);
+  const read = async () => check(await api("client", "GET", `/me/carts/${draft.cartId}`), 200).cart;
+  const before = await read();
+  assert.equal(before.lines[0].unavailable, null);
+  assert.equal(before.lines[0].lineSubtotalMinor, 200, "control: priced while Short is on the table");
+  assert.notEqual(before.clientQuote.totalMinor, null);
+
+  await db.transaction(async () => {
+    const st = await loadStore(db);
+    const table = st.addProductsServices.find((x) => x.id === "ap_document_printing").table;
+    table.columns = table.columns.filter((c) => c.key !== "short");
+    await saveStore(db, st);
+  });
+  const after = await read();
+  const [line] = after.lines;
+  assert.equal(line.unavailable?.code, "option_not_available");
+  assert.equal(line.lineSubtotalMinor, null, "the snapshot price is not shown");
+  assert.equal(line.clientLineSubtotalMinor, null);
+  assert.equal(after.clientQuote.totalMinor, null, "the basket has no payable total");
+  assert.ok(after.clientQuote.reasons.some((r) => r.lineId === line.id && r.code === "catalog_item_stale"));
+  assert.ok(after.groups.every((g) => g.totalMinor == null), "group totals agree");
+  const checkout = await api("client", "POST", `/me/carts/${draft.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.confirmation });
+  assert.equal(checkout.status, 400, JSON.stringify(checkout.body));
+  assert.equal(checkout.body.error, "invalid_catalog_options");
+});

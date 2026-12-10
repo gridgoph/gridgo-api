@@ -12,6 +12,7 @@ import { shopHoursStatus } from './shop-hours.js';
 import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
 import { approvedCatalogView } from "./catalog-review-state.js";
+import { clientBaseShiftMinor, savedBoxKey } from "./add-products-orphans.js";
 import { listingPrintLayouts } from "./print-layout.js";
 import { documentExpressNeedsLayout, listingExpress } from "./express.js";
 import { expressFlag } from "./add-products-express.js";
@@ -538,6 +539,11 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
   item = (store.catalogItems || []).find(row => row.id === item.id) || item;
   if (catalogItemBlockers(store, item, { publicOnly: true, at, express }).length) return null;
   const service = store.supplierServices.find((candidate) => candidate.id === item.supplierServiceId);
+  // An Add products listing whose cheapest box is no longer on the table shows
+  // its cheapest kept box as the base; each box's own price is unchanged.
+  const baseShift = clientBaseShiftMinor(item);
+  const shownModifier = (option) => baseShift && savedBoxKey(item, option) != null
+    ? option.priceModifierMinor - baseShift : option.priceModifierMinor;
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false }).map((group) => ({
     id: group.id,
     name: group.name,
@@ -550,8 +556,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     options: group.options.map((option) => ({
       id: option.id,
       label: option.label,
-      priceModifierMinor: option.priceModifierMinor,
-      clientPriceModifierMinor: clientModifierMinor(store, option.priceModifierMinor),
+      priceModifierMinor: shownModifier(option),
+      clientPriceModifierMinor: clientModifierMinor(store, shownModifier(option)),
       priceMultiplierBps: option.priceMultiplierBps ?? null,
       specBinding: option.specBinding ?? null,
       sortOrder: option.sortOrder,
@@ -575,8 +581,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     subcategoryCode: item.subcategoryCode,
     name: item.name,
     description: item.description,
-    basePriceMinor: item.pricedByColour ? null : item.basePriceMinor,
-    clientBasePriceMinor: item.pricedByColour ? null : clientMoneyMinor(store, item.basePriceMinor),
+    basePriceMinor: item.pricedByColour ? null : item.basePriceMinor + baseShift,
+    clientBasePriceMinor: item.pricedByColour ? null : clientMoneyMinor(store, item.basePriceMinor + baseShift),
     fromPriceMinor: item.pricedByColour ? clientMoneyMinor(store,fromPriceMinor) : fromPriceMinor,
     effectivePriceMinor,
     clientFromPriceMinor: clientMoneyMinor(store, fromPriceMinor),
