@@ -66,7 +66,7 @@ export function addProductsAuditView(store, item) {
  * Tell the shop, and Operations and Super Admin, what staff changed and why.
  * One inbox row each, like a listing take-down's notice.
  */
-export function staffEditNotice(store, args, { supplierId, catalogItemId = null, title, body }) {
+export function staffEditNotice(store, args, { supplierId, catalogItemId = null, title, staffTitle, body }) {
   const at = args.now();
   const staff = privilegedAdminMemberships(store);
   const recipients = [{ userId: supplierId, role: "supplier" }, ...staff];
@@ -74,7 +74,7 @@ export function staffEditNotice(store, args, { supplierId, catalogItemId = null,
   for (const r of recipients)
     store.notifications.push({
       id: args.id("ntf"), userId: r.userId, appRole: r.role, type: "add_products_staff_edit",
-      title, body, ...(catalogItemId ? { catalogItemId } : {}), read: false, at,
+      title: r.role === "supplier" ? title : staffTitle, body, ...(catalogItemId ? { catalogItemId } : {}), read: false, at,
     });
   const userIds = [...new Set(recipients.map((r) => r.userId))];
   queueInvalidate(store, { resource: "notifications", userIds });

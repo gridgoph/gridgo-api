@@ -250,11 +250,12 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
   const before = item ? listingSnapshot(store, item) : null;
   // A staff edit goes live at once, so it never carries a change the table
   // does not own (photos, Extras, rush, the listing's own files) to approved:
-  // staff decide that review first.
+  // staff decide that review first. An approved listing has nothing pending
+  // (no approved snapshot to compare with), so its photos, Extras and files stay.
   const staffEdit = args.preview ? null : args.staffEdit || null;
   const beforeView = staffEdit && item ? addProductsAuditView(store, item) : null;
   if (staffEdit && item) {
-    const pending = otherPendingChanges(store, item, Boolean(files));
+    const pending = (item.reviewStatus || "approved") === "approved" ? [] : otherPendingChanges(store, item, Boolean(files));
     if (pending.length)
       fail("add_products_staff_edit_pending_review", `Decide this listing's pending review first: ${pending.map(changeName).join(", ")}.`, 409,
         { catalogItemId: item.id, changes: pending });
@@ -418,6 +419,7 @@ function staffGoLive(store, item, service, args, { at, created, beforeView, reas
     supplierId: item.supplierId,
     catalogItemId: item.id,
     title: created ? `GRIDGO added your ${service.name} prices` : `GRIDGO changed your ${service.name} prices`,
+    staffTitle: created ? `GRIDGO added a shop's ${service.name} prices` : `GRIDGO changed a shop's ${service.name} prices`,
     body: `Reason: ${reason}`,
   });
   return item;

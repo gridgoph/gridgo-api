@@ -218,10 +218,10 @@ export async function routeAddProductsGoLive(args) {
 /** `PUT /ops/shops/:supplierId/accepted-formats`: the shop's own write, by staff, live at once. */
 async function staffAcceptedFormats(args, supplierId) {
   const { req, store, user } = args;
+  if (req.method !== "PUT") return null;
   if (!user) fail("unauthorized", "Sign in first.", 401);
   if (!["ops_admin", "super_admin"].some((role) => identityHasMembership(user, role)))
     fail("forbidden", "This role cannot manage a shop's files.", 403);
-  if (req.method !== "PUT") return null;
   assertAddProductsEnabled(store);
   const raw = await args.readBody(req);
   if (!isObject(raw)) invalid("invalid_template_request", "Send a JSON object.");
@@ -230,6 +230,7 @@ async function staffAcceptedFormats(args, supplierId) {
   staffEditNotice(store, args, {
     supplierId,
     title: "GRIDGO changed the files you accept",
+    staffTitle: "GRIDGO changed the files a shop accepts",
     body: `Reason: ${staffEdit.reason}`,
   });
   return {

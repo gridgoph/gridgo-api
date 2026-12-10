@@ -971,7 +971,8 @@ refusals (same codes, fields and statuses), with nothing written on a refusal.
   pending change from the ordinary editor (photos, Extras, rush prices, its own
   files unless this save sets `files`) is
   `409 add_products_staff_edit_pending_review` with `catalogItemId` and
-  `changes`; decide that review first. A listing that waits only for the price
+  `changes`; decide that review first. An approved listing has nothing
+  pending: its photos, Extras and own files stay as they are and the edit goes live. A listing that waits only for the price
   check of the shop's own table can be edited, and the staff table replaces it.
   On the accepted-formats route a named `items[i]` listing that is not approved
   is the same `409` with `field` `items[i].id`.
@@ -985,10 +986,12 @@ refusals (same codes, fields and statuses), with nothing written on a refusal.
   `supplierId`, `before` and `after`. The shop's own routes write exactly what
   they wrote before.
 - Notice: one inbox row of type `add_products_staff_edit` to the
-  shop and to every Operations and Super Admin membership, titled "GRIDGO
-  changed your {service} prices" ("GRIDGO added …" on a create, "GRIDGO changed
-  the files you accept" on the formats route), body `Reason: {reason}`, with
-  `catalogItemId` on a table edit.
+  shop and to every Operations and Super Admin membership, body
+  `Reason: {reason}`, with `catalogItemId` on a table edit. The shop's title is
+  "GRIDGO changed your {service} prices" ("GRIDGO added …" on a create,
+  "GRIDGO changed the files you accept" on the formats route); staff read the
+  same about "a shop" ("GRIDGO changed a shop's {service} prices", "GRIDGO
+  changed the files a shop accepts").
 - To redraw a shop's table, read the listing (`GET /ops/catalog/items/:id`):
   `table` is its layout and each option of its spec group carries its
   box in `specBinding.value` (`<row>.<column>[.<extra>]`) and its price as

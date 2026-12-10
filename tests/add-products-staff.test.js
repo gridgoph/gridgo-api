@@ -60,6 +60,8 @@ test("roles: only Operations and Super Admin reach the staff routes; a shop neve
     assert.equal((await call(s, actor, "PUT", FILES, { formatCodes: ["pdf"], expectedVersions: lineVersions(s), reason: "x" })).status, 403, actor);
   }
   assert.equal((await call(s, null, "PUT", FILES, {})).status, 401);
+  // Another method on the new route is not a route (404 upstream), for anyone.
+  assert.equal(await call(s, "supplier", "GET", FILES), null);
   assert.deepEqual(state(s), before, "a refusal writes nothing");
   for (const actor of ["ops", "admin"]) {
     const t = setup();
@@ -152,7 +154,9 @@ test("a staff edit goes live at once, audited before and after with the reason, 
   // The shop and both staff roles are told, with the reason.
   const notes = s.notifications.filter((x) => x.type === "add_products_staff_edit");
   assert.deepEqual(notes.map((x) => [x.userId, x.appRole]).sort(), [["admin", "super_admin"], ["ops", "ops_admin"], ["supplier", "supplier"]]);
-  assert.deepEqual([notes[0].title, notes[0].body, notes[0].catalogItemId], ["GRIDGO changed your Flyers prices", "Reason: Shop called: A5 stopped", item.id]);
+  const shopNote = notes.find((x) => x.userId === "supplier");
+  assert.deepEqual([shopNote.title, shopNote.body, shopNote.catalogItemId], ["GRIDGO changed your Flyers prices", "Reason: Shop called: A5 stopped", item.id]);
+  assert.ok(notes.filter((x) => x.userId !== "supplier").every((x) => x.title === "GRIDGO changed a shop's Flyers prices"), "staff read it about a shop");
   assert.equal(s.notifications.filter((x) => x.type === "template_product_price_check").length, 3, "no new price-check notice");
 });
 
@@ -188,6 +192,23 @@ test("a staff edit never carries a pending editor change to approved", async () 
   assert.equal(item.reviewStatus, "approved");
 });
 
+test("a staff edit of an approved listing keeps its photos, Extras and own files and goes live", async () => {
+  const s = setup();
+  const item = itemOf(s, await call(s, "ops", "POST", SHOP, flyers({ reason: "Set up", files: { mode: "just_this", formatCodes: ["pdf"] } })));
+  assert.equal(item.reviewStatus, "approved");
+  // Approved as they are: a photo and a Lamination Extras group.
+  s.catalogItemPhotos.push({ id: "photo_1", catalogItemId: item.id, fileId: "file_1", sortOrder: 0, createdAt: AT, updatedAt: AT });
+  s.catalogOptionGroups.push({ id: "extras_1", catalogItemId: item.id, name: "Lamination", kind: "addon", required: false, selectionMode: "single", sortOrder: 1, version: 1, createdAt: AT, updatedAt: AT });
+  s.catalogOptions.push({ id: "extras_opt_1", optionGroupId: "extras_1", label: "Matte", priceModifierMinor: 500, active: true, sortOrder: 0, createdAt: AT, updatedAt: AT });
+  const edited = await call(s, "ops", "PUT", `${SHOP}/${item.id}`,
+    { ...flyers({ prices: [{ optionKey: "a6.one_side", priceMinor: 27000 }] }), expectedVersion: item.version, reason: "Price fix" });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.deepEqual([item.reviewStatus, item.approvedSnapshot, item.fileFormatMode, item.basePriceMinor], ["approved", null, "override", 27000]);
+  assert.equal(s.catalogItemPhotos.filter((p) => p.catalogItemId === item.id).length, 1, "the photo stays");
+  assert.ok(s.catalogOptionGroups.some((g) => g.id === "extras_1"), "the Extras stay");
+  assert.deepEqual(s.catalogItemFileFormats.filter((r) => r.catalogItemId === item.id).map((r) => r.formatCode), ["pdf"], "its own files stay");
+});
+
 test("staff accepted formats: the shop's checks, live at once, audited with before and after, the shop told", async () => {
   const s = setup();
   const created = itemOf(s, await call(s, "ops", "POST", SHOP, flyers({ reason: "Set up", files: { mode: "just_this", formatCodes: ["pdf"] } })));
@@ -219,9 +240,9 @@ test("staff accepted formats: the shop's checks, live at once, audited with befo
   const itemRow = s.auditLog.find((a) => a.action === "catalog_item.formats_update" && a.entityId === created.id);
   assert.deepEqual([itemRow.detail.reason, itemRow.detail.before, itemRow.detail.after],
     ["Shop asked for images", { mode: "override", formatCodes: ["pdf"] }, { mode: "inherit", formatCodes: [] }]);
-  const notes = s.notifications.filter((x) => x.type === "add_products_staff_edit" && x.title === "GRIDGO changed the files you accept");
-  assert.deepEqual(notes.map((x) => x.userId).sort(), ["admin", "ops", "supplier"]);
-  assert.equal(notes[0].body, "Reason: Shop asked for images");
+  const notes = s.notifications.filter((x) => x.type === "add_products_staff_edit" && x.body === "Reason: Shop asked for images");
+  assert.deepEqual(notes.map((x) => [x.userId, x.title]).sort(), [["admin", "GRIDGO changed the files a shop accepts"],
+    ["ops", "GRIDGO changed the files a shop accepts"], ["supplier", "GRIDGO changed the files you accept"]]);
   // A listing waiting for review is not changed by staff.
   const pending = itemOf(s, await call(s, "supplier", "POST", "/me/template-products", { addProductsServiceId: "ap_plans", readyTime: 60, prices: [{ optionKey: "blue_paper.a1_24x36", priceMinor: 6000 }] }));
   assert.equal(pending.reviewStatus, "pending");
