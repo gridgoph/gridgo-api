@@ -6,6 +6,7 @@ import { apiForTest } from './fixtures/reschedule-http.js';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { createInviteCode, submitTesterInvite, matchTesterInvites, recordTesterInstallation } from '../src/tester-invites.js';
+import { createTesterReward, voidTesterReward } from '../src/tester-rewards.js';
 import { runReferralMapping } from '../src/referral-mapping-cli.js';
 
 const DB = process.env.DATABASE_URL;
@@ -21,6 +22,8 @@ async function setup(db, { enabled = false, payment = 'pending_confirmation' } =
   store.users.find(u => u.id === 'other').createdAt = now;
   Object.assign(store.orders[0], { clientId: 'other', state: 'awaiting_initial_payment' });
   Object.assign(store.orders[0].payments.initial, { status: payment, submittedAt: now });
+  // The inviter's code exists before the friend's account, as with a real link.
+  store.testerInviteCodes.push({ clientId: 'client', code: 'INVITERCODE0001', createdAt: '2026-10-01T00:00:00.000Z' });
   store.deviceTokens.push({ id: 'device_client', userId: 'client', appRole: 'client', token: `device_client:${'x'.repeat(120)}`,
     platform: 'android', createdAt: now, updatedAt: now });
   await db.transaction(() => saveStore(db, store));
@@ -143,20 +146,31 @@ test('the mapping command: dry run writes nothing, apply maps once, a paid frien
     submitTesterInvite(store, { code, email: 'other@example.invalid' }, ctx);
     matchTesterInvites(store, ctx);
     Object.assign(store.orders[0].payments.initial, { status: 'confirmed', confirmedAt: at, confirmationSource: 'manual_ops' });
+    // A second friend whose form-rule reward was voided while still paused (never issued).
+    store.users.push({ ...structuredClone(store.users.find(u => u.id === 'other')), id: 'voided', email: 'voided@example.invalid', clerkUserId: 'clerk_voided' });
+    store.userRoleMemberships.push({ userId: 'voided', role: 'client', createdAt: at });
+    submitTesterInvite(store, { code, email: 'voided@example.invalid' }, ctx);
+    matchTesterInvites(store, ctx);
+    const reward = createTesterReward(store, { kind: 'referral', clientId: 'voided', inviterId: 'client',
+      inviteId: store.testerInvites.find(i => i.clientId === 'voided').id, amountMinor: 3000 }, ctx);
+    voidTesterReward(store, reward, 'Duplicate', ctx);
     await saveStore(db, store);
   });
   const dry = await runReferralMapping([], db);
   assert.equal(dry.dryRun, true);
-  assert.deepEqual(dry.rows.map(r => [r.friend.id, r.decision, r.mappedStatus]), [['other', 'map', 'counted']]);
+  assert.deepEqual(dry.rows.map(r => [r.friend.id, r.decision, r.mappedStatus]).sort(), [['other', 'map', 'counted'], ['voided', 'map', 'cancelled']]);
   assert.equal((await db.query('SELECT 1 FROM client_referrals')).rowCount, 0);
   await assert.rejects(runReferralMapping(['--force'], db), /Usage/);
   const applied = await runReferralMapping(['--apply'], db);
-  assert.equal(applied.applied, 1);
+  assert.equal(applied.applied, 2);
+  const voidedRow = (await db.query("SELECT status, legacy_reward_id, rewarded_at, cancelled_at FROM client_referrals WHERE client_id = 'voided'")).rows[0];
+  assert.deepEqual([voidedRow.status, voidedRow.legacy_reward_id, voidedRow.rewarded_at], ['cancelled', null, null], 'a never-issued reward is not linked');
+  assert.ok(voidedRow.cancelled_at);
   assert.equal((await runReferralMapping(['--apply'], db)).applied, 0, 'never mapped twice');
-  const [mapped] = (await db.query('SELECT source, status, tester_invite_id, first_order_id FROM client_referrals')).rows;
+  const [mapped] = (await db.query("SELECT source, status, tester_invite_id, first_order_id FROM client_referrals WHERE client_id = 'other'")).rows;
   assert.deepEqual([mapped.source, mapped.status, mapped.first_order_id], ['mapped', 'counted', 'order']);
   assert.ok(mapped.tester_invite_id);
-  assert.equal((await db.query("SELECT 1 FROM audit_log WHERE action IN ('referral.mapped', 'referral.mapping_applied')")).rowCount, 2);
+  assert.equal((await db.query("SELECT 1 FROM audit_log WHERE action IN ('referral.mapped', 'referral.mapping_applied')")).rowCount, 3);
   assert.equal((await db.query('SELECT 1 FROM vouchers')).rowCount, 0, 'switch off: nothing awarded');
 
   // Release: turning the switch on awards the already-paid mapped friend.

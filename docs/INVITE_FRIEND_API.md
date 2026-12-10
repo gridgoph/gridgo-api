@@ -93,7 +93,7 @@ code returns 200 again without a second push.
 | 409 | `invite_friend_off` | The switch is off. |
 | 409 | `referral_own_code` | Rule 2. |
 | 409 | `referral_already_claimed` | Rule 1: this account already used another code (or was counted under the form rules). |
-| 409 | `referral_account_not_new` | Rule 3: the account is more than 24 hours old, or has already paid for an order. |
+| 409 | `referral_account_not_new` | Rule 3: the account is older than the code, more than 24 hours old, or has already paid for an order. |
 | 409 | `referral_same_phone` | Rule 4. |
 
 ## Rules (enforced by the server)
@@ -102,9 +102,12 @@ code returns 200 again without a second push.
    (PostgreSQL `UNIQUE`); a friend already counted under the form rules cannot
    claim another code.
 2. **No own code.**
-3. **Accounts that existed before the link do not count.** The code must
-   arrive within 24 hours of the account's creation and before its first paid
-   order. Sign-up and the code arrive together in the app flow.
+3. **Accounts that existed before the link do not count.** The account must
+   be newer than the inviter's code, the code must arrive within 24 hours of
+   the account's creation, and the account must never have paid for an order
+   (even one later refunded). Sign-up and the code arrive together in the app
+   flow. This also refuses loops: if A invited B, A's account is older than
+   B's code, so A cannot claim it.
 4. **A second account on the same phone does not count.** The friend's
    installation must not have been reported by the inviter's account or by any
    client account created before the friend's. Checked at sign-up and again
@@ -224,7 +227,8 @@ Each matched form invite is a row with `decision` `map` or `skip` and a
 (the friend's account is older than the inviter's code), `same_phone`, or
 `legacy_reward_blocked`. Mapped rows become `counted`; a friend whose
 form-rule reward was already issued maps as `rewarded` (linked to that
-reward, no new voucher), and a voided one as `cancelled`. Mapping sends no
+reward, no new voucher), and a voided one as `cancelled` (linked only if it
+was ever issued). Mapping sends no
 push. A mapped friend who already paid is awarded at the first save after the
 switch is on, so the 30 days start then. Running `--apply` again maps nobody
 twice. Do not run it on production before Admin has reviewed the dry-run list.

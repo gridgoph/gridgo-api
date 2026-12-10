@@ -97,7 +97,9 @@ export function claimReferral(store, clientId, body, ctx) {
   if (owner.clientId === clientId) fail(409, 'referral_own_code');
   if (store.testerInvites.some(i => i.clientId === clientId)) fail(409, 'referral_already_claimed');
   const user = userOf(store, clientId);
-  if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || hasEverPaid(store, clientId)) fail(409, 'referral_account_not_new');
+  if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || hasEverPaid(store, clientId)
+    // Older than the inviter's code: the account existed before the link did. This also refuses every loop.
+    || !(Date.parse(user.createdAt) >= Date.parse(owner.createdAt))) fail(409, 'referral_account_not_new');
   if (body?.installationId == null) fail(400, 'invalid_tester_installation_id');
   recordTesterInstallation(store, clientId, body.installationId, ctx);
   if (earlierAccountOnSamePhone(store, clientId, owner.clientId)) fail(409, 'referral_same_phone');
@@ -275,13 +277,15 @@ export function applyReferralMapping(store, ctx) {
   for (const row of plan.rows.filter(r => r.decision === 'map')) {
     const invite = store.testerInvites.find(i => i.id === row.testerInviteId);
     const legacy = row.legacyReward && store.testerRewards.find(r => r.id === row.legacyReward.id);
-    const linked = legacy && ['issued', 'voided'].includes(legacy.status) ? legacy : null;
+    // Link only a reward that was really issued; one voided while still paused never paid anyone.
+    const linked = legacy && ['issued', 'voided'].includes(legacy.status) && legacy.issuedAt ? legacy : null;
+    const voided = legacy?.status === 'voided' ? legacy : null;
     const referral = { id: id('ref'), inviterId: invite.inviterId, clientId: invite.clientId, code: invite.code, source: 'mapped',
       testerInviteId: invite.id, legacyRewardId: linked?.id ?? null, installationId: null, status: row.mappedStatus,
       reason: linked ? 'existing_tester_referral' : null, createdAt: invite.matchedAt || invite.createdAt,
       firstOrderId: null, firstPaidAt: null, amountMinor: null, rewardedAt: linked ? linked.issuedAt : null, voucherId: null, inviterVoucherId: null,
-      cancelledAt: linked?.status === 'voided' ? linked.voidedAt : null, cancelledBy: null,
-      cancelReason: linked?.status === 'voided' ? 'Earlier tester referral reward was voided' : null, updatedAt: at };
+      cancelledAt: voided ? voided.voidedAt || at : null, cancelledBy: null,
+      cancelReason: voided ? 'Earlier tester referral reward was voided' : null, updatedAt: at };
     const paid = firstPaidOrder(store, invite.clientId);
     if (paid) Object.assign(referral, { firstOrderId: paid.id, firstPaidAt: paid.payments.initial.confirmedAt || at });
     store.clientReferrals.push(referral);

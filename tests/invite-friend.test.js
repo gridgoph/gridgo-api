@@ -23,7 +23,8 @@ function setup({ enabled = true } = {}) {
   Object.assign(s.orders[0], { clientId: 'other' });
   s.orders[0].payments.initial.status = 'submitted';
   recordTesterInstallation(s, 'client', INVITER_PHONE, ctx);
-  const code = createInviteCode(s, 'client', ctx).code;
+  // The inviter's code exists before the friend's account, as with a real link.
+  const code = createInviteCode(s, 'client', { id, at: '2026-10-01T00:00:00.000Z' }).code;
   return { s, code };
 }
 const confirm = (s, at = LATER, extra = {}) => Object.assign(s.orders[0].payments.initial, { status: 'confirmed', confirmedAt: at, ...extra });
@@ -87,6 +88,20 @@ test('rule 3: an account that existed before the link does not count', () => {
   s.refundSettlements.push({ id: 'rs_1', orderId: 'order', disposition: 'cancelled' });
   fails(() => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx), 'referral_account_not_new');
   assert.equal(s.clientReferrals.length, 0);
+});
+
+test('rule 3: a loop is refused (A invites B, then A claims the code of B)', () => {
+  const { s, code } = setup();
+  claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx);
+  s.users.find(u => u.id === 'client').createdAt = AT;
+  const back = createInviteCode(s, 'other', { id, at: LATER }).code;
+  fails(() => claimReferral(s, 'client', { code: back, installationId: INVITER_PHONE }, { id, at: '2026-10-05T02:00:00.000Z' }), 'referral_account_not_new');
+  assert.equal(s.clientReferrals.length, 1);
+  // Any account older than the code it claims is refused, even inside 24 hours.
+  const { s: t } = setup();
+  addClient(t, 'third', '2026-10-05T00:30:00.000Z');
+  const fresh = createInviteCode(t, 'third', { id, at: '2026-10-05T00:45:00.000Z' }).code;
+  fails(() => claimReferral(t, 'other', { code: fresh, installationId: FRIEND_PHONE }, ctx), 'referral_account_not_new');
 });
 
 test('rule 4: a second account on the same phone does not count, now or at award', () => {
