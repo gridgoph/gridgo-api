@@ -599,6 +599,9 @@ function pay(store, user, order, body, ctx) {
     fail(400, 'invalid_express_payment_amount');
   }
   const mismatch = body.expectedAmountMinor !== undefined && body.expectedAmountMinor !== installment.amountMinor;
+  // A client too old to send the amount may still show the price from before the shop lowered it.
+  const unconfirmedLowered = body.expectedAmountMinor === undefined
+    && (e.priceChanges || []).some(change => change.direction === 'lowered');
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
@@ -633,6 +636,13 @@ function pay(store, user, order, body, ctx) {
       e.receiptReviewRequired ||= { at };
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
         expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
+      order.state = 'initial_payment_review';
+    } else if (unconfirmedLowered) {
+      // The receipt says nothing about which price the client saw: it may be the old, higher one.
+      // Operations checks the transfer by hand, whatever the instant limit is.
+      e.receiptReviewRequired ||= { at };
+      e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'lowered_price_unconfirmed',
+        expectedAmountMinor: null, payableAmountMinor: installment.amountMinor };
       order.state = 'initial_payment_review';
     } else if (!e.receiptReviewRequired && (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor)) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };

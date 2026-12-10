@@ -2065,7 +2065,9 @@ Turn-on order:
 
 1. Release the client app that calls `pay/start`, sends `expectedAmountMinor`
    and reads `lowered`, `priceChanges` and `price_lowered`. Confirm that old
-   builds have been updated.
+   builds have been updated. Production cannot count client builds, so a QR
+   receipt from an older build on a lowered order goes to Operations' receipt
+   check (`lowered_price_unconfirmed`) rather than releasing the shop.
 2. Release the shop app that sends a lower price from the existing card. The
    shop app must allow lowering in the Pay window and show that a lower price
    applies at once.
@@ -2174,6 +2176,18 @@ keeps `expectedAmountMinor`, and `expressOrder.payment.review` records
 Operations to resolve by hand. The expected amount belongs to one receipt: a
 later receipt replaces it, or removes it when it matches. Cash at pickup with a different expected amount
 is refused with `409 express_price_changed`, because nothing has been paid yet.
+
+A QR receipt that carries no `expectedAmountMinor` on an order whose price was
+lowered (`expressOrder.priceChanges` holds a `lowered` row) is never released at
+once either, whatever the instant limit or confirmation mode: an older client
+may still show, and the client may have paid, the price from before the lower.
+The order moves to `initial_payment_review` and `expressOrder.payment.review`
+records `reason: "lowered_price_unconfirmed"`, `expectedAmountMinor: null` and
+`payableAmountMinor`, so Operations checks the transfer against the payable
+amount by hand through the usual receipt review. As for any checked receipt,
+`receiptReviewRequired` is set, so a replacement receipt is checked too. A
+receipt with `expectedAmountMinor`, and every order never lowered, behaves as
+before.
 A started payment is never thrown away silently. While the `pay/start` lock is
 live and no receipt has arrived, an unpaid file replacement (preview and submit)
 and a shop `POST /orders/:id/shop-cancel` are refused with
@@ -2201,8 +2215,9 @@ receipt is refused with `409 express_late_receipt_pending` and is not recorded. 
 with `409 express_payment_not_due`.
 
 A client that sends neither `pay/start` nor `expectedAmountMinor` keeps the
-earlier behaviour. This is why the switch stays off until the new client is
-out.
+earlier behaviour, except that its QR receipt on a lowered order is checked by
+Operations (`lowered_price_unconfirmed`, above) instead of releasing the shop.
+This is why the switch stays off until the new client is out.
 
 Cash at pickup leaves the installment `not_submitted`. It still counts as
 started, because the order leaves `awaiting_initial_payment` and the release is
