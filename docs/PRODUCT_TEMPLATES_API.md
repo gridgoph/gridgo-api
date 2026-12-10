@@ -403,11 +403,12 @@ option, snapshot or v1 template.
 | Documents & Publications | Document printing (Express documents), ID photos | Booklets, Risograph printing, Binding & hardbound |
 | Marketing & Promotional | Flyers, Brochures, Stickers & labels (Per sheet; Per logo tab SOON), Business cards | Posters & standees, Tarpaulins & banners |
 | Specialized & Prototyping | Plans (Express plans, `blueprint_cad_plotting`) | — |
-| Corporate & Event Merchandise | Shirts (`custom_apparel`) | — |
+| Corporate & Event Merchandise | Shirts (`custom_apparel`) | Jackets (`custom_apparel`) |
 | Recognition, Awards & Signage | — (category shows SOON) | — |
 
 The CEO's answers of 6 December 2026 (plan questions C1–C12), as seeded in
-catalogue revision 2:
+catalogue revision 2 (and revision 3 for [gridgo-api#562](https://github.com/gridgoph/gridgo-api/issues/562)
+starting `bigOrderLimit` values and Jackets SOON; see `docs/BIG_ORDERS_API.md`):
 
 - **Q3:** Document printing has two colour rows, `light` "Light colour" and
   `full` "Full colour", each writing its own Express tier. Automatic colour

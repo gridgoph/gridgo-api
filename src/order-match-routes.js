@@ -55,6 +55,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { publicShopRating } from "./shop-rating.js";
 import { validateArtworkLinks, hasShortArtworkLinks, resolveArtworkLinks, checkArtworkLinkForUser } from "./artwork-links.js";
 import { gridgoOfficePoint } from "./gridgo-office.js";
+import { applyBigOrderAtCheckout } from "./big-orders.js";
+import { publicBigOrderFor } from "./big-orders-settings.js";
 import { measurementKindFor } from "./pricing.js";
 import { acceptArtworkWarnings, artworkGuidanceSnapshot, evaluateLineArtwork } from "./artwork-guidance.js";
 import {
@@ -1266,6 +1268,7 @@ function matchedOrderInternal(store, order) {
     invoiceNumber: order.invoiceNumber,
     organizationOfficer: structuredClone(order.organizationOfficer || null),
     fileCheck: { status: order.fileCheck.status, requestedAt: order.fileCheck.requestedAt, waitingSeconds: fileCheckProjection(order).waitingSeconds },
+    ...(order.bigOrder ? { bigOrder: publicBigOrderFor(order, { id: order.clientId, role: "client" }) } : {}),
     createdAt: order.createdAt,
   };
 }
@@ -1716,6 +1719,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     updateCart(cart, at);
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
+  applyBigOrderAtCheckout(store, order, [...grouped.values()].flat(), { user, at, createId });
   store.auditLog ||= [];
   store.auditLog.push({
     id: createId("aud"), at, actorId: user.id, actorRole: "client", action: "order_match.checkout",
