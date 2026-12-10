@@ -33,7 +33,9 @@ export async function saveUpkeepNeeded(database, at) {
   const ctx = { at, id: prefix => `${prefix}_upkeep_probe_${++sequence}` };
   // Invite a friend (api#596): a counted friend whose first payment is now confirmed.
   // A save confirmed by a scoped writer is awarded here; the switch off finds nothing.
-  if ((await database.query(REFERRAL_AWARD_DUE_SQL)).rowCount) return true;
+  // One-table check first: the idle tick never locks the order tables for this.
+  if ((await database.query("SELECT 1 FROM client_referrals WHERE status = 'counted' LIMIT 1")).rowCount
+    && (await database.query(REFERRAL_AWARD_DUE_SQL)).rowCount) return true;
   const invites = await database.query("SELECT 1 FROM tester_invites WHERE client_id IS NULL UNION ALL SELECT 1 FROM promotion_invites WHERE status='invited' LIMIT 1");
   if (invites.rowCount) {
     const probe = await loadClientBootstrapStore(database, null);
