@@ -168,7 +168,7 @@ test("the public device projection never carries the raw token", () => {
     at: AT,
   });
   const projected = publicDevice(device);
-  assert.deepEqual(Object.keys(projected).sort(), ["appRole", "createdAt", "id", "installChannel", "platform", "tokenProvider", "tokenTail", "updatedAt", "userId"]);
+  assert.deepEqual(Object.keys(projected).sort(), ["appRole", "buildNumber", "createdAt", "id", "installChannel", "platform", "tokenProvider", "tokenTail", "updatedAt", "userId"]);
   assert.equal(projected.tokenTail, "ijklmnop");
   assert.equal(JSON.stringify(projected).includes("abcdefgh"), false);
 });
@@ -534,6 +534,9 @@ test("a release notice carries only a fixed channel and store target to a signed
     { type: "announcement", storeTarget: "testflight" },
     { type: "announcement", releaseChannel: "play" },
     { type: "announcement", releaseChannel: "__proto__", storeTarget: "play_store" },
+    { type: "announcement", releaseChannel: "ios", releaseTrack: "app_store", storeTarget: "testflight" },
+    { type: "announcement", releaseChannel: "play", releaseTrack: "testflight", storeTarget: "play_store" },
+    { type: "announcement", releaseChannel: "apk", releaseTrack: "production", storeTarget: "apk_download" },
   ]) assert.throws(() => assertStrangerSafeMessage({ title: "T", body: "B", data }), PushAudienceError, JSON.stringify(data));
 });
 

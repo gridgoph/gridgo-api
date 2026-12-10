@@ -5243,7 +5243,7 @@ test("release announcements are atomic, audience-scoped and idempotent across bo
     for (const body of [null, {}, { app: "ops", version: "1.0.123" }, { app: "client", version: "v1.0.123" }, { app: "client", version: "1.0.123\n" }, { app: "client", version: "1.0.123\r" }, { app: "client", version: 123 }]) {
       assert.equal((await post(body)).status, 400);
     }
-    await database.query("DELETE FROM release_announcements");
+    await database.query("DELETE FROM release_announcements; DELETE FROM release_store_tracks");
     await database.transaction(async () => {
       const store = await loadStore(database);
       // One identity with two memberships and two apps must get only this app's push.
@@ -5357,7 +5357,7 @@ test("release announcements reach only their install channel, with store copy an
     for (const channel of ["web", "", null, "APK"]) {
       assert.equal((await post({ app: "client", version: "2.0.0", channel })).status, 400);
     }
-    await database.query("DELETE FROM release_announcements");
+    await database.query("DELETE FROM release_announcements; DELETE FROM release_store_tracks");
     await database.transaction(async () => {
       const store = await loadStore(database);
       store.users.push(
@@ -5385,9 +5385,10 @@ test("release announcements reach only their install channel, with store copy an
     const expected = {
       apk: { devices: ["dev_anon_unreported", "dev_apk", "dev_unreported"], users: ["user_apk", "user_client", "user_promote"],
         title: "GRIDGO Client 2.0.0 is ready", body: "Update now for the latest fixes and features.", storeTarget: "apk_download" },
-      play: { devices: ["dev_anon_play", "dev_play"], users: ["user_play"],
-        title: "GRIDGO Client 2.0.0 is on the Play Store", body: "Update from the Play Store for the latest fixes and features.", storeTarget: "play_store" },
-      ios: { devices: ["dev_anon_ios", "dev_ios"], users: ["user_ios"],
+      // Without a track, a store notice is the testing notice the tooling sent before tracks.
+      play: { devices: ["dev_anon_play", "dev_play"], users: ["user_play"], track: "alpha",
+        title: "GRIDGO Client 2.0.0 is ready for Play testers", body: "Update from the Play Store to try the latest fixes and features.", storeTarget: "play_store" },
+      ios: { devices: ["dev_anon_ios", "dev_ios"], users: ["user_ios"], track: "testflight",
         title: "GRIDGO Client 2.0.0 is in TestFlight", body: "Update in TestFlight for the latest fixes and features.", storeTarget: "testflight" },
     };
     let seen = 0;
@@ -5407,7 +5408,9 @@ test("release announcements reach only their install channel, with store copy an
         assert.equal(send.body.message.notification.body, want.body);
         assert.equal(send.body.message.data.releaseChannel, channel);
         assert.equal(send.body.message.data.storeTarget, want.storeTarget);
-        if (send.body.message.token.includes("anon")) assert.deepEqual(send.body.message.data, { type: "announcement", releaseChannel: channel, storeTarget: want.storeTarget });
+        const track = want.track ? { releaseTrack: want.track } : {};
+        if (send.body.message.token.includes("anon")) assert.deepEqual(send.body.message.data, { type: "announcement", releaseChannel: channel, ...track, storeTarget: want.storeTarget });
+        else assert.equal(send.body.message.data.releaseTrack, want.track);
       }
       const store = await loadStore(database);
       const rows = store.notifications.filter((n) => n.announcementId === created.body.announcement.id);
@@ -5423,6 +5426,154 @@ test("release announcements reach only their install channel, with store copy an
     const notice = inbox.body.notifications.find((n) => n.type === "announcement");
     assert.equal(notice.releaseChannel, "play");
     assert.equal(notice.storeTarget, "play_store");
+    assert.equal(notice.releaseTrack, "alpha");
+  } finally {
+    instance.child.kill("SIGTERM");
+    await new Promise(resolve => instance.child.once("exit", resolve));
+    await fcm.close();
+    await database.close();
+  }
+});
+
+test("release tracks: production installs never hear testing notices, and each track decides per device", { skip: !DATABASE_URL }, async () => {
+  const database = createDatabase({ DATABASE_URL });
+  await clearAndFixture(database);
+  const fcm = await startMockFcm();
+  const instance = await startApi({ ...fcm.env, RELEASE_ANNOUNCE_TOKEN: "release-test-secret", FIRSTMATE_TRACKER_TOKEN: "firstmate-test-secret", GRIDGO_PUSH_TOKEN_CHECK_INTERVAL_MS: "0" });
+  const post = (body, route = "/release-announcements", token = "release-test-secret") => request(instance.api, route, {
+    method: "POST", body, headers: { Authorization: `Bearer ${token}` },
+  });
+  const deviceToken = (name) => `${name}:${"x".repeat(120)}`;
+  await database.query("DELETE FROM release_announcements; DELETE FROM release_store_tracks");
+  try {
+    // Registration: the installed build is optional, strict and replaced on every registration.
+    const register = (body) => request(instance.api, "/devices", { method: "POST", subject: "clerk_rider", body });
+    const first = await register({ token: deviceToken("dev_reg"), platform: "android", appRole: "rider", installChannel: "play", buildNumber: "118" });
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    assert.equal(first.body.device.buildNumber, 118);
+    assert.equal((await register({ token: deviceToken("dev_reg"), platform: "android", appRole: "rider", installChannel: "play", buildNumber: 119 })).body.device.buildNumber, 119);
+    assert.equal((await register({ token: deviceToken("dev_reg"), platform: "android", appRole: "rider", installChannel: "play" })).body.device.buildNumber, null);
+    for (const buildNumber of [0, "012", 1.5, "1 ", true, 1_000_000_000]) {
+      const refused = await register({ token: deviceToken("dev_reg"), platform: "android", appRole: "rider", installChannel: "play", buildNumber });
+      assert.deepEqual([refused.status, refused.body], [400, { error: "invalid_build_number" }], JSON.stringify(buildNumber));
+      assert.equal((await request(instance.api, "/devices", { method: "POST", body: { token: deviceToken("anon_reg"), platform: "android", buildNumber } })).status, 400);
+    }
+    assert.deepEqual((await request(instance.api, "/devices", { method: "POST", body: { token: deviceToken("anon_reg"), platform: "android", installChannel: "play", buildNumber: 7 } })).body, { ok: true });
+    assert.equal((await loadStore(database)).deviceTokens.find((device) => device.token === deviceToken("anon_reg")).buildNumber, 7);
+    await database.query("DELETE FROM device_tokens WHERE token = ANY($1::text[])", [[deviceToken("dev_reg"), deviceToken("anon_reg")]]);
+
+    // Requests: an APK notice keeps its exact body; a store notice's track, build and snapshot are strict.
+    for (const body of [
+      { app: "rider", version: "1.0.121", track: "alpha" }, { app: "rider", version: "1.0.121", channel: "apk", buildNumber: 121 },
+      { app: "rider", version: "1.0.121", channel: "apk", storeTracks: [] }, { app: "rider", version: "1.0.121", channel: "play", track: "app_store" },
+      { app: "rider", version: "1.0.121", channel: "ios", track: "production" }, { app: "rider", version: "1.0.121", channel: "play", buildNumber: "121" },
+      { app: "rider", version: "1.0.121", channel: "play", buildNumber: 121, storeTracks: [{ track: "alpha", carriedBuild: 121, availableBuild: 120 }] },
+      { app: "rider", version: "1.0.121", channel: "play", storeTracks: { alpha: 121 } },
+    ]) assert.equal((await post(body)).status, 400, JSON.stringify(body));
+    assert.equal((await database.query("SELECT count(*)::int AS count FROM release_store_tracks")).rows[0].count, 0);
+
+    await database.query("DELETE FROM release_announcements; DELETE FROM release_store_tracks");
+    await database.transaction(async () => {
+      const store = await loadStore(database);
+      const riders = [["user_tester", "Tester"], ["user_prod", "Production"], ["user_oldbuild", "Old build"], ["user_both", "Two phones"], ["user_tf", "TestFlight"], ["user_appstore", "App Store"]];
+      for (const [id, name] of riders) {
+        store.users.push({ id, clerkUserId: `clerk_${id}`, email: `${id}@gridgo.test`, name, role: "rider", verificationStatus: "approved", createdAt: AT });
+        store.userRoleMemberships.push({ userId: id, role: "rider", createdAt: AT });
+      }
+      for (const [deviceId, userId, installChannel, buildNumber, platform] of [
+        ["dev_tester", "user_tester", "play", 120, "android"], ["dev_prod", "user_prod", "play", 110, "android"],
+        ["dev_oldbuild", "user_oldbuild", "play", null, "android"], ["dev_both_prod", "user_both", "play", 110, "android"],
+        ["dev_both_tester", "user_both", "play", 120, "android"], ["dev_apk", "user_rider", "apk", 120, "android"],
+        ["dev_tf", "user_tf", "ios", 42, "ios"], ["dev_appstore", "user_appstore", "ios", 40, "ios"],
+        ["dev_anon_tester", null, "play", 120, "android"], ["dev_anon_prod", null, "play", 110, "android"],
+      ]) store.deviceTokens.push({ id: deviceId, userId, appRole: "rider", installChannel, ...(buildNumber ? { buildNumber } : {}),
+        token: deviceId + ":" + "x".repeat(120), platform, createdAt: AT, updatedAt: AT });
+      await saveStore(database, store);
+    });
+    const sendsFor = (version) => fcm.sends.filter((s) => s.body.message.notification.title.includes(` ${version} `));
+    const settle = async (version, count) => {
+      for (let attempt = 0; attempt < 200 && sendsFor(version).length < count; attempt++) await new Promise((resolve) => setTimeout(resolve, 25));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return sendsFor(version);
+    };
+    let seen = {};
+    const expectNotice = async (body, { devices, users, title, track, storeTarget }, route) => {
+      const created = await post(body, route, route ? "firstmate-test-secret" : undefined);
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      assert.equal(created.body.announcement.title, title);
+      assert.equal(created.body.announcement.releaseTrack, track);
+      assert.equal(created.body.announcement.storeTarget, storeTarget);
+      const sends = (await settle(body.version, (seen[body.version] || 0) + devices.length)).slice(seen[body.version] || 0);
+      seen[body.version] = (seen[body.version] || 0) + sends.length;
+      assert.deepEqual(sends.map((send) => send.body.message.token.split(":")[0]).sort(), devices.sort(), `${body.version} ${track}: ${instance.output()}`);
+      for (const send of sends) {
+        assert.equal(send.body.message.data.releaseTrack, track);
+        assert.equal(send.body.message.data.storeTarget, storeTarget);
+      }
+      const rows = (await loadStore(database)).notifications.filter((n) => n.announcementId === created.body.announcement.id);
+      assert.deepEqual(rows.map((n) => n.userId).sort(), users.sort());
+      assert.equal((await post(body, route, route ? "firstmate-test-secret" : undefined)).status, 200);
+      return created.body.announcement;
+    };
+    const play = (track, buildNumber, production, alpha) => ({ channel: "play", track, buildNumber,
+      storeTracks: [{ track: "production", carriedBuild: production[0], availableBuild: production[1] }, { track: "alpha", carriedBuild: alpha[0], availableBuild: alpha[1] }] });
+
+    // Production 115 (sent by firstmate): every Play install below it, testers and unreported builds included.
+    await expectNotice({ app: "rider", version: "1.0.115", ...play("production", 115, [115, 115], [120, 120]) }, {
+      devices: ["dev_prod", "dev_oldbuild", "dev_both_prod", "dev_anon_prod"], users: ["user_prod", "user_oldbuild", "user_both"],
+      title: "GRIDGO Rider 1.0.115 is on the Play Store", track: "production", storeTarget: "play_store",
+    }, "/firstmate/release-announcements");
+    // Production was then promoted to 118 in the store and nothing recorded it.
+    // A testing notice must now say where production is, or it is refused: a
+    // stale record would count the production phone on 118 as a tester.
+    await database.query("UPDATE device_tokens SET data = data || '{\"buildNumber\":118}' WHERE id = 'dev_prod'");
+    for (const body of [{ channel: "play" }, { channel: "play", track: "alpha", buildNumber: 121 },
+      { channel: "play", track: "alpha", buildNumber: 121, storeTracks: [{ track: "alpha", carriedBuild: 121, availableBuild: 121 }] }]) {
+      const refused = await post({ app: "rider", version: "1.0.121", ...body }, "/firstmate/release-announcements", "firstmate-test-secret");
+      assert.deepEqual([refused.status, refused.body], [400, { error: "invalid_release_announcement" }], JSON.stringify(body));
+    }
+    assert.equal((await database.query("SELECT count(*)::int AS count FROM release_announcements WHERE version='1.0.121'")).rows[0].count, 0);
+    // Closed testing 121 with the store's state: only installs whose build production never carried. A
+    // two-phone account gets one inbox row, pushed only to the tester phone.
+    await expectNotice({ app: "rider", version: "1.0.121", ...play("alpha", 121, [118, 118], [121, 121]) }, {
+      devices: ["dev_tester", "dev_both_tester", "dev_anon_tester"], users: ["user_tester", "user_both"],
+      title: "GRIDGO Rider 1.0.121 is ready for Play testers", track: "alpha", storeTarget: "play_store",
+    });
+    await expectNotice({ app: "rider", version: "1.0.122", ...play("alpha", 122, [118, 118], [122, 122]) }, {
+      devices: ["dev_tester", "dev_both_tester", "dev_anon_tester"], users: ["user_tester", "user_both"],
+      title: "GRIDGO Rider 1.0.122 is ready for Play testers", track: "alpha", storeTarget: "play_store",
+    });
+    // While production rolls 121 out to part of its audience, any build up to
+    // 121 may be a production install: only a newer testing build hears 124.
+    await database.query("UPDATE device_tokens SET data = data || '{\"buildNumber\":122}' WHERE id = 'dev_tester'");
+    await expectNotice({ app: "rider", version: "1.0.124", ...play("alpha", 124, [121, 115], [124, 124]) }, {
+      devices: ["dev_tester"], users: ["user_tester"],
+      title: "GRIDGO Rider 1.0.124 is ready for Play testers", track: "alpha", storeTarget: "play_store",
+    });
+    // A stale snapshot never lowers what a track has carried or made available.
+    assert.equal((await post({ app: "rider", version: "1.0.124", ...play("alpha", 124, [110, 110], [124, 124]) })).status, 200);
+    assert.deepEqual((await database.query("SELECT track, carried_build, available_build FROM release_store_tracks WHERE app='rider' AND channel='play' ORDER BY track")).rows,
+      [{ track: "alpha", carried_build: 124, available_build: 124 }, { track: "production", carried_build: 121, available_build: 118 }]);
+
+    // iOS: the App Store reaches every iPhone below it; TestFlight only builds the App Store never carried.
+    await expectNotice({ app: "rider", version: "1.0.41", channel: "ios", track: "app_store", buildNumber: 41,
+      storeTracks: [{ track: "app_store", carriedBuild: 41, availableBuild: 41 }, { track: "testflight", carriedBuild: 42, availableBuild: 42 }] }, {
+      devices: ["dev_appstore"], users: ["user_appstore"], title: "GRIDGO Rider 1.0.41 is on the App Store", track: "app_store", storeTarget: "app_store",
+    });
+    assert.equal((await post({ app: "rider", version: "1.0.43", channel: "ios", track: "testflight", buildNumber: 43 })).status, 400, "the App Store is recorded: a TestFlight notice must name it");
+    await expectNotice({ app: "rider", version: "1.0.43", channel: "ios", track: "testflight", buildNumber: 43,
+      storeTracks: [{ track: "app_store", carriedBuild: 41, availableBuild: 41 }] }, {
+      devices: ["dev_tf"], users: ["user_tf"], title: "GRIDGO Rider 1.0.43 is in TestFlight", track: "testflight", storeTarget: "testflight",
+    });
+    // Each (version, channel, track) is its own notice: the same build reaching production later is sent again.
+    await expectNotice({ app: "rider", version: "1.0.121", ...play("production", 121, [121, 121], [124, 124]) }, {
+      devices: ["dev_prod", "dev_oldbuild", "dev_both_prod", "dev_both_tester", "dev_anon_prod", "dev_anon_tester"], users: ["user_prod", "user_oldbuild", "user_both"],
+      title: "GRIDGO Rider 1.0.121 is on the Play Store", track: "production", storeTarget: "play_store",
+    });
+    assert.ok(!fcm.sends.some((send) => send.body.message.token.startsWith("dev_apk")), "an APK install never hears a store notice");
+    const inbox = await request(instance.api, "/notifications", { subject: "clerk_user_both" });
+    const production = inbox.body.notifications.find((n) => n.title === "GRIDGO Rider 1.0.121 is on the Play Store");
+    assert.deepEqual([production.releaseChannel, production.releaseTrack, production.storeTarget, production.releaseBuild], ["play", "production", "play_store", 121]);
   } finally {
     instance.child.kill("SIGTERM");
     await new Promise(resolve => instance.child.once("exit", resolve));

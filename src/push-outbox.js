@@ -6,6 +6,7 @@ import { listWebSubscriptions } from "./web-push.js";
 import { seasonPushAllowed } from "./season-windows.js";
 import { notificationVisible } from "./notifications.js";
 import { installChannelOf, pushMessageFor } from "./push.js";
+import { releaseDeviceDecision } from "./release-channels.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 export function retryAt(attempts, at) {
   return at + Math.min(3600000, 30000 * 2 ** Math.max(0, attempts - 1));
@@ -52,7 +53,11 @@ export function deviceAcceptsNotification(store, device, notification, at) {
         || !riderOfferVisible((store.orders || []).find(order => order.id === notification.orderId), notification.userId, at || new Date().toISOString()))) return false;
   if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at)) return false;
   // A Play or TestFlight install must not hear about an APK before its store has it, and vice versa.
-  if (notification.releaseChannel && installChannelOf(device) !== notification.releaseChannel) return false;
+  // Within a store, the release fan-out decided each device (src/release-channels.js).
+  if (notification.releaseChannel) {
+    if (installChannelOf(device) !== notification.releaseChannel) return false;
+    if (releaseDeviceDecision(notification, device) === false) return false;
+  }
   // A removed membership must not strand the only installed app without the
   // generic access-change notice. This exception never carries an order/case.
   if (
@@ -87,6 +92,14 @@ export async function enqueueNotificationPushes(
 ) {
   let queued = 0;
   const webSubscriptions = notifications.length ? await listWebSubscriptions(database, { userIds: [...new Set(notifications.map(row => row.userId))] }) : [];
+  // A device only ever accepts its own user's notification, so each
+  // notification checks that user's devices, not the whole registry: a release
+  // fan-out stays linear in recipients rather than recipients × devices.
+  const devicesByUser = new Map();
+  if (notifications.length) for (const device of store.deviceTokens || []) {
+    if (!devicesByUser.has(device.userId)) devicesByUser.set(device.userId, []);
+    devicesByUser.get(device.userId).push(device);
+  }
   for (const n of notifications) {
     if (n.push === false || !notificationVisible(store, n, n.userId)) continue;
     for (const d of webSubscriptions)
@@ -95,7 +108,7 @@ export async function enqueueNotificationPushes(
           `INSERT INTO notification_push_outbox(notification_id,web_subscription_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
           [n.id, d.id, n.userId],
         ))?.rowCount || 0;
-    for (const d of store.deviceTokens || [])
+    for (const d of devicesByUser.get(n.userId) || [])
       if (deviceAcceptsNotification(store, d, n))
         queued += (
           await database.query(

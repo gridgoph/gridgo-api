@@ -1,5 +1,5 @@
-import { hasRole } from "./notifications.js";
-import { RELEASE_STORE_TARGETS, deviceTokensFor, installChannelOf, unclaimedDeviceTokens } from "./push.js";
+import { isClaimedDevice, unclaimedDeviceTokens } from "./push.js";
+import { releaseReachesDevice, releaseStoreTarget, rememberReleaseDevices } from "./release-channels.js";
 
 export const ANNOUNCEMENT_AUDIENCES = new Map([
   ["everyone", null],
@@ -10,42 +10,70 @@ export const ANNOUNCEMENT_AUDIENCES = new Map([
 ]);
 
 /**
- * An app-release notice reaches only installs from its own channel. An account
- * whose installs of this app all came from another channel gets no inbox row;
- * one with no registered install keeps the APK notice it always had.
+ * An app-release notice reaches only the installs src/release-channels.js
+ * lets it reach. An account whose installs of this app are all elsewhere gets
+ * no inbox row; one with no registered install keeps the APK notice it always had.
  */
-function receivesRelease(store, userId, app, releaseChannel) {
-  const installs = deviceTokensFor(store, userId).filter(device => !device.appRole || device.appRole === app);
-  if (installs.some(device => installChannelOf(device) === releaseChannel)) return true;
-  return releaseChannel === "apk" && installs.length === 0;
+function releaseInstalls(devicesByUser, userId, release) {
+  const installs = (devicesByUser.get(userId) || []).filter(device => !device.appRole || device.appRole === release.app);
+  const decisions = installs.map(device => [device.id, releaseReachesDevice(device, release, release.tracks)]);
+  const reached = decisions.some(([, reaches]) => reaches);
+  return { decisions, receives: reached || (release.channel === "apk" && installs.length === 0) };
 }
 
-/** Shared inbox/audit boundary. The caller saves and delivers after commit. */
-export function appendAnnouncement(store, { audience, title, body, imageUrl = null, app = null, releaseChannel = null, actor, reason = null, recipientIds = null, type = "announcement" }, { id, at, audit }) {
+/**
+ * Shared inbox/audit boundary. The caller saves and delivers after commit.
+ * `release` is `{ app, channel, track, buildNumber, tracks }` for an app-release notice.
+ */
+export function appendAnnouncement(store, { audience, title, body, imageUrl = null, app = null, release = null, actor, reason = null, recipientIds = null, type = "announcement" }, { id, at, audit }) {
   const roles = ANNOUNCEMENT_AUDIENCES.get(audience);
-  const recipients = store.users.filter(candidate => (!recipientIds || recipientIds.includes(candidate.id)) && (roles === null || roles.some(role => hasRole(store, candidate.id, role)))
-    && (!releaseChannel || receivesRelease(store, candidate.id, app, releaseChannel)));
-  const release = releaseChannel ? { releaseChannel, storeTarget: RELEASE_STORE_TARGETS[releaseChannel] } : {};
+  const decided = new Map();
+  // hasRole, for every candidate at once: one pass over the memberships.
+  const audienceIds = new Set(roles === null ? [] : (store.userRoleMemberships || []).filter(m => roles.includes(m.role)).map(m => m.userId));
+  // One pass over the registry, rather than a scan of it per recipient.
+  const devicesByUser = new Map();
+  if (release) for (const device of store.deviceTokens || []) {
+    if (!isClaimedDevice(device)) continue;
+    if (!devicesByUser.has(device.userId)) devicesByUser.set(device.userId, []);
+    devicesByUser.get(device.userId).push(device);
+  }
+  const named = recipientIds ? new Set(recipientIds) : null;
+  const recipients = store.users.filter(candidate => {
+    if (named && !named.has(candidate.id)) return false;
+    if (roles !== null && !audienceIds.has(candidate.id)) return false;
+    if (!release) return true;
+    const { decisions, receives } = releaseInstalls(devicesByUser, candidate.id, release);
+    if (receives) decided.set(candidate.id, decisions);
+    return receives;
+  });
+  const fields = release ? {
+    releaseChannel: release.channel,
+    ...(release.track ? { releaseTrack: release.track } : {}),
+    storeTarget: releaseStoreTarget(release.channel, release.track),
+  } : {};
   const announcementId = id("anc");
   for (const recipient of recipients) {
-    store.notifications.push({
+    const notification = {
       id: id("ntf"), userId: recipient.id, type,
       ...(roles ? { audienceRoles: roles } : {}),
       ...(app ? { appRole: app } : {}),
-      orderId: null, announcementId, title, body, ...release,
+      orderId: null, announcementId, title, body, ...fields,
+      ...(release?.buildNumber ? { releaseBuild: release.buildNumber } : {}),
       ...(imageUrl ? { imageUrl } : {}), read: false, at,
-    });
+    };
+    if (release) rememberReleaseDevices(notification, decided.get(recipient.id));
+    store.notifications.push(notification);
   }
   // Fresh anonymous installs have no appRole. Never guess their installed app.
   const unclaimed = (recipientIds ? [] : unclaimedDeviceTokens(store)).filter(device => (app ? device.appRole === app : audience === "everyone")
-    && (!releaseChannel || installChannelOf(device) === releaseChannel));
+    && (!release || releaseReachesDevice(device, release, release.tracks)));
   audit(store, {
     actor, action: "announcement.broadcast", entityType: "announcement", entityId: announcementId,
-    detail: { audience, title, ...release, notifiedUsers: recipients.length, unclaimedDevices: unclaimed.length, hasImage: Boolean(imageUrl) },
+    detail: { audience, title, ...fields, notifiedUsers: recipients.length, unclaimedDevices: unclaimed.length, hasImage: Boolean(imageUrl) },
     reason,
   });
   return {
-    announcement: { id: announcementId, audience, title, body, imageUrl, ...release, at, notifiedUsers: recipients.length, unclaimedDevices: unclaimed.length },
+    announcement: { id: announcementId, audience, title, body, imageUrl, ...fields, at, notifiedUsers: recipients.length, unclaimedDevices: unclaimed.length },
     unclaimed,
   };
 }
