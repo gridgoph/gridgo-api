@@ -128,6 +128,7 @@ import { tooManyRequests } from "./support-rate-limit.js";
 import { productionDuration, shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { ANNOUNCEMENT_AUDIENCES, appendAnnouncement } from "./announcements.js";
 import { isReleaseAnnouncementRoute, routeReleaseAnnouncement } from "./release-announcements.js";
+import { parseBuildNumber } from "./release-channels.js";
 import { routeHubHandover, prepareHandover, sweepHubReminders, completeHandover, checkHandoverAttempt } from './hub-handover.js';
 import { redeemStaffInvite } from './staff-access.js';
 import { routeOrganization, organizationProjection, sweepOfficerConfirmations } from "./organization-routes.js";
@@ -853,9 +854,9 @@ async function notifySupportParty({ thread, message }) {
  * staff announcements and release announcements, and `pushDelivery.send` refuses
  * anything but a stranger-safe message for these devices regardless.
  */
-function deliverAnnouncementPush(devices, { title, body, imageUrl, releaseChannel }) {
+function deliverAnnouncementPush(devices, { title, body, imageUrl, releaseChannel, releaseTrack }) {
   if (!pushDelivery.configured || devices.length === 0) return;
-  fanOutPush("announcement", announcementPushMessage({ title, body, imageUrl, releaseChannel }), devices);
+  fanOutPush("announcement", announcementPushMessage({ title, body, imageUrl, releaseChannel, releaseTrack }), devices);
 }
 
 async function legalEvent({ action, id: entityId, actor, detail, before, after, reason }) {
@@ -2963,6 +2964,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (installChannel !== null && !INSTALL_CHANNELS.includes(installChannel)) {
         return send(res, 400, { error: "invalid_install_channel", allowed: INSTALL_CHANNELS });
       }
+      const build = parseBuildNumber(body.buildNumber);
+      if (!build.ok) return send(res, 400, { error: "invalid_build_number" });
       const result = await enqueueDeviceMutation(async () => {
         const deviceStore = await loadDeviceTokenStore(database);
         const outcome = registerUnclaimedDeviceToken(deviceStore, {
@@ -2970,6 +2973,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           tokenProvider,
           platform,
           installChannel,
+          buildNumber: build.value,
           at: now(),
           limit: MAX_UNCLAIMED_DEVICES,
         });
@@ -4995,11 +4999,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (installChannel !== null && !INSTALL_CHANNELS.includes(installChannel)) {
         return send(res, 400, { error: "invalid_install_channel", allowed: INSTALL_CHANNELS });
       }
+      // The installed store build (versionCode / CFBundleVersion); absent on builds that predate it.
+      const build = parseBuildNumber(body.buildNumber);
+      if (!build.ok) return send(res, 400, { error: "invalid_build_number" });
       const { device, created, reassignedFrom } = registerDeviceToken(store, {
         userId: user.id,
         token,
         platform,
-        appRole, tokenProvider, installChannel,
+        appRole, tokenProvider, installChannel, buildNumber: build.value,
         at: now(),
       });
       await save(store);

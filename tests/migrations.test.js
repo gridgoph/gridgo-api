@@ -1827,3 +1827,30 @@ test('Supplier service stops backfill one stop per shop that staff stopped and d
     }
   });
 });
+
+test("release-track migration keys existing store notices by their old track and keeps that history on rollback", { skip: !DATABASE_URL }, async t => {
+  await withMigrationSchema(t, async ({ schema, client }) => {
+    await runner({ ...migrationOptions(schema, "up", 1796879999999, client), timestamp: true });
+    await client.query(`INSERT INTO release_announcements(app,version,channel,announcement) VALUES
+      ('rider','1.0.1','apk','{}'),('rider','1.0.1','play','{}'),('rider','1.0.1','ios','{}')`);
+    await runner(migrationOptions(schema, "up", 1, client));
+    assert.deepEqual((await client.query("SELECT channel, track FROM release_announcements ORDER BY channel")).rows,
+      [{ channel: "apk", track: "" }, { channel: "ios", track: "testflight" }, { channel: "play", track: "alpha" }]);
+    // A retry of an existing notice still conflicts; a new track of the same version does not.
+    await assert.rejects(client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.1','play','alpha','{}')"), /duplicate key/);
+    await client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.1','play','production','{}')");
+    for (const [channel, track] of [["apk", "alpha"], ["play", "testflight"], ["ios", ""]]) {
+      await assert.rejects(client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.2',$1,$2,'{}')", [channel, track]), /release_announcements_track_check/);
+    }
+    await client.query("INSERT INTO release_store_tracks VALUES ('rider','play','production',121,115,now())");
+    await assert.rejects(client.query("INSERT INTO release_store_tracks VALUES ('rider','play','alpha',120,121,now())"), /check/);
+    await assert.rejects(client.query("INSERT INTO release_store_tracks VALUES ('rider','ios','alpha',120,120,now())"), /check/);
+    await client.query("BEGIN");
+    await assert.rejects(runner(migrationOptions(schema, "down", 1, client)), /deduplication history must be retained/);
+    await client.query("ROLLBACK");
+    await client.query("DELETE FROM release_announcements WHERE track = 'production'");
+    await runner(migrationOptions(schema, "down", 1, client));
+    assert.deepEqual((await client.query("SELECT channel FROM release_announcements ORDER BY channel")).rows.map(row => row.channel), ["apk", "ios", "play"]);
+    assert.equal((await client.query("SELECT to_regclass('release_store_tracks') AS name")).rows[0].name, null);
+  });
+});
