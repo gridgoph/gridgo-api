@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { legacyReviewTags, ratingTags, visibleReviewComment, shopRatingsSummary } from '../src/shop-rating.js';
+import { legacyReviewTags, ratingTags, visibleReviewComment, shopRatingsSummary, shopJobsAhead } from '../src/shop-rating.js';
 const AT = '2026-11-27T10:00:00.000Z';
 
 test('structured tags enforce the score group and count a selection once', () => {
@@ -101,4 +101,31 @@ test('configured review minimum controls public stars and summaries', async () =
   assert.equal(shopRatingsSummary(store, 'shop', '2026-11-01T00:00:00Z').count, 2);
   store.settings.shopLeaderboard.minimumReviewsForStars = 3;
   assert.equal(shopRatingsSummary(store, 'shop', '2026-11-01T00:00:00Z'), null);
+});
+test('jobs ahead counts only work really in the shop line', () => {
+  const assigned=(id,status,extra={})=>({id,supplierId:'shop',state:'supplier_assigned',orderType:'express',
+    expressOrder:{acceptFlow:extra.acceptFlow??2},shopAcceptance:{supplierId:'shop',assignedAt:'2026-10-26T00:00:00.000Z',status},...extra});
+  const regular=(id,state,extra={})=>({id,supplierId:'shop',state,...extra});
+  const orders=[
+    // Not in the line: refused or closed offers on either accept flow, and stale old offers.
+    assigned('x_timeout2','timed_out'),assigned('x_decline2','declined'),
+    assigned('x_timeout1','timed_out',{acceptFlow:1}),assigned('x_decline1','declined',{acceptFlow:1}),
+    assigned('x_withdrawn','withdrawn'),assigned('x_given_back','given_back',{acceptFlow:1}),
+    regular('r_timeout','supplier_assigned',{shopAcceptance:{supplierId:'shop',status:'timed_out'},
+      shopRecovery:{status:'awaiting_client',originalSupplierId:'shop'}}),
+    regular('r_recovering','production',{shopRecovery:{status:'ops_review',originalSupplierId:'shop'}}),
+    regular('other_shop','production',{supplierId:'other'}),
+    regular('done','completed'),regular('moved','cancelled'),
+    // In the line.
+    assigned('x_pending','pending'),assigned('x_discussing','discussing'),assigned('x_pending1','pending',{acceptFlow:1}),
+    regular('x_paid','payment_authorized',{orderType:'express',shopAcceptance:{supplierId:'shop',status:'accepted'}}),
+    regular('x_printing','production',{orderType:'express'}),regular('x_check','supplier_self_qc',{orderType:'express'}),
+    regular('r_pending','supplier_assigned',{shopAcceptance:{supplierId:'shop',status:'pending'}}),
+    regular('r_legacy','supplier_assigned'),
+    regular('r_paid','payment_authorized'),regular('r_production','production'),regular('r_qc','supplier_self_qc'),
+    regular('r_back','production',{shopRecovery:{status:'accepted',originalSupplierId:'shop'}}),
+    regular('r_moved_here','production',{shopRecovery:{status:'ops_review',originalSupplierId:'other'}}),
+  ];
+  assert.equal(shopJobsAhead({orders},'shop'),13);
+  assert.equal(shopJobsAhead({orders:orders.filter(o=>o.id.startsWith('x_timeout')||o.id.startsWith('x_decline'))},'shop'),0);
 });

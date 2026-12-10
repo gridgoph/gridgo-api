@@ -70,11 +70,19 @@ export function visibleReviewComment(comment, privateLabels = []) {
   return text;
 }
 
-/** Keep the queue identical to the Express printer cards. */
+/**
+ * Orders really ahead in this shop's line; shared by the Express printer cards
+ * and the ratings summary. An assigned offer counts only while the shop can
+ * still answer it (a legacy assignment without an acceptance record is about to
+ * get its window). A timed-out, declined, withdrawn or rerouted offer is not in
+ * the line, whatever the accept flow, and neither is work a shop recovery has
+ * taken back from this shop until the client accepts it there again.
+ */
 export function shopJobsAhead(store, supplierId) {
   return (store.orders || []).filter(order => order.supplierId === supplierId
     && ['supplier_assigned', 'payment_authorized', 'production', 'supplier_self_qc'].includes(order.state)
-    && !(order.state === 'supplier_assigned' && order.expressOrder?.acceptFlow === 2 && !['pending', 'discussing'].includes(order.shopAcceptance?.status))).length;
+    && !(order.state === 'supplier_assigned' && order.shopAcceptance && !['pending', 'discussing'].includes(order.shopAcceptance.status))
+    && !(order.shopRecovery && order.shopRecovery.status !== 'accepted' && order.shopRecovery.originalSupplierId === supplierId)).length;
 }
 
 export function reviewPrivateLabels(store, supplierId) {
