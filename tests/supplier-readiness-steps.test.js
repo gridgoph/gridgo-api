@@ -42,7 +42,17 @@ async function documentsTableShop() {
   return { s, item };
 }
 
-test("a shop with an Express Document printing table gets its readiness", async () => {
+// No readiness read in this file may fall back to the generic step.
+function noUnknownSteps(t) {
+  const warn = t.mock.method(console, "warn", () => {});
+  t.after(() => {
+    const unknown = warn.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes("readiness_step_unknown"));
+    assert.deepEqual(unknown, []);
+  });
+}
+
+test("a shop with an Express Document printing table gets its readiness", async (t) => {
+  noUnknownSteps(t);
   const { s, item } = await documentsTableShop();
   const res = await call(s, "supplier", "GET", "/me/supplier-readiness");
   assert.equal(res.status, 200);
@@ -54,7 +64,8 @@ test("a shop with an Express Document printing table gets its readiness", async 
   assert.equal(res.body.operational.ready, true);
 });
 
-test("an Express-only table that is not on Express explains itself instead of failing", async () => {
+test("an Express-only table that is not on Express explains itself instead of failing", async (t) => {
+  noUnknownSteps(t);
   const { s, item } = await documentsTableShop();
   s.settings.addProducts.enabled = false; // the table loses its Express flag, like a table saved before the release
   const res = await call(s, "supplier", "GET", "/me/supplier-readiness");
@@ -84,6 +95,26 @@ test("an unknown blocker code becomes a generic Operations step, logged once, ne
 function emittedCodes(fn, pattern) {
   return [...fn.toString().matchAll(pattern)].map((match) => match[1]);
 }
+
+// Codes reach the blocker lists only as push() literals, the early `return ["owning_service"]`, or these known
+// non-literal pushes whose codes are scanned at their own source. A new non-literal push fails here until it is
+// listed with the source of its codes, so the literal scan below cannot silently miss a code.
+const DYNAMIC_PUSHES = {
+  catalogItemBlockers: ["...supplierMatchBlockersFor("], // scanned below
+  supplierMatchBlockersFor: ["status.reason"], // homePrinterStatus reasons, scanned below
+  supplierCatalogReadiness: [],
+};
+
+test("blocker sources add codes only in ways the step scan can read", () => {
+  for (const fn of [catalogItemBlockers, supplierMatchBlockersFor, supplierCatalogReadiness]) {
+    const source = fn.toString();
+    const dynamic = [...source.matchAll(/\.push\(\s*([^)]*)\)/g)].map((match) => match[1].trim())
+      .filter((arg) => !/^["'`][a-z_]+(:\$\{[^}]+\})?["'`]$/.test(arg));
+    assert.equal(dynamic.length, DYNAMIC_PUSHES[fn.name].length, `${fn.name}: ${JSON.stringify(dynamic)}`);
+    dynamic.forEach((arg, index) => assert.ok(arg.startsWith(DYNAMIC_PUSHES[fn.name][index]), `${fn.name}: ${arg}`));
+    assert.doesNotMatch(source, /\.(concat|unshift|splice)\(|(blockers|missing)\s*=\s*\[[^\]]/, fn.name);
+  }
+});
 
 test("every blocker code the readiness logic can emit has a step", () => {
   const pushed = /push\(\s*["'`]([a-z_]+)[:"'`]/g;
