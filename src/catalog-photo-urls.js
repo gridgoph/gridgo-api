@@ -1,4 +1,5 @@
 import { templatePhotoKey } from './product-template-media.js';
+import { signPhotoWithCopies } from './photo-variants.js';
 /**
  * Attach short-lived signed download URLs to catalog sample photos.
  *
@@ -6,6 +7,11 @@ import { templatePhotoKey } from './product-template-media.js';
  * `url` (`/catalog/media/:fileId`). That path is not image bytes — the client
  * needs `downloadUrl` from MinIO. Keep this walk cheap: sign whatever photo
  * stubs are already on the response; do not re-hydrate shops.
+ *
+ * Every signed stored photo also carries `thumbUrl` / `mediumUrl` (400 px and
+ * 1200 px WebP copies, or the original until the copies exist), their stable
+ * `thumbCacheKey` / `mediumCacheKey`, and `hasSmallCopy`; see
+ * `signPhotoWithCopies` and docs/STORAGE_API.md#small-photo-copies.
  */
 
 function collectShopItems(shop, items) {
@@ -63,12 +69,24 @@ export async function decorateCatalogPhotoUrls(store, body, { findFile, presignG
   for (const item of catalogItemsWithPhotos(body)) {
     for (const photo of item.photos || []) {
       const file = photo.fileId ? findFile(store, photo.fileId) : null;
-      const key = file?.objectKey || templatePhotoKey(photo.url);
-      if (!key) continue;
       try {
+        if (file?.objectKey) {
+          Object.assign(photo, await signPhotoWithCopies(file, presignGet));
+          continue;
+        }
+        // A GRIDGO stock photo has no stored file and no copies.
+        const key = templatePhotoKey(photo.url);
+        if (!key) continue;
         const signed = await presignGet(key);
-        photo.downloadUrl = signed.url;
-        photo.downloadUrlExpiresAt = signed.expiresAt;
+        Object.assign(photo, {
+          downloadUrl: signed.url,
+          downloadUrlExpiresAt: signed.expiresAt,
+          hasSmallCopy: false,
+          thumbUrl: signed.url,
+          thumbCacheKey: null,
+          mediumUrl: signed.url,
+          mediumCacheKey: null,
+        });
       } catch {
         // Keep fileId as the identity even if signing is unavailable.
       }

@@ -5011,6 +5011,7 @@ function catalogHitsCte() {
              item.created_at, item.updated_at, item.search_text, item.search_tsv,
              item.printer_max_width_feet, item.print_layouts, item.express, item.production_time_review_reasons, item.review_status, item.review_reason, item.reviewed_at, item.reviewed_by, item.approved_snapshot,
              item.suspend_reason, item.suspended_at, item.unit_name, item.ready_by_close,
+             item.template_data, item.signup_document_standard,
              COALESCE(item.turnaround_minutes / 60.0, item.turnaround_hours, service.standard_turnaround_minutes / 60.0, service.standard_turnaround_hours, service.turnaround_minutes / 60.0, service.turnaround_hours)::double precision
                AS effective_hours
         FROM supplier_catalog_items item
@@ -5088,6 +5089,9 @@ function catalogItemFromListRow(row) {
     basePriceMinor: row.base_price_minor,
     pricingUnit: row.pricing_unit,
     packageQty: row.package_qty,
+    // The same fields the single read maps (storeFromRows): the list's blockers,
+    // template and table depend on them.
+    ...(row.template_data == null ? {} : { templateData: row.template_data }),
     ...(row.unit_name == null ? {} : { unitName: row.unit_name }),
     ...(row.ready_by_close === true ? { readyByClose: true } : {}),
     measureUnit: row.measure_unit ?? null,

@@ -114,3 +114,92 @@ test('client order shop logos use the existing private signer on detail and list
   assert.equal(order.logo.downloadUrl,'https://signed.test/logo');assert.equal(order.logo.downloadUrlExpiresAt,'expiry');
  }
 });
+
+const COPY_SIGNER = {
+  findFile: (s, fileId) => s.files.find((row) => row.fileId === fileId),
+  presignGet: async (key) => ({ url: `https://signed.test/${key}?sig`, expiresAt: "2026-12-11T10:00:00.000Z" }),
+};
+
+function storedPhoto(fileId, { copies }) {
+  const objectKey = `catalog_item_photo/2026/12/${fileId}.jpg`;
+  return {
+    fileId,
+    objectKey,
+    ...(copies ? {
+      photoVariants: {
+        version: 1,
+        thumb: { key: `${objectKey}.thumb-v1.webp`, width: 400, height: 300, size: 9000, contentType: "image/webp" },
+        medium: { key: `${objectKey}.medium-v1.webp`, width: 1200, height: 900, size: 60000, contentType: "image/webp" },
+      },
+    } : {}),
+  };
+}
+
+test("catalogue photos carry thumbUrl and mediumUrl with cache keys, falling back to the original without copies", async () => {
+  const store = { files: [storedPhoto("file_done", { copies: true }), storedPhoto("file_waiting", { copies: false })] };
+  const photo = (fileId) => ({ fileId, sortOrder: 0, url: `/catalog/media/${fileId}` });
+  // Featured prints (items), a shop board (shop.services[].items), match listings and a cart line in one walk.
+  const body = {
+    items: [{ id: "featured", photos: [photo("file_done")] }],
+    shop: { services: [{ items: [{ id: "board", photos: [photo("file_waiting"), photo("file_done")] }] }] },
+    listings: [{ id: "match", photos: [photo("file_done")] }],
+    cart: { lines: [{ listing: { id: "line", photos: [photo("file_waiting")] } }] },
+  };
+  await decorateCatalogPhotoUrls(store, body, COPY_SIGNER);
+
+  const done = body.items[0].photos[0];
+  assert.equal(done.downloadUrl, "https://signed.test/catalog_item_photo/2026/12/file_done.jpg?sig");
+  assert.equal(done.downloadUrlExpiresAt, "2026-12-11T10:00:00.000Z");
+  assert.equal(done.hasSmallCopy, true);
+  assert.equal(done.thumbUrl, "https://signed.test/catalog_item_photo/2026/12/file_done.jpg.thumb-v1.webp?sig");
+  assert.equal(done.thumbCacheKey, "file_done:thumb-v1");
+  assert.equal(done.mediumUrl, "https://signed.test/catalog_item_photo/2026/12/file_done.jpg.medium-v1.webp?sig");
+  assert.equal(done.mediumCacheKey, "file_done:medium-v1");
+  assert.equal(done.url, "/catalog/media/file_done", "metadata url is unchanged");
+  assert.deepEqual(body.shop.services[0].items[0].photos[1], { ...photo("file_done"), ...done, sortOrder: 0 });
+  assert.equal(body.listings[0].photos[0].thumbCacheKey, "file_done:thumb-v1");
+
+  for (const waiting of [body.shop.services[0].items[0].photos[0], body.cart.lines[0].listing.photos[0]]) {
+    assert.equal(waiting.hasSmallCopy, false);
+    assert.equal(waiting.thumbUrl, waiting.downloadUrl);
+    assert.equal(waiting.mediumUrl, waiting.downloadUrl);
+    assert.equal(waiting.thumbCacheKey, "file_waiting");
+    assert.equal(waiting.mediumCacheKey, "file_waiting");
+  }
+});
+
+test("shop and order logos carry small copies too; GRIDGO stock photos have no cache key", async () => {
+  const logo = storedPhoto("file_logo", { copies: true });
+  const store = { files: [logo] };
+  const body = {
+    shops: [{ logo: { fileId: "file_logo", url: "/catalog/media/file_logo" } }],
+    order: { logo: { fileId: "file_logo", url: "/catalog/media/file_logo" } },
+    templates: [{ stockPhotos: [{ url: "/product-template-photos/lst_tarpaulins_outdoor_banners.jpg" }] }],
+  };
+  await decorateCatalogPhotoUrls(store, body, COPY_SIGNER);
+  for (const signed of [body.shops[0].logo, body.order.logo]) {
+    assert.equal(signed.thumbCacheKey, "file_logo:thumb-v1");
+    assert.match(signed.thumbUrl, /file_logo\.jpg\.thumb-v1\.webp/);
+    assert.match(signed.downloadUrl, /file_logo\.jpg\?sig$/);
+  }
+  const stock = body.templates[0].stockPhotos[0];
+  assert.equal(stock.downloadUrl, "https://signed.test/reference/product-templates/lst_tarpaulins_outdoor_banners.jpg?sig");
+  assert.equal(stock.hasSmallCopy, false);
+  assert.equal(stock.thumbUrl, stock.downloadUrl);
+  assert.equal(stock.mediumUrl, stock.downloadUrl);
+  assert.equal(stock.thumbCacheKey, null);
+  assert.equal(stock.mediumCacheKey, null);
+});
+
+test("a signing failure leaves no partial copy links", async () => {
+  const store = { files: [storedPhoto("file_done", { copies: true })] };
+  const body = { listings: [{ photos: [{ fileId: "file_done", url: "/catalog/media/file_done" }] }] };
+  await decorateCatalogPhotoUrls(store, body, {
+    findFile: COPY_SIGNER.findFile,
+    presignGet: async (key) => {
+      if (key.endsWith(".medium-v1.webp")) throw new Error("storage unavailable");
+      return COPY_SIGNER.presignGet(key);
+    },
+  });
+  assert.deepEqual(body.listings[0].photos[0], { fileId: "file_done", url: "/catalog/media/file_done" });
+});

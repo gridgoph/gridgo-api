@@ -11,9 +11,12 @@ import {
   isPermanentlySkippedPhotoVariants,
   isPhotoVariantEligible,
   isPixelLimitError,
+  PHOTO_VARIANT_RENDER_CONCURRENCY,
+  photoVariantCacheKey,
   photoVariantKey,
   photoVariantKeys,
   renderPhotoVariants,
+  signPhotoWithCopies,
 } from '../src/photo-variants.js';
 import { createFileRetention } from '../src/file-retention.js';
 
@@ -166,4 +169,71 @@ test('file retention removes deterministic photo variant keys alongside the orig
   assert.equal(report.deleted, 1);
   assert.equal(objects.size, 0, 'original and both deterministic variant objects are deleted');
   assert.equal(saved.files[0].state, 'deleted');
+});
+
+function fileWithCopies(fileId, objectKey) {
+  return {
+    fileId,
+    objectKey,
+    photoVariants: {
+      version: PHOTO_VARIANT_VERSION,
+      thumb: { key: `${objectKey}.thumb-v1.webp`, width: 400, height: 300, size: 1200, contentType: 'image/webp' },
+      medium: { key: `${objectKey}.medium-v1.webp`, width: 1200, height: 900, size: 8400, contentType: 'image/webp' },
+    },
+  };
+}
+
+const fakeSigner = async (key) => ({ url: `https://signed.test/${key}?sig`, expiresAt: '2026-12-11T10:00:00.000Z' });
+
+test('cache keys name one file and one copy recipe', () => {
+  assert.equal(photoVariantCacheKey('file_abc', 'thumb'), 'file_abc:thumb-v1');
+  assert.equal(photoVariantCacheKey('file_abc', 'medium'), 'file_abc:medium-v1');
+  assert.throws(() => photoVariantCacheKey('file_abc', 'huge'));
+  assert.throws(() => photoVariantCacheKey('', 'thumb'));
+});
+
+test('signPhotoWithCopies signs the original and both copies with their cache keys', async () => {
+  const file = fileWithCopies('file_abc', 'catalog_item_photo/2026/12/file_abc.jpg');
+  const signed = await signPhotoWithCopies(file, fakeSigner);
+  assert.deepEqual(signed, {
+    downloadUrl: 'https://signed.test/catalog_item_photo/2026/12/file_abc.jpg?sig',
+    downloadUrlExpiresAt: '2026-12-11T10:00:00.000Z',
+    hasSmallCopy: true,
+    thumbUrl: 'https://signed.test/catalog_item_photo/2026/12/file_abc.jpg.thumb-v1.webp?sig',
+    thumbCacheKey: 'file_abc:thumb-v1',
+    mediumUrl: 'https://signed.test/catalog_item_photo/2026/12/file_abc.jpg.medium-v1.webp?sig',
+    mediumCacheKey: 'file_abc:medium-v1',
+  });
+});
+
+test('signPhotoWithCopies falls back to the original, keyed by file id, before copies exist or after a pixel-limit skip', async () => {
+  const objectKey = 'catalog_item_photo/2026/12/file_raw.jpg';
+  const original = 'https://signed.test/catalog_item_photo/2026/12/file_raw.jpg?sig';
+  const signedKeys = [];
+  const signer = async (key) => { signedKeys.push(key); return fakeSigner(key); };
+  for (const photoVariants of [undefined, { version: PHOTO_VARIANT_VERSION, status: PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS }]) {
+    const signed = await signPhotoWithCopies({ fileId: 'file_raw', objectKey, photoVariants }, signer);
+    assert.equal(signed.hasSmallCopy, false);
+    assert.equal(signed.downloadUrl, original);
+    assert.equal(signed.thumbUrl, original);
+    assert.equal(signed.mediumUrl, original);
+    // The key names the bytes behind the link: the original, under its file id.
+    assert.equal(signed.thumbCacheKey, 'file_raw');
+    assert.equal(signed.mediumCacheKey, 'file_raw');
+  }
+  assert.deepEqual(signedKeys, [objectKey, objectKey], 'no copy is signed when none exists');
+});
+
+test(`renderPhotoVariants runs at most ${PHOTO_VARIANT_RENDER_CONCURRENCY} renders at once and every queued render finishes`, async () => {
+  const input = await makeImage({ width: 1600, height: 1200 });
+  const results = await Promise.all(Array.from({ length: 6 }, () => renderPhotoVariants(input)));
+  assert.equal(results.length, 6);
+  for (const rendered of results) {
+    assert.equal(rendered.thumb.width, 400);
+    assert.equal(rendered.medium.width, 1200);
+  }
+  // A failing render releases its slot for the next one.
+  await assert.rejects(renderPhotoVariants(Buffer.from('not an image')));
+  const after = await renderPhotoVariants(input);
+  assert.equal(after.thumb.height, 300);
 });

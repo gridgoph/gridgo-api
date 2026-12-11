@@ -3,13 +3,16 @@ import sharp from 'sharp';
 import { saveFilePhotoVariants } from './postgres-store.js';
 
 /**
- * Small photo copies for shop work photos and shop identity images (gridgo-client#560).
+ * Small photo copies for listing photos and shop identity images (gridgo-client#560).
  *
  * Every `catalog_item_photo` and `supplier_shop_image` gets two EXIF-stripped,
- * auto-oriented WebP copies alongside its original object in MinIO:
+ * auto-oriented WebP copies alongside its original object in MinIO, on upload
+ * (no release switch) and through the backfill for older rows:
  *
  * - `thumb`:  at most 400 px on the longest edge (grid tiles, shop panel preview, logo)
- * - `medium`: at most 1200 px on the longest edge (mobile full-screen photo view)
+ * - `medium`: at most 1200 px on the longest edge (listing gallery, full-width photo)
+ *
+ * The original stays the full-screen zoom source.
  *
  * Keys are deterministic suffixes of the original `objectKey`, so upload
  * compensation, retention deletion and backfill reruns never orphan bytes.
@@ -34,11 +37,24 @@ export const PHOTO_VARIANT_SPECS = Object.freeze({
 });
 
 export const PHOTO_VARIANT_NAMES = Object.freeze(Object.keys(PHOTO_VARIANT_SPECS));
+/** At most this many renders run at once in one process (uploads share one API process). */
+export const PHOTO_VARIANT_RENDER_CONCURRENCY = 2;
+export const PHOTO_VARIANT_BACKFILL_BATCH_SIZE = 100;
 
 export function photoVariantKey(objectKey, variant) {
   const spec = PHOTO_VARIANT_SPECS[variant];
   if (!objectKey || !spec) throw new Error(`Unknown photo variant: ${variant}`);
   return `${objectKey}.${spec.suffix}`;
+}
+
+/**
+ * The client's cache key for one copy: the file id plus the copy's recipe.
+ * A file id names one stored object that is never rewritten, and a recipe
+ * change bumps the version, so the bytes behind a key never change.
+ */
+export function photoVariantCacheKey(fileId, variant) {
+  if (!fileId || !PHOTO_VARIANT_SPECS[variant]) throw new Error(`Unknown photo variant: ${variant}`);
+  return `${fileId}:${variant}-v${PHOTO_VARIANT_VERSION}`;
 }
 
 export function photoVariantKeys(objectKey) {
@@ -83,6 +99,53 @@ export function isPermanentlySkippedPhotoVariants(file) {
     && file?.photoVariants?.status === PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS;
 }
 
+let activeRenders = 0;
+const waitingRenders = [];
+
+/** Bound concurrent renders in this process, so a burst of uploads cannot take every core. */
+async function withRenderSlot(work) {
+  if (activeRenders >= PHOTO_VARIANT_RENDER_CONCURRENCY) {
+    await new Promise((resolve) => waitingRenders.push(resolve));
+  } else {
+    activeRenders += 1;
+  }
+  try {
+    return await work();
+  } finally {
+    const next = waitingRenders.shift();
+    if (next) next();
+    else activeRenders -= 1;
+  }
+}
+
+/**
+ * Signed links for one stored photo: the original (`downloadUrl`, the
+ * full-screen zoom source) plus `thumbUrl` and `mediumUrl`.
+ *
+ * Before a file has copies (not backfilled yet, or permanently skipped for its
+ * pixel count) `thumbUrl` and `mediumUrl` are the original's link and their
+ * cache keys are the bare file id, so a cache key always names the bytes its
+ * link returns. All three links are signed together and share
+ * `downloadUrlExpiresAt`.
+ */
+export async function signPhotoWithCopies(file, presignGet) {
+  const hasCopies = hasCurrentPhotoVariants(file);
+  const [original, thumb, medium] = await Promise.all([
+    presignGet(file.objectKey),
+    hasCopies ? presignGet(photoVariantKey(file.objectKey, 'thumb')) : null,
+    hasCopies ? presignGet(photoVariantKey(file.objectKey, 'medium')) : null,
+  ]);
+  return {
+    downloadUrl: original.url,
+    downloadUrlExpiresAt: original.expiresAt,
+    hasSmallCopy: hasCopies,
+    thumbUrl: thumb?.url ?? original.url,
+    thumbCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'thumb') : file.fileId,
+    mediumUrl: medium?.url ?? original.url,
+    mediumCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'medium') : file.fileId,
+  };
+}
+
 /**
  * Render `thumb` and `medium` WebP copies from a file path or Buffer in one
  * shared decode pipeline. Auto-orients EXIF rotation, strips metadata by
@@ -94,25 +157,7 @@ export async function renderPhotoVariants(
   { maxInputPixels = PHOTO_VARIANT_MAX_INPUT_PIXELS, timeoutSeconds = PHOTO_VARIANT_TIMEOUT_SECONDS } = {},
 ) {
   try {
-    const base = sharp(input, { limitInputPixels: maxInputPixels, failOn: 'error' })
-      .timeout({ seconds: timeoutSeconds })
-      .rotate();
-    const entries = await Promise.all(PHOTO_VARIANT_NAMES.map(async (variant) => {
-      const { maxEdge, quality } = PHOTO_VARIANT_SPECS[variant];
-      const { data, info } = await base
-        .clone()
-        .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
-        .webp({ quality })
-        .toBuffer({ resolveWithObject: true });
-      return [variant, {
-        buffer: data,
-        width: info.width,
-        height: info.height,
-        size: data.length,
-        contentType: PHOTO_VARIANT_OUTPUT_CONTENT_TYPE,
-      }];
-    }));
-    return Object.fromEntries(entries);
+    return await withRenderSlot(() => renderOnce(input, { maxInputPixels, timeoutSeconds }));
   } catch (error) {
     if (isPixelLimitError(error)) {
       throw Object.assign(new Error(PHOTO_VARIANT_PIXEL_LIMIT_CODE), {
@@ -122,6 +167,28 @@ export async function renderPhotoVariants(
     }
     throw error;
   }
+}
+
+async function renderOnce(input, { maxInputPixels, timeoutSeconds }) {
+  const base = sharp(input, { limitInputPixels: maxInputPixels, failOn: 'error' })
+    .timeout({ seconds: timeoutSeconds })
+    .rotate();
+  const entries = await Promise.all(PHOTO_VARIANT_NAMES.map(async (variant) => {
+    const { maxEdge, quality } = PHOTO_VARIANT_SPECS[variant];
+    const { data, info } = await base
+      .clone()
+      .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality })
+      .toBuffer({ resolveWithObject: true });
+    return [variant, {
+      buffer: data,
+      width: info.width,
+      height: info.height,
+      size: data.length,
+      contentType: PHOTO_VARIANT_OUTPUT_CONTENT_TYPE,
+    }];
+  }));
+  return Object.fromEntries(entries);
 }
 
 /** Render and store both copies in MinIO, returning the JSONB descriptor for `files.data`. */
@@ -194,12 +261,17 @@ function sanitizeErrorCode(error) {
 }
 
 /**
- * One-time (and safely re-runnable) backfill for existing shop and listing photos.
+ * Backfill for existing listing photos and shop images; safe to re-run and to stop at any time.
  *
  * - Default `dryRun: true` inspects PostgreSQL only and writes nothing to MinIO or PostgreSQL.
- * - Rows with current v1 descriptors or a permanent `skipped_pixel_limit` marker are skipped.
+ * - Reads `files` in keyset pages of `batchSize` rows (oldest first), so memory stays
+ *   bounded whatever the photo count.
+ * - Renders one photo at a time. Each finished photo commits on its own, so a stopped
+ *   run loses nothing and the next run resumes where it stopped: rows that already
+ *   carry current v1 descriptors, or a permanent `skipped_pixel_limit` marker, are skipped.
  * - Rows that hit a permanent pixel-limit refusal during `--execute` are marked
  *   `skipped_pixel_limit` so later runs (and `--limit N` batches) skip them without retrying.
+ * - `pauseMs` sleeps between rendered photos, leaving the CPU to the API.
  * - Never takes the global domain lock; updates each file row individually with a
  *   state/object_key guard so concurrent deletions or replacements are never overwritten.
  */
@@ -208,21 +280,20 @@ export async function backfillPhotoVariants({
   storage,
   dryRun = true,
   limit = null,
+  batchSize = PHOTO_VARIANT_BACKFILL_BATCH_SIZE,
+  pauseMs = 0,
   maxInputPixels = PHOTO_VARIANT_MAX_INPUT_PIXELS,
   now = () => new Date().toISOString(),
+  clock = () => Date.now(),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onProgress = null,
 }) {
   if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
     throw new Error('limit must be a positive integer');
   }
-  const { rows } = await database.query(
-    `SELECT file_id, purpose, detected_content_type, size_bytes, object_key, data
-       FROM files
-      WHERE state = 'ready'
-        AND object_key IS NOT NULL
-        AND purpose = ANY($1::text[])
-      ORDER BY created_at ASC, file_id ASC`,
-    [PHOTO_VARIANT_PURPOSES],
-  );
+  if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error('batchSize must be a positive integer');
+  if (!Number.isInteger(pauseMs) || pauseMs < 0) throw new Error('pauseMs must be a non-negative integer');
+  const startedAt = clock();
 
   const byPurpose = Object.fromEntries(PHOTO_VARIANT_PURPOSES.map((purpose) => [
     purpose,
@@ -232,6 +303,7 @@ export async function backfillPhotoVariants({
     dryRun: Boolean(dryRun),
     scanned: 0,
     eligible: 0,
+    eligibleBytes: 0,
     skipped: 0,
     skippedPixelLimit: 0,
     processed: 0,
@@ -239,86 +311,126 @@ export async function backfillPhotoVariants({
     bytesOriginal: 0,
     bytesThumb: 0,
     bytesMedium: 0,
+    batches: 0,
+    elapsedMs: 0,
+    renderMs: 0,
+    msPerProcessedPhoto: null,
     byPurpose,
     errors: [],
   };
 
-  for (const row of rows) {
-    const file = {
-      fileId: row.file_id,
-      purpose: row.purpose,
-      detectedContentType: row.detected_content_type,
-      size: Number(row.size_bytes || 0),
-      objectKey: row.object_key,
-      photoVariants: row.data?.photoVariants ?? null,
-    };
-    const bucket = byPurpose[file.purpose];
-    report.scanned += 1;
-    bucket.scanned += 1;
+  let cursor = null;
+  let stop = false;
+  let rendered = 0;
+  while (!stop) {
+    // created_at is read back as text so the keyset keeps its microseconds.
+    const { rows } = await database.query(
+      `SELECT file_id, purpose, detected_content_type, size_bytes, object_key,
+              data->'photoVariants' AS photo_variants, created_at::text AS created_at_cursor
+         FROM files
+        WHERE state = 'ready'
+          AND object_key IS NOT NULL
+          AND purpose = ANY($1::text[])
+          AND ($2::timestamptz IS NULL OR (created_at, file_id) > ($2::timestamptz, $3::text))
+        ORDER BY created_at ASC, file_id ASC
+        LIMIT $4`,
+      [PHOTO_VARIANT_PURPOSES, cursor?.createdAt ?? null, cursor?.fileId ?? null, batchSize],
+    );
+    if (!rows.length) break;
+    report.batches += 1;
+    cursor = { createdAt: rows.at(-1).created_at_cursor, fileId: rows.at(-1).file_id };
+    if (rows.length < batchSize) stop = true;
 
-    if (!isPhotoVariantEligible(file) || hasCurrentPhotoVariants(file) || isPermanentlySkippedPhotoVariants(file)) {
-      report.skipped += 1;
-      bucket.skipped += 1;
-      if (isPermanentlySkippedPhotoVariants(file)) {
-        report.skippedPixelLimit += 1;
-        bucket.skippedPixelLimit += 1;
-      }
-      continue;
-    }
+    for (const row of rows) {
+      const file = {
+        fileId: row.file_id,
+        purpose: row.purpose,
+        detectedContentType: row.detected_content_type,
+        size: Number(row.size_bytes || 0),
+        objectKey: row.object_key,
+        photoVariants: row.photo_variants ?? null,
+      };
+      const bucket = byPurpose[file.purpose];
+      report.scanned += 1;
+      bucket.scanned += 1;
 
-    if (limit !== null && report.eligible >= limit) break;
-    report.eligible += 1;
-    bucket.eligible += 1;
-    if (report.dryRun) continue;
-
-    try {
-      if (file.size > PHOTO_VARIANT_MAX_SOURCE_BYTES) {
-        throw Object.assign(new Error('photo_source_too_large'), { code: 'photo_source_too_large' });
-      }
-      const stream = await storage.getObject(file.objectKey);
-      const source = await readStreamBounded(stream, PHOTO_VARIANT_MAX_SOURCE_BYTES);
-      const descriptor = await uploadPhotoVariants({
-        objectKey: file.objectKey,
-        input: source,
-        storage,
-        maxInputPixels,
-        now,
-      });
-      const saved = await saveFilePhotoVariants(database, file.fileId, file.objectKey, descriptor);
-      if (!saved) {
-        // The file transitioned out of ready or changed objectKey mid-flight; remove what we wrote.
-        await deletePhotoVariants(storage, file.objectKey).catch(() => {});
+      if (!isPhotoVariantEligible(file) || hasCurrentPhotoVariants(file) || isPermanentlySkippedPhotoVariants(file)) {
         report.skipped += 1;
         bucket.skipped += 1;
-        report.eligible -= 1;
-        bucket.eligible -= 1;
+        if (isPermanentlySkippedPhotoVariants(file)) {
+          report.skippedPixelLimit += 1;
+          bucket.skippedPixelLimit += 1;
+        }
         continue;
       }
-      report.processed += 1;
-      bucket.processed += 1;
-      report.bytesOriginal += source.length;
-      report.bytesThumb += descriptor.thumb.size;
-      report.bytesMedium += descriptor.medium.size;
-    } catch (error) {
-      if (isPixelLimitError(error)) {
-        const marker = {
-          version: PHOTO_VARIANT_VERSION,
-          status: PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
-          reason: PHOTO_VARIANT_PIXEL_LIMIT_CODE,
-          attemptedAt: now(),
-        };
-        await saveFilePhotoVariants(database, file.fileId, file.objectKey, marker);
-        report.skipped += 1;
-        bucket.skipped += 1;
-        report.skippedPixelLimit += 1;
-        bucket.skippedPixelLimit += 1;
-        continue;
+
+      if (limit !== null && report.eligible >= limit) {
+        stop = true;
+        break;
       }
-      report.failed += 1;
-      bucket.failed += 1;
-      report.errors.push({ fileId: file.fileId, code: sanitizeErrorCode(error) });
+      report.eligible += 1;
+      report.eligibleBytes += file.size;
+      bucket.eligible += 1;
+      if (report.dryRun) continue;
+
+      if (rendered > 0 && pauseMs > 0) await sleep(pauseMs);
+      rendered += 1;
+      const renderStartedAt = clock();
+      try {
+        if (file.size > PHOTO_VARIANT_MAX_SOURCE_BYTES) {
+          throw Object.assign(new Error('photo_source_too_large'), { code: 'photo_source_too_large' });
+        }
+        const stream = await storage.getObject(file.objectKey);
+        const source = await readStreamBounded(stream, PHOTO_VARIANT_MAX_SOURCE_BYTES);
+        const descriptor = await uploadPhotoVariants({
+          objectKey: file.objectKey,
+          input: source,
+          storage,
+          maxInputPixels,
+          now,
+        });
+        const saved = await saveFilePhotoVariants(database, file.fileId, file.objectKey, descriptor);
+        if (!saved) {
+          // The file transitioned out of ready or changed objectKey mid-flight; remove what we wrote.
+          await deletePhotoVariants(storage, file.objectKey).catch(() => {});
+          report.skipped += 1;
+          bucket.skipped += 1;
+          report.eligible -= 1;
+          report.eligibleBytes -= file.size;
+          bucket.eligible -= 1;
+          continue;
+        }
+        report.processed += 1;
+        bucket.processed += 1;
+        report.bytesOriginal += source.length;
+        report.bytesThumb += descriptor.thumb.size;
+        report.bytesMedium += descriptor.medium.size;
+      } catch (error) {
+        if (isPixelLimitError(error)) {
+          const marker = {
+            version: PHOTO_VARIANT_VERSION,
+            status: PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS,
+            reason: PHOTO_VARIANT_PIXEL_LIMIT_CODE,
+            attemptedAt: now(),
+          };
+          await saveFilePhotoVariants(database, file.fileId, file.objectKey, marker);
+          report.skipped += 1;
+          bucket.skipped += 1;
+          report.skippedPixelLimit += 1;
+          bucket.skippedPixelLimit += 1;
+          continue;
+        }
+        report.failed += 1;
+        bucket.failed += 1;
+        report.errors.push({ fileId: file.fileId, code: sanitizeErrorCode(error) });
+      } finally {
+        report.renderMs += clock() - renderStartedAt;
+      }
     }
+    onProgress?.({ batches: report.batches, scanned: report.scanned, processed: report.processed, failed: report.failed });
   }
 
+  report.elapsedMs = clock() - startedAt;
+  report.msPerProcessedPhoto = report.processed ? Math.round(report.renderMs / report.processed) : null;
   return report;
 }
