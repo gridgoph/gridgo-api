@@ -31,9 +31,11 @@ export const PHOTO_VARIANT_TIMEOUT_SECONDS = 15;
 export const PHOTO_VARIANT_PIXEL_LIMIT_CODE = 'photo_input_exceeds_pixel_limit';
 export const PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS = 'skipped_pixel_limit';
 
+// The suffix also identifies a copy in public URLs and ETags. Keep all
+// three in step with descriptor freshness and the device cache key.
 export const PHOTO_VARIANT_SPECS = Object.freeze({
-  thumb: Object.freeze({ maxEdge: 400, quality: 78, suffix: 'thumb-v1.webp' }),
-  medium: Object.freeze({ maxEdge: 1200, quality: 82, suffix: 'medium-v1.webp' }),
+  thumb: Object.freeze({ maxEdge: 400, quality: 78, suffix: `thumb-v${PHOTO_VARIANT_VERSION}.webp` }),
+  medium: Object.freeze({ maxEdge: 1200, quality: 82, suffix: `medium-v${PHOTO_VARIANT_VERSION}.webp` }),
 });
 
 export const PHOTO_VARIANT_NAMES = Object.freeze(Object.keys(PHOTO_VARIANT_SPECS));

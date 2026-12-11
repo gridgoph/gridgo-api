@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PHOTO_VARIANT_VERSION } from '../src/photo-variants.js';
 import { PURPOSE_POLICIES } from '../src/attachments.js';
 import { createDatabase } from '../src/database.js';
 import { saveStore } from '../src/postgres-store.js';
@@ -73,9 +74,9 @@ test('public originals and copies revalidate against the current approved versio
       if (copies) addCopies(file);
     }
     function addCopies(file) {
-      file.photoVariants = { version: 1 };
+      file.photoVariants = { version: PHOTO_VARIANT_VERSION };
       for (const name of ['thumb', 'medium']) {
-        const key = file.objectKey + '.' + name + '-v1.webp';
+        const key = `${file.objectKey}.${name}-v${PHOTO_VARIANT_VERSION}.webp`;
         file.photoVariants[name] = { key, contentType: 'image/webp', size: name.length, width: 1, height: 1 };
         objects.set(key, name);
       }
@@ -121,7 +122,7 @@ test('public originals and copies revalidate against the current approved versio
     const photo = await listing();
     assert.equal(photo.downloadUrl, origin + '/catalog/media/photo_supplier/original.png');
     assert.equal((await listing()).thumbUrl, photo.thumbUrl);
-    assert.equal(photo.thumbCacheKey, 'photo_supplier:thumb-v1');
+    assert.equal(photo.thumbCacheKey, `photo_supplier:thumb-v${PHOTO_VARIANT_VERSION}`);
     assert.equal((await api(null, 'GET', photo.url)).body.fileId, old.fileId);
     const draft = (await api('supplier', 'GET', '/me/catalog-items/item_supplier')).body.item.photos[0];
     assert.equal(draft.fileId, 'next');
@@ -133,13 +134,17 @@ test('public originals and copies revalidate against the current approved versio
     for (const media of [photo, ...shop.media]) {
       const original = media.slot || 'original';
       for (const [url, bytes] of [[media.downloadUrl, original], [media.thumbUrl, 'thumb'], [media.mediumUrl, 'medium']]) {
-        const result = await read(url);
+        // A validator from the previous recipe must fetch the new bytes.
+        const copy = bytes !== original;
+        const tagFor = version => `"${media.fileId}/${bytes}-v${version}.webp"`;
+        const result = await read(url, copy ? { 'If-None-Match': tagFor(PHOTO_VARIANT_VERSION - 1) } : {});
         assert.equal(result.status, 200, result.body);
         assert.equal(result.body, bytes);
         assert.equal(result.headers.get('content-type'), bytes === original ? 'image/png' : 'image/webp');
         assert.equal(result.headers.get('cache-control'), allow);
         const etag = result.headers.get('etag');
         assert.ok(etag);
+        if (copy) assert.equal(etag, tagFor(PHOTO_VARIANT_VERSION));
         const count = reads.length;
         const cached = await read(url, { 'If-None-Match': 'W/' + etag });
         assert.equal(cached.status, 304);
@@ -153,7 +158,7 @@ test('public originals and copies revalidate against the current approved versio
       await refused(origin + '/catalog/media/' + id + '/original.png');
     }
     await refused(photo.downloadUrl.replace('png', 'jpeg'));
-    await refused(photo.thumbUrl.replace('v1', 'v2'));
+    await refused(photo.thumbUrl.replace(`-v${PHOTO_VARIANT_VERSION}.`, `-v${PHOTO_VARIANT_VERSION + 1}.`));
     assert.equal(reads.length, 9);
     // An unavailable object must never give an error response a public TTL.
     objects.delete(old.objectKey);
@@ -170,7 +175,7 @@ test('public originals and copies revalidate against the current approved versio
     assert.notEqual(next.downloadUrl, photo.downloadUrl);
     assert.equal(next.thumbUrl, next.downloadUrl);
     assert.equal((await read(next.downloadUrl)).body, 'next');
-    await refused(next.downloadUrl.replace('original.png', 'thumb-v1.webp'));
+    await refused(next.downloadUrl.replace('original.png', `thumb-v${PHOTO_VARIANT_VERSION}.webp`));
     const head = await read(next.downloadUrl, {}, 'HEAD');
     assert.equal(head.status, 200);
     assert.equal(head.headers.get('cache-control'), allow);
