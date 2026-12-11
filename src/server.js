@@ -284,6 +284,7 @@ import {
 } from "./payout-receipt.js";
 import { rankShops, shopScoreboard, supplierReviewsView } from "./shop-reviews.js";
 import { defaultShopSchedule, projectFinish } from "./availability.js";
+import { catalogMediaLinks, catalogMediaOrigin, serveCatalogMedia } from './catalog-media.js';
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -481,6 +482,7 @@ const BUILD_TIME = process.env.GRIDGO_BUILD_TIME || "unknown";
 const ALLOWED_ORIGINS = parseAllowedOrigins(process.env);
 validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
+const mediaOrigin = catalogMediaOrigin(process.env);
 const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
   loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
 const artworkPreviews = createArtworkPreviews({
@@ -1232,8 +1234,9 @@ function sendDomainError(res, error, options) {
   }, options);
 }
 
-async function decorateCatalogPhotoUrls(store, body) {
+async function decorateCatalogPhotoUrls(store, body, { publicRead = true } = {}) {
   await signCatalogPhotoUrls(store, body, {
+    publicLinks: publicRead ? catalogMediaLinks(store, mediaOrigin) : undefined,
     findFile,
     presignGet: (key) => objectStorage.presignGet(key),
   });
@@ -2907,6 +2910,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
     }
 
+    if (['GET', 'HEAD'].includes(req.method) && /^\/catalog\/media\/[^/]+\//.test(pathname)) {
+      if (!mediaOrigin) return send(res, 404, { error: 'catalog_media_not_found' });
+      return await serveCatalogMedia(req, res, pathname, {
+        load: fileId => timeRequestPhase('load', () => loadHotReadStore(database, null, `/catalog/media/${fileId}`)),
+        storage: objectStorage, send,
+      });
+    }
+
     if (req.method === 'GET' && pathname.startsWith('/product-template-photos/')) {
       const key = templatePhotoKey(pathname);
       if (!key) return send(res, 404, { error: 'not_found' });
@@ -3171,6 +3182,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = buildShopProfile(profileStore, supplierId, { viewer: client, location, at });
       if (!body) return send(res, 404, { error: 'shop_not_found' });
       await signShopProfilePhotos(profileStore, body, {
+        publicLinks: catalogMediaLinks(profileStore, mediaOrigin),
         findFile: (s, fileId) => (s.files || []).find((row) => row.fileId === fileId),
         presignGet: (key) => objectStorage.presignGet(key),
       });
@@ -3970,7 +3982,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (catalogResponse) {
       if (catalogResponse.mutated) await save(store);
       if (catalogResponse.status < 400) {
-        await decorateCatalogPhotoUrls(store, catalogResponse.body);
+        await decorateCatalogPhotoUrls(store, catalogResponse.body, {
+          publicRead: isPublicSupplierCatalogRoute(req.method, pathname),
+        });
       }
       return send(res, catalogResponse.status, catalogResponse.body);
     }
@@ -5042,7 +5056,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (priorReviewStatus !== "pending") catalogReviewNotice(latestStore, attached.item, { id, now }, "catalog_review_pending");
           await save(latestStore);
           const item = privateCatalogItem(latestStore, attached.item);
-          await decorateCatalogPhotoUrls(latestStore, { item });
+          await decorateCatalogPhotoUrls(latestStore, { item }, { publicRead: false });
           return send(res, 200, { file: publicFile(latestFile), item });
         }
         if (latestTarget.type === "supplier_shop_media") {
@@ -9473,6 +9487,8 @@ function dispatchRequest(req, res, expectContinue = false) {
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
   }
+  // Image extensions can be cached by default, including negative responses.
+  if (pathname.startsWith('/catalog/media/')) res.setHeader('Cache-Control', 'private, no-store, max-age=0');
   res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
   if (expectContinue && !res.requestTrace.upload) res.writeContinue();
   logHttpRequest(req, res, pathname);

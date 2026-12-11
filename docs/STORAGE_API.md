@@ -52,7 +52,7 @@ For the hosted pilot, `MINIO_ENDPOINT` is the single-label MinIO container origi
 ## Base conventions
 
 - API example base: `http://127.0.0.1:18787`
-- Auth header on every route below: `Authorization: Bearer <Clerk session JWT>`
+- Auth header except on public catalogue media: `Authorization: Bearer <Clerk session JWT>`
 - Errors: JSON `{ "error": "snake_case", "message": "concrete problem and recovery" }`, with only the documented additive detail fields
 - Upload field names: exactly one binary `file`, one text `purpose`, and optional text `saveToMyFiles` (`"true" | "false"`)
 - Upload, target-resolution, and attach role labels mean PostgreSQL memberships, not the legacy `users.role`; an identity that adds supplier membership can upload and attach its own supplier evidence and service images.
@@ -501,7 +501,7 @@ by `src/photo-variants.js` with `sharp` (EXIF auto-oriented and stripped,
 | `medium` | 1200 px | 82 | `<objectKey>.medium-v1.webp` | `<fileId>:medium-v1` |
 
 The descriptor lives in `files.data.photoVariants` (no migration). Object keys
-stay private; clients only ever see signed links and cache keys.
+stay private. Clients receive photo links and cache keys.
 
 - **On upload.** `POST /files` makes both copies for every JPEG, PNG or WebP
   upload of those two purposes, whatever the `shopProfile` switch says. At most
@@ -515,19 +515,20 @@ stay private; clients only ever see signed links and cache keys.
 
 Every response that runs through the shared catalogue photo decorator
 (`decorateCatalogPhotoUrls`, `src/catalog-photo-urls.js`) adds these fields to
-each signed photo, next to the existing `fileId`, `url`, `downloadUrl` and
+each linked photo, next to the existing `fileId`, `url`, `downloadUrl` and
 `downloadUrlExpiresAt`:
 
 | Field | Meaning |
 | --- | --- |
-| `thumbUrl` | Signed link to the 400 px copy. Use it for tiles, cards, thumbnails and logos. |
+| `thumbUrl` | Link to the 400 px copy. Use it for tiles, cards, thumbnails and logos. |
 | `thumbCacheKey` | Stable key for the bytes behind `thumbUrl`. |
-| `mediumUrl` | Signed link to the 1200 px copy. Use it for the listing gallery and full-width photos. |
+| `mediumUrl` | Link to the 1200 px copy. Use it for the listing gallery and full-width photos. |
 | `mediumCacheKey` | Stable key for the bytes behind `mediumUrl`. |
 | `hasSmallCopy` | `true` when the copies exist. |
 
-`downloadUrl` stays the original, for full-screen zoom. All three links are
-signed together and expire at `downloadUrlExpiresAt`.
+`downloadUrl` stays the original, for full-screen zoom. By default all three links are
+signed together and expire at `downloadUrlExpiresAt`. For revalidated public
+photos the same field is a five-minute refresh hint.
 
 Until a photo has copies (not backfilled yet, or permanently skipped for its
 pixel count), `thumbUrl` and `mediumUrl` are the original's link and both cache
@@ -542,9 +543,34 @@ The decorator covers category walls and shop boards (`GET /catalog/shops`,
 `GET /catalog/shops/:id`), catalogue listing and item reads, match
 (`listings`, `otherListings`), carts and quotes (`cart.lines[].listing`), Home
 Featured prints, Express printer cards (`shop.logo`, `shops[].logo`) and the
-client order `logo`. `GET /shops/:supplierId/profile` signs its work photos and
+client order `logo`. `GET /shops/:supplierId/profile` links its work photos and
 logo with the same fields (`docs/SHOP_PROFILE_API.md`). Order progress and
 packing photos are order evidence, not listing photos, and get no copies.
+
+### Revalidated public catalogue photos
+
+Set `GRIDGO_CATALOG_MEDIA_ORIGIN` to the phone-visible API origin to enable
+stable image links. Leaving it unset keeps the signed URLs and disables the
+new byte route. The existing `GET /catalog/media/:fileId` always returns
+metadata. Private listing editors and file download routes keep signing.
+
+The public route accepts GET and HEAD at `/catalog/media/:fileId/:name`.
+The name is `original.jpeg`, `original.png` or `original.webp` according to the
+detected type, or the current copy recipe (`thumb-v1.webp`, `medium-v1.webp`).
+Shop boards also include the photo fields on public `media[]` logos and covers.
+Only a ready, current photo on an anonymously visible approved listing or a
+visible shop's logo or cover qualifies. The approved snapshot stays public
+during draft review. Replacing a photo issues a new file ID and URL. Reads
+without sufficient publication facts retain their existing signed links.
+
+Every request checks the anonymous catalogue in a fresh database snapshot,
+including conditional requests. A matching `If-None-Match` returns `304`
+without reading MinIO. A successful GET streams the requested image. Both
+responses carry `Cache-Control: public, no-cache, max-age=0, must-revalidate`.
+Caches can store the bytes and must validate before reuse. Revoked, unknown
+and ineligible URLs return `404 catalog_media_not_found` with
+`private, no-store, max-age=0`. Existing signed URLs remain valid until
+their original expiry. Copies already downloaded by a device cannot be recalled.
 
 ### Backfill
 

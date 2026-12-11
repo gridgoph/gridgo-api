@@ -846,11 +846,11 @@ function publicCatalogMediaEligible(store, file) {
   if (file.purpose === "catalog_item_photo") {
     const photo = (store.catalogItemPhotos || []).find((candidate) => candidate.fileId === file.fileId);
     const item = photo && (store.catalogItems || []).find((candidate) => candidate.id === photo.catalogItemId);
-    return Boolean(item && publicCatalogItem(store, item));
+    return Boolean(item && !catalogItemBlockers(store, item, { publicOnly: true }).length);
   }
   if (file.purpose === "supplier_shop_image") {
     const media = (store.supplierShopMedia || []).find((candidate) => candidate.fileId === file.fileId);
-    return Boolean(media && !store.supplierProfiles?.some(p=>p.userId===media.supplierId&&p.homePrinter) && publicSupplierShop(store, media.supplierId));
+    return Boolean(media && !store.supplierProfiles?.some(p=>p.userId===media.supplierId&&p.homePrinter) && publicSupplierShopInternal(store, media.supplierId, true));
   }
   return false;
 }
