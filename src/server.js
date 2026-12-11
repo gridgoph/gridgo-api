@@ -686,7 +686,7 @@ function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
 
-async function saveDomain(view, { notificationsOnly = false } = {}) {
+async function saveDomain(view, { notificationsOnly = false, finalSave = false } = {}) {
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -869,7 +869,7 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const createdNotifications = (store.notifications || []).filter(
     (notification) => !previousNotificationIds.has(notification.id),
   );
-  await saveStore(database, store);
+  await saveStore(database, store, { finalSave });
   const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
@@ -8053,6 +8053,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const order = store.orders.find((o) => o.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
       const next = body.state;
+      // Separate acceptance from readiness on the shared transition route.
+      if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
+        res.gridgoRequestLogFields = `transition=${next}`;
+      }
       if(order.orderType==='express'&&homeProfile(store,order.supplierId)&&order.shopAcceptance?.status!=='accepted'
         &&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next))return send(res,409,{error:'home_express_accept_required'});
       if(order.expressOrder?.paymentTiming==='after_acceptance'&&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next)
@@ -8636,7 +8640,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order,
         next === "ready_for_dispatch" ? ["orders", "jobs", "dispatch"] : ["orders", "jobs"],
       );
-      await save(store);
+      // finalSave leaves the graph read-only for the response.
+      await save(store, { finalSave: true });
       return send(res, 200, { order: await publicOrder(order, user, store) });
     }
 
@@ -9058,7 +9063,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
       notifyOrderParties(store, order, { createId: id, at: checkedAt });
       queueOrderInvalidate(store, order, ["orders", "jobs"]);
-      await save(store);
+      // finalSave leaves the graph read-only for the response.
+      await save(store, { finalSave: true });
       return send(res, 200, {
         order: await publicOrder(order, user, store),
         signOffPrompt: PICKUP_SIGN_OFF_PROMPT,
@@ -9416,6 +9422,7 @@ function requestLogCallerTag(userId) {
 
 function requestLogPath(pathname) {
   if (loggedPaths.has(pathname)) return pathname;
+  if (/^\/catalog\/shops\/[^/]+$/.test(pathname)) return '/catalog/shops/:id';
   if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
   if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
   if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
@@ -9426,13 +9433,13 @@ function requestLogPath(pathname) {
 }
 
 /**
- * Names any other route by its template. Every literal route segment is
- * lowercase letters and hyphens; anything else (ids, codes, tokens, Clerk
- * subjects) becomes `:id`, so the log never carries an identifier.
+ * Mask known dynamic positions even for word-shaped identifiers. Fall back
+ * to the bounded segment convention for routes without a fixed template.
  */
 function requestLogTemplate(pathname) {
   const segments = String(pathname).split('/').slice(1);
   if (segments.length > 8) return '/:other';
+  if (segments.length >= 2 && ['orders', 'dispatch', 'files'].includes(segments[0])) segments[1] = ':id';
   return '/' + segments.map((segment) => (/^[a-z][a-z-]{0,39}$/.test(segment) ? segment : ':id')).join('/');
 }
 

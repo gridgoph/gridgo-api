@@ -25,7 +25,9 @@ test('group HTTP transaction, reload, owned artwork, one payment, inbox and mixe
  const creations=await Promise.all([1,2].map(()=>api('client','POST','/express/groups',{fulfillmentMode:'delivery',location:{lat:7.06,lng:125.6},dropoff:{lat:7.07,lng:125.61,label:'Destination'},timeLimitMinutes:30})));
  assert.deepEqual(creations.map(r=>r.status).sort(),[201,409]);const made=creations.find(r=>r.status===201);
  assert.equal(made.status,201,JSON.stringify(made.body));const {id}=made.body.group,token=made.body.inviteToken;
+ assert.deepEqual((await api('other','GET','/me/express-groups')).body.groups,[]);
  assert.equal((await api('other','POST',`/express/groups/invites/${token}/join`)).status,200);
+ assert.deepEqual((await api('other','GET','/me/express-groups')).body.groups.map(group=>group.id),[id]);
  assert.equal((await api('other','POST','/express/groups',{fulfillmentMode:'pickup',location:{lat:7.06,lng:125.6}})).body.error,'group_already_open');
  assert.equal((await api('other','PUT',`/express/groups/${id}/files`,{files:[print('art_client')]})).status,409);
  let loaded=await loadStore(db);assert.equal(loaded.expressGroupMembers.find(m=>m.userId==='other').files.length,0,'refused mutation rolled back');
