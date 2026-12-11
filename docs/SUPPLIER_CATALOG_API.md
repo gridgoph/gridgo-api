@@ -177,6 +177,11 @@ The following is the complete new structured-code vocabulary. The legacy top-lev
 | `accepted_file_formats` | Choose accepted artwork formats on this listing or its service line. | `edit_listing_formats` |
 | `photo` | Attach at least one fully uploaded listing photo. | `upload_listing_photo` |
 | `option_group` | Add or enable at least one option in this option group, or remove the group. | `edit_listing_options` |
+| `template_price_required` | Every option on this listing needs a price above ₱0. Enter one, or remove the option. | `edit_listing` |
+| `shop_confirmation_required` | Confirm the prices the GRIDGO team prepared for this listing. | `edit_listing` |
+| `express_only` | This listing takes Express jobs only and is not on Express yet. Open it and save its Express prices again. | `edit_listing` |
+| `home_documents_only` | Home printers take Short, A4 and Long document printing only, so clients are not offered this listing. | `edit_listing` |
+| `quote_only` | This listing is a price for one client's request, so other clients are not offered it. | `edit_listing` |
 | `item_inactive` | This listing is hidden. Make it active to offer it to clients. | `activate_listing` |
 | `service_not_live` | The parent service line is not live. Operations must approve or restore it before this listing can match. | `view_service` |
 | `pickup_payment_terms` | Enable an available pickup payment option. | `edit_payment_terms` |
@@ -190,6 +195,8 @@ The following is the complete new structured-code vocabulary. The legacy top-lev
 | `printer_capacity_exceeded` | The requested width exceeds this listing's printer maximum width. | `choose_smaller_width` |
 | `deadline_not_met` | This listing cannot meet the selected deadline with the current queue, opening hours, turnaround and quantity capacity. | `choose_later_deadline` |
 | `shop_never_open` | The schedule cannot fit this work within the scheduling horizon. Review opening hours, closures and requested quantity. | `review_schedule` |
+
+A listing that sells on Express (`listingExpress`) is judged with the Express gates, so an Add products Documents or Plans table that is on Express reads ready; `express_only` names one that is not on Express yet. `shop_missed_jobs` (New jobs are paused because your shop missed jobs in a row. Resume from your shop status. / `open_shop`) is a shop gate. A code without a step here never fails the route: it is logged once as `readiness_step_unknown` and answered as a generic step with action `contact_operations`. `tests/supplier-readiness-steps.test.js` fails when a readiness source can emit a code without a step.
 
 Pending-shop gates additionally use `document_service`, `payout_qr`, `verification_deadline` and `verification_recovery` ([contract](SUPPLIER_VERIFICATION_API.md)). Shop gates use `account_inactive`, `supplier_profile`, `shop_location`, `shop_closed`, `supplier_membership`, `supplier_not_approved`, and the aggregate `no_matchable_listing`. Listing gates use `owning_service` through `service_not_live` in the table, plus inherited shop gates. Profile completion uses the legacy setup codes plus `shop_name`, `contact_name`, and `shop_location`; per-service setup uses `service_not_submitted`, `pricing_basis`, `turnaround`, and `service_default_formats`. Only request results use `printer_capacity_exceeded`, `deadline_not_met`, and `shop_never_open`.
 
