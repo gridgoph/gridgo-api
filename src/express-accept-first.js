@@ -5,7 +5,7 @@ import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress, expressEvent } from './express-orders.js';
 import { PICKUP_PIN_VERSION } from './pickup-pin.js';
-import { createExpressDraft, createAskPriceOrder, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
+import { createExpressDraft, createAskPriceOrder, checkoutBasket, checkedArtworkRequest, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { manilaTimeLabel } from './shop-money-settings.js';
@@ -127,6 +127,11 @@ const sorters = {
 const SORT_BY = { fastest: 'readyAt', ready_soonest: 'readyAt', top_rated: 'rating', fewest_jobs: 'jobs', lowest_price: 'total', cheapest: 'total' };
 const clientTotal = row => row.quote.printingMinor + row.quote.gridgoFeeMinor + (row.quote.deliveryFeeMinor || 0);
 
+/** Each print's design links, in print order (docs/EXPRESS_API.md#design-links). */
+function orderDesignLinks(store, order) {
+  return (store.orderLineItems || []).filter(line => line.orderId === order.id)
+    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map(line => line.artworkLinks || []);
+}
 /** Printers able to take this exact request now, in the client's own list order. */
 function rerouteDraft(order) {
   const draft = draftBody(order);
@@ -210,19 +215,23 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
   const input = rerouteDraft(order);
   if (replacement) input.files[replacement.index] = replacement.file;
+  // Design links checked at the client's send go with the files to the next shop.
+  const links = orderDesignLinks(store, order);
+  input.files = input.files.map((file, index) => links[index]?.length ? { ...file, artworkLinks: structuredClone(links[index]) } : file);
   const next = withClientCatalog(store, client, () => {
     if (askPrice) {
       const request = createAskPriceOrder(store, client, { ...input, supplierId, looksRight: true, approval,
         ...(e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {}) }, id, at, { method: 'POST', headers: {} });
       return store.orders.find(row => row.id === request.body.order.id);
     }
-    const draft = createExpressDraft(store, client, { ...input, supplierId }, id, at).body;
+    const draft = createExpressDraft(store, client, { ...input, supplierId }, id, at, null, null, { designLinks: 'draft' }).body;
     const cart = store.carts.find(row => row.id === draft.cartId);
     const choice = oldCart && (store.voucherCartChoices || []).find(row => row.id === oldCart.id);
     if (choice) store.voucherCartChoices.push({ ...structuredClone(choice), id: cart.id });
     // Keep the client's hand-over choice: an "I'm on my way" PIN order stays one (src/pickup-pin.js).
     const pin = e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {};
-    const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at, { method: 'POST', headers: {} });
+    const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at,
+      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)));
     return store.orders.find(row => row.id === result.order.id);
   });
   const paidReplacement = replacementRefundPaid(order);

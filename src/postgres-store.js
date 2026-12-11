@@ -2630,6 +2630,16 @@ export async function saveArtworkPreviewPage(database, file, page, state) {
   if (!result.rowCount) throw new Error('Preview source changed inside its publication transaction');
 }
 
+export async function saveFilePhotoVariants(database, fileId, objectKey, photoVariants) {
+  const result = await database.query(
+    `UPDATE files
+        SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{photoVariants}', $3::jsonb)
+      WHERE file_id = $1 AND object_key = $2 AND state = 'ready'`,
+    [fileId, objectKey, photoVariants],
+  );
+  return result.rowCount > 0;
+}
+
 export async function savedUploadBytes(database, ownerId) {
   const { rows: [row] } = await database.query(`SELECT COALESCE(sum(size_bytes), 0)::bigint AS bytes FROM files
     WHERE owner_id=$1 AND purpose IN ('artwork', 'mockup') AND state IN ('pending_upload', 'ready', 'delete_pending')
@@ -2898,6 +2908,54 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
     const shopIds = [...new Set([userId, ...loaded.shop_memberships.map(row => row.shop_id)])];
     await readIdentity(graph, shopIds, { recoveryOnly: true });
     await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [shopIds]);
+    return graph.finish();
+  });
+}
+
+/**
+ * Lock-free scoped read for `GET /shops/:supplierId/profile` (gridgo-client#560):
+ * loads only the calling identity, the single target shop's profile/catalogue/
+ * media/reviews, and review line items — never the full domain store.
+ */
+export async function loadShopProfileStore(database, clerkSubject, supplierId, { at = new Date().toISOString() } = {}) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database), { loaded, read } = graph;
+    let callerUsers = [];
+    if (clerkSubject) {
+      await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
+      callerUsers = [...loaded.users];
+    }
+    const actorIds = callerUsers.map((row) => row.id);
+    await read('add_products_services', '');
+    await readCatalogueGraph(graph, actorIds, {
+      callerUsers,
+      supplierIds: [supplierId],
+      ratings: true,
+      recoveryOnly: true,
+    });
+    const reviewOrderIds = loaded.shop_reviews.map((row) => row.order_id).filter(Boolean);
+    const home = loaded.supplier_profiles.some((row) => row.user_id === supplierId && row.home_printer);
+    if (home) {
+      const homeFrom = new Date(Date.parse(at) - 7 * 86400000).toISOString();
+      await read('orders', `WHERE id=ANY($1::text[])
+        OR (supplier_id=$2 AND (data ? 'homePrinter' OR data ? 'homePrinterHistory' OR pickup_label IS NOT NULL))
+        OR (data #> '{expressOrder,events}' @> $3::jsonb AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(data #> '{expressOrder,events}') e
+          WHERE e->>'state'='accepted' AND e->>'supplierId'=$2
+            AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $4 AND $5))`,
+      [reviewOrderIds, supplierId, JSON.stringify([{ state: 'accepted', supplierId }]), homeFrom, at]);
+      await read('files', `WHERE file_id=ANY($1::text[]) OR (owner_id=$2 AND purpose='verification_document' AND state='ready')`,
+        [loaded.files.map((row) => row.file_id), supplierId]);
+    }
+    if (reviewOrderIds.length) {
+      await read('order_line_items', 'WHERE order_id=ANY($1::text[])', [reviewOrderIds]);
+    }
+    const isPending = loaded.approval_cases.some(
+      (row) => row.user_id === supplierId && row.kind === 'supplier' && row.status !== 'approved',
+    );
+    if (isPending) {
+      await read('supplier_signups', 'WHERE supplier_id=$1', [supplierId]);
+    }
     return graph.finish();
   });
 }
@@ -4681,10 +4739,10 @@ async function upsertChanged(database, table, before, current) {
     }
     const updates = updatable.map((column) => {
       if (table.name === 'files' && column === 'data' && prior && prior.object_key === row.object_key) {
-        // A dedicated preview transaction may have published after this
-        // domain writer read the file. Preserve only untouched preview keys.
+        // A dedicated preview or photo-variant transaction may have published
+        // after this domain writer read the file. Preserve untouched keys.
         let data = 'EXCLUDED.data';
-        for (const key of ['preview', 'previewPages']) {
+        for (const key of ['preview', 'previewPages', 'photoVariants']) {
           if (stable(prior.data[key]) !== stable(row.data[key])) continue;
           data = `((${data}) - '${key}') || CASE WHEN files.data ? '${key}'
             THEN jsonb_build_object('${key}', files.data->'${key}') ELSE '{}'::jsonb END`;

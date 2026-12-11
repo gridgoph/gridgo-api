@@ -301,6 +301,7 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
     const row = stored.find((x) => x.id === seed.id);
     if (seed.id === "ap_brochures") assert.deepEqual(row, { ...s1.find((x) => x.id === seed.id), subtitle: "Bi-fold and tri-fold", version: 2, seededVersion: null });
     else if (seed.id === "ap_document_printing") assert.deepEqual(row, { ...docsS1, version: 3, seededVersion: null });
+    else if (seed.id === "ap_jackets") assert.deepEqual(row, { ...seed, version: 1, seededVersion: 1 }, seed.id);
     else assert.deepEqual(row, { ...seed, version: 2, seededVersion: 2 }, seed.id);
   }
   assert.deepEqual(await untouched(), beforeTables, "no listing, price, option or v1 template changed");
@@ -309,9 +310,11 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
   // plus additive fields only.
   const after = await api("supplier", "GET", "/me/add-products");
   assert.equal(after.status, 200);
-  assert.deepEqual(after.body.categories, before.body.categories);
+  const expectedCategories = before.body.categories.map((c) => (c.code === "corporate_event_merch" ? { ...c, soonCount: c.soonCount + 1 } : c));
+  assert.deepEqual(after.body.categories, expectedCategories);
   assert.deepEqual(after.body.readyTimes, before.body.readyTimes);
-  assert.deepEqual(after.body.services.map((x) => x.id), before.body.services.map((x) => x.id));
+  assert.deepEqual(after.body.services.filter((x) => x.id !== "ap_jackets").map((x) => x.id), before.body.services.map((x) => x.id));
+  const seededBigLimitIds = new Set(["ap_flyers", "ap_stickers", "ap_business_cards", "ap_plans", "ap_shirts"]);
   const kind = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
   for (const old of before.body.services) {
     const now = after.body.services.find((x) => x.id === old.id);
@@ -322,6 +325,7 @@ test("a catalogue revision reaches untouched S1 rows, skips team edits, is idemp
     if (kept.includes(old.id)) assert.equal(now.goLive, "review", old.id);
     for (const [k, v] of Object.entries(old)) {
       if (k === "minimumOrder" && old.id === "ap_shirts") assert.equal(kind(now[k]), "object");
+      else if (k === "bigOrderLimit" && seededBigLimitIds.has(old.id)) assert.equal(kind(now[k]), "object");
       else assert.equal(kind(now[k]), kind(v), `${old.id}.${k}`);
     }
   }

@@ -10,9 +10,9 @@ import {
 import { defaultTaxonomy } from "../src/taxonomy.js";
 import { defaultOperationalSettings } from "../src/operational-model.js";
 
-// The 13 services exactly as S1 (gridgo-api#569) seeded them, which is what
-// production holds.
+// The 13 services as S1 (gridgo-api#569) and revision 2 seeded them.
 const S1 = JSON.parse(readFileSync(new URL("./fixtures/add-products-services-s1.json", import.meta.url), "utf8"));
+const R2 = JSON.parse(readFileSync(new URL("./fixtures/add-products-services-r2.json", import.meta.url), "utf8"));
 const seeded = () => defaultAddProductsServices();
 const byId = (list, id) => list.find((s) => s.id === id);
 const Q4 = "Clients pay these prices. You can lower a price in chat anytime. Big jobs above the limit can be talked over in chat.";
@@ -51,6 +51,7 @@ test("Q6: Plans pairs a 36x42 sheet with A0 in one column", () => {
 test("Q12: Shirts has the minimum-order control; the other services keep exactly the minimum S1 seeded", () => {
   for (const service of seeded()) {
     if (service.id === "ap_shirts") assert.deepEqual(service.minimumOrder, { default: 1, word: "shirts", hint: "Smallest order you take" });
+    else if (service.id === "ap_jackets") assert.equal(service.minimumOrder, null);
     else assert.deepEqual(service.minimumOrder, byId(S1, service.id).minimumOrder, service.id);
   }
 });
@@ -58,7 +59,7 @@ test("Q12: Shirts has the minimum-order control; the other services keep exactly
 test("Q10: go-live is per-service data (auto for Documents and Plans, review for the rest); the global switch stays off", () => {
   assert.deepEqual(
     Object.fromEntries(seeded().map((s) => [s.id, s.goLive])),
-    Object.fromEntries(S1.map((s) => [s.id, ["ap_document_printing", "ap_plans"].includes(s.id) ? "auto" : "review"])),
+    Object.fromEntries([...S1.map((s) => s.id), "ap_jackets"].map((id) => [id, ["ap_document_printing", "ap_plans"].includes(id) ? "auto" : "review"])),
   );
   assert.deepEqual(defaultOperationalSettings().addProducts, { enabled: false, autoApprove: false });
   const store = { taxonomy: defaultTaxonomy() };
@@ -73,21 +74,36 @@ test("A answers change nothing: apart from the listed changes, every service equ
   const strip = (s) => {
     const copy = structuredClone(s);
     delete copy.goLive;
+    copy.bigOrderLimit = null;
     if (["ap_document_printing", "ap_plans"].includes(copy.id)) delete copy.table.priceNote;
     if (copy.id === "ap_document_printing") { copy.table.rows = copy.table.rows.filter((r) => r.key === "bw"); }
     if (copy.id === "ap_plans") copy.table.columns.at(-1).express = { sizes: ["a0"] };
     if (copy.id === "ap_shirts") copy.minimumOrder = null;
     return copy;
   };
-  const now = seeded().map(strip);
+  const now = seeded().filter((s) => s.id !== "ap_jackets").map(strip);
   const before = S1.map(strip);
   assert.deepEqual(now.map((s) => s.id), before.map((s) => s.id));
   assert.deepEqual(now, before);
 });
 
-test("the earlier-seed fingerprints are exactly the S1 rows", () => {
-  for (const service of S1) assert.deepEqual(ADD_PRODUCTS_EARLIER_SEEDS[service.id], [addProductsServiceFingerprint(service)], service.id);
+test("the earlier-seed fingerprints cover S1 and revision 2 rows", () => {
+  for (const service of S1) {
+    assert.deepEqual(
+      ADD_PRODUCTS_EARLIER_SEEDS[service.id],
+      [addProductsServiceFingerprint(service), addProductsServiceFingerprint(byId(R2, service.id))],
+      service.id,
+    );
+  }
   assert.deepEqual(Object.keys(ADD_PRODUCTS_EARLIER_SEEDS).sort(), S1.map((s) => s.id).sort());
+  // Revision 2 rows also upgrade cleanly to revision 3 when seed-owned.
+  const r2Stored = R2.map((s) => ({ ...structuredClone(s), version: 2, seededVersion: 2 }));
+  const r2Report = reviseAddProductsServices(r2Stored, seeded());
+  assert.equal(r2Report.skipped.length, 0);
+  assert.deepEqual(
+    r2Report.updated.map((u) => u.id),
+    ["ap_document_printing", "ap_flyers", "ap_brochures", "ap_stickers", "ap_business_cards", "ap_plans", "ap_shirts"],
+  );
   // Order of keys and the version number do not matter; content does.
   const docs = byId(S1, "ap_document_printing");
   const reordered = Object.fromEntries(Object.entries(docs).reverse());
@@ -133,7 +149,7 @@ test("seed ownership is recorded on the rows a revision writes; a later staff sa
   // A later revision reaches an owned row by its marker, whatever its version.
   const next = seeded().map((s) => ({ ...s, subtitle: `${s.subtitle}.` }));
   const earlier = { ...ADD_PRODUCTS_EARLIER_SEEDS };
-  for (const s of seeded()) earlier[s.id] = [...earlier[s.id], addProductsServiceFingerprint(s)];
+  for (const s of seeded()) earlier[s.id] = [...(earlier[s.id] || []), addProductsServiceFingerprint(s)];
   // A staff PUT writes a new version without the marker.
   const docs = byId(stored, "ap_document_printing");
   Object.assign(docs, { version: 3, seededVersion: null });

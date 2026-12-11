@@ -299,7 +299,7 @@ An authenticated client can prefetch `GET /express/shops/locations?productType=d
 {"shops":[{"supplierId":"shop_example","name":"Example Print Shop","printerType":"shop","barangay":null,"location":{"lat":7.07,"lng":125.61,"label":"Shop counter"},"availability":"closed_now"}]}
 ```
 
-Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now`, `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now` (or `closed_hours` / `on_hold` when the Super Admin `closedShopPrice` release switch is on), `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
 
 Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
 
@@ -313,21 +313,27 @@ after the Express choices. Send `productType: "plans"` for Plans and
 the default. The client map switch and review-data scope also apply to these
 shops. Older requests receive the existing response.
 
-Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
-`catalogItemIds` array, and one `unavailableReason` value.
+Appended cards carry `expressAvailable: false`, `selectable: false`, and one
+`unavailableReason` value. While the Super Admin `closedShopPrice` release
+switch is off (the default), every appended card has an empty `catalogItemIds`
+array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 
 | Reason | Meaning |
 | --- | --- |
 | `express_off` | The shop or the relevant listing has Express switched off. |
 | `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
-| `closed_now` | The shop or requested service is temporarily unavailable. |
+| `closed_now` | Switch off (`closedShopPrice.enabled === false`): the shop or requested service is temporarily unavailable. |
+| `closed_hours` | Switch on (`closedShopPrice.enabled === true`): the shop is closed only by its weekly hours or a closed day and prices this job like an open shop (`closedPrice: true`, `selectable: false`, `expressAvailable: false`, non-empty `catalogItemIds`, `quote`, `price`, `paymentTiming`, `deliveryMinimumMet`, `paymentMethods`, `deliveryFareMinor`, `nextOpeningAt`, and `hours` for physical shops; home printers omit `hours` and keep barangay/approximate distance privacy). A closed-by-hours shop that cannot price the requested files falls back to `product_not_offered` without `closedPrice`. |
+| `on_hold` | Switch on (`closedShopPrice.enabled === true`): manual temporary close, owner pause, missed-jobs pause, overdue fees, any other standing gate, or a shop/home printer unavailable for delivery outside GRIDGO rider hours. Always returns the minimal unpriced shape (`catalogItemIds: []`, no `quote`, `price`, `closedPrice`, `nextOpeningAt`, or `hours`) and never reveals which hold applies. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 
-Use these cards to show the shop on the map and offer the regular ordering
-path. They carry no Express quote, payment option or fare. The usual home
-printer pin and name privacy applies. Existing Express choices carry
-`expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
-prompt for Deliver where applicable.
+Unpriced unavailable cards (`on_hold`, `express_off`, `product_not_offered`,
+`too_far_for_delivery`, and `closed_now` while the switch is off) carry no
+Express quote, payment option or fare. Open Express choices still sort first
+and alone decide cheapest, shortest line, Nearby expansion, `awayShopCount`, and
+`filterData`. The usual home printer pin and name privacy applies. Existing
+Express choices carry `expressAvailable: true` on opted-in reads, with the
+existing minimum-subtotal prompt for Deliver where applicable.
 
 ### Shops while the preview is preparing
 
@@ -396,9 +402,10 @@ does not wait for the domain lock.
 Upload through the existing Files API or reuse an owned ready artwork file.
 The server's document metadata supplies page count; the client cannot override
 PDF counts. For a Drive source, the client must download/export the document and upload its
-bytes through the Files API to obtain readable page metadata. The existing
-`/artwork/link-check` probe does not import bytes or establish page counts; a
-Drive viewer URL alone cannot create an Express draft.
+bytes through the Files API to obtain readable page metadata. A design link is
+never priced: `/artwork/link-check` does not import bytes or establish page
+counts, so every Express file entry still needs its `fileId`. A link can travel
+**beside** the file (see [Design links](#design-links)).
 
 There is no cart **screen**. The app creates an internal draft with
 `POST /express/drafts`:
@@ -466,6 +473,37 @@ errors, payment confirmation, file review and voucher expiry rules remain.
 The result is the normal `{order, invoice}`, with `orderType: "express"` and
 `expressOrder`. Stored line snapshots include the rate and print settings; client
 projections omit internal pricing and pickup credentials before readiness.
+
+### Design links
+
+`GET /settings` returns `settings.expressDesignLinks: true` on a server that
+keeps them. It is a fixed capability, not an editable setting. An older server
+ignores the unknown field and would drop a link, so a client offers links only
+when the flag is `true`.
+
+Each `files[]` entry of `POST /express/drafts` may carry optional
+`artworkLinks: [{formatCode, url, label?}]`, the cart line's own shape and
+validation (`invalid_artwork_links`, `artwork_link_format_not_accepted`, at most
+ten attachments with the file). Express document listings name file types
+only, so every link format is accepted: `canva_link | google_drive | dropbox |
+we_transfer | other_link`. A `canva.link` short link is resolved before the
+draft is saved (`artwork_link_unresolved` when it cannot be); the printer-list
+quote reads that build the same draft accept it unresolved. The link sits
+beside the file: the file's pages are priced and printed, and the price is the
+same with or without a link.
+
+The links are stored on that draft line. The draft `confirmation` covers them
+only when a line has any, so a draft without links keeps the confirmation it had
+before. Change the links by recreating the draft.
+
+Checkout runs the regular cart link check on them: a private or missing link is
+refused with `409 artwork_link_check_failed` and the same message as an ordinary
+cart line. A knock (see [Knock a closed shop](#knock-a-closed-shop)) runs the
+same check when the client sends it. The order projects them as
+`productionItems[].artworkLinks` (and `artworkAttachments`) to the client, the
+shop and Operations, like any order. An accept-first move to another shop and a
+knock the shop accepts keep the links already checked; a replacement file keeps
+its line's links. Group orders and ask-price requests do not take links.
 
 ### Discard an unsubmitted Express draft
 
