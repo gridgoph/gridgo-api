@@ -169,7 +169,7 @@ import { catalogReviewNotice } from "./catalog-review-routes.js";
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { routeOrderReschedule, expireRescheduleRequests } from './order-reschedule.js';
 import { routeBaskets, basketForOrder } from "./baskets.js";
-import { isArtworkCheckout, prepareArtworkCheckout } from "./order-match-routes.js";
+import { isArtworkCheckout, prepareArtworkCheckout, isExpressDraftWrite, prepareExpressDraftLinks, prepareExpressKnockLinks } from "./order-match-routes.js";
 import { checkArtworkUpload } from "./artwork-file-check.js";
 import { supplierArtworkReleased, recordFileCheckTransition } from "./artwork-gates.js";
 import { prohibitedItemHold, assertProhibitedItemIntake } from './prohibited-items.js';
@@ -1290,6 +1290,8 @@ function publicOperationalSettings(settings, store = null, user = null) {
   return {
     ...rest,
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(settings),
+    // A capability, not a setting: POST /express/drafts keeps files[].artworkLinks (docs/EXPRESS_API.md#design-links).
+    expressDesignLinks: true,
     ...Object.fromEntries(Object.keys({ ...expressAskPriceDefaults, ...expressPriceLoweringDefaults, ...expressReplacementDefaults }).map(key => [key, settings[key] ?? false])),
     expressFileReplacementDirectUrlsDrainUntil: settings.expressFileReplacementDirectUrlsDrainUntil ?? null,
     paymentGatewayDisplayName: paymentGatewayDisplayName(settings),
@@ -9677,6 +9679,31 @@ function dispatchDomainMutation(req, res, pathname) {
             const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
             await prepareCartArtworkLinks({ req, pathname, store, user, body });
           }
+        }
+      }
+      if (isExpressDraftWrite(req.method, pathname)) {
+        const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.some(file => hasShortArtworkLinks(file?.artworkLinks))) {
+          const store = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified.claims.sub));
+          const auth = await authenticateRequest(req, store);
+          if (auth.user && !accountHoldDenial(auth.user)) {
+            const role = req.headers["x-gridgo-role"];
+            const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
+            await prepareExpressDraftLinks({ req, pathname, user, body });
+          }
+        }
+      }
+      if (req.gridgoKnockSettings && req.method === "POST" && pathname === "/express/knocks") {
+        const cartId = (await readBody(req))?.cartId;
+        if (typeof cartId === "string" && cartId && !cartId.includes("/")) {
+          const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, `/me/carts/${encodeURIComponent(cartId)}/checkout`));
+          const auth = await authenticateRequest(req, store);
+          let client = null;
+          if (auth.user && !accountHoldDenial(auth.user) && hasRole(store, auth.user.id, "client")) {
+            try { client = selectActorRole(store, auth.user, "client", { restrictMemberships: true }); } catch (error) { if (error?.status !== 403) throw error; }
+          }
+          // The knock route answers every refusal of its own; this checks links only.
+          if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
       if (isArtworkCheckout(req.method, pathname)) {

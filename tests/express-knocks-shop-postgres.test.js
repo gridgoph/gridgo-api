@@ -533,6 +533,23 @@ test('S4 accept: creates one-shop order at list price snapshot, ready from now, 
   assert.ok(afterAccept.expressOrder.payBy);
 });
 
+test('S4 accept keeps the design links the knock sent beside the file', { skip }, async t => {
+  const { api, db, drafts, users, shopHeaders } = await setup(t, { http: true, replacementRateMinor: 500 });
+  const links = [{ formatCode: 'canva_link', url: 'https://www.canva.com/design/DAGabc123/view', label: 'Cover' }];
+  // The draft as POST /express/drafts stores it; the knock route checked the link before this create.
+  await db.query('UPDATE client_cart_lines SET artwork_links=$1::jsonb WHERE cart_id=$2', [JSON.stringify(links), drafts.client.cartId]);
+  const knock = await db.transaction(async () => createKnock(db, { client: users.client, at: MON_19, id,
+    settings: (await db.query('SELECT settings FROM platform_settings WHERE singleton')).rows[0].settings,
+    body: { cartId: drafts.client.cartId, supplierId: 'replacement' },
+    loadStore: (cartId, supplierId) => loadKnockStore(db, 'client', { cartId, supplierId, at: MON_19 }) }));
+  const accepted = await api('staff_on', 'POST', `/me/knocks/${knock.knock.id}/accept`, {}, shopHeaders);
+  assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+  const full = await loadStore(db);
+  const order = full.orders.find(o => o.id === accepted.body.orderId);
+  assert.equal(order.supplierSubtotalMinor, 6000);
+  assert.deepEqual(full.orderLineItems.filter(l => l.orderId === order.id).map(l => l.artworkLinks), [links]);
+});
+
 test('S4 concurrency & expiry: two staff accepting at once makes one order; accept after expiry is refused', { skip }, async t => {
   const { api, db, drafts, shopHeaders } = await setup(t, { http: true });
 
