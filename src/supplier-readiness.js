@@ -10,7 +10,7 @@ import { listingExpress } from "./express.js";
 import { missingShopName } from './supplier-onboarding.js';
 
 // Stable codes and actions are the app contract; messages are display-ready.
-const STEPS = {
+export const READINESS_STEPS = Object.freeze({
   document_service: ["Add your document printing service.", "edit_services"],
   payout_qr: ["Add your receiving QR.", "edit_payment_terms"],
   verification_deadline: ["Complete verification to receive new orders.", "view_approval"],
@@ -22,6 +22,7 @@ const STEPS = {
   shop_location: ["Set your shop pickup location.", "edit_profile"],
   shop_hours: ["Add your opening hours.", "edit_shop_hours"],
   shop_payment_overdue: ["Open Money to complete the overdue payment.", "open_money"],
+  shop_missed_jobs: ["New jobs are paused because your shop missed jobs in a row. Resume from the Home screen of the GRIDGO shop app, or message GRIDGO Operations.", "contact_operations"],
   home_pin_consent_required: ["Confirm your home location privacy consent.", "edit_home_printer"],
   home_file_privacy_required: ["Confirm how you will protect client files.", "edit_home_printer"],
   home_starter_review_required: ["Your home printer needs its initial review.", "view_approval"],
@@ -43,6 +44,11 @@ const STEPS = {
   accepted_file_formats: ["Choose accepted artwork formats on this listing or its service line.", "edit_listing_formats"],
   photo: ["Attach at least one fully uploaded listing photo.", "upload_listing_photo"],
   option_group: ["Add or enable at least one option in this option group, or remove the group.", "edit_listing_options"],
+  template_price_required: ["Every option on this listing needs a price above ₱0. Enter one, or remove the option.", "edit_listing"],
+  shop_confirmation_required: ["Confirm the prices the GRIDGO team prepared for this listing.", "edit_listing"],
+  express_only: ["This listing takes Express jobs only and is not on Express right now. Open it and save its Express prices; if they are already saved, message GRIDGO Operations.", "edit_listing"],
+  home_documents_only: ["Home printers take Short, A4 and Long document printing only, so clients are not offered this listing.", "edit_listing"],
+  quote_only: ["This listing is a price for one client's request, so other clients are not offered it.", "edit_listing"],
   listing_not_approved: ["Operations must approve this listing before clients can match it.", "view_listing_review"],
   listing_suspended: ["Operations must restore this listing before it can be offered again.", "contact_operations"],
   item_inactive: ["This listing is hidden. Make it active to offer it to clients.", "activate_listing"],
@@ -58,14 +64,27 @@ const STEPS = {
   printer_capacity_exceeded: ["The requested width exceeds this listing's printer maximum width.", "choose_smaller_width"],
   deadline_not_met: ["This listing cannot meet the selected deadline with the current queue, opening hours, turnaround and quantity capacity.", "choose_later_deadline"],
   shop_never_open: ["The schedule cannot fit this work within the scheduling horizon. Review opening hours, closures and requested quantity.", "review_schedule"],
-};
+});
 
-function step(blocker) {
+// A code this table does not know yet must never fail the whole readiness read.
+const UNKNOWN_STEP = ["Something on your shop needs a look before clients can be matched with it. Message GRIDGO Operations.", "contact_operations"];
+const warnedUnknown = new Set();
+
+export function readinessStep(blocker) {
   const [code, optionGroupId] = blocker.startsWith("option_group:")
     ? ["option_group", blocker.slice("option_group:".length)] : [blocker];
-  const [message, action] = STEPS[code];
+  let entry = Object.hasOwn(READINESS_STEPS, code) ? READINESS_STEPS[code] : null;
+  if (!entry) {
+    if (!warnedUnknown.has(code)) {
+      warnedUnknown.add(code);
+      console.warn(JSON.stringify({ event: "readiness_step_unknown", code }));
+    }
+    entry = UNKNOWN_STEP;
+  }
+  const [message, action] = entry;
   return { code, message, action, ...(optionGroupId ? { optionGroupId } : {}) };
 }
+const step = readinessStep;
 
 export function readinessRequestInput(url) {
   const query = url.searchParams;
@@ -118,7 +137,10 @@ export function supplierReadinessDetails(store, supplierId, request = null, now 
   const shopBlockers = supplierMatchBlockersFor(store,now)(supplierId, profile);
   const items = (store.catalogItems || []).filter(row => row.supplierId === supplierId && !isQuoteListing(row));
   const listings = items.map(item => {
-    const missing = [...new Set([...catalogItemBlockers(store, item, { publicOnly: true, at:now }), ...shopBlockers])].map(step);
+    const missing = [...new Set([...catalogItemBlockers(store, item, {
+      // A listing that sells on Express is judged as Express, so an Express-only table that is on Express reads ready.
+      publicOnly: true, at: now, express: listingExpress(item, store.settings),
+    }), ...shopBlockers])].map(step);
     return { catalogItemId: item.id, ready: missing.length === 0, missing };
   });
   const ready = listings.some(listing => listing.ready);
