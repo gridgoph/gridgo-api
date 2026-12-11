@@ -137,7 +137,7 @@ export function evaluateBigOrder(store, entries) {
   }
   const triggers = [];
   for (const { service, orderedQuantity } of totals.values()) {
-    if (orderedQuantity > BigInt(service.bigOrderLimit.quantity)) {
+    if (orderedQuantity >= BigInt(service.bigOrderLimit.quantity)) {
       triggers.push({
         serviceId: service.id,
         serviceName: service.name,
@@ -174,7 +174,7 @@ function notifyAdmins(store, { type, title, body, orderId = null, at, id }) {
 
 /**
  * Checkout hook: if `bigOrders.enabled` is true and any product in the order
- * exceeds its configured `bigOrderLimit`, snapshot `order.bigOrder` onto the
+ * reaches its configured `bigOrderLimit` (at or above), snapshot `order.bigOrder` onto the
  * order, audit `order.big_order_flagged`, and notify Operations/Super Admin.
  * Never alters money, payments, payout stages, or Express pricing.
  */
@@ -212,7 +212,7 @@ export function applyBigOrderAtCheckout(store, order, entries, { user, at, creat
   notifyAdmins(store, {
     type: "ops_big_order_queued",
     title: "Big order needs Admin review",
-    body: `Order ${order.invoiceNumber || order.id} exceeded the big order limit (${summary}).`,
+    body: `Order ${order.invoiceNumber || order.id} reached the big order limit (${summary}).`,
     orderId: order.id,
     at,
     id: createId,

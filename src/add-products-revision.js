@@ -81,6 +81,7 @@ export const ADD_PRODUCTS_EARLIER_SEEDS = Object.freeze({
   ap_business_cards: [
     "e7684c8a7475891179e38373e1a2e8e0fac4e1544378df287af1222b77e321e0",
     "d4dfb977a5daff0f301eb3c329fd716670616417e2d0f8adf1693f5815266b49",
+    "531ac05a68d3cdbec074e2ee3baebadb789101ba237d80ed120b3db5767c3979",
   ],
   ap_posters_standees: [
     "ae39d7e8b21a150ac73922adad7f5a1f2f2dd00a84b712c79243051c19f75625",

@@ -408,7 +408,7 @@ option, snapshot or v1 template.
 
 The CEO's answers of 6 December 2026 (plan questions C1–C12), as seeded in
 catalogue revision 2 (and revision 3 for [gridgo-api#562](https://github.com/gridgoph/gridgo-api/issues/562)
-starting `bigOrderLimit` values and Jackets SOON; see `docs/BIG_ORDERS_API.md`):
+starting `bigOrderLimit` values and Jackets SOON, revision 4 for the Business cards limit of 1,000; see `docs/BIG_ORDERS_API.md`):
 
 - **Q3:** Document printing has two colour rows, `light` "Light colour" and
   `full` "Full colour", each writing its own Express tier. Automatic colour
