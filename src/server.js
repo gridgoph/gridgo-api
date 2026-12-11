@@ -8054,7 +8054,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (!order) return send(res, 404, { error: "order_not_found" });
       const next = body.state;
       // Separate acceptance from readiness on the shared transition route.
-      if (['payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
+      if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
         res.gridgoRequestLogFields = `transition=${next}`;
       }
       if(order.orderType==='express'&&homeProfile(store,order.supplierId)&&order.shopAcceptance?.status!=='accepted'
@@ -8640,6 +8640,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order,
         next === "ready_for_dispatch" ? ["orders", "jobs", "dispatch"] : ["orders", "jobs"],
       );
+      // finalSave leaves the graph read-only for the response.
       await save(store, { finalSave: true });
       return send(res, 200, { order: await publicOrder(order, user, store) });
     }
@@ -9062,6 +9063,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
       notifyOrderParties(store, order, { createId: id, at: checkedAt });
       queueOrderInvalidate(store, order, ["orders", "jobs"]);
+      // finalSave leaves the graph read-only for the response.
       await save(store, { finalSave: true });
       return send(res, 200, {
         order: await publicOrder(order, user, store),

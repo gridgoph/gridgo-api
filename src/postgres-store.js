@@ -3681,15 +3681,20 @@ async function readShopMoney(graph, supplierId) {
   }
 }
 
+// Match the predicate of the partial shop_failures_orders_idx for both feeds.
+const HAS_SHOP_FAILURES = `jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents') = 'array'
+  THEN data->'shopFailureEvents' ELSE '[]'::jsonb END) > 0`;
+
 async function readShopHistory(database, graph, supplierId, pathname) {
   const { loaded, read } = graph;
   // A reassignment changes supplier_id, not the owner of a past event.
   if (pathname === '/me/shop-money') {
     await readShopMoney(graph, supplierId);
   } else if (pathname === '/me/shop-failures') {
-    await read('orders', "WHERE data->'shopFailureEvents' @> $1::jsonb", [JSON.stringify([{ supplierId }])]);
+    await read('orders', `WHERE ${HAS_SHOP_FAILURES} AND data->'shopFailureEvents' @> $1::jsonb`, [JSON.stringify([{ supplierId }])]);
   } else {
-    await read('orders', "WHERE data#>>'{rescheduleRequest,supplierId}' = $1", [supplierId]);
+    // The supplier expression index covers only orders with a request.
+    await read('orders', "WHERE data->'rescheduleRequest' IS NOT NULL AND data#>>'{rescheduleRequest,supplierId}' = $1", [supplierId]);
   }
   // A moved order may need another shop's home-printer privacy facts.
   const others = loaded.orders.map(row => row.supplier_id).filter(id => id && id !== supplierId);
@@ -3962,7 +3967,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     } else if (pathname === '/ops/catalog-reviews') {
       await readCatalogReviewPage(graph, { ids, after, status });
     } else if (pathname === '/ops/shop-failures') {
-      await read('orders', "WHERE jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents') = 'array' THEN data->'shopFailureEvents' ELSE '[]'::jsonb END) > 0");
+      await read('orders', `WHERE ${HAS_SHOP_FAILURES}`);
       await read('users', 'WHERE id = ANY($1::text[])', [[...new Set([...ids, ...loaded.orders.flatMap(row => [row.client_id, row.supplier_id, row.rider_id]).filter(Boolean)])]]);
     } else if (pathname === '/settings') {
       await read('platform_settings', 'WHERE singleton');

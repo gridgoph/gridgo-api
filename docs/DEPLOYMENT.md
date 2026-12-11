@@ -365,7 +365,7 @@ use `:id` even for word-shaped IDs. The fallback template masks segments
 outside the lowercase letter and hyphen convention. The query string is
 omitted and paths deeper than eight segments log as `/:other`.
 Group `POST /orders/:id/transition` by the optional `transition` field to
-separate shop acceptance (`payment_authorized`), `production`, `supplier_self_qc`
+separate shop acceptance (`supplier_accepted` or `payment_authorized`), `production`, `supplier_self_qc`
 and `ready_for_dispatch`. This is the requested step, so check status for
 success. For `GET /notifications/stream` the elapsed time includes the open
 connection. Use phase timings for setup and measure event delivery separately.
