@@ -127,8 +127,16 @@ test('other routes are logged by their template, never by an id or query', { ski
   await api('client', 'GET', '/taxonomy/subcategories/business_cards');
   await api('client', 'GET', `/files/file_abc123/download-url`);
   await api('client', 'GET', '/a/b/c/d/e/f/g/h/i');
+  await api('client', 'GET', '/catalog/shops/word-shaped?view=secret');
+  await api('client', 'GET', '/orders/word-shaped/client-shop-chat');
+  await api('client', 'GET', '/files/word-shaped/download-url');
+  await api('client', 'GET', '/dispatch/word-shaped/pickup-confirm');
+  await api('supplier', 'POST', '/orders/order/transition', { state: 'ready_for_dispatch' });
+  await api('supplier', 'POST', '/orders/order/transition', { state: 'private-input' });
   const paths = () => log().split('\n').filter(line => line.startsWith('[gridgo-api] GET ')).map(line => line.split(' ')[2]).filter(path => path !== '/health');
-  for (let n = 0; paths().length < 5 && n < 200; n++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.deepEqual(paths(), ['/orders/:id/pickup-chat', '/me/carts/:id/lines', '/taxonomy/subcategories/:id', '/files/:id/download-url', '/:other']);
-  assert.doesNotMatch(log(), new RegExp(`${order}|secret_cursor|cart_0a1b|business_cards|file_abc123`));
+  for (let n = 0; (log().match(/POST \/orders\/:id\/transition/g) || []).length < 2 && n < 200; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(paths(), ['/orders/:id/pickup-chat', '/me/carts/:id/lines', '/taxonomy/subcategories/:id', '/files/:id/download-url', '/:other',
+    '/catalog/shops/:id', '/orders/:id/client-shop-chat', '/files/:id/download-url', '/dispatch/:id/pickup-confirm']);
+  assert.match(log(), /POST \/orders\/:id\/transition .* transition=ready_for_dispatch/);
+  assert.doesNotMatch(log(), new RegExp(`${order}|secret_cursor|cart_0a1b|business_cards|file_abc123|word-shaped|private-input`));
 });

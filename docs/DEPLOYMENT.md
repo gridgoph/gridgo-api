@@ -360,11 +360,15 @@ The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.
 It generates a UUID for missing or invalid values. Send the same opaque ID
 through the client and proxy and use `request_id` to find the API log entry.
 Logs use fixed route names or templates and record timings, status and whether
-the response closed early. A route without a fixed name logs as its template:
-each path segment that is not lowercase letters and hyphens (an id, code,
-token or Clerk subject) becomes `:id`, and the query string is never logged;
-a path deeper than eight segments logs as `/:other`. Compare the API entry to the caller's time to first
-byte and body completion to isolate time outside the API.
+the response closed early. Order, dispatch, file and shop board identifiers
+use `:id` even for word-shaped IDs. The fallback template masks segments
+outside the lowercase letter and hyphen convention. The query string is
+omitted and paths deeper than eight segments log as `/:other`.
+Group `POST /orders/:id/transition` by the optional `transition` field to
+separate shop acceptance (`payment_authorized`), `production`, `supplier_self_qc`
+and `ready_for_dispatch`. This is the requested step, so check status for
+success. For `GET /notifications/stream` the elapsed time includes the open
+connection. Use phase timings for setup and measure event delivery separately.
 
 A request that loaded the complete store (every table, rather than its own
 targeted rows) adds `full=<n> cached=<n>` after the timings: how many complete
