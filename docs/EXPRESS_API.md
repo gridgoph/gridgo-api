@@ -203,7 +203,9 @@ Closed or unquoted cards omit `price`. All cards (POST and GET) also carry:
 
 - `logo`: `{fileId,url}` for the shop's ready logo image, else `null`. The
   response signs it like catalogue photos (`downloadUrl`,
-  `downloadUrlExpiresAt`). Home printers always return `null`; show initials.
+  `downloadUrlExpiresAt`, and the small-copy `thumbUrl`/`thumbCacheKey`
+  fields of `docs/STORAGE_API.md#photo-fields-on-catalogue-reads`). Home
+  printers always return `null`; show initials.
 - `services`: any of `stapling | binding | lamination | rush`, from live
   document finishing capabilities, public listings and rush-enabled services.
 - `paymentMethods`: `["qr_ph"]` or `["cash","qr_ph"]`. Cash is listed only when
@@ -1527,8 +1529,8 @@ The owning client's Express order projection (detail and list, and mutations
 returning that projection) adds
 `shopName` and `logo` for an ordinary shop. `shopName` is the current supplier
 profile's display name, or `null` if unset; it never falls back to a person's
-name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` using
-the existing catalogue media/signing contract. A signing outage leaves the
+name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` (plus
+the small-copy fields) using the existing catalogue media/signing contract. A signing outage leaves the
 metadata stub so the client can show initials. Deleted/pending logos are omitted.
 This lets a rating screen identify the shop on a phone that did not select it.
 Home printers receive neither field, including when an order's home snapshot

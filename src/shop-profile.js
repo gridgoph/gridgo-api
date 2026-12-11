@@ -27,7 +27,7 @@ import {
   visibleReviewComment,
 } from './shop-rating.js';
 import { reviewSubject } from './shop-reviews.js';
-import { hasCurrentPhotoVariants, photoVariantKey } from './photo-variants.js';
+import { hasCurrentPhotoVariants, signPhotoWithCopies } from './photo-variants.js';
 
 /**
  * Public shop profile read for the map panel and profile tabs (gridgo-client#560).
@@ -522,7 +522,8 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
 
 /**
  * Attach short-lived signed URLs (`thumbUrl`, `mediumUrl`, `downloadUrl`,
- * `downloadUrlExpiresAt`) to every photo and logo in a shop profile response.
+ * `downloadUrlExpiresAt`) and the copies' cache keys (`thumbCacheKey`,
+ * `mediumCacheKey`) to every photo and logo in a shop profile response.
  * Falls back to the signed original URL when small copies have not been
  * backfilled yet. Presigns each distinct file once in parallel.
  */
@@ -542,19 +543,8 @@ export async function signShopProfilePhotos(store, body, { findFile, presignGet 
   await Promise.all(distinctFileIds.map(async (fileId) => {
     const file = findFile(store, fileId);
     if (!file?.objectKey) return;
-    const hasVariants = hasCurrentPhotoVariants(file);
     try {
-      const [original, thumb, medium] = await Promise.all([
-        presignGet(file.objectKey),
-        hasVariants ? presignGet(photoVariantKey(file.objectKey, 'thumb')) : Promise.resolve(null),
-        hasVariants ? presignGet(photoVariantKey(file.objectKey, 'medium')) : Promise.resolve(null),
-      ]);
-      signedByFileId.set(fileId, {
-        downloadUrl: original.url,
-        thumbUrl: thumb?.url ?? original.url,
-        mediumUrl: medium?.url ?? original.url,
-        downloadUrlExpiresAt: original.expiresAt,
-      });
+      signedByFileId.set(fileId, await signPhotoWithCopies(file, presignGet));
     } catch {
       // Keep fileId as identity if storage signing is temporarily unavailable.
     }
