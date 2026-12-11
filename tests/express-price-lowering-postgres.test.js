@@ -5,6 +5,7 @@ import { loadStore, saveStore } from '../src/postgres-store.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { expressAcceptRate } from '../src/express-checkout-rules.js';
 import { expressPaymentStarted, lowerPrice, lowerPriceStage } from '../src/express-price-discussion.js';
+import { expireExpressPayments } from '../src/express-orders.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -181,7 +182,10 @@ test('lower prices repeat in the Pay window without using the one higher card', 
   ok(await post('supplier', 'price-offer', lower(2400)));
   const last = ok(await post('supplier', 'price-offer', lower(1200)));
   assert.equal(last.state, 'awaiting_initial_payment');
-  assert.equal(last.expressOrder.payBy, at(300), 'lowering does not move the Pay clock');
+  // Each Pay-window lower price restarts the window from its own time; here the clock stands still.
+  assert.equal(last.expressOrder.payBy, at(300));
+  assert.deepEqual(last.expressOrder.priceChanges.map(row => [row.previousPayBy ?? null, row.payBy ?? null]),
+    [[null, null], [at(300), at(300)], [at(300), at(300)]]);
   assert.deepEqual(last.expressOrder.priceChanges.map(row => [row.oldPrintingMinor, row.newPrintingMinor]), [[3600, 3000], [3000, 2400], [2400, 1200]]);
   // The same or a higher price is a card, and cards need an open discussion.
   assert.equal((await post('supplier', 'price-offer', lower(1200))).body.error, 'express_price_discussion_closed');
@@ -201,6 +205,91 @@ test('lower prices repeat in the Pay window without using the one higher card', 
   assert.equal((await post('supplier', 'price-offer', lower(600))).body.error, 'express_price_payment_started');
   assert.equal((await post('supplier', 'price-offer', higher)).body.error, 'express_price_discussion_closed');
   assert.equal((await order()).supplierSubtotalMinor, 1200);
+});
+
+test('a lower price in the Pay window restarts the full Pay window from the lowering', { skip }, async t => {
+  const { db, api, path, order, orderId } = await setup(t);
+  ok(await api('supplier', 'POST', `${path}/express/accept`));
+  assert.equal((await order()).expressOrder.payBy, at(300));
+  const later = await apiForTest(t, domainClockEnv(at(240)));
+  const lowered = ok(await later('supplier', 'POST', `${path}/express/price-offer`, lower(2400)));
+  assert.equal(lowered.state, 'awaiting_initial_payment');
+  assert.equal(lowered.expressOrder.payBy, at(540), 'five minutes from the lowering, not from the accept');
+  const [change] = lowered.expressOrder.priceChanges;
+  assert.equal(change.previousPayBy, at(300));
+  assert.equal(change.payBy, at(540));
+  // Both apps read the deadline from the order: the client also from its Pay options.
+  const client = (await later('client', 'GET', path)).body.order;
+  assert.equal(client.expressOrder.payBy, at(540));
+  assert.equal(client.expressOrder.payment.options.payBy, at(540));
+  assert.equal(client.expressOrder.payment.options.amountMinor, change.newTotalMinor);
+  assert.equal((await later('supplier', 'GET', path)).body.order.expressOrder.payBy, at(540));
+  const store = await loadStore(db);
+  const stored = store.orders.find(row => row.id === orderId);
+  assert.equal(stored.expressOrder.paymentOptions.payBy, at(540));
+  assert.ok(stored.timeline.some(row => row.at === at(240) && /Pay window restarted/.test(row.note)));
+  const audit = store.auditLog.find(row => row.action === 'express.price_lowered');
+  assert.deepEqual([audit.detail.stage, audit.detail.previousPayBy, audit.detail.payBy], ['payment', at(300), at(540)]);
+  assert.ok(store.notifications.some(row => row.userId === 'client' && row.type === 'express_price_lowered' && /Pay by /.test(row.body)));
+  // A second lower price restarts it again.
+  const again = await apiForTest(t, domainClockEnv(at(420)));
+  const second = ok(await again('supplier', 'POST', `${path}/express/price-offer`, lower(1200)));
+  assert.equal(second.expressOrder.payBy, at(720));
+  assert.deepEqual(second.expressOrder.priceChanges.map(row => [row.previousPayBy, row.payBy]), [[at(300), at(540)], [at(540), at(720)]]);
+});
+
+test('a receipt after the old Pay deadline but inside the restarted one is accepted', { skip }, async t => {
+  const { api, path, order } = await setup(t);
+  ok(await api('supplier', 'POST', `${path}/express/accept`));
+  const later = await apiForTest(t, domainClockEnv(at(240)));
+  const lowered = ok(await later('supplier', 'POST', `${path}/express/price-offer`, lower(2400)));
+  // This API's boot lifecycle pass is the real expiry sweep, at a time past the old deadline.
+  const late = await apiForTest(t, domainClockEnv(at(360)));
+  const sent = ok(await late('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'LOWER-RESTART',
+    proofFileId: 'lower_qr', expectedAmountMinor: lowered.expressOrder.priceChanges[0].newTotalMinor }));
+  assert.equal(sent.state, 'payment_authorized');
+  const paid = await order();
+  assert.equal(paid.state, 'payment_authorized');
+  assert.equal(paid.payments.initial.status, 'pending_confirmation');
+  assert.equal(paid.payments.initial.amountMinor, paid.totalMinor);
+});
+
+test('the expiry sweep uses the restarted Pay deadline', { skip }, async t => {
+  const { api, path, order, orderId } = await setup(t);
+  ok(await api('supplier', 'POST', `${path}/express/accept`));
+  const later = await apiForTest(t, domainClockEnv(at(240)));
+  ok(await later('supplier', 'POST', `${path}/express/price-offer`, lower(2400)));
+  const current = await order();
+  const check = structuredClone({ orders: [current], orderJobs: [] });
+  assert.equal(expireExpressPayments(check, { at: at(400), id }), false, 'past the old deadline, inside the new one');
+  assert.equal(check.orders[0].state, 'awaiting_initial_payment');
+  assert.equal(expireExpressPayments(check, { at: at(540), id }), true);
+  assert.equal(check.orders[0].state, 'cancelled');
+  // The real sweep at the new deadline closes it.
+  await apiForTest(t, domainClockEnv(at(541)));
+  const closed = await persisted(order, row => row.state === 'cancelled', 'the real expiry sweep closed the restarted window');
+  assert.equal(closed.id, orderId);
+  assert.equal(closed.expressOrder.repickRequired, true);
+});
+
+test('without a lower price the Pay window keeps its deadline', { skip }, async t => {
+  const plain = await setup(t);
+  ok(await plain.api('supplier', 'POST', `${plain.path}/express/accept`));
+  const later = await apiForTest(t, domainClockEnv(at(240)));
+  assert.equal((await later('client', 'GET', plain.path)).body.order.expressOrder.payBy, at(300));
+  assert.equal((await plain.order()).expressOrder.payBy, at(300));
+});
+
+test('with the lowering switch off a lower price in the Pay window changes nothing', { skip }, async t => {
+  const off = await setup(t, { lowering: false });
+  ok(await off.api('supplier', 'POST', `${off.path}/express/accept`));
+  const offLater = await apiForTest(t, domainClockEnv(at(240)));
+  const refused = await offLater('supplier', 'POST', `${off.path}/express/price-offer`, lower(2400));
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  const current = await off.order();
+  assert.equal(current.expressOrder.payBy, at(300));
+  assert.equal(current.supplierSubtotalMinor, 3600);
+  assert.equal(current.expressOrder.priceChanges, undefined);
 });
 
 test('a lower price supersedes a pending higher card; an agreed higher price can still be lowered', { skip }, async t => {
