@@ -100,6 +100,10 @@ CLERK_WEBHOOK_SIGNING_SECRET=whsec_<production signing secret>
 MINIO_ACCESS_KEY=<bucket user>
 MINIO_SECRET_KEY=<bucket secret>
 
+# Optional. Enable only when the edge respects origin cache headers and
+# revalidates on every reuse. See docs/STORAGE_API.md, Revalidated public catalogue photos.
+# GRIDGO_CATALOG_MEDIA_ORIGIN=https://gridgo-api.talasora.com
+
 # Optional public support desk (landing /support). Firstmate installs these
 # after the API merge; they are not required to boot. Never put EMAIL_* in a
 # VITE_* or public payload. The desk signs in with Clerk: the landing origin

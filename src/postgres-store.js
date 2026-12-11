@@ -1875,7 +1875,8 @@ async function readCatalogueRoute(database, graph, ids, pathname, searchParams) 
     return graph.finish();
   }
   await readCatalogueGraph(graph, ids, {
-    callerUsers, summaryOnly,
+    callerUsers, summaryOnly: summaryOnly || parts[2] === 'media',
+    ratings: parts[2] !== 'media',
     supplierIds: pathname === '/me/catalog-preview' ? ids : parts[2] === 'shops' && id ? [id] : null,
     itemIds: parts[2] === 'items' ? [id] : null,
     fileId: parts[2] === 'media' ? id : null,

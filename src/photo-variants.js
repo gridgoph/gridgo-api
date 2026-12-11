@@ -135,13 +135,17 @@ export async function signPhotoWithCopies(file, presignGet) {
     hasCopies ? presignGet(photoVariantKey(file.objectKey, 'thumb')) : null,
     hasCopies ? presignGet(photoVariantKey(file.objectKey, 'medium')) : null,
   ]);
+  return photoLinks(file, original, thumb?.url, medium?.url, hasCopies);
+}
+
+export function photoLinks(file, original, thumbUrl, mediumUrl, hasCopies = hasCurrentPhotoVariants(file)) {
   return {
     downloadUrl: original.url,
     downloadUrlExpiresAt: original.expiresAt,
     hasSmallCopy: hasCopies,
-    thumbUrl: thumb?.url ?? original.url,
+    thumbUrl: hasCopies ? thumbUrl : original.url,
     thumbCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'thumb') : file.fileId,
-    mediumUrl: medium?.url ?? original.url,
+    mediumUrl: hasCopies ? mediumUrl : original.url,
     mediumCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'medium') : file.fileId,
   };
 }
