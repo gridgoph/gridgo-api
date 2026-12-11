@@ -578,48 +578,24 @@ test('closed shop by weekly hours reports closedToday, nextOpeningAt and weekly 
   assert.equal(hours.weekly[0].closesMinute, 1080);
 });
 
-test('POST /files gates small photo copies on shopProfile switch and backfill handles pre-switch uploads and permanent pixel-limit skips', { skip }, async (t) => {
+test('POST /files makes small photo copies with the shopProfile switch off; backfill covers older uploads and permanent pixel-limit skips', { skip }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
   await resetDatabase(db, TRUNCATE_SQL);
 
-  // Start with shopProfile OFF: uploads must not create small copies or touch MinIO beyond the original.
+  // The shopProfile switch stays OFF: copies no longer depend on it.
   const store = seedShopProfileStore({ shopProfileEnabled: false, withPhotos: false, reviewCount: 0 });
   await db.transaction(() => saveStore(db, store));
 
   const mem = createMemoryStorage();
   const api = await apiForTest(t, {}, { storageHandler: mem.handler });
 
-  // 1. Upload a 1600x1200 JPEG while shopProfile is OFF: only the original is stored, no photoVariants.
+  // 1. Upload a 1600x1200 JPEG listing photo: the original plus both copies are stored.
   const jpegBytes = await makePhotoBytes(1600, 1200, 'jpeg');
-  const offForm = new FormData();
-  offForm.append('purpose', 'catalog_item_photo');
-  offForm.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'before-switch.jpg');
-  const offUploaded = await api('supplier', 'POST', '/files', offForm);
-  assert.equal(offUploaded.status, 201, JSON.stringify(offUploaded.body));
-  const offUploadedId = offUploaded.body.file.fileId;
-  assert.equal(offUploaded.body.file.photoVariants, undefined);
-
-  const offRow = await db.query('SELECT object_key, data FROM files WHERE file_id = $1', [offUploadedId]);
-  const offKey = offRow.rows[0].object_key;
-  assert.equal(offRow.rows[0].data.photoVariants, undefined, 'switch OFF must not write photoVariants');
-  assert.ok(mem.objects.has(offKey));
-  assert.equal(mem.objects.has(photoVariantKey(offKey, 'thumb')), false, 'switch OFF must not write thumb');
-  assert.equal(mem.objects.has(photoVariantKey(offKey, 'medium')), false, 'switch OFF must not write medium');
-
-  // 2. Flip shopProfile ON: new uploads create small copies and persist photoVariants.
-  const settings = await api('admin', 'GET', '/settings');
-  const flipped = await api('admin', 'PATCH', '/settings', {
-    expectedVersion: settings.body.version,
-    reason: 'Enable shopProfile for upload copy test',
-    shopProfile: { enabled: true },
-  });
-  assert.equal(flipped.status, 200, JSON.stringify(flipped.body));
-
-  const onForm = new FormData();
-  onForm.append('purpose', 'catalog_item_photo');
-  onForm.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'sample-work.jpg');
-  const uploaded = await api('supplier', 'POST', '/files', onForm);
+  const form = new FormData();
+  form.append('purpose', 'catalog_item_photo');
+  form.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'sample-work.jpg');
+  const uploaded = await api('supplier', 'POST', '/files', form);
   assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
   const uploadedId = uploaded.body.file.fileId;
   // Existing POST /files response shape stays unchanged.
@@ -642,7 +618,29 @@ test('POST /files gates small photo copies on shopProfile switch and backfill ha
   assert.equal(thumbMeta.width, 400);
   assert.equal(thumbMeta.height, 300);
 
-  // 3. A truncated/corrupt JPEG upload while shopProfile is ON still succeeds (201) without photoVariants.
+  // 2. A shop logo (supplier_shop_image) gets copies too; an artwork image never does.
+  const logoBytes = await makePhotoBytes(900, 900, 'png');
+  const logoForm = new FormData();
+  logoForm.append('purpose', 'supplier_shop_image');
+  logoForm.append('file', new Blob([logoBytes], { type: 'image/png' }), 'logo.png');
+  const logoUpload = await api('supplier', 'POST', '/files', logoForm);
+  assert.equal(logoUpload.status, 201, JSON.stringify(logoUpload.body));
+  const logoRow = await db.query('SELECT object_key, data FROM files WHERE file_id = $1', [logoUpload.body.file.fileId]);
+  assert.equal(logoRow.rows[0].data.photoVariants.thumb.width, 400);
+  assert.equal(logoRow.rows[0].data.photoVariants.medium.width, 900, 'smaller than 1200 is not upscaled');
+  await db.query('DELETE FROM files WHERE file_id = $1', [logoUpload.body.file.fileId]);
+
+  const artForm = new FormData();
+  artForm.append('purpose', 'artwork');
+  artForm.append('file', new Blob([jpegBytes], { type: 'image/jpeg' }), 'art.jpg');
+  const artUpload = await api('client', 'POST', '/files', artForm);
+  assert.equal(artUpload.status, 201, JSON.stringify(artUpload.body));
+  const artRow = await db.query('SELECT object_key, data FROM files WHERE file_id = $1', [artUpload.body.file.fileId]);
+  assert.equal(artRow.rows[0].data.photoVariants, undefined);
+  assert.equal(mem.objects.has(photoVariantKey(artRow.rows[0].object_key, 'thumb')), false);
+  await db.query('DELETE FROM files WHERE file_id = $1', [artUpload.body.file.fileId]);
+
+  // 3. A truncated/corrupt JPEG upload still succeeds (201) without photoVariants.
   const truncatedJpeg = jpegBytes.subarray(0, 64);
   const corruptForm = new FormData();
   corruptForm.append('purpose', 'catalog_item_photo');
@@ -655,7 +653,7 @@ test('POST /files gates small photo copies on shopProfile switch and backfill ha
   await db.query('DELETE FROM files WHERE file_id = $1', [corruptRes.body.file.fileId]);
 
   // 4. Seed two legacy photos (one catalog_item_photo, one supplier_shop_image) WITHOUT photoVariants,
-  //    plus an artwork image (ineligible) to test the one-time backfill command (which also covers offUploadedId).
+  //    plus an artwork image (ineligible) to test the backfill command.
   const legacyCatalogKey = 'catalog_item_photo/2026/08/legacy_cat.jpg';
   const legacyCoverKey = 'supplier_shop_image/2026/08/legacy_cover.png';
   const legacyArtworkKey = 'artwork/2026/08/client_art.jpg';
@@ -724,31 +722,34 @@ test('POST /files gates small photo copies on shopProfile switch and backfill ha
   };
 
   // Dry run: counts accurately without writing anything.
-  // 2 fixture photos + 1 offUploaded (no variants) + 1 uploadedId (has variants) + 2 legacy = 6 scanned.
+  // 2 fixture photos + 1 uploadedId (has variants) + 2 legacy = 5 scanned.
   const dry = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: true });
   assert.equal(dry.dryRun, true);
-  assert.equal(dry.scanned, 6);
+  assert.equal(dry.scanned, 5);
   assert.equal(dry.skipped, 1); // uploadedId already has variants
-  assert.equal(dry.eligible, 5); // 2 fixture + offUploaded + legacy_cat + legacy_cover
+  assert.equal(dry.eligible, 4); // 2 fixture + legacy_cat + legacy_cover
+  assert.equal(dry.eligibleBytes, currentStore.files
+    .filter((f) => ['catalog_item_photo', 'supplier_shop_image'].includes(f.purpose) && f.fileId !== uploadedId)
+    .reduce((sum, f) => sum + Number(f.size || 0), 0));
   assert.equal(dry.processed, 0);
-  assert.equal(mem.objects.has(photoVariantKey(offKey, 'thumb')), false);
   assert.equal(mem.objects.has(photoVariantKey(legacyCatalogKey, 'thumb')), false);
 
-  // Give both fixture catalog photos real bytes so the execute run succeeds cleanly on all 5 eligible rows.
+  // Give both fixture catalog photos real bytes so the execute run succeeds cleanly on all 4 eligible rows.
   for (const fixturePhoto of currentStore.files.filter((f) => f.purpose === 'catalog_item_photo' && !mem.objects.has(f.objectKey))) {
     mem.objects.set(fixturePhoto.objectKey, { body: await makePhotoBytes(300, 200, 'png'), contentType: 'image/png' });
   }
 
-  // Execute run: creates variants for all 5 eligible photos (including the pre-switch upload), ignores artwork.
+  // Execute run: creates variants for all 4 eligible photos, ignores artwork.
   const exec1 = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false });
   assert.equal(exec1.dryRun, false);
-  assert.equal(exec1.scanned, 6);
-  assert.equal(exec1.eligible, 5);
+  assert.equal(exec1.scanned, 5);
+  assert.equal(exec1.eligible, 4);
   assert.equal(exec1.skipped, 1);
-  assert.equal(exec1.processed, 5);
+  assert.equal(exec1.processed, 4);
   assert.equal(exec1.failed, 0);
   assert.ok(exec1.bytesOriginal > 0 && exec1.bytesThumb > 0 && exec1.bytesMedium > 0);
-  assert.ok(mem.objects.has(photoVariantKey(offKey, 'thumb')), 'backfill covers photos uploaded while switch was off');
+  assert.ok(exec1.elapsedMs >= 0 && exec1.msPerProcessedPhoto >= 0);
+  assert.ok(mem.objects.has(photoVariantKey(legacyCatalogKey, 'thumb')), 'backfill covers older uploads');
   assert.equal(mem.objects.has(photoVariantKey(legacyArtworkKey, 'thumb')), false, 'artwork is never touched');
 
   const catThumb = await sharp(mem.objects.get(photoVariantKey(legacyCatalogKey, 'thumb')).body).metadata();
@@ -758,11 +759,11 @@ test('POST /files gates small photo copies on shopProfile switch and backfill ha
   assert.equal(coverMedium.width, 900, 'smaller than 1200 is not upscaled');
   assert.equal(coverMedium.height, 900);
 
-  // Second execute run: completely idempotent (0 eligible, 0 processed, 6 skipped).
+  // Second execute run: completely idempotent (0 eligible, 0 processed, 5 skipped).
   const exec2 = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false });
-  assert.equal(exec2.scanned, 6);
+  assert.equal(exec2.scanned, 5);
   assert.equal(exec2.eligible, 0);
-  assert.equal(exec2.skipped, 6);
+  assert.equal(exec2.skipped, 5);
   assert.equal(exec2.processed, 0);
   assert.equal(exec2.failed, 0);
 
@@ -841,4 +842,148 @@ test('POST /files gates small photo copies on shopProfile switch and backfill ha
   const preserved = await db.query('SELECT data->\'photoVariants\' AS pv FROM files WHERE file_id = $1', ['file_legacy_cat']);
   assert.equal(preserved.rows[0].pv.version, PHOTO_VARIANT_VERSION);
   assert.equal(preserved.rows[0].pv.thumb.width, 400);
+});
+
+test('catalogue reads carry thumbUrl/mediumUrl and cache keys next to every photo, with and without copies', { skip }, async (t) => {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  // shopProfile stays OFF: catalogue copies do not depend on it.
+  const store = seedShopProfileStore({ shopProfileEnabled: false, withPhotos: true, reviewCount: 0 });
+  const docItem = store.catalogItems.find((item) => item.supplierId === 'supplier' && item.id !== 'item_flyers');
+  store.settings.featuredPrints = { version: 1, catalogItemIds: [docItem.id, 'item_flyers'] };
+  await persistStore(db, store);
+  const mem = createMemoryStorage();
+  const api = await apiForTest(t, {}, { storageHandler: mem.handler });
+
+  const withCopies = (photo, fileId) => {
+    assert.equal(photo.fileId, fileId);
+    assert.equal(photo.hasSmallCopy, true);
+    assert.match(photo.downloadUrl, /doc_sample\.jpg\?/);
+    assert.match(photo.thumbUrl, /doc_sample\.jpg\.thumb-v1\.webp\?/);
+    assert.match(photo.mediumUrl, /doc_sample\.jpg\.medium-v1\.webp\?/);
+    assert.equal(photo.thumbCacheKey, `${fileId}:thumb-v1`);
+    assert.equal(photo.mediumCacheKey, `${fileId}:medium-v1`);
+    assert.ok(photo.downloadUrlExpiresAt);
+  };
+  const withoutCopies = (photo, fileId) => {
+    assert.equal(photo.fileId, fileId);
+    assert.equal(photo.hasSmallCopy, false);
+    assert.match(photo.downloadUrl, /flyer_1\.jpg\?/);
+    assert.equal(photo.thumbUrl, photo.downloadUrl);
+    assert.equal(photo.mediumUrl, photo.downloadUrl);
+    assert.equal(photo.thumbCacheKey, fileId);
+    assert.equal(photo.mediumCacheKey, fileId);
+  };
+
+  // Shop board (category wall and listing sheet source).
+  const board = await api('client', 'GET', '/catalog/shops/supplier');
+  assert.equal(board.status, 200, JSON.stringify(board.body));
+  const boardItems = board.body.shop.services.flatMap((service) => service.items || []);
+  withCopies(boardItems.find((item) => item.id === docItem.id).photos[0], 'photo_supplier');
+  withoutCopies(boardItems.find((item) => item.id === 'item_flyers').photos[0], 'photo_flyer_1');
+
+  // Home Featured prints.
+  const featured = await api('client', 'GET', '/featured-prints');
+  assert.equal(featured.status, 200, JSON.stringify(featured.body));
+  const featuredPhotos = Object.fromEntries(featured.body.items.map((item) => [item.id, item.photos[0]]));
+  withCopies(featuredPhotos[docItem.id], 'photo_supplier');
+  withoutCopies(featuredPhotos.item_flyers, 'photo_flyer_1');
+
+  // Backfilling the flyer photo switches that same photo to its copies on the next read.
+  const flyerKey = 'catalog_item_photo/2026/12/flyer_1.jpg';
+  mem.objects.set(flyerKey, { body: await makePhotoBytes(1600, 1000, 'jpeg'), contentType: 'image/jpeg' });
+  const storageAdapter = {
+    getObject: async (key) => (async function* () { yield mem.objects.get(key).body; }()),
+    putObject: async ({ key, body, contentType }) => { mem.objects.set(key, { body: Buffer.from(body), contentType }); },
+    deleteObject: async (key) => { mem.objects.delete(key); },
+  };
+  const filled = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false });
+  assert.equal(filled.failed, 1, 'fixture photos without stored bytes fail and stay retryable');
+  const again = await api('client', 'GET', '/catalog/shops/supplier');
+  const flyerPhoto = again.body.shop.services.flatMap((service) => service.items || [])
+    .find((item) => item.id === 'item_flyers').photos[0];
+  assert.equal(flyerPhoto.hasSmallCopy, true);
+  assert.match(flyerPhoto.thumbUrl, /flyer_1\.jpg\.thumb-v1\.webp\?/);
+  assert.equal(flyerPhoto.thumbCacheKey, 'photo_flyer_1:thumb-v1');
+});
+
+test('backfill pages in batches, resumes after a stop, and retries only what failed', { skip }, async (t) => {
+  const db = createDatabase({ DATABASE_URL });
+  t.after(() => db.close());
+  const store = seedShopProfileStore({ shopProfileEnabled: false, withPhotos: false, reviewCount: 0 });
+  store.files = store.files.filter((file) => !['catalog_item_photo', 'supplier_shop_image'].includes(file.purpose));
+  const mem = createMemoryStorage();
+  // Seven photos sharing one created_at (the keyset must still order them by file id),
+  // one with copies already, one missing its bytes.
+  const sameInstant = '2026-11-01T00:00:00.123456Z';
+  for (let i = 0; i < 7; i += 1) {
+    const fileId = `file_batch_${i}`;
+    const objectKey = `catalog_item_photo/2026/11/${fileId}.jpg`;
+    const bytes = await makePhotoBytes(800, 600, 'jpeg');
+    if (i !== 4) mem.objects.set(objectKey, { body: bytes, contentType: 'image/jpeg' });
+    store.files.push({
+      fileId, ownerId: 'supplier', purpose: 'catalog_item_photo', originalFilename: `${fileId}.jpg`,
+      declaredContentType: 'image/jpeg', detectedContentType: 'image/jpeg', size: bytes.length,
+      state: 'ready', objectKey, createdAt: sameInstant, references: [],
+      ...(i === 1 ? {
+        photoVariants: {
+          version: PHOTO_VARIANT_VERSION,
+          thumb: { key: photoVariantKey(objectKey, 'thumb'), width: 400, height: 300, size: 10, contentType: 'image/webp' },
+          medium: { key: photoVariantKey(objectKey, 'medium'), width: 800, height: 600, size: 20, contentType: 'image/webp' },
+        },
+      } : {}),
+    });
+  }
+  await persistStore(db, store);
+  const storageAdapter = {
+    getObject: async (key) => {
+      const entry = mem.objects.get(key);
+      if (!entry) throw Object.assign(new Error('missing'), { code: 'storage_object_missing' });
+      return (async function* () { yield entry.body; }());
+    },
+    putObject: async ({ key, body, contentType }) => { mem.objects.set(key, { body: Buffer.from(body), contentType }); },
+    deleteObject: async (key) => { mem.objects.delete(key); },
+  };
+  const variantState = async () => Object.fromEntries((await db.query(
+    "SELECT file_id, data->'photoVariants'->'thumb'->>'width' AS w FROM files WHERE file_id LIKE 'file_batch_%' ORDER BY file_id",
+  )).rows.map((row) => [row.file_id, row.w]));
+
+  // First run stops after two photos (an operator Ctrl-C between photos looks the same).
+  const sleeps = [];
+  const first = await backfillPhotoVariants({
+    database: db, storage: storageAdapter, dryRun: false, limit: 2, batchSize: 2, pauseMs: 5,
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(first.processed, 2);
+  assert.deepEqual(sleeps, [5], 'pauses between photos, never before the first');
+  assert.deepEqual(await variantState(), {
+    file_batch_0: '400', file_batch_1: '400', file_batch_2: '400',
+    file_batch_3: null, file_batch_4: null, file_batch_5: null, file_batch_6: null,
+  });
+
+  // A dry run in the partial state counts only what is left.
+  const dry = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: true, batchSize: 2 });
+  assert.equal(dry.scanned, 7);
+  assert.equal(dry.eligible, 4);
+  assert.equal(dry.batches, 4);
+
+  // The resumed run pages through every batch, finishes the rest, and reports the missing object.
+  const progress = [];
+  const resumed = await backfillPhotoVariants({
+    database: db, storage: storageAdapter, dryRun: false, batchSize: 2, onProgress: (p) => progress.push(p),
+  });
+  assert.equal(resumed.scanned, 7);
+  assert.equal(resumed.processed, 3);
+  assert.equal(resumed.failed, 1);
+  assert.deepEqual(resumed.errors.map((error) => error.fileId), ['file_batch_4']);
+  assert.equal(progress.length, 4);
+  assert.equal((await variantState()).file_batch_4, null);
+
+  // Once its bytes are back, only that photo is retried.
+  mem.objects.set('catalog_item_photo/2026/11/file_batch_4.jpg', { body: await makePhotoBytes(800, 600, 'jpeg'), contentType: 'image/jpeg' });
+  const last = await backfillPhotoVariants({ database: db, storage: storageAdapter, dryRun: false, batchSize: 2 });
+  assert.equal(last.eligible, 1);
+  assert.equal(last.processed, 1);
+  assert.equal(last.failed, 0);
+  assert.ok(Object.values(await variantState()).every((width) => width === '400'));
 });

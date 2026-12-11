@@ -29,7 +29,7 @@ Returns `404 { "error": "shop_not_found" }` when the shop does not exist, has an
 - **Their work (`work`):** `photoCount`, `samplePhotos` (up to 3 photos for the map panel preview), `chips` (`{ key, label, count }` per service with photos plus `shop_front` when a cover photo exists), and `photos` (capped at 60).
   - Includes only the shop's own ready listing photos (from `approvedCatalogView`) plus its ready cover photo as `"Shop front"` (`kind: "shop_front"`).
   - GRIDGO stock/sample template pictures are never included. Home printers never expose shop media.
-  - Each photo carries `thumbUrl` (400 px WebP copy), `mediumUrl` (1200 px WebP copy), `downloadUrl` (original full-size object), and `downloadUrlExpiresAt`. When a file has not been backfilled yet, `thumbUrl` and `mediumUrl` fall back to `downloadUrl`.
+  - Each photo carries `thumbUrl` (400 px WebP copy), `mediumUrl` (1200 px WebP copy), their `thumbCacheKey` and `mediumCacheKey`, `downloadUrl` (original full-size object), and `downloadUrlExpiresAt`. When a file has not been backfilled yet, `thumbUrl` and `mediumUrl` fall back to `downloadUrl` and both cache keys are the `fileId`. Same contract as catalogue photos: `docs/STORAGE_API.md#photo-fields-on-catalogue-reads`.
 - **Reviews (`reviews`):** `starsVisible`, `minimumReviewsForStars` (default 5), `summary`, `featuredReview`, and `items` (up to 25 newest valid non-test reviews).
   - With at least `minimumReviewsForStars` valid reviews: `starsVisible: true`, `summary` carries `{ average, count, starBars, topTags }`, and each item includes `qualityStars`.
   - With fewer than `minimumReviewsForStars` reviews (1–4): `starsVisible: false`, `summary: null`, and items include `reviewer` (first name + last initial), `tags`, filtered `comment`, `orderedItem`, and `createdAt` with **no** `qualityStars`, average, star bars, or count.
@@ -38,28 +38,4 @@ Returns `404 { "error": "shop_not_found" }` when the shop does not exist, has an
 
 ## Small photo copies
 
-Generated with `sharp` (`fit: "inside"`, `withoutEnlargement: true`, EXIF auto-oriented and stripped, WebP, 120 MP input pixel cap, 15 s render timeout):
-
-| Variant | Max edge | WebP quality | Deterministic object key |
-| --- | --- | --- | --- |
-| `thumb` | 400 px | 78 | `<objectKey>.thumb-v1.webp` |
-| `medium` | 1200 px | 82 | `<objectKey>.medium-v1.webp` |
-
-- **On upload:** While `shopProfile.enabled === true`, `POST /files` creates both copies for `catalog_item_photo` and `supplier_shop_image` uploads and records `files.data.photoVariants` when the file becomes `ready`. When `shopProfile` is off, uploads are completely untouched; the backfill covers photos uploaded while the switch was off. Upload responses are unchanged in both states.
-- **Cleanup:** Failed-upload compensation and file retention (`src/file-retention.js`) remove both deterministic variant keys alongside the original object.
-
-### Running the one-time backfill
-
-Dry-run first (reads PostgreSQL only, writes nothing, prints JSON counts):
-
-```bash
-npm run backfill:photo-variants -- --dry-run
-```
-
-Execute against existing ready `catalog_item_photo` and `supplier_shop_image` rows (idempotent and safe to re-run; optional `--limit N` bounds a batch):
-
-```bash
-npm run backfill:photo-variants -- --execute
-```
-
-Files whose `files.data.photoVariants` already matches version 1 and the deterministic variant keys are skipped. Any file that permanently exceeds the 120 MP input pixel limit is marked `skipped_pixel_limit` in `files.data.photoVariants` so subsequent runs (and `--limit N` batches) skip it without retrying, while `GET /shops/:supplierId/profile` falls back to its original signed URL. Each row updates individually without taking the global domain lock, and concurrent `saveStore` writes preserve `photoVariants`. After any roll-forward that follows a rollback to an older binary, re-run `npm run backfill:photo-variants -- --execute` to restore any `photoVariants` descriptors overwritten by the older binary's `saveStore`.
+Copies, their upload behaviour (no longer tied to the `shopProfile` switch), the photo fields and the backfill are documented in `docs/STORAGE_API.md#small-photo-copies`.

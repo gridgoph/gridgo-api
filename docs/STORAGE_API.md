@@ -488,6 +488,102 @@ curl -fsS -X DELETE "$API/files/$FILE_ID" -H "Authorization: Bearer $SUPER_ADMIN
   -H 'Content-Type: application/json' --data '{"reason":"Duplicate upload confirmed during review"}'
 ```
 
+## Small photo copies
+
+Listing photos (`catalog_item_photo`) and shop images (`supplier_shop_image`:
+logo and cover) carry two small WebP copies next to the original object, made
+by `src/photo-variants.js` with `sharp` (EXIF auto-oriented and stripped,
+`fit: "inside"`, never enlarged, 120 MP input pixel cap, 15 s render timeout):
+
+| Copy | Longest edge | WebP quality | Object key | Client cache key |
+| --- | --- | --- | --- | --- |
+| `thumb` | 400 px | 78 | `<objectKey>.thumb-v1.webp` | `<fileId>:thumb-v1` |
+| `medium` | 1200 px | 82 | `<objectKey>.medium-v1.webp` | `<fileId>:medium-v1` |
+
+The descriptor lives in `files.data.photoVariants` (no migration). Object keys
+stay private; clients only ever see signed links and cache keys.
+
+- **On upload.** `POST /files` makes both copies for every JPEG, PNG or WebP
+  upload of those two purposes, whatever the `shopProfile` switch says. At most
+  two renders run at once per API process. A failed render never fails the
+  upload: the file becomes `ready` without copies and the backfill retries it.
+  The upload response is unchanged.
+- **Cleanup.** Failed-upload compensation and file retention delete both copy
+  keys with the original.
+
+### Photo fields on catalogue reads
+
+Every response that runs through the shared catalogue photo decorator
+(`decorateCatalogPhotoUrls`, `src/catalog-photo-urls.js`) adds these fields to
+each signed photo, next to the existing `fileId`, `url`, `downloadUrl` and
+`downloadUrlExpiresAt`:
+
+| Field | Meaning |
+| --- | --- |
+| `thumbUrl` | Signed link to the 400 px copy. Use it for tiles, cards, thumbnails and logos. |
+| `thumbCacheKey` | Stable key for the bytes behind `thumbUrl`. |
+| `mediumUrl` | Signed link to the 1200 px copy. Use it for the listing gallery and full-width photos. |
+| `mediumCacheKey` | Stable key for the bytes behind `mediumUrl`. |
+| `hasSmallCopy` | `true` when the copies exist. |
+
+`downloadUrl` stays the original, for full-screen zoom. All three links are
+signed together and expire at `downloadUrlExpiresAt`.
+
+Until a photo has copies (not backfilled yet, or permanently skipped for its
+pixel count), `thumbUrl` and `mediumUrl` are the original's link and both cache
+keys are the bare `fileId`, the key clients already use for the original. A
+cache key therefore always names exactly the bytes its link returns, and it
+never changes while those bytes stay the same: a file id names one object that
+is never rewritten, and a new copy recipe bumps the `-v1` suffix. GRIDGO stock
+photos (no stored file) get the same links with `hasSmallCopy: false` and
+`null` cache keys. A signing failure leaves the photo stub without any link.
+
+The decorator covers category walls and shop boards (`GET /catalog/shops`,
+`GET /catalog/shops/:id`), catalogue listing and item reads, match
+(`listings`, `otherListings`), carts and quotes (`cart.lines[].listing`), Home
+Featured prints, Express printer cards (`shop.logo`, `shops[].logo`) and the
+client order `logo`. `GET /shops/:supplierId/profile` signs its work photos and
+logo with the same fields (`docs/SHOP_PROFILE_API.md`). Order progress and
+packing photos are order evidence, not listing photos, and get no copies.
+
+### Backfill
+
+`npm run backfill:photo-variants` makes copies for ready rows of both purposes
+that lack them. It is safe on production:
+
+- **Dry run by default.** `--dry-run` reads PostgreSQL only and prints JSON
+  counts, including `eligible` and `eligibleBytes`. `--execute` writes.
+- **Batched.** It reads `files` in keyset pages (`--batch-size N`, default
+  100, oldest first), so memory stays flat whatever the photo count. Each page
+  prints a progress line on stderr.
+- **Resumable.** Each photo commits on its own. Stopping the command (or
+  `--limit N`, which stops after N eligible rows) loses nothing; the next run
+  skips rows that already have copies and continues. Re-running a finished
+  backfill processes nothing.
+- **Pixel-limit rows.** A photo over the 120 MP cap is marked
+  `skipped_pixel_limit` and never retried; reads keep its original link.
+- **Bounded CPU.** One photo at a time, one libvips thread, no libvips cache,
+  lowest scheduling priority (nice 19), and a pause between photos
+  (`--pause-ms N`, default 50).
+- **No domain lock.** Each row update is guarded by its `object_key` and
+  `ready` state, so a file deleted or replaced mid-run is left alone (its new
+  copies are removed), and concurrent domain saves keep `photoVariants`.
+
+It exits non-zero only when a photo failed for a reason that can be retried
+(for example a missing object); `errors` lists those file ids. The report
+carries `elapsedMs` and `msPerProcessedPhoto` for planning.
+
+Measured on the development host (one thread, private MinIO, 60 photos: ten
+13 MP phone photos, forty 1080 × 1440 photos, ten logos): 52 processed in
+9.8 s, about 140 ms per photo, at 85% of one core. At that rate 100 photos
+take about 15 s and 1,000 about 2.5 minutes; allow up to 1 s per photo on a
+slower production core (1,000 photos in under 17 minutes). Run
+`--dry-run` first for the exact count, then `--execute --limit 20` as a pilot
+and read its `msPerProcessedPhoto`.
+
+After any roll-forward that follows a rollback to an older binary, re-run
+`--execute` to restore descriptors the older binary may have overwritten.
+
 ## Retention and daily cleanup
 
 An active member's file selection in an `open` or `checkout_open` Express group
