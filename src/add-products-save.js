@@ -15,8 +15,8 @@
  * reopens the price check while its approved version keeps selling. A
  * Documents or Plans table also writes the listing's Express price rows from
  * the same boxes (S3, src/add-products-express.js); they go live with the
- * listing's approval. Acting on a service's `goLive` (auto-approve), accepted
- * files and staff edits are later releases.
+ * listing's approval. A staff edit (`args.staffEdit`, from
+ * src/add-products-staff.js) passes the same checks and goes live at once.
  *
  * Contract: docs/PRODUCT_TEMPLATES_API.md#saving-a-price-table-v2-body.
  */
@@ -31,6 +31,7 @@ import { startListingReview, listingSnapshot, retainApprovedPhotos } from "./cat
 import { addProductsHolds, changeName, otherPendingChanges } from "./add-products-holds.js";
 import { privilegedAdminMemberships, queueInvalidate } from "./notifications.js";
 import { expressBoxes, expressPricingFromTable, tableExpressFields } from "./add-products-express.js";
+import { addProductsAuditView, staffEditNotice } from "./add-products-staff.js";
 
 export const ADD_PRODUCTS_MAX_PRICES = 200;
 const BODY_FIELDS = ["addProductsServiceId", "supplierServiceId", "expectedVersion", "prices", "unit", "minimumOrder", "rowNames", "readyTime", "files"];
@@ -247,6 +248,18 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
 
   const at = args.now();
   const before = item ? listingSnapshot(store, item) : null;
+  // A staff edit goes live at once, so it never carries a change the table
+  // does not own (photos, Extras, rush, the listing's own files) to approved:
+  // staff decide that review first. An approved listing has nothing pending
+  // (no approved snapshot to compare with), so its photos, Extras and files stay.
+  const staffEdit = args.preview ? null : args.staffEdit || null;
+  const beforeView = staffEdit && item ? addProductsAuditView(store, item) : null;
+  if (staffEdit && item) {
+    const pending = (item.reviewStatus || "approved") === "approved" ? [] : otherPendingChanges(store, item, Boolean(files));
+    if (pending.length)
+      fail("add_products_staff_edit_pending_review", `Decide this listing's pending review first: ${pending.map(changeName).join(", ")}.`, 409,
+        { catalogItemId: item.id, changes: pending });
+  }
   if (!item) {
     const added = (store.catalogItems || []).find((i) => i.supplierId === supplierId && i.templateData?.addProductsServiceId === service.id && !i.templateData?.mergedInto);
     if (added) fail("add_products_service_already_added", "You already added this service. Edit its prices.", 409, { catalogItemId: added.id });
@@ -346,6 +359,7 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     });
   }
   if (files) applyFiles(store, item, files);
+  if (staffEdit) return staffGoLive(store, item, service, args, { at, created: !before, beforeView, reason: staffEdit.reason });
   // Today's template rule: every shop save is price-checked again; an
   // approved version keeps selling until staff decide.
   if (before) {
@@ -379,6 +393,35 @@ export function saveAddProductsTable(store, supplierId, body, args, item = null)
     templateNotice(store, item, args, "template_product_price_check",
       `New prices saved in Add products wait for a price check together with other changes on this product: ${others.map(changeName).join(", ")}.`);
   else templateNotice(store, item, args, "template_product_price_check", "Your product is queued for a price check today. We will tell you when it is live.");
+  return item;
+}
+
+/** A staff save is live at once (CEO Q10): no price check, audited, the shop told why. */
+function staffGoLive(store, item, service, args, { at, created, beforeView, reason }) {
+  if (!created) bumpVersion(item, at);
+  item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: at, staffEdited: true };
+  item.templateData.waitingWith = null;
+  item.approvedSnapshot = null;
+  item.reviewStatus = "approved";
+  item.reviewReason = null;
+  item.reviewedAt = at;
+  item.reviewedBy = args.user.id;
+  retainApprovedPhotos(store, item);
+  args.audit?.(store, {
+    actor: args.user,
+    action: "template_product.staff_edit",
+    entityType: "supplier_catalog_item",
+    entityId: item.id,
+    detail: { reason, supplierId: item.supplierId, addProductsServiceId: service.id, created, version: item.version,
+      before: beforeView, after: addProductsAuditView(store, item) },
+  });
+  staffEditNotice(store, args, {
+    supplierId: item.supplierId,
+    catalogItemId: item.id,
+    title: created ? `GRIDGO added your ${service.name} prices` : `GRIDGO changed your ${service.name} prices`,
+    staffTitle: created ? `GRIDGO added a shop's ${service.name} prices` : `GRIDGO changed a shop's ${service.name} prices`,
+    body: `Reason: ${reason}`,
+  });
   return item;
 }
 

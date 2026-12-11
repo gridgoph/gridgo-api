@@ -56,19 +56,18 @@ changed keeps the explicit value it already holds (for example
 new one. No migration rewrites a stored value. `knockWaitMinutes` and
 `knocksPerClientPerDay` are read by no route yet; the Knock release reads them.
 
-### Knock, Clients waiting and shop profile switches
+### Knock, Clients waiting, shop profile and closed-shop price switches
 
-`GET /settings` carries three release switches, the same for shops and clients:
-`knock: {enabled}`, `clientsWaiting: {enabled}` and `shopProfile: {enabled}`
-(`src/release-switches.js`). Each defaults `false`, and absent on an older
-database means `false`; the projection always sends all three. Super Admin
-writes them through the versioned, reason-required `PATCH /settings`; a partial
-object keeps the stored value, Operations gets `403`, and anything but
-`{enabled: <boolean>}` is `400 invalid_knock_settings`,
-`invalid_clients_waiting_settings` or `invalid_shop_profile_settings`. The
-change is recorded in the usual `settings.operational_update` audit row with
-`previous` and `current`. Nothing reads the switches yet: no route, push or
-behaviour depends on them in this release.
+`GET /settings` carries four release switches, the same for shops and clients:
+`knock: {enabled}`, `clientsWaiting: {enabled}`, `shopProfile: {enabled}` and
+`closedShopPrice: {enabled}` (`src/release-switches.js`). Each defaults `false`,
+and absent on an older database means `false`; the projection always sends all
+four. Super Admin writes them through the versioned, reason-required `PATCH
+/settings`; a partial object keeps the stored value, Operations gets `403`, and
+anything but `{enabled: <boolean>}` is `400 invalid_knock_settings`,
+`invalid_clients_waiting_settings`, `invalid_shop_profile_settings` or
+`invalid_closed_shop_price_settings`. The change is recorded in the usual
+`settings.operational_update` audit row with `previous` and `current`.
 
 ## Settlement
 

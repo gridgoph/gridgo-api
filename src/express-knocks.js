@@ -28,7 +28,7 @@ import { expressFlag } from './add-products-express.js';
 import { isQuoteListing } from './quote-listings.js';
 import { catalogItemBlockers } from './supplier-catalog.js';
 import { createExpressSnapshot, expressLinePrice, expressProductListing, expressShopList } from './express-orders.js';
-import { checkoutBasket, createExpressDraft, expressDraftLines, withClientCatalog } from './order-match-routes.js';
+import { checkoutBasket, checkedArtworkRequest, createExpressDraft, expressDraftLines, withClientCatalog } from './order-match-routes.js';
 import { draftBody } from './express-accept-first.js';
 import { productShownSoon, shopDistance } from './clients-waiting.js';
 import { appendDirectAudit, appendDirectNotifications, loadKnockNotificationStore } from './postgres-store.js';
@@ -727,6 +727,9 @@ export async function acceptShopKnock(database, {
     expressOrder: createExpressSnapshot(origCart, origLines, at),
   };
   const body = draftBody(facts);
+  // The links the client's knock checked (src/server.js) stay on the draft.
+  body.files = body.files.map((file, index) => origLines[index]?.artworkLinks?.length
+    ? { ...file, artworkLinks: structuredClone(origLines[index].artworkLinks) } : file);
   const productType = body.productType || 'documents';
   const location = origCart.fulfillmentMode === 'delivery' && origCart.defaultDropoff ? origCart.defaultDropoff : origCart.expressLocation;
 
@@ -745,6 +748,7 @@ export async function acceptShopKnock(database, {
       shopRows: [shopRow],
       knockPricingSnapshot: Array.isArray(row.pricing_snapshot) ? row.pricing_snapshot : null,
       knockListPriceMinor: expectedListPriceMinor,
+      designLinks: 'draft',
     }).body;
     const knockCart = store.carts.find(c => c.id === draft.cartId);
     const origChoice = (store.voucherCartChoices || []).find(c => c.id === origCart.id);
@@ -758,7 +762,7 @@ export async function acceptShopKnock(database, {
       { looksRight: true, expressConfirmation: draft.confirmation },
       createId,
       at,
-      { method: 'POST', headers: {} },
+      checkedArtworkRequest((store.cartLines || []).filter(line => line.cartId === knockCart.id)),
       { knock: { id: row.id, supplierId: row.supplier_id, sourceCartId: origCart.id } },
     );
     return store.orders.find(o => o.id === result.order.id);

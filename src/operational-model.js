@@ -7,7 +7,9 @@ import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpress
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
+import { bigOrdersSettings, validateBigOrdersSettings, publicBigOrderFor } from './big-orders-settings.js';
 import { releaseSwitches, validateReleaseSwitches } from './release-switches.js';
+import { validInviteLinkBaseUrl } from './invite-link.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
@@ -290,6 +292,7 @@ export function defaultOperationalSettings() {
     supplierVerification: verificationSettings(),
     supplierOnboarding: supplierOnboardingSettings(),
     addProducts: addProductsSettings(),
+    bigOrders: bigOrdersSettings(),
     /** Knock, Clients waiting and shop profile release switches (api#583), all off. */
     ...releaseSwitches(),
     areaPriceGuides: [],
@@ -297,6 +300,7 @@ export function defaultOperationalSettings() {
     foundingTesterLaunchAt: null,
     testerMonthlyBudgetMinor: null,
     testerSignupFormUrlTemplate: null,
+    inviteLinkBaseUrl: null,
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
@@ -387,6 +391,7 @@ export function validateOperationalSettings(settings) {
   }
   validateSupplierOnboardingSettings(settings);
   validateAddProductsSettings(settings);
+  validateBigOrdersSettings(settings);
   validateReleaseSwitches(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
@@ -518,6 +523,9 @@ export function validateOperationalSettings(settings) {
         && parsed.search.includes('{code}');
     } catch { valid = false; }
     if (!valid) fail(400, 'invalid_tester_signup_form_url', 'Use an HTTPS form URL with one {code} query placeholder, or null.');
+  }
+  if (settings?.inviteLinkBaseUrl != null && !validInviteLinkBaseUrl(settings.inviteLinkBaseUrl)) {
+    fail(400, 'invalid_invite_link_base_url', 'Use an HTTPS address without a code, credentials or #fragment, or null.');
   }
   const downpaymentPercent = settings?.downpaymentPercent;
   if (settings?.savedFilesLimitBytes !== undefined
@@ -1352,6 +1360,9 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.logo;
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
+  delete publicRecord.bigOrder;
+  const projectedBigOrder = publicBigOrderFor(order, user);
+  if (projectedBigOrder) publicRecord.bigOrder = projectedBigOrder;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
   if(order.orderType === "express") publicRecord.expressOrder = publicExpress(order,user);
   delete publicRecord.actions;

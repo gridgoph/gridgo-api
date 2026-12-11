@@ -8,6 +8,8 @@ import { tooManyRequests } from "./support-rate-limit.js";
 
 const MAX_URL = 2000;
 const URL_FORMATS = new Set(["canva_link", "google_drive", "dropbox", "we_transfer", "other_link"]);
+/** Express document listings name file types only; an Express line takes every design-link format beside its file. */
+export const EXPRESS_LINK_FORMATS = Object.freeze([...URL_FORMATS].map(code => Object.freeze({ code, inputKind: "url", active: true })));
 const CANVA_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const MAX_BYTES = 64 * 1024;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);

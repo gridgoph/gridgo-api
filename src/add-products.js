@@ -576,6 +576,7 @@ const SERVICES = [
   open({
     id: "ap_document_printing", subcategoryCode: "document_printing", sortOrder: 10,
     name: "Document printing", subtitle: "A4, Short, Long, A3 · B&W or colour", symbol: "document", express: "documents",
+    bigOrderLimit: { quantity: 1000, unit: "pages" },
     table: {
       title: "Your base prices",
       subtitle: "Price per page, whole pesos. Leave a box empty if you don't print it.",
@@ -627,6 +628,7 @@ const SERVICES = [
   open({
     id: "ap_flyers", subcategoryCode: "flyers", sortOrder: 110,
     name: "Flyers", subtitle: "A6 to A4, one or two sides", symbol: "flyer",
+    bigOrderLimit: { quantity: 1000, unit: "pcs" },
     table: {
       title: "Your base prices",
       subtitle: "Full colour, whole pesos. Leave a box empty if you don't make it.",
@@ -642,6 +644,7 @@ const SERVICES = [
   open({
     id: "ap_brochures", subcategoryCode: "brochures", sortOrder: 120,
     name: "Brochures", subtitle: "Bi-fold, tri-fold, company profile", symbol: "brochure",
+    bigOrderLimit: { quantity: 1000, unit: "pcs" },
     table: {
       title: "Your base prices",
       subtitle: "A4, full colour both sides. Folding included. Leave a box empty if you don't make it.",
@@ -657,6 +660,7 @@ const SERVICES = [
   open({
     id: "ap_stickers", subcategoryCode: "stickers_packaging_labels", sortOrder: 130,
     name: "Stickers & labels", subtitle: "Sheets, vinyl, die-cut", symbol: "sticker",
+    bigOrderLimit: { quantity: 1000, unit: "pcs" },
     tabs: [
       { key: "per_sheet", label: "Per sheet", hint: "fixed price", status: "open" },
       {
@@ -687,6 +691,7 @@ const SERVICES = [
   open({
     id: "ap_business_cards", subcategoryCode: "business_cards", sortOrder: 140,
     name: "Business cards", subtitle: "Standard, matte, glossy, textured", symbol: "business_card",
+    bigOrderLimit: { quantity: 500, unit: "pcs" },
     table: {
       title: "Your base prices",
       subtitle: "Whole pesos. Leave a box empty if you don't make it.",
@@ -706,6 +711,7 @@ const SERVICES = [
     // Express engine reads (plan B13).
     id: "ap_plans", subcategoryCode: "blueprint_cad_plotting", sortOrder: 210,
     name: "Plans", subtitle: "Whiteprint, Blueprint", symbol: "plans", express: "plans",
+    bigOrderLimit: { quantity: 100, unit: "sheets" },
     table: {
       title: "Your base prices",
       subtitle: "Price per sheet, whole pesos. Leave a box empty if you don't make it.",
@@ -736,9 +742,10 @@ const SERVICES = [
     goLive: "auto",
   }),
   open({
-    // Rows from report 7C573DCD's later screen (plan B14).
+    // Rows and columns from report 7C573DCD (gridgo-api#562, supplier#347).
     id: "ap_shirts", subcategoryCode: "custom_apparel", sortOrder: 310,
     name: "Shirts", subtitle: "Plain, sport, office", symbol: "shirt",
+    bigOrderLimit: { quantity: 50, unit: "pcs" },
     table: {
       title: "Your base prices",
       subtitle: "Price per shirt, shirt and full colour print included. Leave a box empty if you don't make it.",
@@ -754,6 +761,8 @@ const SERVICES = [
     minimumOrder: { default: 1, word: "shirts", hint: "Smallest order you take" },
     readyChips: { choices: ["next_day", "2_3_days", "4_7_days"], default: "4_7_days" },
   }),
+  // Report 7C573DCD (gridgo-api#562): Jackets stay SOON under Corporate & Event Merchandise.
+  soon("ap_jackets", "custom_apparel", 320, "Jackets", "Hoodies, windbreakers, varsity", "jacket"),
 ];
 
 /**

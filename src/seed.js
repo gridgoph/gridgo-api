@@ -80,7 +80,7 @@ export async function seedReferenceData(database) {
     // Every service a staff save ever touched, read straight from the audit
     // log rather than from whatever part of it the store holds.
     const staffSaved = new Set((await database.query(
-      "SELECT DISTINCT entity_id FROM audit_log WHERE action = 'add_products_service.save' AND entity_type = 'add_products_service'",
+      "SELECT DISTINCT entity_id FROM audit_log WHERE action IN ('add_products_service.save', 'add_products_service.big_order_limit_update') AND entity_type = 'add_products_service'",
     )).rows.map((r) => r.entity_id));
     const addProductsServices = reviseAddProductsServices(store.addProductsServices, services, { staffSaved });
     appendMissing(store.addProductsServices, services.map((s) => ({ ...s, seededVersion: s.version })), "id");

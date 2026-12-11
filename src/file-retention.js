@@ -1,4 +1,5 @@
 import { isPreviewDocument, previewObjectKey, expressPreviewPageCount } from './artwork-preview.js';
+import { PHOTO_VARIANT_PURPOSES, deletePhotoVariants } from './photo-variants.js';
 import { DOCX_CONTENT_TYPE } from './docx.js';
 import { invalidateRiderDocumentsForFile, markFileDeleted } from './attachments.js';
 import { assertEarlyFileDeletion, fileRelationships, retentionDecision, isSavedArtwork } from './file-retention-policy.js';
@@ -44,6 +45,9 @@ export function createFileRetention({ database, load, save, storage, enabled = f
       if (file.objectKey && (isPreviewDocument(file) || (file.purpose === 'artwork' && file.detectedContentType === DOCX_CONTENT_TYPE))) {
         await storage.deleteObject(previewObjectKey(file.objectKey));
         for (let page=2; page<=expressPreviewPageCount(file); page++) await storage.deleteObject(previewObjectKey(file.objectKey,page));
+      }
+      if (file.objectKey && (PHOTO_VARIANT_PURPOSES.includes(file.purpose) || file.photoVariants)) {
+        await deletePhotoVariants(storage, file.objectKey);
       }
       if (file.objectKey) await storage.deleteObject(file.objectKey);
       markFileDeleted(file, now());

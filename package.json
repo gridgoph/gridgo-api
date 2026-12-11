@@ -13,9 +13,11 @@
     "seed:dev": "node --env-file-if-exists=.env src/seed-dev.js",
     "bootstrap-admin": "node --env-file-if-exists=.env src/bootstrap-admin.js",
     "backfill:last-sign-ins": "node --env-file-if-exists=.env src/backfill-last-sign-ins-cli.js",
+    "backfill:photo-variants": "node --env-file-if-exists=.env src/photo-variants-backfill-cli.js",
     "backfill:service-stops": "node --env-file-if-exists=.env src/service-stop-backfill-cli.js",
     "files:retention": "node --env-file-if-exists=.env src/file-retention-cli.js",
     "production:correct": "node --env-file-if-exists=.env scripts/correct-production-time.mjs",
+    "referrals:map": "node --env-file-if-exists=.env src/referral-mapping-cli.js",
     "review-data:set": "node --env-file-if-exists=.env src/review-data-cli.js"
   },
   "engines": {
@@ -27,6 +29,7 @@
     "node-pg-migrate": "^8.0.3",
     "nodemailer": "10.0.13",
     "pg": "^8.16.3",
+    "sharp": "0.35.6",
     "web-push": "3.6.7"
   },
   "overrides": {
