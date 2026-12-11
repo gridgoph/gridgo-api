@@ -39,6 +39,8 @@ import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup 
 import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
+import { bigOrdersSettings } from './big-orders-settings.js';
+import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
   PHOTO_VARIANT_PURPOSES,
@@ -1304,6 +1306,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     homePrinter: homeSettings(settings),
     shopMoney: shopMoneySettings(settings),
     addProducts: projectedAddProductsSwitch(settings, user),
+    bigOrders: bigOrdersSettings(settings),
     ...releaseSwitches(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
     riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
@@ -3840,7 +3843,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements', '/ops/big-orders'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -4430,6 +4433,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (clientsWaitingResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, clientsWaitingResponse.status, clientsWaitingResponse.body);
+    }
+    const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });
+    if (bigOrdersResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (bigOrdersResponse.mutated) await save(store);
+      return send(res, bigOrdersResponse.status, bigOrdersResponse.body);
     }
     const groupResponse=await routeExpressGroups({req,url,store,user,readBody,id,now,database});
     if(groupResponse){
@@ -5517,6 +5526,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? (body.addProducts && typeof body.addProducts === "object" && !Array.isArray(body.addProducts)
             ? (({ shopFlowEnabled: _shopFlow, ...sent }) => ({ ...addProductsSettings(store.settings), ...sent }))(body.addProducts) : body.addProducts)
           : addProductsSettings(store.settings),
+        bigOrders: Object.hasOwn(body,"bigOrders")
+          ? (body.bigOrders && typeof body.bigOrders === "object" && !Array.isArray(body.bigOrders)
+            ? { ...bigOrdersSettings(store.settings), ...body.bigOrders } : body.bigOrders)
+          : bigOrdersSettings(store.settings),
         // Knock, Clients waiting and shop profile switches; a partial object keeps the stored value.
         ...nextReleaseSwitches(store.settings, body),
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
@@ -5649,6 +5662,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
           entityType: "settings",
           entityId: "addProducts",
           detail: { previous: addProductsSettings(previous), current: store.settings.addProducts },
+          reason,
+        });
+      }
+      if (JSON.stringify(bigOrdersSettings(previous)) !== JSON.stringify(store.settings.bigOrders)) {
+        audit(store, {
+          actor: user,
+          action: "settings.big_orders_update",
+          entityType: "settings",
+          entityId: "bigOrders",
+          detail: { previous: bigOrdersSettings(previous), current: store.settings.bigOrders },
           reason,
         });
       }
