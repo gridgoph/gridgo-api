@@ -84,7 +84,7 @@ test("starting per-product bigOrderLimit values and Shirts/Jackets catalog rows 
   assert.deepEqual(byId("ap_flyers").bigOrderLimit, { quantity: 1000, unit: "pcs" });
   assert.deepEqual(byId("ap_brochures").bigOrderLimit, { quantity: 1000, unit: "pcs" });
   assert.deepEqual(byId("ap_stickers").bigOrderLimit, { quantity: 1000, unit: "pcs" });
-  assert.deepEqual(byId("ap_business_cards").bigOrderLimit, { quantity: 500, unit: "pcs" });
+  assert.deepEqual(byId("ap_business_cards").bigOrderLimit, { quantity: 1000, unit: "pcs" });
   assert.deepEqual(byId("ap_shirts").bigOrderLimit, { quantity: 50, unit: "pcs" });
   assert.deepEqual(byId("ap_document_printing").bigOrderLimit, { quantity: 1000, unit: "pages" });
   assert.deepEqual(byId("ap_plans").bigOrderLimit, { quantity: 100, unit: "sheets" });
@@ -120,7 +120,7 @@ test("starting per-product bigOrderLimit values and Shirts/Jackets catalog rows 
   }
 });
 
-test("evaluateBigOrder respects the release switch, strictly-above threshold, package units, page counts, and multi-line totals", () => {
+test("evaluateBigOrder respects the release switch, at-or-above threshold, package units, page counts, and multi-line totals", () => {
   const off = setup({ enabled: false });
   assert.deepEqual(
     evaluateBigOrder(off, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_unit" }, line: { quantity: 5000 } }]),
@@ -130,11 +130,12 @@ test("evaluateBigOrder respects the release switch, strictly-above threshold, pa
 
   const s = setup({ enabled: true });
 
-  // Boundary: exact limit is NOT a big order; +1 IS a big order
-  assert.equal(
-    evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_unit" }, line: { quantity: 1000 } }]).isBigOrder,
-    false,
-  );
+  // Boundary (gridgo-api#562, 11 Dec 2026): limit - 1 is NOT a big order; the limit itself and limit + 1 ARE
+  const flyers = (quantity) => evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_unit" }, line: { quantity } }]);
+  assert.equal(flyers(999).isBigOrder, false);
+  assert.equal(flyers(1000).isBigOrder, true);
+  assert.equal(flyers(1000).triggers[0].orderedQuantity, 1000);
+  assert.equal(flyers(1001).isBigOrder, true);
   const flyersOver = evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_unit" }, line: { quantity: 1001 } }]);
   assert.equal(flyersOver.isBigOrder, true);
   assert.deepEqual(flyersOver.triggers, [{
@@ -161,14 +162,14 @@ test("evaluateBigOrder respects the release switch, strictly-above threshold, pa
     1000,
   );
   assert.equal(
-    evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_package", packageQty: 100 }, line: { quantity: 10 } }]).isBigOrder,
+    evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_package", packageQty: 100 }, line: { quantity: 9 } }]).isBigOrder,
     false,
   );
   assert.equal(
-    evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_package", packageQty: 100 }, line: { quantity: 11 } }]).isBigOrder,
+    evaluateBigOrder(s, [{ item: { subcategoryCode: "flyers", pricingUnit: "per_package", packageQty: 100 }, line: { quantity: 10 } }]).isBigOrder,
     true,
   );
-  // Shirts: 4 dozens = 48 <= 50 (not big); 5 dozens = 60 > 50 (big)
+  // Shirts: 4 dozens = 48 < 50 (not big); 5 dozens = 60 >= 50 (big)
   assert.equal(
     evaluateBigOrder(s, [{ item: { subcategoryCode: "custom_apparel", pricingUnit: "per_package", packageQty: 12 }, line: { quantity: 4 } }]).isBigOrder,
     false,
@@ -180,7 +181,7 @@ test("evaluateBigOrder respects the release switch, strictly-above threshold, pa
 
   // Express Documents (1,000 pages) & Plans (100 sheets) multiply printed pages/sheets by copies
   assert.equal(
-    evaluateBigOrder(s, [{ item: { subcategoryCode: "document_printing", pricingUnit: "per_page" }, line: { quantity: 10, documentPages: { printed: 100 }, expressPrint: { productType: "documents" } } }]).isBigOrder,
+    evaluateBigOrder(s, [{ item: { subcategoryCode: "document_printing", pricingUnit: "per_page" }, line: { quantity: 9, documentPages: { printed: 100 }, expressPrint: { productType: "documents" } } }]).isBigOrder,
     false,
   );
   const docsOver = evaluateBigOrder(s, [{ item: { subcategoryCode: "document_printing", pricingUnit: "per_page" }, line: { quantity: 11, documentPages: { printed: 100 }, expressPrint: { productType: "documents" } } }]);

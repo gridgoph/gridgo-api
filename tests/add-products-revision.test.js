@@ -91,7 +91,14 @@ test("the earlier-seed fingerprints cover S1 and revision 2 rows", () => {
   for (const service of S1) {
     assert.deepEqual(
       ADD_PRODUCTS_EARLIER_SEEDS[service.id],
-      [addProductsServiceFingerprint(service), addProductsServiceFingerprint(byId(R2, service.id))],
+      [
+        addProductsServiceFingerprint(service),
+        addProductsServiceFingerprint(byId(R2, service.id)),
+        // Revision 3 (gridgo-api#562) seeded Business cards at 500 pcs; revision 4 raises it to 1,000.
+        ...(service.id === "ap_business_cards"
+          ? [addProductsServiceFingerprint({ ...byId(seeded(), service.id), bigOrderLimit: { quantity: 500, unit: "pcs" } })]
+          : []),
+      ],
       service.id,
     );
   }
@@ -104,6 +111,26 @@ test("the earlier-seed fingerprints cover S1 and revision 2 rows", () => {
     r2Report.updated.map((u) => u.id),
     ["ap_document_printing", "ap_flyers", "ap_brochures", "ap_stickers", "ap_business_cards", "ap_plans", "ap_shirts"],
   );
+  // Revision 3 rows as production holds them: only a seed-owned Business cards
+  // row still at 500 pcs moves to 1,000; a staff-edited limit and every other
+  // product are left exactly as they are.
+  const r3 = () => seeded().map((s) => ({
+    ...s,
+    ...(s.id === "ap_business_cards" ? { bigOrderLimit: { quantity: 500, unit: "pcs" } } : {}),
+    version: 3,
+    seededVersion: 3,
+  }));
+  const r3Stored = r3();
+  const r3Report = reviseAddProductsServices(r3Stored, seeded());
+  assert.deepEqual(r3Report, { updated: [{ id: "ap_business_cards", fromVersion: 3, toVersion: 4 }], skipped: [] });
+  assert.deepEqual(byId(r3Stored, "ap_business_cards").bigOrderLimit, { quantity: 1000, unit: "pcs" });
+  assert.deepEqual(r3Stored.filter((s) => s.id !== "ap_business_cards"), r3().filter((s) => s.id !== "ap_business_cards"));
+  const staffEdited = r3();
+  const cards = byId(staffEdited, "ap_business_cards");
+  Object.assign(cards, { bigOrderLimit: { quantity: 700, unit: "pcs" }, version: 4, seededVersion: null });
+  const staffReport = reviseAddProductsServices(staffEdited, seeded());
+  assert.deepEqual(staffReport, { updated: [], skipped: [{ id: "ap_business_cards", version: 4 }] });
+  assert.deepEqual(cards.bigOrderLimit, { quantity: 700, unit: "pcs" });
   // Order of keys and the version number do not matter; content does.
   const docs = byId(S1, "ap_document_printing");
   const reordered = Object.fromEntries(Object.entries(docs).reverse());

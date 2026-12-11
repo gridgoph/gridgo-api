@@ -2139,9 +2139,17 @@ A lower price applies at once, with no Agree or Disagree:
   that commits before the lower price applies the card first. The lower price
   then applies against the agreed price.
 - In the unpaid Pay window (`awaiting_initial_payment`, accepted, before
-  `payBy`), it lowers the amount due. `payBy` does not move. This includes an
-  order the shop accepted directly and an order whose card was agreed. No
-  discussion is needed.
+  `payBy`), it lowers the amount due and restarts the Pay window: `payBy`
+  becomes the time of the lower price plus the full five-minute window, so the
+  client has a fair chance to pay the new amount. `payment.options.payBy`
+  follows it, the expiry sweep uses the new `payBy`, and a receipt after the old
+  deadline but before the new one is accepted. Each lower price restarts it
+  again. The `priceChanges` row and the `express.price_lowered` audit detail
+  record `previousPayBy` and `payBy`, and the order timeline gets a "Pay window
+  restarted" line. This includes an order the shop accepted directly and an
+  order whose card was agreed. No discussion is needed. (A lower price in an
+  open discussion, or an agreed higher card, is the acceptance itself and
+  already opens a fresh window at that moment.)
 - A shop can lower the price any number of times. A lower price never uses the
   one card. In the Pay window there is no discussion, so a price at or above
   the price in force is refused with `409 express_price_discussion_closed`.

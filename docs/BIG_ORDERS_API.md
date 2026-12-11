@@ -28,7 +28,10 @@ absent on older databases means off).
 
 Limits live on `add_products_services.data.bigOrderLimit` as `null | { quantity, unit }`.
 Catalogue revision 3 seeds the starting values from issue #562 (preserving any service
-saved by staff):
+saved by staff). Revision 4 (decided 11 December 2026) raises only Business cards from
+`500 pcs` to `1,000 pcs` (500 is a standard box): `npm run seed` rewrites a Business cards
+row only while it still equals a seeded definition and no staff save touched it, so an
+Admin-edited limit is kept. Every other product is unchanged:
 
 | Service | Subcategory | Starting limit |
 | --- | --- | --- |
@@ -37,7 +40,7 @@ saved by staff):
 | Flyers (`ap_flyers`) | `flyers` | `1,000 pcs` |
 | Brochures (`ap_brochures`) | `brochures` | `1,000 pcs` |
 | Stickers & labels (`ap_stickers`) | `stickers_packaging_labels` | `1,000 pcs` |
-| Business cards (`ap_business_cards`) | `business_cards` | `500 pcs` |
+| Business cards (`ap_business_cards`) | `business_cards` | `1,000 pcs` |
 | Shirts (`ap_shirts`) | `custom_apparel` | `50 pcs` |
 
 Other services (including ID photos and `soon` services such as Jackets) start with `null`.
@@ -70,7 +73,8 @@ active `add_products_services` limits:
 - `per_package` listings multiply ordered packs by `packageQty`.
 - Other listings use `line.quantity`.
 - Multiple lines of the same service in one order are summed before comparison.
-- A product triggers when `orderedQuantity > bigOrderLimit.quantity`.
+- A product triggers when its ordered quantity is at or above the limit
+  (`orderedQuantity >= bigOrderLimit.quantity`).
 
 When one or more products trigger, checkout snapshots `order.bigOrder` onto `orders.data`:
 `{ version: 1, flaggedAt, status: "pending_review", triggers, assignedAdminId: null, assignedAt: null, notes: [], shopNotes: null, decision: null, history: [], updatedAt }`.

@@ -170,21 +170,24 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
   assert.equal(enabledRes.status, 200, JSON.stringify(enabledRes.body));
   assert.deepEqual(enabledRes.body.settings.bigOrders, { enabled: true });
 
-  // 5. With switch ON: client limits & check work, at-limit order is NOT flagged, above-limit order IS flagged
+  // 5. With switch ON: client limits & check work, below-limit order is NOT flagged, at-limit and above-limit are big orders
   const clientLimits = await api("client", "GET", "/me/big-order-limits");
   assert.equal(clientLimits.status, 200);
   assert.deepEqual(clientLimits.body.limits.find((l) => l.serviceId === "ap_flyers").bigOrderLimit, { quantity: 800, unit: "pcs" });
 
+  const checkBelow = await api("client", "POST", "/me/big-order-limits/check", { serviceId: "ap_flyers", quantity: 799 });
+  assert.equal(checkBelow.status, 200);
+  assert.equal(checkBelow.body.isBigOrder, false);
   const checkAt = await api("client", "POST", "/me/big-order-limits/check", { serviceId: "ap_flyers", quantity: 800 });
   assert.equal(checkAt.status, 200);
-  assert.equal(checkAt.body.isBigOrder, false);
+  assert.equal(checkAt.body.isBigOrder, true);
   const checkOver = await api("client", "POST", "/me/big-order-limits/check", { serviceId: "ap_flyers", quantity: 801 });
   assert.equal(checkOver.status, 200);
   assert.equal(checkOver.body.isBigOrder, true);
 
-  const normalOrder = await checkoutFlyers(api, { quantity: 800 });
+  const normalOrder = await checkoutFlyers(api, { quantity: 799 });
   assert.equal(normalOrder.status, 201, JSON.stringify(normalOrder.body));
-  assert.equal("bigOrder" in normalOrder.body.order, false, "order at exact limit is not flagged");
+  assert.equal("bigOrder" in normalOrder.body.order, false, "order below the limit is not flagged");
 
   const bigOrderCheckout = await checkoutFlyers(api, { quantity: 900 });
   assert.equal(bigOrderCheckout.status, 201, JSON.stringify(bigOrderCheckout.body));

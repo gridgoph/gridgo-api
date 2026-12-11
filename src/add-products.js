@@ -691,7 +691,7 @@ const SERVICES = [
   open({
     id: "ap_business_cards", subcategoryCode: "business_cards", sortOrder: 140,
     name: "Business cards", subtitle: "Standard, matte, glossy, textured", symbol: "business_card",
-    bigOrderLimit: { quantity: 500, unit: "pcs" },
+    bigOrderLimit: { quantity: 1000, unit: "pcs" },
     table: {
       title: "Your base prices",
       subtitle: "Whole pesos. Leave a box empty if you don't make it.",
