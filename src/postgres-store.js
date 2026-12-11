@@ -29,6 +29,7 @@ import { isTestOperationsUser, testOperationsView } from './test-operations.js';
 import { identityHasMembership, selectActorRole } from './authorization-context.js';
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { testerProgramTables, emptyTesterProgram, testerProgramRows, loadTesterProgramRows } from './tester-program-store.js';
+import { referralTable, emptyReferralStore, referralRows, loadReferralRows } from './referral-store.js';
 import { foundingTesterTable, foundingTesterRows, loadFoundingTesterRows } from './founding-tester-store.js';
 import { enforceReviewData, labelReviewNotifications, reviewReportView, reviewCatalogView, shopMapCatalogView } from './review-data.js';
 import { performanceTable, performanceRows, loadPerformanceRows } from './supplier-performance-store.js';
@@ -167,6 +168,7 @@ const TABLES = [
   ...sharingTables,
   foundingTesterTable,
   ...testerProgramTables,
+  referralTable,
   ...checkoutExitTables,
   supplierInvoiceTable,
   { name: "supplier_catalog_item_photos", keys: ["catalog_item_id", "file_id"], columns: ["catalog_item_id", "file_id", "sort_order", "alt_text", "created_at"] },
@@ -211,6 +213,7 @@ export function emptyStore() {
     surveyLaunchedAt: null,
     foundingTesters: [],
     ...emptyTesterProgram(),
+    ...emptyReferralStore(),
     supplierPerformanceLaunchedAt: null,
     supplierPerformanceEvents: [],
     version: 3,
@@ -308,6 +311,7 @@ function rowsFromStore(store) {
   sharingRows(store, rows);
   foundingTesterRows(store, rows);
   testerProgramRows(store, rows);
+  referralRows(store, rows);
   checkoutExitRows(store, rows);
   quoteRequestRows(store, rows);
   supplierInvoiceRows(store, rows);
@@ -4145,6 +4149,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   loadSharingRows(store, loaded);
   loadFoundingTesterRows(store, loaded);
   loadTesterProgramRows(store, loaded);
+  loadReferralRows(store, loaded);
   loadCheckoutExitRows(store, loaded);
   loadQuoteRequestRows(store, loaded);
   loadSupplierInvoiceRows(store, loaded);

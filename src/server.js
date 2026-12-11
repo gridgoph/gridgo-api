@@ -97,6 +97,8 @@ import { shopMembershipsFor, selectedShop, assertActiveShop, shopSummary, staffR
 import { STAFF_LIST_PAGE, staffListPlan, staffPageRequested, staffPageBody } from './staff-list-pages.js';
 import { ORDER_REMOVAL_ROUTE, removeOrder, activeOrderSql } from './order-removal.js';
 import { routeTesterProgram } from './tester-program-routes.js';
+import { routeReferrals } from './referral-routes.js';
+import { reconcileReferrals } from './referrals.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { routeQuoteRequests, expireQuoteRequests, quoteValidityDays, quoteSaveError } from "./quote-requests.js";
 import { matchTesterInvites, reconcileTesterInvite, publicTesterInvites } from './tester-invites.js';
@@ -760,6 +762,9 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
       }
     }
   }
+  // Invite a friend (api#596): a friend's first confirmed payment awards both
+  // vouchers. Scoped saves skip it; the one-second upkeep probe catches those.
+  if (!scope) reconcileReferrals(store, { id, at: now() });
   const before = new Map((originalDomainStore(store)?.orders || []).map(order => [order.id, order]));
   if (scope) await assertStoredOrderPaymentGuards(database);
   for (const order of maintenance.orders || []) {
@@ -1301,6 +1306,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     foundingTesterLaunchAt: rest.foundingTesterLaunchAt ?? null,
     testerMonthlyBudgetMinor: rest.testerMonthlyBudgetMinor ?? null,
     testerSignupFormUrlTemplate: rest.testerSignupFormUrlTemplate ?? null,
+    inviteLinkBaseUrl: rest.inviteLinkBaseUrl ?? null,
     colourDetection: colourSettings(settings),
     operatingHours: operatingHours(settings),
     homePrinter: homeSettings(settings),
@@ -3880,6 +3886,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
+    const referralResponse = await routeReferrals({ req, url, store, user, readBody, now, id });
+    if (referralResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (referralResponse.mutated) await save(store);
+      return send(res, referralResponse.status, referralResponse.body);
+    }
     const testerResponse = await routeTesterProgram({ req, url, store, user, readBody, now, id });
     if (testerResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
@@ -5549,6 +5561,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? body.riderPacksMinimumBuilds : riderPacksMinimumBuilds(store.settings),
         testerMonthlyBudgetMinor: Object.hasOwn(body, 'testerMonthlyBudgetMinor') ? body.testerMonthlyBudgetMinor : (store.settings.testerMonthlyBudgetMinor ?? null),
         testerSignupFormUrlTemplate: Object.hasOwn(body, 'testerSignupFormUrlTemplate') ? body.testerSignupFormUrlTemplate : (store.settings.testerSignupFormUrlTemplate ?? null),
+        inviteLinkBaseUrl: Object.hasOwn(body, 'inviteLinkBaseUrl') ? body.inviteLinkBaseUrl : (store.settings.inviteLinkBaseUrl ?? null),
         foundingTesterLaunchAt: Object.hasOwn(body, 'foundingTesterLaunchAt') ? body.foundingTesterLaunchAt : (store.settings.foundingTesterLaunchAt ?? null),
         ...nextFeeSettings(store.settings, body, store.version + 1, now()),
         orderChatCloseAfterPickupHours: Object.hasOwn(body, 'orderChatCloseAfterPickupHours') ? body.orderChatCloseAfterPickupHours : (store.settings.orderChatCloseAfterPickupHours ?? 24),

@@ -9,6 +9,7 @@ import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from '
 import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings, validateBigOrdersSettings, publicBigOrderFor } from './big-orders-settings.js';
 import { releaseSwitches, validateReleaseSwitches } from './release-switches.js';
+import { validInviteLinkBaseUrl } from './invite-link.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
@@ -299,6 +300,7 @@ export function defaultOperationalSettings() {
     foundingTesterLaunchAt: null,
     testerMonthlyBudgetMinor: null,
     testerSignupFormUrlTemplate: null,
+    inviteLinkBaseUrl: null,
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
@@ -521,6 +523,9 @@ export function validateOperationalSettings(settings) {
         && parsed.search.includes('{code}');
     } catch { valid = false; }
     if (!valid) fail(400, 'invalid_tester_signup_form_url', 'Use an HTTPS form URL with one {code} query placeholder, or null.');
+  }
+  if (settings?.inviteLinkBaseUrl != null && !validInviteLinkBaseUrl(settings.inviteLinkBaseUrl)) {
+    fail(400, 'invalid_invite_link_base_url', 'Use an HTTPS address without a code, credentials or #fragment, or null.');
   }
   const downpaymentPercent = settings?.downpaymentPercent;
   if (settings?.savedFilesLimitBytes !== undefined

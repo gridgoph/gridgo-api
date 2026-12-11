@@ -140,7 +140,7 @@ export function restoreVoucherForRefund(store, order, { id, at, actorId, clientC
   voucherEvent(store, voucher, clientCaused ? 'client_fault' : 'no_fault', { id, at, actorId, reason, orderId: order.id });
   // One wallet item: restore only once all benefiting groups have a no-fault remedy.
   if (redemption.data.orderIds.every(orderId => redemption.data.refundDecisions[orderId]?.clientCaused === false)
-    && !expired(voucher.expiresAt, at) && voucher.status === 'used' && !voucher.data.testerRewardVoided) {
+    && !expired(voucher.expiresAt, at) && voucher.status === 'used' && !voucher.data.testerRewardVoided && !voucher.data.referralCancelled) {
     voucher.status = 'available'; redemption.status = 'restored';
     voucherEvent(store, voucher, 'restored', { id, at, actorId, reason, amountMinor: -redemption.amountMinor, redemptionId: redemption.id });
   }
