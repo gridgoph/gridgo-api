@@ -259,6 +259,12 @@ test('tier-price signup keeps the client membership, requires QR and hours, then
  assert.deepEqual(standard.find(i=>i.name==='A4 Colour documents').expressPricing.a4,{bw:200,light:500,full:900});
  assert.ok(state.catalogItems.filter(i=>i.supplierId==='client'&&!i.signupDocumentStandard).every(i=>i.reviewStatus==='pending'));
  const readiness=ok(await second('client','GET','/me/supplier-readiness',null,supplier));assert.equal(readiness.operational.ready,true);
+ // The board list reads the same signup-standard flag as the single read, so it asks for no photo either.
+ const board=ok(await second('client','GET','/me/catalog-items',null,supplier)).items;
+ for(const item of standard){
+  const listed=board.find(i=>i.id===item.id),single=ok(await second('client','GET',`/me/catalog-items/${item.id}`,null,supplier)).item;
+  assert.equal(listed.blockers.includes('photo'),false,item.name);assert.deepEqual(listed.blockers,single.blockers,item.name);
+ }
  const map=ok(await second('other','GET','/express/shops?lat=7.06&lng=125.6&fulfillmentMode=pickup'));
  assert.ok(map.shops.some(s=>s.supplierId==='client'&&s.name==='Copper Print Studio'));
  const print=ok(await second('other','POST','/express/drafts',{supplierId:'client',location:{lat:7.06,lng:125.6},fulfillmentMode:'pickup',files:[{catalogItemId:standard.find(i=>i.name==='A4 B&W documents').id,fileId:'onboard_art',copies:1,colour:'bw',paper:'a4',sides:'one',layout:'fit_to_paper',acceptedWarnings:[]}]}));
