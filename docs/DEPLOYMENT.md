@@ -100,6 +100,10 @@ CLERK_WEBHOOK_SIGNING_SECRET=whsec_<production signing secret>
 MINIO_ACCESS_KEY=<bucket user>
 MINIO_SECRET_KEY=<bucket secret>
 
+# Optional. Enable only when the edge respects origin cache headers and
+# revalidates on every reuse. See docs/STORAGE_API.md, Revalidated public catalogue photos.
+# GRIDGO_CATALOG_MEDIA_ORIGIN=https://gridgo-api.talasora.com
+
 # Optional public support desk (landing /support). Firstmate installs these
 # after the API merge; they are not required to boot. Never put EMAIL_* in a
 # VITE_* or public payload. The desk signs in with Clerk: the landing origin
@@ -360,11 +364,15 @@ The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.
 It generates a UUID for missing or invalid values. Send the same opaque ID
 through the client and proxy and use `request_id` to find the API log entry.
 Logs use fixed route names or templates and record timings, status and whether
-the response closed early. A route without a fixed name logs as its template:
-each path segment that is not lowercase letters and hyphens (an id, code,
-token or Clerk subject) becomes `:id`, and the query string is never logged;
-a path deeper than eight segments logs as `/:other`. Compare the API entry to the caller's time to first
-byte and body completion to isolate time outside the API.
+the response closed early. Order, dispatch, file and shop board identifiers
+use `:id` even for word-shaped IDs. The fallback template masks segments
+outside the lowercase letter and hyphen convention. The query string is
+omitted and paths deeper than eight segments log as `/:other`.
+Group `POST /orders/:id/transition` by the optional `transition` field to
+separate shop acceptance (`supplier_accepted` or `payment_authorized`), `production`, `supplier_self_qc`
+and `ready_for_dispatch`. This is the requested step, so check status for
+success. For `GET /notifications/stream` the elapsed time includes the open
+connection. Use phase timings for setup and measure event delivery separately.
 
 A request that loaded the complete store (every table, rather than its own
 targeted rows) adds `full=<n> cached=<n>` after the timings: how many complete

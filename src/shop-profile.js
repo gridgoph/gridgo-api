@@ -521,13 +521,13 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
 }
 
 /**
- * Attach short-lived signed URLs (`thumbUrl`, `mediumUrl`, `downloadUrl`,
+ * Attach public or short-lived signed URLs (`thumbUrl`, `mediumUrl`, `downloadUrl`,
  * `downloadUrlExpiresAt`) and the copies' cache keys (`thumbCacheKey`,
  * `mediumCacheKey`) to every photo and logo in a shop profile response.
  * Falls back to the signed original URL when small copies have not been
  * backfilled yet. Presigns each distinct file once in parallel.
  */
-export async function signShopProfilePhotos(store, body, { findFile, presignGet }) {
+export async function signShopProfilePhotos(store, body, { findFile, presignGet, publicLinks }) {
   const profile = body?.profile;
   if (!profile) return body;
 
@@ -544,7 +544,7 @@ export async function signShopProfilePhotos(store, body, { findFile, presignGet 
     const file = findFile(store, fileId);
     if (!file?.objectKey) return;
     try {
-      signedByFileId.set(fileId, await signPhotoWithCopies(file, presignGet));
+      signedByFileId.set(fileId, publicLinks?.(fileId) ?? await signPhotoWithCopies(file, presignGet));
     } catch {
       // Keep fileId as identity if storage signing is temporarily unavailable.
     }

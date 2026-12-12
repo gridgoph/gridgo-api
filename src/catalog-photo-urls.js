@@ -1,14 +1,14 @@
 import { templatePhotoKey } from './product-template-media.js';
 import { signPhotoWithCopies } from './photo-variants.js';
 /**
- * Attach short-lived signed download URLs to catalog sample photos.
+ * Attach public or short-lived signed download URLs to catalog sample photos.
  *
  * Public catalog and match payloads carry photos with `fileId` and a metadata
  * `url` (`/catalog/media/:fileId`). That path is not image bytes — the client
- * needs `downloadUrl` from MinIO. Keep this walk cheap: sign whatever photo
+ * needs `downloadUrl`. Keep this walk cheap: decorate whatever photo
  * stubs are already on the response; do not re-hydrate shops.
  *
- * Every signed stored photo also carries `thumbUrl` / `mediumUrl` (400 px and
+ * Every linked stored photo also carries `thumbUrl` / `mediumUrl` (400 px and
  * 1200 px WebP copies, or the original until the copies exist), their stable
  * `thumbCacheKey` / `mediumCacheKey`, and `hasSmallCopy`; see
  * `signPhotoWithCopies` and docs/STORAGE_API.md#small-photo-copies.
@@ -63,15 +63,22 @@ export function catalogItemsWithPhotos(body) {
 /**
  * @param {object} store
  * @param {object} body response body that may nest catalog items
- * @param {{ findFile: Function, presignGet: (key: string) => Promise<{ url: string, expiresAt: string }> }} deps
+ * @param {{ findFile: Function, publicLinks?: Function, presignGet: (key: string) => Promise<{ url: string, expiresAt: string }> }} deps
  */
-export async function decorateCatalogPhotoUrls(store, body, { findFile, presignGet }) {
+export async function decorateCatalogPhotoUrls(store, body, { findFile, presignGet, publicLinks }) {
+  // Shop boards historically carry metadata only for logo and cover. Add
+  // byte links here only when the anonymous catalogue can serve them.
+  if (publicLinks) {
+    for (const shop of [body?.shop, ...(Array.isArray(body?.shops) ? body.shops : [])]) {
+      for (const media of shop?.media || []) Object.assign(media, publicLinks(media.fileId));
+    }
+  }
   for (const item of catalogItemsWithPhotos(body)) {
     for (const photo of item.photos || []) {
       const file = photo.fileId ? findFile(store, photo.fileId) : null;
       try {
         if (file?.objectKey) {
-          Object.assign(photo, await signPhotoWithCopies(file, presignGet));
+          Object.assign(photo, publicLinks?.(file.fileId) ?? await signPhotoWithCopies(file, presignGet));
           continue;
         }
         // A GRIDGO stock photo has no stored file and no copies.

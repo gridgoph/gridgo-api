@@ -284,6 +284,7 @@ import {
 } from "./payout-receipt.js";
 import { rankShops, shopScoreboard, supplierReviewsView } from "./shop-reviews.js";
 import { defaultShopSchedule, projectFinish } from "./availability.js";
+import { catalogMediaLinks, catalogMediaOrigin, serveCatalogMedia } from './catalog-media.js';
 import { decorateCatalogPhotoUrls as signCatalogPhotoUrls } from "./catalog-photo-urls.js";
 import { privateCatalogItem, publicSupplierShop } from "./supplier-catalog.js";
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -481,6 +482,7 @@ const BUILD_TIME = process.env.GRIDGO_BUILD_TIME || "unknown";
 const ALLOWED_ORIGINS = parseAllowedOrigins(process.env);
 validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
+const mediaOrigin = catalogMediaOrigin(process.env);
 const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
   loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
 const artworkPreviews = createArtworkPreviews({
@@ -686,7 +688,7 @@ function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
 
-async function saveDomain(view, { notificationsOnly = false } = {}) {
+async function saveDomain(view, { notificationsOnly = false, finalSave = false } = {}) {
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -869,7 +871,7 @@ async function saveDomain(view, { notificationsOnly = false } = {}) {
   const createdNotifications = (store.notifications || []).filter(
     (notification) => !previousNotificationIds.has(notification.id),
   );
-  await saveStore(database, store);
+  await saveStore(database, store, { finalSave });
   const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
@@ -1232,8 +1234,9 @@ function sendDomainError(res, error, options) {
   }, options);
 }
 
-async function decorateCatalogPhotoUrls(store, body) {
+async function decorateCatalogPhotoUrls(store, body, { publicRead = true } = {}) {
   await signCatalogPhotoUrls(store, body, {
+    publicLinks: publicRead ? catalogMediaLinks(store, mediaOrigin) : undefined,
     findFile,
     presignGet: (key) => objectStorage.presignGet(key),
   });
@@ -2907,6 +2910,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       await timeRequestPhase("auth", () => enforceShopWorkerBoundary(database,req,verified?.claims,now()));
     }
 
+    if (['GET', 'HEAD'].includes(req.method) && /^\/catalog\/media\/[^/]+\//.test(pathname)) {
+      if (!mediaOrigin) return send(res, 404, { error: 'catalog_media_not_found' });
+      return await serveCatalogMedia(req, res, pathname, {
+        load: fileId => timeRequestPhase('load', () => loadHotReadStore(database, null, `/catalog/media/${fileId}`)),
+        storage: objectStorage, send,
+      });
+    }
+
     if (req.method === 'GET' && pathname.startsWith('/product-template-photos/')) {
       const key = templatePhotoKey(pathname);
       if (!key) return send(res, 404, { error: 'not_found' });
@@ -3171,6 +3182,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = buildShopProfile(profileStore, supplierId, { viewer: client, location, at });
       if (!body) return send(res, 404, { error: 'shop_not_found' });
       await signShopProfilePhotos(profileStore, body, {
+        publicLinks: catalogMediaLinks(profileStore, mediaOrigin),
         findFile: (s, fileId) => (s.files || []).find((row) => row.fileId === fileId),
         presignGet: (key) => objectStorage.presignGet(key),
       });
@@ -3970,7 +3982,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (catalogResponse) {
       if (catalogResponse.mutated) await save(store);
       if (catalogResponse.status < 400) {
-        await decorateCatalogPhotoUrls(store, catalogResponse.body);
+        await decorateCatalogPhotoUrls(store, catalogResponse.body, {
+          publicRead: isPublicSupplierCatalogRoute(req.method, pathname),
+        });
       }
       return send(res, catalogResponse.status, catalogResponse.body);
     }
@@ -5042,7 +5056,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (priorReviewStatus !== "pending") catalogReviewNotice(latestStore, attached.item, { id, now }, "catalog_review_pending");
           await save(latestStore);
           const item = privateCatalogItem(latestStore, attached.item);
-          await decorateCatalogPhotoUrls(latestStore, { item });
+          await decorateCatalogPhotoUrls(latestStore, { item }, { publicRead: false });
           return send(res, 200, { file: publicFile(latestFile), item });
         }
         if (latestTarget.type === "supplier_shop_media") {
@@ -8053,6 +8067,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const order = store.orders.find((o) => o.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
       const next = body.state;
+      // Separate acceptance from readiness on the shared transition route.
+      if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
+        res.gridgoRequestLogFields = `transition=${next}`;
+      }
       if(order.orderType==='express'&&homeProfile(store,order.supplierId)&&order.shopAcceptance?.status!=='accepted'
         &&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next))return send(res,409,{error:'home_express_accept_required'});
       if(order.expressOrder?.paymentTiming==='after_acceptance'&&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next)
@@ -8636,7 +8654,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order,
         next === "ready_for_dispatch" ? ["orders", "jobs", "dispatch"] : ["orders", "jobs"],
       );
-      await save(store);
+      // finalSave leaves the graph read-only for the response.
+      await save(store, { finalSave: true });
       return send(res, 200, { order: await publicOrder(order, user, store) });
     }
 
@@ -9058,7 +9077,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       });
       notifyOrderParties(store, order, { createId: id, at: checkedAt });
       queueOrderInvalidate(store, order, ["orders", "jobs"]);
-      await save(store);
+      // finalSave leaves the graph read-only for the response.
+      await save(store, { finalSave: true });
       return send(res, 200, {
         order: await publicOrder(order, user, store),
         signOffPrompt: PICKUP_SIGN_OFF_PROMPT,
@@ -9416,6 +9436,7 @@ function requestLogCallerTag(userId) {
 
 function requestLogPath(pathname) {
   if (loggedPaths.has(pathname)) return pathname;
+  if (/^\/catalog\/shops\/[^/]+$/.test(pathname)) return '/catalog/shops/:id';
   if (/^\/orders\/[^/]+$/.test(pathname)) return '/orders/:id';
   if (isArtworkCheckout('POST', pathname)) return '/me/carts/:id/checkout';
   if (/^\/me\/carts\/[^/]+$/.test(pathname)) return '/me/carts/:id';
@@ -9426,13 +9447,13 @@ function requestLogPath(pathname) {
 }
 
 /**
- * Names any other route by its template. Every literal route segment is
- * lowercase letters and hyphens; anything else (ids, codes, tokens, Clerk
- * subjects) becomes `:id`, so the log never carries an identifier.
+ * Mask known dynamic positions even for word-shaped identifiers. Fall back
+ * to the bounded segment convention for routes without a fixed template.
  */
 function requestLogTemplate(pathname) {
   const segments = String(pathname).split('/').slice(1);
   if (segments.length > 8) return '/:other';
+  if (segments.length >= 2 && ['orders', 'dispatch', 'files'].includes(segments[0])) segments[1] = ':id';
   return '/' + segments.map((segment) => (/^[a-z][a-z-]{0,39}$/.test(segment) ? segment : ':id')).join('/');
 }
 
@@ -9466,6 +9487,8 @@ function dispatchRequest(req, res, expectContinue = false) {
   } catch {
     // handleRequest fails the same parse and answers 500 itself.
   }
+  // Image extensions can be cached by default, including negative responses.
+  if (pathname.startsWith('/catalog/media/')) res.setHeader('Cache-Control', 'private, no-store, max-age=0');
   res.requestTrace.upload = req.method === 'POST' && pathname === '/files';
   if (expectContinue && !res.requestTrace.upload) res.writeContinue();
   logHttpRequest(req, res, pathname);

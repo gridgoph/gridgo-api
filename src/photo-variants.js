@@ -31,9 +31,11 @@ export const PHOTO_VARIANT_TIMEOUT_SECONDS = 15;
 export const PHOTO_VARIANT_PIXEL_LIMIT_CODE = 'photo_input_exceeds_pixel_limit';
 export const PHOTO_VARIANT_SKIPPED_PIXEL_LIMIT_STATUS = 'skipped_pixel_limit';
 
+// The suffix also identifies a copy in public URLs and ETags. Keep all
+// three in step with descriptor freshness and the device cache key.
 export const PHOTO_VARIANT_SPECS = Object.freeze({
-  thumb: Object.freeze({ maxEdge: 400, quality: 78, suffix: 'thumb-v1.webp' }),
-  medium: Object.freeze({ maxEdge: 1200, quality: 82, suffix: 'medium-v1.webp' }),
+  thumb: Object.freeze({ maxEdge: 400, quality: 78, suffix: `thumb-v${PHOTO_VARIANT_VERSION}.webp` }),
+  medium: Object.freeze({ maxEdge: 1200, quality: 82, suffix: `medium-v${PHOTO_VARIANT_VERSION}.webp` }),
 });
 
 export const PHOTO_VARIANT_NAMES = Object.freeze(Object.keys(PHOTO_VARIANT_SPECS));
@@ -135,13 +137,17 @@ export async function signPhotoWithCopies(file, presignGet) {
     hasCopies ? presignGet(photoVariantKey(file.objectKey, 'thumb')) : null,
     hasCopies ? presignGet(photoVariantKey(file.objectKey, 'medium')) : null,
   ]);
+  return photoLinks(file, original, thumb?.url, medium?.url, hasCopies);
+}
+
+export function photoLinks(file, original, thumbUrl, mediumUrl, hasCopies = hasCurrentPhotoVariants(file)) {
   return {
     downloadUrl: original.url,
     downloadUrlExpiresAt: original.expiresAt,
     hasSmallCopy: hasCopies,
-    thumbUrl: thumb?.url ?? original.url,
+    thumbUrl: hasCopies ? thumbUrl : original.url,
     thumbCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'thumb') : file.fileId,
-    mediumUrl: medium?.url ?? original.url,
+    mediumUrl: hasCopies ? mediumUrl : original.url,
     mediumCacheKey: hasCopies ? photoVariantCacheKey(file.fileId, 'medium') : file.fileId,
   };
 }

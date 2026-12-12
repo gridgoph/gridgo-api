@@ -76,7 +76,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       ${legacyRouteScope ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace(/const asClient = .*;/, 'const asClient = false;');` : ''}
       ${traceLoads ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace('export async function loadStore(database) {', 'export async function loadStore(database) { if (database.inTransaction()) console.log("benchmark_full_store_load");');` : ''}
       ${traceInvalidates ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {',
-        'async function query(text, values) { if (text === "SELECT pg_notify($1,$2)") { const { origin, ...event } = JSON.parse(values[1]); console.log("fixture_realtime " + JSON.stringify(event)); }');` : ''}
+        'async function query(text, values) { if (text.startsWith("SELECT pg_notify(")) for (const payload of [values[1]].flat()) { const { origin, ...event } = JSON.parse(payload); console.log("fixture_realtime " + JSON.stringify(event)); }');` : ''}
       ${failSql ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {', ${JSON.stringify(injected)});` : ''}
       return { ...result, source };
     } });`;
