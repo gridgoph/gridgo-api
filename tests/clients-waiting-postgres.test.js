@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore, loadDeliveryStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
-import { fixture, AT } from './fixtures/reschedule.js';
-import { apiForTest } from './fixtures/reschedule-http.js';
+import { fixture, AT, id } from './fixtures/reschedule.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { deviceAcceptsNotification } from '../src/push-outbox.js';
 import { pushMessageFor, fcmRequestBody } from '../src/push.js';
+import { createRecapSweep } from '../src/clients-waiting-recap.js';
+import { nightPingsMuted } from '../src/shop-availability.js';
 import { clientsWaitingCopy, distanceWords, CLIENT_WAITING_MINUTES } from '../src/clients-waiting.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -19,7 +21,7 @@ const plans = (quantity = 2) => ({ productType: 'plans', paper: 'a1', quantity, 
 const look = (job, meters = 400, fulfillmentMode = 'pickup') => ({ location: near(meters), fulfillmentMode, job });
 const staff = { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' } };
 
-async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false } = {}) {
+async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false, clock, configure } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -59,12 +61,13 @@ async function setup(t, { enabled = true, open = false, alertsPerDay, soon = fal
     store.userRoleMemberships.push({ userId: `c${n}`, role: 'client', createdAt: AT });
     store.clientProfiles.push({ userId: `c${n}`, clientKind: 'personal', updatedAt: AT });
   }
+  configure?.(store);
   await db.transaction(() => saveStore(db, store));
   // The API's boot lifecycle pass kicks an alert pass for any look still pending. A test
   // that inserts looks to be matched in one pass first waits for that boot pass: a far
   // look (no shop within the radius) is pending at boot and matched only by it.
   if (bootLook) await insertLook(db, 'dem_boot', `c${clients}`, docs(1), 500000);
-  const api = await apiForTest(t, ENV);
+  const api = await apiForTest(t, clock ? { ...ENV, ...domainClockEnv(clock) } : ENV);
   if (bootLook) await settled(db);
   return { db, api };
 }
@@ -510,4 +513,138 @@ test('F5: mute, radius, own shop, review data, day rollover, the 50-row cap, the
     const ids = (await db.query("SELECT id FROM express_demand_events WHERE id IN ('dem_old','dem_keep')")).rows.map(r => r.id);
     assert.deepEqual(ids, ['dem_keep']);
   });
+});
+
+const evening = '2026-10-05T21:00:00+08:00';
+const morning = '2026-10-06T07:00:00+08:00';
+const businessHours = { utcOffsetMinutes: 480, closures: [],
+  week: [1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 480, closesMinute: 1020 })) };
+
+test('shop status gates each night preference separately, owner writes only, preserving omitted settings', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { enabled: false, clock: evening });
+  const read = async () => (await api('supplier', 'GET', '/me/shop-status')).body;
+  const patch = fields => api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, ...fields });
+  const off = await read();
+  const revised = version => ({ ...off, version, hours: { ...off.hours, version } });
+  for (const key of ['nightKnocks', 'clientsWaitingNight']) {
+    assert.ok(!Object.hasOwn(off, key));
+    assert.equal((await patch({ [key]: true })).body.error, 'invalid_shop_status');
+  }
+  const flags = (knock, clientsWaiting) => db.query('UPDATE platform_settings SET settings = settings || $1::jsonb WHERE singleton',
+    [{ knock: { enabled: knock }, clientsWaiting: { enabled: clientsWaiting } }]);
+  await flags(true, false);
+  assert.deepEqual(await read(), { ...off, nightKnocks: true });
+  await flags(false, true);
+  assert.deepEqual(await read(), { ...off, clientsWaitingNight: true });
+  await flags(true, true);
+  const both = { nightKnocks: false, clientsWaitingNight: false };
+  const staffRead = await api('other', 'GET', '/me/shop-status', null, staff);
+  assert.equal(staffRead.body.nightKnocks, true);
+  assert.equal(staffRead.body.clientsWaitingNight, true);
+  assert.equal((await api('other', 'PATCH', '/me/shop-status', { expectedVersion: 1, ...both }, staff)).status, 403);
+  for (const key of Object.keys(both)) assert.equal((await patch({ [key]: 'false' })).status, 400);
+  assert.deepEqual((await patch(both)).body, { ...revised(2), ...both });
+  assert.equal((await patch({ nightKnocks: true })).status, 409);
+  assert.equal((await patch({ expectedVersion: 2, printerDemandPings: true })).status, 200);
+  assert.deepEqual(await read(), { ...revised(3), ...both });
+  await flags(false, false);
+  assert.deepEqual(await read(), revised(3));
+});
+
+test('night mute respects 21:00, closed days, opening and queued retries without using a budget slot', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: evening, configure: store => {
+    for (const p of store.supplierProfiles) p.schedule = businessHours;
+  } });
+  assert.equal((await api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, clientsWaitingNight: false })).status, 200);
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  const store = await loadStore(db);
+  const profile = store.supplierProfiles.find(p => p.userId === 'supplier');
+  assert.equal(profile.availability.demandPings, undefined);
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 1);
+  const sent = await alerts(db);
+  assert.deepEqual(sent.map(n => n.shopId), ['replacement']);
+  const retry = { ...sent[0], shopId: 'supplier', userId: 'supplier', at: '2026-10-05T20:59:00+08:00' };
+  const phone = { userId: 'supplier', appRole: 'supplier', platform: 'ios' };
+  assert.equal(deviceAcceptsNotification(store, phone, retry, retry.at), true);
+  assert.equal(deviceAcceptsNotification(store, phone, retry, evening), false);
+  assert.equal(nightPingsMuted(profile, '2026-10-11T15:00:00+08:00'), true);
+  assert.equal(nightPingsMuted(profile, '2026-10-12T07:59:59+08:00'), true);
+  assert.equal(nightPingsMuted(profile, '2026-10-12T08:00:00+08:00'), false);
+  assert.equal(nightPingsMuted(profile, '2026-10-12T17:00:00+08:00'), false);
+});
+
+test('07:00 lifecycle recap counts distinct closed matches beyond budget, once across replicas', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: evening, alertsPerDay: 1, configure: store => {
+    for (const p of store.supplierProfiles) p.schedule = businessHours;
+    store.supplierProfiles.find(p => p.userId === 'replacement').availability.openUntil = '2026-10-05T22:00:00+08:00';
+    store.deviceTokens.push({ id: 'owner_phone', userId: 'supplier', appRole: 'supplier', platform: 'ios',
+      token: 'test_owner_phone', createdAt: AT, updatedAt: AT });
+  } });
+  for (const client of ['c1', 'c2']) {
+    await api(client, 'POST', '/express/demand', look(docs()));
+    await settled(db);
+  }
+  assert.equal((await alerts(db)).length, 1);
+  // A client who looked twice counts once. Another day's look cannot count.
+  await db.query(`INSERT INTO express_demand_events
+    (id, client_id, product_type, fulfillment_mode, facts, lat, lng, created_at, last_seen_at, expires_at, evaluated_at, closed_matches)
+    SELECT 'again', client_id, product_type, fulfillment_mode, facts, lat, lng, created_at, last_seen_at, expires_at, evaluated_at,
+      closed_matches || '{"2026-10-06":["replacement"]}'::jsonb FROM express_demand_events WHERE client_id='c1'`);
+  await api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, clientsWaitingNight: false });
+  const neverSave = () => assert.fail('unexpected recap');
+  const check = at => createRecapSweep({ database: db, id, save: neverSave, now: () => at })();
+  await check('2026-10-06T06:59:59+08:00');
+  assert.equal((await db.query('SELECT * FROM express_demand_recap_runs')).rowCount, 0);
+  // A failed save rolls the daily claim back, so the boot tick can retry.
+  await assert.rejects(createRecapSweep({ database: db, id, now: () => morning,
+    save: () => { throw new Error('retry me'); } })(), /retry me/);
+  await apiForTest(t, { ...ENV, ...domainClockEnv(morning) });
+  for (let i = 0; i < 250 && !(await db.query('SELECT 1 FROM express_demand_recap_runs')).rowCount; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  await check(morning);
+  await check('2026-10-06T07:30:00+08:00');
+  const store = await loadStore(db);
+  const notices = store.notifications.filter(n => n.type === 'clients_waiting_recap');
+  assert.deepEqual(notices.map(n => n.userId), ['supplier']);
+  const [notice] = notices;
+  assert.equal(notice.title, 'You missed 2 clients yesterday');
+  assert.equal(notice.body, 'They looked for prints near you while you were closed. Turn on Open for a while next time.');
+  assert.equal((await db.query('SELECT 1 FROM notification_push_outbox WHERE notification_id=$1', [notice.id])).rowCount, 1);
+  assert.equal(store.supplierProfiles.find(p => p.userId === 'supplier').availability.demandPings.length, 1);
+  assert.deepEqual(store.notifications.filter(n => n.type === 'ops_clients_waiting_recap').map(n => n.userId).sort(), ['admin', 'ops']);
+  const delivery = await loadDeliveryStore(db, { userIds: ['supplier'], notificationIds: [notice.id] });
+  const phone = { userId: 'supplier', appRole: 'supplier', platform: 'ios' };
+  assert.ok(deviceAcceptsNotification(delivery, phone, notice, morning));
+  delivery.settings.clientsWaiting.enabled = false;
+  assert.equal(deviceAcceptsNotification(delivery, phone, notice, morning), false);
+  const message = pushMessageFor(notice);
+  assert.equal(message.title, notice.title);
+  assert.deepEqual(Object.keys(message.data).sort(), ['at', 'notificationId', 'type']);
+  for (const platform of ['android', 'ios']) {
+    const payload = fcmRequestBody(message, 'test', { platform }).message;
+    assert.deepEqual(payload.data, message.data);
+    assert.equal(payload.notification.title, notice.title);
+    assert.equal(payload.apns.payload.aps.category, undefined);
+    assert.equal(payload.android.notification.click_action, undefined);
+    assert.equal(payload.android.ttl, '18000s');
+    assert.equal(payload.apns.headers['apns-expiration'], String(Date.parse(notice.expiresAt) / 1000));
+  }
+});
+
+test('no recap with zero misses, master mute or release switch off', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: evening, configure: store => {
+    for (const p of store.supplierProfiles) p.schedule = businessHours;
+  } });
+  const check = at => createRecapSweep({ database: db, id, now: () => at, save: () => assert.fail('unexpected recap') })();
+  await check('2026-10-05T07:00:00+08:00');
+  await api('c1', 'POST', '/express/demand', look(plans()));
+  await settled(db);
+  await db.query(`UPDATE platform_settings SET settings=jsonb_set(settings,'{clientsWaiting,enabled}','false')`);
+  await check(morning);
+  assert.equal((await db.query("SELECT 1 FROM express_demand_recap_runs WHERE missed_day='2026-10-05'")).rowCount, 0);
+  await db.query(`UPDATE platform_settings SET settings=jsonb_set(settings,'{clientsWaiting,enabled}','true')`);
+  assert.equal((await api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, printerDemandPings: false })).status, 200);
+  await check(morning);
 });

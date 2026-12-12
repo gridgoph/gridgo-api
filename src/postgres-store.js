@@ -1418,7 +1418,7 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     await readNotificationContext(database, graph, { orderIds, caseIds, activeRiderIds: activeRiders ? userIds : [] });
     const ownerIds = [...new Set([...loaded.users.map(row => row.id), ...loaded.supplier_catalog_items.map(row => row.supplier_id), ...loaded.supplier_services.map(row => row.supplier_id)])];
     await read('users', 'WHERE id = ANY($1::text[])', [ownerIds]);
-    const demandShops = loaded.notifications.filter(row => row.type === 'printer_demand').map(row => row.data?.shopId || row.user_id);
+    const demandShops = loaded.notifications.filter(row => row.type === 'printer_demand' || row.type === 'clients_waiting_recap').map(row => row.data?.shopId || row.user_id);
     const pendingDemandShops=demandShops.filter(id=>loaded.approval_cases.some(c=>c.user_id===id&&c.kind==='supplier'&&c.status==='pending'));
     if(pendingDemandShops.length)await readCatalogueGraph(graph,ownerIds,{supplierIds:pendingDemandShops,ratings:false});
     const profileShops = [...new Set([...demandShops, ...knockShopIds])];
@@ -2962,8 +2962,8 @@ export async function loadShopProfileStore(database, clerkSubject, supplierId, {
   });
 }
 
-/** Tiny scoped delivery graph for direct Knock notifications (expiry and shop decline). */
-export async function loadKnockNotificationStore(database, { clientIds = [], supplierIds = [] } = {}) {
+/** Scoped delivery graph for Knock notifications and the morning demand recap. */
+export async function loadExpressNotificationStore(database, { clientIds = [], supplierIds = [], shopDevices = false } = {}) {
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
     await read('platform_settings', 'WHERE singleton');
@@ -2982,7 +2982,7 @@ export async function loadKnockNotificationStore(database, { clientIds = [], sup
     ].filter(Boolean))];
     if (people.length) await readIdentity(graph, people, { recoveryOnly: true });
     if (supplierIds.length) await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [supplierIds]);
-    const pushTargets = [...new Set([...clientIds, ...adminRows.map(row => row.user_id)].filter(Boolean))];
+    const pushTargets = shopDevices ? people : [...new Set([...clientIds, ...adminRows.map(row => row.user_id)].filter(Boolean))];
     if (pushTargets.length) await read('device_tokens', 'WHERE user_id=ANY($1::text[])', [pushTargets]);
     return graph.finish();
   });
@@ -3438,14 +3438,20 @@ export async function appendDirectNotifications(database, notifications) {
   let nextPosition = Number((await database.query(
     "SELECT row_count FROM store_collection_counts WHERE name='notifications' FOR UPDATE",
   )).rows[0].row_count);
-  for (const item of notifications) {
-    const data = without(item, ['id', 'userId', 'type', 'orderId', 'at', 'createdAt', 'read', 'readAt', 'deletedAt']);
+  // A recap pass can append one row for every shop. Keep ordinals in
+  // input order and insert each batch in a single round trip.
+  for (let i = 0; i < notifications.length; i += 256) {
+    const values = [];
+    const tuples = notifications.slice(i, i + 256).map(item => {
+      const data = without(item, ['id', 'userId', 'type', 'orderId', 'at', 'createdAt', 'read', 'readAt', 'deletedAt']);
+      const fields = [item.id, item.userId, item.type || 'general', item.orderId ?? null, item.at || item.createdAt,
+        item.readAt ?? (item.read ? (item.at || item.createdAt) : null), item.deletedAt ?? null, nextPosition++, data];
+      const start = values.length + 1;
+      values.push(...fields);
+      return `(${fields.map((_, index) => '$' + (start + index)).join(',')})`;
+    });
     await database.query(
-      `INSERT INTO notifications(id,user_id,type,order_id,created_at,read_at,deleted_at,position,data)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [item.id, item.userId, item.type || 'general', item.orderId ?? null, item.at || item.createdAt,
-        item.readAt ?? (item.read ? (item.at || item.createdAt) : null), item.deletedAt ?? null, nextPosition++, data],
-    );
+      `INSERT INTO notifications(id,user_id,type,order_id,created_at,read_at,deleted_at,position,data) VALUES ${tuples.join(',')}`, values);
   }
 }
 

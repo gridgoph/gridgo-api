@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { expressPoint, expressShopList } from './express-orders.js';
 import { expressPriceSettings } from './express.js';
 import { supplierCanWork } from './supplier-verification.js';
-import { manilaDay, shopOpenForExpress } from './shop-availability.js';
+import { manilaDay, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
 import { expressPlanSizes, planSizeLabel } from './express-print.js';
 import { distanceMetersBetween } from './operational-model.js';
 import { shopMoneySettings } from './shop-money-settings.js';
@@ -120,7 +120,7 @@ export async function recordDemand(database, { client, demand, at, waitMinutes }
 const eventFromRow = row => ({
   id: row.id, clientId: row.client_id, reviewData: row.review_data, productType: row.product_type,
   fulfillmentMode: row.fulfillment_mode, facts: row.facts, location: { lat: row.lat, lng: row.lng },
-  createdAt: new Date(row.created_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString(),
+  lastSeenAt: row.last_seen_at, createdAt: new Date(row.created_at).toISOString(), expiresAt: new Date(row.expires_at).toISOString(),
   evaluated: row.evaluated_at != null, matchedShopIds: row.matched_shop_ids || [], matchedDistances: row.matched_distances || {},
 });
 
@@ -141,13 +141,16 @@ export async function pendingDemands(database, limit = 200) {
 }
 
 /** Only rows still at the look that was matched; a newer look stays pending. */
-export async function markDemandEvaluated(database, pending, matches, at) {
+export async function markDemandEvaluated(database, pending, matches, at, closedMatches = {}) {
   if (!pending.length) return;
   await database.query(`UPDATE express_demand_events e SET evaluated_at = $2::timestamptz,
-      matched_shop_ids = ARRAY(SELECT jsonb_object_keys(m.shops)), matched_distances = m.shops
-    FROM jsonb_to_recordset($1::jsonb) AS m(id text, seen text, shops jsonb)
+      matched_shop_ids = ARRAY(SELECT jsonb_object_keys(m.shops)), matched_distances = m.shops,
+      closed_matches = CASE WHEN m.closed IS NULL THEN e.closed_matches ELSE
+        jsonb_set(e.closed_matches, ARRAY[m.day], COALESCE(e.closed_matches -> m.day, '[]'::jsonb) || m.closed) END
+    FROM jsonb_to_recordset($1::jsonb) AS m(id text, seen text, shops jsonb, day text, closed jsonb)
     WHERE e.id = m.id AND e.last_seen_at = m.seen::timestamptz AND e.evaluated_at IS NULL`,
-  [JSON.stringify(pending.map(row => ({ id: row.id, seen: row.seen, shops: matches[row.id] || {} }))), at]);
+  [JSON.stringify(pending.map(row => ({ id: row.id, seen: row.seen, shops: matches[row.id] || {},
+    day: manilaDay(row.seen), closed: closedMatches[row.id] }))), at]);
 }
 
 export async function purgeDemandEvents(database, at) {
@@ -273,10 +276,16 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
   for (const event of live.filter(e => pending.has(e.id))) {
     for (const shopId of Object.keys(matches[event.id])) byShop.set(shopId, [...(byShop.get(shopId) || []), event]);
   }
+  // The morning count survives live-list refreshes, schedule edits, night
+  // suppression and exhausted budgets. An open shop can match the list too.
+  const closedMatches = {};
   let changed = false;
   for (const [shopId, events] of byShop) {
     const profile = store.supplierProfiles.find(p => p.userId === shopId);
-    if (profile.availability?.printerDemandPings === false) continue;
+    for (const event of events) {
+      if (!shopOpenForExpress(profile, store.settings, event.lastSeenAt)) (closedMatches[event.id] ||= []).push(shopId);
+    }
+    if (profile.availability?.printerDemandPings === false || nightPingsMuted(profile, at)) continue;
     // A shop that is open (or in its night window, or an online home printer) gets nothing.
     if (shopOpenForExpress(profile, store.settings, at)) continue;
     const history = (profile.availability?.demandPings || []).filter(p => manilaDay(p.at) === day);
@@ -301,7 +310,7 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
     queueInvalidate(store, { resource: 'notifications', userIds: recipients });
     changed = true;
   }
-  return { matches, changed };
+  return { matches, closedMatches, changed };
 }
 
 /* ------------------------------------------------------------------ */

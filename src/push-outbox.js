@@ -1,5 +1,6 @@
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
-import { expressAvailability, shopOpenForExpress } from './shop-availability.js';
+import { releaseSwitch } from './release-switches.js';
+import { expressAvailability, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
 import { playBelowTargetSql } from './play-optin.js';
 import { knownPlayInstallSql } from './play-install.js';
 import { listWebSubscriptions } from "./web-push.js";
@@ -18,6 +19,11 @@ export function outboxVerdict(row, results, at) {
   return row.attempts >= 8 ? "failed" : "pending";
 }
 export function deviceAcceptsNotification(store, device, notification, at) {
+  if (notification.type === 'clients_waiting_recap') {
+    const profile = store.supplierProfiles?.find(p => p.userId === notification.shopId);
+    if (!releaseSwitch(store.settings, 'clientsWaiting').enabled || !profile || profile.availability?.printerDemandPings === false
+      || !supplierCanWork(store, notification.shopId) || Date.parse(notification.expiresAt) <= Date.parse(at || new Date().toISOString())) return false;
+  }
   if (notification.type === 'printer_demand') {
     const instant = at || new Date().toISOString(), shopId = notification.shopId || notification.userId;
     const profile = store.supplierProfiles?.find(p => p.userId === shopId);
@@ -29,7 +35,8 @@ export function deviceAcceptsNotification(store, device, notification, at) {
       || (!modern&&current?.nightWindow?.night !== notification.night) || Date.parse(notification.expiresAt) <= Date.parse(instant)
       || (members.length && !members.some(m => m.userId === notification.userId && m.role === 'owner' && m.status === 'active'))) return false;
     // Clients waiting (version 3) is for a closed shop: once it opens, the push is moot.
-    if (notification.demandVersion === 3 && shopOpenForExpress(profile, store.settings, instant)) return false;
+    if (notification.demandVersion === 3 && (!releaseSwitch(store.settings, 'clientsWaiting').enabled
+      || shopOpenForExpress(profile, store.settings, instant) || nightPingsMuted(profile, instant))) return false;
   }
   if (notification.type === 'express_knock') {
     const instant = at || new Date().toISOString();
@@ -107,22 +114,27 @@ export async function enqueueNotificationPushes(
 ) {
   let queued = 0;
   const webSubscriptions = notifications.length ? await listWebSubscriptions(database, { userIds: [...new Set(notifications.map(row => row.userId))] }) : [];
+  // Batch outbox writes without changing notification or destination order.
+  const targets = [];
   for (const n of notifications) {
     if (n.push === false || !notificationVisible(store, n, n.userId)) continue;
     for (const d of webSubscriptions)
-      if (deviceAcceptsNotification(store, d, n, at))
-        queued += (await database.query(
-          `INSERT INTO notification_push_outbox(notification_id,web_subscription_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-          [n.id, d.id, n.userId],
-        ))?.rowCount || 0;
+      if (d.userId === n.userId && deviceAcceptsNotification(store, d, n, at)) targets.push([n.id, d.id, n.userId, true]);
     for (const d of store.deviceTokens || [])
-      if (deviceAcceptsNotification(store, d, n, at))
-        queued += (
-          await database.query(
-            `INSERT INTO notification_push_outbox(notification_id,device_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-            [n.id, d.id, n.userId],
-          )
-        )?.rowCount || 0;
+      if (d.userId === n.userId && deviceAcceptsNotification(store, d, n, at)) targets.push([n.id, d.id, n.userId, false]);
+  }
+  for (let i = 0; i < targets.length; i += 256) {
+    const values = [];
+    const tuples = targets.slice(i, i + 256).map(([notificationId, destinationId, userId, web]) => {
+      const start = values.length + 1;
+      values.push(notificationId, destinationId, userId);
+      const destination = web ? `NULL,$${start + 1}` : `$${start + 1},NULL`;
+      return `($${start},${destination},$${start + 2})`;
+    });
+    queued += (await database.query(
+      `INSERT INTO notification_push_outbox(notification_id,device_id,web_subscription_id,user_id)
+       VALUES ${tuples.join(',')} ON CONFLICT DO NOTHING`, values,
+    ))?.rowCount || 0;
   }
   return queued;
 }

@@ -479,6 +479,12 @@ export function notificationVisible(store, notification, userId, role, { shopId 
     const shop=notification.shopId || orderFromNotification(store,notification)?.supplierId || notification.userId;
     if ((store.shopTeamMemberSettings || []).some(m=>m.shopId===shop && m.userId===userId && m.jobAlerts===false))return false;
   }
+  if (notification.type === 'clients_waiting_recap') {
+    const members = (store.shopMemberships || []).filter(m => m.shopId === notification.shopId);
+    if ((shopId && shopId !== notification.shopId) || (members.length
+      ? !members.some(m => m.userId === userId && m.status === 'active' && m.role === 'owner')
+      : notification.shopId !== userId)) return false;
+  }
   if (notification.type === 'express_knock') {
     const knockShopId = notification.shopId || notification.userId;
     const person = (store.users || []).find(row => row.id === userId);

@@ -17,8 +17,8 @@
 import { randomUUID } from 'node:crypto';
 import { releaseSwitch } from './release-switches.js';
 import { shopMoneySettings } from './shop-money-settings.js';
-import { manilaDay, shopPaused, shopOpenForExpress } from './shop-availability.js';
-import { AvailabilityError, addOpeningMilliseconds, defaultShopSchedule, isOpenAt, openStretchEnd } from './availability.js';
+import { manilaDay, nextOpeningFrom, nightAlertsQuiet, shopPaused, shopOpenForExpress } from './shop-availability.js';
+import { isOpenAt } from './availability.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { approvedCatalogView } from './catalog-review-state.js';
 import { sameReviewData } from './review-data.js';
@@ -31,7 +31,7 @@ import { createExpressSnapshot, expressLinePrice, expressProductListing, express
 import { checkoutBasket, checkedArtworkRequest, createExpressDraft, expressDraftLines, withClientCatalog } from './order-match-routes.js';
 import { draftBody } from './express-accept-first.js';
 import { productShownSoon, shopDistance } from './clients-waiting.js';
-import { appendDirectAudit, appendDirectNotifications, loadKnockNotificationStore } from './postgres-store.js';
+import { appendDirectAudit, appendDirectNotifications, loadExpressNotificationStore } from './postgres-store.js';
 import { activeShopMemberIds, privilegedAdminMemberships, queueInvalidate } from './notifications.js';
 import { actorUserId } from './shop-team.js';
 import { supplierCanWork } from './supplier-verification.js';
@@ -40,6 +40,7 @@ import { selectActorRole } from './authorization-context.js';
 import { expressDeliveryMinimumMinor } from './express-display-settings.js';
 import { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName } from './express-knock-copy.js';
 
+export { lastNightStart, nextOpeningFrom, nightAlertsQuiet as nightKnockQuiet } from './shop-availability.js';
 export { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName };
 
 export const KNOCK_STATUSES = Object.freeze(['waiting', 'accepted', 'declined', 'expired', 'withdrawn']);
@@ -97,43 +98,6 @@ function mapListings(store, supplierId, productType, at) {
     && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
 }
 
-/** The shop's weekly hours, as expressAvailability reads them (a shop without its own uses the default). */
-const knockSchedule = profile => profile.homePrinter ? profile.schedule || null : profile.schedule || defaultShopSchedule();
-
-const never = fn => { try { return fn(); } catch (error) { if (error instanceof AvailabilityError) return null; throw error; } };
-
-/** The shop's next opening by its weekly hours (as shopHoursStatus reads it), or null. */
-export function nextOpeningFrom(profile, from) {
-  const schedule = knockSchedule(profile);
-  return schedule ? never(() => addOpeningMilliseconds(schedule, from, 0)) : null;
-}
-
-/** The latest 9 PM Manila at or before `at`. */
-export function lastNightStart(at) {
-  const nine = Date.parse(`${manilaDay(at)}T21:00:00+08:00`);
-  return nine <= Date.parse(at) ? nine : nine - DAY;
-}
-
-/**
- * Whether `at` falls between 9 PM and the shop's next opening. The night's
- * open stretch is the one open at 9 PM, or one that opens later the same
- * evening (before midnight); windows that run on through midnight are one
- * stretch. The quiet lasts from 9 PM to the first opening after that stretch
- * ends, so a late shop (18:00-02:00) with Night knocks off is quiet from 02:00
- * until 18:00. A shop with no opening ahead stays quiet.
- */
-export function nightKnockQuiet(profile, at) {
-  const schedule = knockSchedule(profile);
-  if (!schedule) return true;
-  const nineMs = lastNightStart(at), nine = iso(nineMs);
-  const evening = isOpenAt(schedule, nine) ? nine : never(() => addOpeningMilliseconds(schedule, nine, 0));
-  const lateStart = evening !== null && Date.parse(evening) < nineMs + 3 * 3600000 ? evening : null;
-  const end = lateStart === null ? nine : never(() => openStretchEnd(schedule, lateStart));
-  if (end === null) return false; // never closes: it is open, not knockable at all
-  const reopen = never(() => addOpeningMilliseconds(schedule, end, 0));
-  return reopen === null || Date.parse(at) < Date.parse(reopen);
-}
-
 /**
  * Can `client` (the acting client, from selectActorRole) knock on
  * `supplierId` for a job of `productType` now? Only a shop closed by its
@@ -178,7 +142,7 @@ export function knockEligibility(source, { client, supplierId, productType = 'do
   // A home printer is closed by its own hours only as expressAvailability reads it.
   if (home && !(profile.homePrinter.onboardingLiveAt && profile.schedule && !isOpenAt(profile.schedule, at))) return refuse('home_not_closed_by_hours');
   const nextOpeningAt = nextOpeningFrom(profile, at);
-  if (!nightKnocksOn(profile) && nightKnockQuiet(profile, at)) return refuse('night_knocks_off', { nextOpeningAt });
+  if (!nightKnocksOn(profile) && nightAlertsQuiet(profile, at)) return refuse('night_knocks_off', { nextOpeningAt });
   return { eligible: true, reason: null, nextOpeningAt };
 }
 
@@ -305,7 +269,7 @@ export async function expireKnocks(database, at, {
   clientId = null,
   limit = EXPIRE_BATCH,
   id = prefix => `${prefix}_${randomUUID()}`,
-  loadNotificationStore = loadKnockNotificationStore,
+  loadNotificationStore = loadExpressNotificationStore,
   onNotifications = null,
 } = {}) {
   const { rows } = await database.query(`UPDATE express_knocks SET status='expired', closed_at=expires_at
@@ -475,6 +439,9 @@ export function closedCardKnock(state, verdict, supplierId, at) {
   const reason = nextKnockAt ? (state.knocksLeftToday ? 'knock_too_soon' : 'knock_daily_limit')
     : verdict.eligible ? null : knockRefusal(verdict.reason).code;
   return { canKnock: reason === null, reason, id: row?.id ?? null,
+    // Limits still win on the wire. The card must hide the button even
+    // when the client also has a cooldown or exhausted the daily budget.
+    ...(verdict.reason === 'night_knocks_off' ? { nightKnocksOff: true } : {}),
     status: !row ? null : row.status === 'waiting' && !waiting ? 'expired' : row.status,
     expiresAt: row ? iso(Date.parse(row.expires_at)) : null, nextKnockAt, knocksLeftToday: state.knocksLeftToday,
     ...(row?.order_id ? { orderId: row.order_id } : {}) };
@@ -664,7 +631,7 @@ export async function declineShopKnock(database, {
   user,
   at,
   createId,
-  loadNotificationStore = loadKnockNotificationStore,
+  loadNotificationStore = loadExpressNotificationStore,
   onNotifications = null,
 }) {
   const { rows: [row] } = await database.query(

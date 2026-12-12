@@ -33,6 +33,7 @@ import { enforceShopWorkerBoundary } from './shop-worker-boundary.js';
 import { bindShopDeviceRequest, effectiveShopRole, resolveShopWorker, managerRouteAllowed } from './shop-team-work.js';
 import { shopPaused } from './shop-availability.js';
 import { routeShopStatus } from './shop-status.js';
+import { createRecapSweep } from './clients-waiting-recap.js';
 import { DEMAND_LOCK, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS, clientsWaitingEnabled, demandFromBody, recordDemand, pendingDemands, liveDemandEvents,
   markDemandEvaluated, purgeDemandEvents, clientsWaitingAlerts, routeClientsWaiting } from './clients-waiting.js';
 import { routeSupplierSignup, signupProjection, signupForShop, routeSignupSetup } from './supplier-signup.js';
@@ -578,12 +579,12 @@ async function alertWaitingClients() {
   const store = await load();
   const live = await liveDemandEvents(database, at);
   const pendingIds = new Set(pending.map(row => row.id));
-  const { matches, changed } = clientsWaitingEnabled(store.settings)
+  const { matches, changed, closedMatches } = clientsWaitingEnabled(store.settings)
     ? clientsWaitingAlerts(store, { live, pendingIds: live.filter(e => pendingIds.has(e.id)).map(e => e.id), at, id })
     : { matches: {}, changed: false };
   if (changed) await save(store);
   // A row the client refreshed meanwhile keeps waiting for the next pass.
-  await markDemandEvaluated(database, pending, matches, at);
+  await markDemandEvaluated(database, pending, matches, at, closedMatches);
 }
 
 function notifyMissingJobDetails(store, order) {
@@ -688,7 +689,9 @@ function save(view, options) {
   return timeRequestPhase('save', () => saveDomain(view, options));
 }
 
-async function saveDomain(view, { notificationsOnly = false, finalSave = false } = {}) {
+async function saveDomain(view, { notificationsOnly = false, finalSave = false, appendNotifications } = {}) {
+  // A scoped delivery graph is read-only. Only append its new inbox rows.
+  if (appendNotifications) return deliverDirectNotifications(view, appendNotifications);
   // A test operations view commits through its underlying full store.
   const store = mergeTestOperationsView(view);
   if (store !== view) moveQueuedInvalidates(view, store);
@@ -9882,6 +9885,7 @@ async function sweepExpressAcceptFirst() {
   } catch (error) { console.warn(`express accept-first sweep failed: ${error?.code || 'unavailable'}`); }
   finally { acceptFirstBusy = false; }
 }
+const sweepClientsWaitingRecap = createRecapSweep({ database, now, id, save });
 let lifecycleBusy = false;
 async function runLifecycleWork() {
   if (lifecycleBusy) return;
@@ -9897,6 +9901,7 @@ async function runLifecycleWork() {
       },
       async () => {if(await leaderboardMonthDue(database,now()))await enqueueMutation(async()=>{const s=await load();if(closeLeaderboardMonth(s,{at:now(),id}))await save(s);});},
       () => runPlayOptinReminders({ database, broadcast: broadcastPlayOptin, now }),
+      sweepClientsWaitingRecap,
       // Backstop for Clients waiting rows a failed pass left pending, and the 48-hour purge.
       async () => {
         await purgeDemandEvents(database, now());

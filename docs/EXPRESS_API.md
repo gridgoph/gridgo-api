@@ -988,7 +988,7 @@ bearer, `X-GRIDGO-Role: supplier` and the selected `X-GRIDGO-Shop-Id`. Active
 Owners and Staff may read; **Owners alone may write in this release**. Manager
 team permissions are a separate release; this does not grant a new role.
 
-The response is `{supplierId,shopName,version,hours,todayHours,isOpenNow,
+The response includes `{supplierId,shopName,version,hours,todayHours,isOpenNow,
 nextOpeningAt,expressEnabled,nightJobs,nightWindow,printerDemandPings,pausedUntil}`.
 `hours` is the existing shop-hours projection; `todayHours` contains today's
 Manila opening-minute windows (including a dated extension). `isOpenNow` also
@@ -1011,6 +1011,21 @@ when a pause has expired. Reads never need a timer or a write to resume a shop.
   "pause": "one_hour"
 }
 ```
+
+Two optional booleans appear at the top level of both status responses.
+The owner may PATCH either with the current `expectedVersion`.
+Each defaults to true and is independent of `nightJobs`.
+
+| Field | Required release switch | Effect when false |
+|---|---|---|
+| `nightKnocks` | `knock.enabled` | Hide Knock and refuse new knocks from 9 PM Manila until the next opening |
+| `clientsWaitingNight` | `clientsWaiting.enabled` | Silence live Clients waiting alerts in that same window |
+
+With the corresponding release switch off, the field is absent and a PATCH containing it still returns `400 invalid_shop_status`.
+Omitting a field preserves its value.
+Staff can read both settings for their selected shop and cannot change either.
+The existing `printerDemandPings` switch controls all demand alerts including the recap.
+It does not control Knock.
 
 `nightJobs` is `off` (default), `until_21`, `until_23`, or `all_night` and recurs
 on scheduled shop days. Night windows begin at the final effective closing time
@@ -1145,8 +1160,7 @@ previous demand alert used. Every push counts all of the shop's waiting
 clients, including those beyond the budget.
 
 The push is a `printer_demand` inbox row with `demandVersion: 3`, to the shop's
-active Owners only (CEO question Q1 is open; `clientsWaitingRecipients` is the
-one place staff would be added). The words are screen 5 of the report:
+active Owners (`clientsWaitingRecipients`). The words are screen 5 of the report:
 
 - Two or more clients: `3 clients near you want to print now` /
   `You're closed. 12 pages B&W, 2 A1 plans and 1 page colour. Nearest is 400 m away.`
@@ -1164,6 +1178,28 @@ carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
 expires with the latest waiting client. Delivery rechecks mute, owner
 membership and expiry, and drops the push once the shop is open. Operations and
 Super Admin get their `ops_printer_demand` inbox row as before.
+
+**Night pings and morning recap.** The shop can turn off `clientsWaitingNight` through [shop status](#my-shop-status-and-night-documents).
+Live pings use the [Night knocks window](#knock-a-closed-shop), including closed days and overnight opening hours.
+Delivery rechecks the setting, including retries that cross 9 PM.
+Muted looks stay in the list and spend no budget.
+Day and night pings share `shopMoney.demandAlertsPerDay`.
+
+At the first lifecycle tick from 07:00 Manila, the server sends each eligible shop's active owners one `clients_waiting_recap` for the previous Manila calendar day if at least one distinct client matched while the shop was closed.
+The recap is separate from live pings and their budget.
+It respects `clientsWaiting.enabled` and `printerDemandPings`, even at delivery.
+It can arrive before the shop opens with night pings muted.
+The notice says **You missed 5 clients yesterday** and **They looked for prints near you while you were closed. Turn on Open for a while next time.**
+It has no action buttons or client details.
+Push delivery expires at noon Manila.
+Operations and Super Admin receive a grouped inbox-only event.
+
+Migration `1797054000000_clients_waiting_recaps` adds `express_demand_events.closed_matches` to retain closed shop IDs by Manila day when matching a look, before any night or budget suppression.
+The event's existing 48-hour purge removes this snapshot.
+Old looks with no snapshot are excluded.
+One grouped read counts each client once per shop, including across refreshed jobs.
+The daily `express_demand_recap_runs` claim commits with inbox rows and the push outbox.
+Failures retry during the 7 AM hour without duplicating a committed run.
 
 **`GET /me/clients-waiting`** (shop app, screen 6). Owner and staff of the
 selected shop (`x-gridgo-shop-id`); staff read only. The shop must be able to
@@ -1273,7 +1309,7 @@ run on through midnight are one stretch), and the quiet lasts until the first
 opening after it: a shop open 18:00-02:00 is quiet from 02:00 to 18:00. A closed
 day after 9 PM the night before stays quiet all day: with Night knocks off, a
 shop closed on Sunday cannot be knocked from Saturday 9 PM to its Monday
-opening. The shop's switch and its route are a later piece.
+opening. Owners change `nightKnocks` through [shop status](#my-shop-status-and-night-documents).
 
 **Limits** run in the create's transaction under the domain lock: one knock
 per client per shop per `knockWaitMinutes`, `knocksPerClientPerDay` per Manila
@@ -1346,6 +1382,9 @@ card needs no other read:
   `nextKnockAt` = next Manila midnight, or later if this shop's wait ends later),
   `shop_not_knockable`, `night_knocks_off` (hide Knock and show "Order the
   regular way" until `nextOpeningAt`), `shop_open`, or another knock code.
+  When night knocks are suppressed, `knock.nightKnocksOff` is `true` even when
+  `reason` reports a client limit first. Hide Knock and show "Order the regular way"
+  in either case. The flag is omitted outside the quiet window and for other holds.
 
 A card without `knock` (switch off, another reason, a non-client reader, or no
 `includeUnavailable`) has no Knock button. Older apps ignore the new fields.
