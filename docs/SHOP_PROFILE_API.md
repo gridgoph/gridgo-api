@@ -20,15 +20,17 @@ Returns `404 { "error": "shop_not_found" }` when the shop does not exist, has an
 - **Header:** `supplierId`, `printerType` (`shop | home`), `name` (barangay only for home printers), `initials`, `verified`, `verificationLevel` (`verified | starter`), `barangay`, `distanceMeters` (rounded up to 500 m for home printers; `null` when `lat`/`lng` omitted), `distanceApproximate`, `logo` (`null` for home printers or when absent).
 - **Fulfillment:** `fulfillment: { pickup, delivery }`.
 - **Hours (`hours`):** `timeZone`, `isOpenNow`, `temporarilyClosed`, `closedToday`, `usingDefaultHours`, `closesAt`, `nextOpeningAt`, `todayWindows`, and `weekly` (Monday through Sunday).
+  - Each weekday has `opensMinute` and `closesMinute`. Only split days also carry `windows`.
   - When open: `closesAt` holds the end of the current open stretch (or night window); `nextOpeningAt` is `null`.
   - When closed by weekly hours or a closure date: `nextOpeningAt` holds the next opening instant and `weekly` holds the 7-day schedule.
   - When opening time is unknown (temporarily closed, missed-job or overdue-fee pause, or offline/paused home printer): `nextOpeningAt` is `null` while `weekly` still holds the shop's weekly hours.
   - `usingDefaultHours` is `true` for a standard shop that has not saved its own `schedule` yet.
 - **Accepted formats (`acceptedFormats`):** union of active formats across the shop's visible listings, split into `files` (`{ code, displayName, extensions }`) and `links` (`{ code, displayName }`).
-- **Services (`services`):** visible listings grouped by service (`subcategoryCode`), each with `serviceKey`, `categoryCode`, `subcategoryCode`, `name`, `symbol`, `express`, `fromPriceMinor` (client-facing price inclusive of GRIDGO's service fee; never raw supplier base prices), `pricingUnit`, `unit`, `packageQty`, `measureUnit`, and `listingCount`.
+- **Services (`services`):** visible listings grouped by service (`subcategoryCode`), each with `serviceKey`, `subcategoryCode`, `name`, `symbol`, `express`, `fromPriceMinor` (client-facing price inclusive of GRIDGO's service fee; never raw supplier base prices), `unit` and `packageQty`.
 - **Their work (`work`):** `photoCount`, `samplePhotos` (up to 3 photos for the map panel preview), `chips` (`{ key, label, count }` per service with photos plus `shop_front` when a cover photo exists), and `photos` (capped at 60).
   - Includes only the shop's own ready listing photos (from `approvedCatalogView`) plus its ready cover photo as `"Shop front"` (`kind: "shop_front"`).
   - GRIDGO stock/sample template pictures are never included. Home printers never expose shop media.
+  - Profile images omit the catalogue metadata URL, dimensions and listing ID. Panel samples retain the same photo links and captions as the gallery.
   - Each photo carries `thumbUrl` (400 px WebP copy), `mediumUrl` (1200 px WebP copy), their `thumbCacheKey` and `mediumCacheKey`, `downloadUrl` (original full-size object), and `downloadUrlExpiresAt`. When a file has not been backfilled yet, `thumbUrl` and `mediumUrl` fall back to `downloadUrl` and both cache keys are the `fileId`. Same contract as catalogue photos: `docs/STORAGE_API.md#photo-fields-on-catalogue-reads`.
 - **Reviews (`reviews`):** `starsVisible`, `minimumReviewsForStars` (default 5), `summary`, `featuredReview`, and `items` (up to 25 newest valid non-test reviews).
   - With at least `minimumReviewsForStars` valid reviews: `starsVisible: true`, `summary` carries `{ average, count, starBars, topTags }`, and each item includes `qualityStars`.

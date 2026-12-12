@@ -15,6 +15,7 @@
  * list price and rounded distance — never client identity, location, or files.
  */
 import { randomUUID } from 'node:crypto';
+import { acceptsExpressKnock } from './push.js';
 import { releaseSwitch } from './release-switches.js';
 import { shopMoneySettings } from './shop-money-settings.js';
 import { manilaDay, nextOpeningFrom, nightAlertsQuiet, shopPaused, shopOpenForExpress } from './shop-availability.js';
@@ -52,7 +53,11 @@ export const knockEnabled = settings => releaseSwitch(settings, 'knock').enabled
 /** The shop's switch sits with its other alert preferences (`availability`); absent means on. */
 export const nightKnocksOn = profile => profile?.availability?.nightKnocks !== false;
 
-const fail = (status, code, details = {}, message = code) => { throw Object.assign(new Error(message), { status, code, details }); };
+export const KNOCK_LIMIT_MESSAGES = Object.freeze({
+  knock_too_soon: 'Please wait before knocking on this shop again.',
+  knock_daily_limit: "You've used all your knocks for today. Try again tomorrow.",
+});
+const fail = (status, code, details = {}, message = KNOCK_LIMIT_MESSAGES[code] ?? code) => { throw Object.assign(new Error(message), { status, code, details }); };
 const iso = ms => new Date(ms).toISOString();
 
 /* ------------------------------------------------------------------ */
@@ -82,6 +87,7 @@ export const KNOCK_REASONS = Object.freeze({
   shop_unavailable: ['shop_not_knockable', 409],    // another standing gate keeps it off Express
   home_not_closed_by_hours: ['shop_not_knockable', 409], // a home printer closed by GRIDGO's delivery hours, not its own
   shop_open: ['shop_open', 409],                    // open now: send the job the normal way (the pin says open)
+  shop_app_outdated: ['shop_app_outdated', 409],
   night_knocks_off: ['night_knocks_off', 409],      // the shop's own choice: 9 PM until its next opening (`nextOpeningAt`)
 });
 /** The client's wire codes and their HTTP status. */
@@ -143,6 +149,10 @@ export function knockEligibility(source, { client, supplierId, productType = 'do
   if (home && !(profile.homePrinter.onboardingLiveAt && profile.schedule && !isOpenAt(profile.schedule, at))) return refuse('home_not_closed_by_hours');
   const nextOpeningAt = nextOpeningFrom(profile, at);
   if (!nightKnocksOn(profile) && nightAlertsQuiet(profile, at)) return refuse('night_knocks_off', { nextOpeningAt });
+  const recipients = new Set(expressKnockRecipients(store, supplierId));
+  if (!store.deviceTokens?.some(device => recipients.has(device.userId) && acceptsExpressKnock(device))) {
+    return refuse('shop_app_outdated', { nextOpeningAt });
+  }
   return { eligible: true, reason: null, nextOpeningAt };
 }
 
@@ -436,8 +446,8 @@ export async function readerKnockState(database, { clientId, at, settings }) {
 
 /**
  * The `knock` object of one closed card: the reading client's latest knock on
- * this shop and whether `POST /express/knocks` would take one now. `reason` is
- * the code that route would answer, in its order (limits first, then the shop).
+ * this shop and whether `POST /express/knocks` would take one now. Limits
+ * precede shop reasons except when a lost registration must hide the button.
  */
 export function closedCardKnock(state, verdict, supplierId, at) {
   const row = state.bySupplier.get(supplierId) || null;
@@ -446,7 +456,9 @@ export function closedCardKnock(state, verdict, supplierId, at) {
   let again = row ? Math.max(Date.parse(row.created_at) + state.waitMs, waiting ? Date.parse(row.expires_at) : 0) : 0;
   if (!state.knocksLeftToday) again = Math.max(again, Date.parse(state.tomorrow));
   const nextKnockAt = again > now ? iso(again) : null;
-  const reason = nextKnockAt ? (state.knocksLeftToday ? 'knock_too_soon' : 'knock_daily_limit')
+  // Report lost support even when the card also carries a client limit.
+  const reason = verdict.reason === 'shop_app_outdated' ? verdict.reason
+    : nextKnockAt ? (state.knocksLeftToday ? 'knock_too_soon' : 'knock_daily_limit')
     : verdict.eligible ? null : knockRefusal(verdict.reason).code;
   return { canKnock: reason === null, reason, id: row?.id ?? null,
     // Limits still win on the wire. The card must hide the button even

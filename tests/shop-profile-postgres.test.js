@@ -410,6 +410,16 @@ test('shop profile read: switch off/on, full projection, <5 reviews, empty shop,
   assert.equal(profile.work.photoCount, 3);
   assert.equal(profile.work.photos.length, 3);
   assert.equal(profile.work.samplePhotos.length, 3);
+  assert.deepEqual(profile.work.samplePhotos, profile.work.photos);
+  for (const photo of [profile.logo, ...profile.work.photos]) {
+    for (const key of ['url', 'listingId', 'thumbWidth', 'thumbHeight', 'mediumWidth', 'mediumHeight']) {
+      assert.equal(Object.hasOwn(photo, key), false);
+    }
+    assert.ok(photo.thumbUrl && photo.mediumUrl && photo.downloadUrl && photo.downloadUrlExpiresAt);
+    assert.ok(photo.thumbCacheKey && photo.mediumCacheKey);
+  }
+  t.diagnostic(`Profile response with logo, three photos and five reviews: ${Buffer.byteLength(serialized)} bytes`);
+  assert.ok(Buffer.byteLength(serialized) < 15000);
   assert.deepEqual(profile.work.chips.map((c) => c.key), ['document_printing', 'flyers', 'shop_front']);
   assert.equal(profile.work.chips.find((c) => c.key === 'shop_front').label, 'Shop front');
   const docPhoto = profile.work.photos.find((p) => p.fileId === 'photo_supplier');

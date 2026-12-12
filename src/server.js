@@ -68,6 +68,7 @@ import { expressDeliveryMinimumMinor, paymentGatewayDisplayName } from './expres
 import { acceptFirstWorkDue, reopenExpressPayWindow, sweepAcceptFirst } from './express-accept-first.js';
 import {
   KNOCK_PATH,
+  KNOCK_LIMIT_MESSAGES,
   SHOP_KNOCKS_PATH,
   SHOP_KNOCK_PATH,
   SHOP_KNOCK_ACTION_PATH,
@@ -340,6 +341,7 @@ import {
   removeDeviceTokenIds,
   unclaimedDeviceLimit,
   unregisterDeviceToken,
+  validDeviceCapabilities,
 } from "./push.js";
 import {
   buildCategoryTree,
@@ -3282,7 +3284,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           onNotifications: deliverDirectNotifications });
         return send(res, 201, result);
       } catch (error) {
-        if (error?.code === '23505') return send(res, 409, { error: 'knock_too_soon', message: 'knock_too_soon' });
+        if (error?.code === '23505') return send(res, 409, { error: 'knock_too_soon', message: KNOCK_LIMIT_MESSAGES.knock_too_soon });
         throw error;
       }
     }
@@ -3365,12 +3367,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const shopHomeRead = req.method === 'GET' && SHOP_HOME_READ_PATHS.has(pathname);
     const readHotStore = () => loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname, hotReadOptions);
     const expressRead = printerDirectory || req.gridgoLockFreeRead || (req.method === 'GET' && pathname === '/express/shops');
-    let expressFiles;
+    let expressFiles, includeUnavailable = false;
     if (expressRead && (await verifiedClerkClaimsFor(req))?.claims?.sub) {
       if (req.method === 'POST') {
         // Finish receiving before opening a database snapshot. Keep JSON errors
         // for the route so authentication and standing refusals still come first.
-        try { expressFiles = (await readBody(req))?.files; } catch (error) { req.gridgoBodyError = error; }
+        try {
+          const body = await readBody(req);
+          expressFiles = body?.files;
+          includeUnavailable = body?.includeUnavailable === true;
+        } catch (error) { req.gridgoBodyError = error; }
       } else {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
       }
@@ -3396,7 +3402,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       : streamRead ? await loadNotificationStore(database, notificationClaims?.claims?.sub || null, {
         replay: true, lastEventId: String(req.headers['last-event-id'] || '').trim() || null,
       })
-      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
+      : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, includeUnavailable, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
       : scopedClientStore || await load());
@@ -5230,7 +5236,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (installChannel !== null && !INSTALL_CHANNELS.includes(installChannel)) {
         return send(res, 400, { error: "invalid_install_channel", allowed: INSTALL_CHANNELS });
       }
+      const { capabilities = [] } = body;
+      if (!validDeviceCapabilities(capabilities)) return send(res, 400, { error: "invalid_device_capabilities" });
       const { device, created, reassignedFrom } = registerDeviceToken(store, {
+        capabilities,
         userId: user.id,
         token,
         platform,

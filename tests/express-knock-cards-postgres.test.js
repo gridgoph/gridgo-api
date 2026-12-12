@@ -38,6 +38,8 @@ async function setup(t, { enabled = true, clock = MON_19, mutate = () => {} } = 
   const store = fixture({ additionalSuppliers: CLOSED.filter(s => s !== 'replacement') });
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   store.settings.knock = { enabled };
+  store.deviceTokens = CLOSED.map(userId => ({ id: `dev_${userId}`, userId, token: `tok_${userId}`, platform: 'android',
+    appRole: 'supplier', capabilities: ['express_knock'], createdAt: AT, updatedAt: AT }));
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) Object.assign(item, { subcategoryCode: 'document_printing', express: true, pricingUnit: 'per_page',
     printLayouts: ['fit_to_paper'], basePriceMinor: 300, turnaroundMode: 'override', turnaroundMinutes: 1, turnaroundHours: 1 / 60 });
@@ -292,4 +294,52 @@ test('closedShopPrice on: the priced closed_hours card carries the knock facts; 
     assert.equal(closed[shop].unavailableReason, 'on_hold', shop);
     assert.deepEqual(Object.keys(closed[shop]).sort(), LEGACY_CARD_KEYS, shop);
   }
+});
+
+test('device registration controls the card and both writes without changing the public device', { skip }, async t => {
+  const { api, cards, db, drafts } = await setup(t, { mutate: store => { store.deviceTokens = []; } });
+  const supplierId = 'replacement';
+  const registration = { token: 'shop-install', platform: 'android', appRole: 'supplier' };
+  const register = (body = {}, user = supplierId) => api(user, 'POST', '/devices', { ...registration, ...body });
+  const card = async () => (await cards())[supplierId].knock;
+  const hidden = async () => assert.deepEqual(await card(), { ...NO_KNOCK, canKnock: false, reason: 'shop_app_outdated' });
+  const old = await register();
+  assert.equal(old.status, 201);
+  assert.equal(Object.hasOwn(old.body.device, 'capabilities'), false);
+  await hidden();
+  for (const [path, body] of [
+    ['/express/drafts', DRAFT('client', supplierId, { knock: true })],
+    ['/express/knocks', { cartId: drafts.client.cartId, supplierId }],
+  ]) {
+    const res = await api('client', 'POST', path, body);
+    assert.deepEqual([res.status, res.body.error], [409, 'shop_app_outdated']);
+  }
+  assert.equal((await db.query('SELECT 1 FROM express_knocks')).rowCount, 0);
+  assert.equal((await db.query("SELECT 1 FROM notifications WHERE type='express_knock'")).rowCount, 0);
+  for (const capabilities of [null, 'express_knock', [1], [''], ['Express_knock'], ['has space'], ['x'.repeat(41)], Array(17).fill('a')]) {
+    const res = await register({ capabilities });
+    assert.deepEqual([res.status, res.body.error], [400, 'invalid_device_capabilities']);
+  }
+  const capabilities = ['express_knock', 'x'.repeat(40), ...Array.from({ length: 14 }, (_, i) => 'future_' + i)];
+  const refreshed = await register({ capabilities });
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual(refreshed.body.device, old.body.device);
+  const read = async () => (await db.query('SELECT capabilities FROM device_tokens WHERE token=$1', [registration.token])).rows[0].capabilities;
+  assert.deepEqual(await read(), capabilities);
+  await assert.rejects(db.query("UPDATE device_tokens SET capabilities=ARRAY['UPPER']"), { code: '23514' });
+  assert.deepEqual(await card(), NO_KNOCK);
+  assert.equal((await register({ capabilities: [] })).status, 200);
+  await hidden();
+  await register({ capabilities });
+  await register();
+  assert.deepEqual(await read(), []);
+  await hidden();
+  await register({ capabilities });
+  const moved = await register({ capabilities }, 'k2');
+  assert.equal(moved.body.reassigned, true);
+  await hidden();
+  assert.equal((await cards()).k2.knock.canKnock, true);
+  await register({ capabilities });
+  assert.equal((await api(supplierId, 'POST', '/devices/unregister', { token: registration.token })).status, 200);
+  await hidden();
 });
