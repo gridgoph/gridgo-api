@@ -61,7 +61,7 @@ test('HTTP profiles, staff directory/filter, dashboard, settings gates and walle
   const reward = submitted.body.survey.reward;
   assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.reward.id, reward.id);
   const account = await api('client', 'GET', '/me');
-  assert.equal(account.body.user.foundingTester.label, 'Founding Tester');
+  assert.equal(account.body.user.foundingTester.label, 'Founding User');
   assert.match(account.headers.get('cache-control'), /private, no-store/);
   const detail = await api('ops', 'GET', '/users/client');
   assert.match(detail.headers.get('cache-control'), /private, no-store/);
@@ -83,7 +83,7 @@ test('HTTP profiles, staff directory/filter, dashboard, settings gates and walle
   assert.equal((await api('admin', 'PATCH', '/settings', { ...patch, foundingTesterLaunchAt: 'invalid' })).status, 400);
   assert.equal((await api('admin', 'PATCH', '/settings', patch)).status, 200);
   assert.equal((await api('other', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.eligible, false);
-  assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.label, 'Founding Tester');
+  assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.label, 'Founding User');
   assert.equal((await api('admin', 'POST', `/admin/voucher-campaigns/${reward.campaignId}/issue`, { emails: ['other@example.invalid'] })).status, 409);
   const stored = await loadStore(db);
   assert.equal(stored.vouchers.length, 1);
