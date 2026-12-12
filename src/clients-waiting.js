@@ -13,8 +13,11 @@
  * purged 48 hours after a row ends.
  */
 import { randomUUID } from 'node:crypto';
-import { expressPoint, expressShopList } from './express-orders.js';
-import { expressPriceSettings } from './express.js';
+import { expressPoint, expressProductListing, expressShopList } from './express-orders.js';
+import { expressPriceSettings, listingExpress } from './express.js';
+import { approvedCatalogView } from './catalog-review-state.js';
+import { publicCatalogItem } from './supplier-catalog.js';
+import { projectExpressWindowFinish } from './order-match.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { manilaDay, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
 import { expressPlanSizes, planSizeLabel } from './express-print.js';
@@ -228,12 +231,47 @@ export function productShownSoon(store, productType) {
 const isShopMember = (store, shopId, userId) => shopId === userId
   || shopMembershipsFor(store, userId).some(m => m.shopId === shopId && m.status !== 'removed');
 
+// The screen offers a one-hour opening. Use the remaining time once opened.
+// A normal daytime shop and an online home printer keep their own calendars.
+// Cache per pass only: a later grouped push or list read must see new work.
+export function waitingCapacity(source, at) {
+  const store = approvedCatalogView(source);
+  const cache = new Map();
+  const hour = new Date(Date.parse(at) + 60 * 60000).toISOString();
+  return (profile, productType) => {
+    const supplierId = profile.userId;
+    const open = shopOpenForExpress(profile, store.settings, at);
+    const temporary = open && Date.parse(profile.availability?.openUntil) > Date.parse(at);
+    if (profile.homePrinter || (open && !temporary)) return true;
+    const key = `${supplierId}:${productType}`;
+    if (cache.has(key)) return cache.get(key);
+    // As on the map, the fastest eligible listing decides until files select
+    // a specific listing. Demand quantity counts pages, not copies.
+    const hours = store.catalogItems.filter(item => item.supplierId === supplierId
+      && listingExpress(item, store.settings) && expressProductListing(item, productType))
+      .map(item => publicCatalogItem(store, item, { at, express: true }))
+      .filter(Boolean).map(listing => listing.turnaroundHours || 1);
+    let fits = false;
+    if (hours.length) {
+      try {
+        projectExpressWindowFinish(store, supplierId, Math.min(...hours), at,
+          { startsAt: at, endsAt: temporary ? profile.availability.openUntil : hour, temporary: true });
+        fits = true;
+      } catch (error) {
+        if (error.code !== 'express_night_capacity') throw error;
+      }
+    }
+    cache.set(key, fits);
+    return fits;
+  };
+}
+
 /**
  * Which shops within the radius could do this client's job, open or closed.
  * Eligibility is the Express list's own (approved live listings for the
  * product, standing, review-data scope), as the demand ping always used.
  */
-function matchingShops(store, event, rules, at) {
+function matchingShops(store, event, rules, at, fits) {
   const client = (store.users || []).find(u => u.id === event.clientId);
   if (!client || productShownSoon(store, event.productType)) return {};
   // Closed or offline shops may hear demand; their real eligibility is unchanged.
@@ -249,7 +287,7 @@ function matchingShops(store, event, rules, at) {
   for (const { supplierId: shopId } of shops) {
     const profile = store.supplierProfiles.find(p => p.userId === shopId);
     if (profile?.shop && distanceMetersBetween(event.location, profile.shop) <= rules.demandRadiusMeters
-      && !isShopMember(store, shopId, event.clientId)) {
+      && !isShopMember(store, shopId, event.clientId) && fits(profile, event.productType)) {
       // Kept from the last match while the client's point is unchanged (the
       // look clears them when it moves), so a shop's later move never re-measures.
       matched[shopId] = Number.isSafeInteger(event.matchedDistances?.[shopId]) ? event.matchedDistances[shopId] : shopDistance(profile, event.location);
@@ -267,7 +305,8 @@ function matchingShops(store, event, rules, at) {
 export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
   const rules = shopMoneySettings(store.settings), day = manilaDay(at);
   const pending = new Set(pendingIds), matches = {};
-  for (const event of live) if (pending.has(event.id)) matches[event.id] = matchingShops(store, event, rules, at);
+  const fits = waitingCapacity(store, at);
+  for (const event of live) if (pending.has(event.id)) matches[event.id] = matchingShops(store, event, rules, at, fits);
   // Distances are fixed when a row is matched; a shop's later move never re-measures a client.
   const distancesOf = event => matches[event.id] ?? event.matchedDistances;
   // One pass, one alert per shop: every pending look matched to a shop is
@@ -293,7 +332,7 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
     const fresh = [...new Set(events.map(e => e.clientId))].filter(clientId => !alerted.has(clientId));
     if (!fresh.length || history.length >= rules.demandAlertsPerDay) continue;
     const seen = new Set();
-    const waiting = live.filter(e => Number.isSafeInteger(distancesOf(e)[shopId]) && !seen.has(e.clientId) && seen.add(e.clientId))
+    const waiting = live.filter(e => Number.isSafeInteger(distancesOf(e)[shopId]) && fits(profile, e.productType) && !seen.has(e.clientId) && seen.add(e.clientId))
       .map(e => ({ ...e, distanceMeters: distancesOf(e)[shopId] }))
       .sort((a, b) => a.distanceMeters - b.distanceMeters || a.createdAt.localeCompare(b.createdAt));
     // One budget entry per alert; `clientIds` records every client it covered.
@@ -305,6 +344,8 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
     const copy = clientsWaitingCopy(waiting);
     for (const userId of recipients) (store.notifications ||= []).push({ id: id('ntf'), userId, appRole: 'supplier', shopId,
       type: 'printer_demand', title: copy.title, body: copy.body, at, read: false, occurrenceKey,
+      // Server-only. A retry must not repeat a count the current queue cannot take.
+      demandProducts: [...new Set(waiting.map(job => job.productType))],
       demandVersion: 3, demandCount: waiting.length, night: day, expiresAt });
     notifyAdmins(store, 'ops_printer_demand', 'Nearby printing demand', null, occurrenceKey, { createId: id, at });
     queueInvalidate(store, { resource: 'notifications', userIds: recipients });
@@ -326,7 +367,8 @@ export async function clientsWaitingFor(database, store, profile, at) {
   const { rows } = await database.query(`SELECT e.client_id, e.product_type, e.facts, (e.matched_distances->>$2)::int AS distance, e.created_at
     FROM express_demand_events e WHERE ${LIVE} AND $2 = ANY(e.matched_shop_ids)`, [at, profile.userId]);
   const seen = new Set();
-  const waiting = rows.filter(row => !seen.has(row.client_id) && seen.add(row.client_id)
+  const fits = waitingCapacity(store, at);
+  const waiting = rows.filter(row => fits(profile, row.product_type) && !seen.has(row.client_id) && seen.add(row.client_id)
       && !isShopMember(store, profile.userId, row.client_id))
     .map(row => ({ productType: row.product_type, ...row.facts, distanceMeters: row.distance,
       at: new Date(row.created_at).toISOString() }))

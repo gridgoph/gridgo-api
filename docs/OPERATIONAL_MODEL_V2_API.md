@@ -389,6 +389,21 @@ Firebase project: **`gridgo-c2ce9`**. FCM apps need its `google-services.json` /
 { "token": "fcm-registration-token-from-firebase", "platform": "android", "installChannel": "play" }
 ```
 
+Authenticated builds can also report optional `capabilities` on every registration or refresh.
+
+```json
+{ "token": "registration-token", "platform": "android", "appRole": "supplier", "tokenProvider": "fcm", "capabilities": ["express_knock"] }
+```
+
+Send at most 16 strings matching `^[a-z][a-z0-9_]{0,39}$`. Invalid input returns
+`400 invalid_device_capabilities`. Unknown tokens are stored for forward compatibility.
+Each registration replaces the set on this token, including on reassignment.
+Omission and `[]` both clear it. Sign-out releases the device and clears the set.
+Unregister the old token on rotation. An unrelated new token can be a second phone.
+Unclaimed devices never qualify. Capabilities confer no role and are omitted from
+the device response. The supplier build with the Knock screen sends
+`express_knock` even while the [Knock switch](EXPRESS_API.md#knock-a-closed-shop) is off.
+
 `installChannel` is optional and says how this build was installed: `apk` (the
 APK download), `play` (Google Play) or `ios` (TestFlight). A body without it —
 every build released before the field — is stored as unreported and treated as

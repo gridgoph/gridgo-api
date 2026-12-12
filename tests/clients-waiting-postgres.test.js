@@ -25,6 +25,8 @@ async function setup(t, { enabled = true, open = false, alertsPerDay, soon = fal
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
+  // Retain the historical order for sent-order checks without reserving two hours.
+  store.orderJobs[0].state = 'completed';
   store.shopMemberships = [
     { shopId: 'supplier', userId: 'supplier', role: 'owner', status: 'active', createdAt: AT, updatedAt: AT },
     { shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT },
@@ -347,6 +349,13 @@ test('B1: a waiting alert is delivered by the outbox worker to the phone and to 
   }
   const { rows } = await db.query('SELECT status FROM notification_push_outbox WHERE notification_id = $1 ORDER BY id', [notice.id]);
   assert.deepEqual(rows.map(row => row.status), ['delivered', 'delivered']);
+
+  // Replay after a long job arrived. Neither destination should hear the stale count.
+  await db.query("UPDATE order_jobs SET state='production' WHERE id='job'");
+  await db.query("UPDATE notification_push_outbox SET status='pending', next_attempt_at=now() WHERE notification_id=$1", [notice.id]);
+  await createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, delivery: sender(phone), webDelivery: sender(web) })();
+  const retry = await db.query('SELECT status FROM notification_push_outbox WHERE notification_id=$1', [notice.id]);
+  assert.deepEqual(retry.rows.map(row => row.status), ['suppressed', 'suppressed']);
 });
 
 test('B2: a shop that cannot work, or a person who is no longer a supplier, cannot read the waiting list', { skip: !DATABASE_URL }, async t => {
@@ -670,4 +679,66 @@ test('no recap with zero misses, master mute or release switch off', { skip: !DA
   await db.query(`UPDATE platform_settings SET settings=jsonb_set(settings,'{clientsWaiting,enabled}','true')`);
   assert.equal((await api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, printerDemandPings: false })).status, 200);
   await check(morning);
+});
+
+test('temporary opening needs room for both the queue and turnaround, even for a manual closure', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: evening, configure: store => {
+    for (const profile of store.supplierProfiles) {
+      profile.schedule = businessHours;
+      profile.isClosed = true;
+    }
+    store.orderJobs[0].state = 'production';
+    store.orderJobs[0].estimatedHours = 1;
+    // The other shop fits exactly. The closing instant is inclusive.
+    Object.assign(store.catalogItems.find(item => item.supplierId === 'replacement'), { turnaroundHours: 1, turnaroundMinutes: 60 });
+    store.files.push({ fileId: 'art_c1', ownerId: 'c1', purpose: 'artwork', state: 'ready', objectKey: 'client/test.pdf',
+      declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', originalFilename: 'test.pdf',
+      size: 100, createdAt: AT, detected: { pageCount: 12 }, artworkCheck: { status: 'passed' }, references: [] });
+  } });
+  const count = async shop => (await api(shop, 'GET', '/me/clients-waiting')).body.count;
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.deepEqual((await alerts(db)).map(n => n.shopId), ['replacement']);
+  assert.equal(await count('supplier'), 0);
+  assert.equal(await count('replacement'), 1);
+  const event = (await db.query('SELECT matched_shop_ids, closed_matches FROM express_demand_events')).rows[0];
+  assert.deepEqual(event.matched_shop_ids, ['replacement']);
+  assert.deepEqual(Object.values(event.closed_matches), [['replacement']]);
+  for (const shop of ['supplier', 'replacement']) {
+    const res = await api(shop, 'PATCH', '/me/shop-status', { expectedVersion: 1, openFor: 60 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  }
+  const map = async () => {
+    const res = await api('c1', 'POST', '/express/shops', { location: SHOP, fulfillmentMode: 'pickup', includeUnavailable: true,
+      acceptFirst: true, files: [{ fileId: 'art_c1', copies: 1, colour: 'bw', paper: 'a4', sides: 'one',
+        layout: 'fit_to_paper', acceptedWarnings: [] }] });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return Object.fromEntries(res.body.shops.map(card => [card.supplierId, card]));
+  };
+  const first = await map();
+  assert.equal(first.supplier.unavailableReason, 'express_night_capacity');
+  assert.equal(first.supplier.selectable, false);
+  assert.equal(first.replacement.selectable, true);
+  assert.equal(first.replacement.quote.status, 'priced');
+  await db.query("UPDATE platform_settings SET settings=jsonb_set(settings,'{closedShopPrice}', '{\"enabled\":true}')");
+  const second = await map();
+  assert.equal(second.supplier.unavailableReason, 'express_night_capacity');
+  assert.deepEqual(second.replacement.price, first.replacement.price);
+  await api('c2', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal(await count('supplier'), 0);
+  assert.equal(await count('replacement'), 2);
+});
+
+test('a queue change rechecks existing matches for the waiting list and grouped alerts', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t);
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 1);
+  await db.query("UPDATE order_jobs SET state='production' WHERE id='job'");
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 0);
+  await api('c2', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal((await alerts(db)).filter(n => n.shopId === 'supplier').length, 1);
+  assert.equal((await api('other', 'GET', '/me/clients-waiting', null, staff)).body.count, 0);
 });

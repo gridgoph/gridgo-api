@@ -189,6 +189,10 @@ Client/rider follow-ups (and supplier parity for support/pick-up):
   The app must handle that existing-channel case and notification permission.
 - Register/refresh a native provider token using authenticated `POST /devices`
   with the correct `appRole` (`client`, `rider`, or `supplier`) and `tokenProvider`.
+  Supplier builds that can answer knocks include `"capabilities":["express_knock"]`
+  on each [registration](OPERATIONAL_MODEL_V2_API.md#post-devices). The push
+  outbox checks this per device at enqueue and delivery. Web panels still use
+  the shop inbox and Knock routes.
   Signed-out/unclaimed tokens never receive personal chat pushes.
 - Handle all relevant types above both on notification tap while backgrounded
   and on cold start. Defer navigation until authentication/navigation are ready;

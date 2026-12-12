@@ -82,19 +82,22 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   if(availability.nightWindow && fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
 /** Called inside an open night window. A delivery must finish while riders can work. */
-export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at) {
+export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at, capacityBlocked = null) {
   if (!expressPriceSettings(productType)?.nightAllowed) return null;
   try {
     const { projection } = projectExpressNightFinish(store, supplierId, hours, at);
     if (fulfillmentMode === 'delivery' && !isOpenAt(operatingHours(store.settings).schedule, projection.promiseBy)) return null;
     return projection;
   } catch (error) {
-    if (error.code === 'express_night_capacity') return null;
+    if (error.code === 'express_night_capacity') {
+      capacityBlocked?.add(supplierId);
+      return null;
+    }
     throw error;
   }
 }
 
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false,acceptFirst=false}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false,acceptFirst=false,capacityBlocked=null}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
@@ -129,8 +132,11 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     if (availability?.nightWindow) {
       // The shop stays while any listing could finish in the window; a file's
       // own listing is checked by the draft (assertExpressNightJob).
-      projection = (timed.some(byClose) ? null : expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at))
-        ?? (timed === listings || !others.length ? null : expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hoursOf(others), at));
+      const night = duration => expressNightShopProjection(store, supplierId, productType, fulfillmentMode, duration, at,
+        availability.nightWindow.temporary ? capacityBlocked : null);
+      projection = (timed.some(byClose) ? null : night(hours))
+        ?? (timed === listings || !others.length ? null : night(hoursOf(others)));
+      if (projection) capacityBlocked?.delete(supplierId);
       if (!projection) continue;
     } else if (availability) {
       const day=items=>{

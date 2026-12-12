@@ -347,6 +347,11 @@ export function projectExpressNightFinish(store, supplierId, hours, now, units =
   const profile = store.supplierProfiles.find(p => p.userId === supplierId);
   const window = profile?.homePrinter ? {startsAt:now,endsAt:new Date(Date.parse(now)+86400000).toISOString(),home:true} : nightWindow(profile, now);
   if (!window) return null;
+  return projectExpressWindowFinish(store, supplierId, hours, now, window, units);
+}
+
+/** The same queue and capacity apply to an actual opening and a proposed one. */
+export function projectExpressWindowFinish(store, supplierId, hours, now, window, units = 1) {
   const queue = queueMinutesFor(store, supplierId, hours);
   const readyBy = new Date(Date.parse(now) + (queue.minutes + hours * 60) * 60000).toISOString();
   const capacity = (store.supplierServices || []).filter(s => s.supplierId === supplierId && s.state === 'live' && s.capacityDaily > 0)

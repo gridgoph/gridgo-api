@@ -99,20 +99,13 @@ function displayUnitForListing(item) {
       default: unit = 'pc'; break;
     }
   }
-  return { pricingUnit, unit, packageQty, measureUnit };
+  return { unit, packageQty };
 }
 
 function photoMetadataFromFile(file) {
-  const variants = hasCurrentPhotoVariants(file) ? file.photoVariants : null;
-  return {
-    fileId: file.fileId,
-    url: `/catalog/media/${file.fileId}`,
-    hasSmallCopy: Boolean(variants),
-    thumbWidth: variants?.thumb?.width ?? null,
-    thumbHeight: variants?.thumb?.height ?? null,
-    mediumWidth: variants?.medium?.width ?? null,
-    mediumHeight: variants?.medium?.height ?? null,
-  };
+  // Profile clients use the signed links and cache keys, not the catalogue
+  // metadata URL or dimensions repeated on the logo, gallery and samples.
+  return { fileId: file.fileId, hasSmallCopy: hasCurrentPhotoVariants(file) };
 }
 
 function shopHoursProjection(store, profile, supplierId, home, at) {
@@ -196,7 +189,7 @@ function shopHoursProjection(store, profile, supplierId, home, at) {
         closed: windows.length === 0,
         opensMinute: windows[0]?.opensMinute ?? null,
         closesMinute: windows.at(-1)?.closesMinute ?? null,
-        windows,
+        ...(windows.length > 1 ? { windows } : {}),
       };
     })
     : [];
@@ -414,11 +407,10 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
       express,
       fromPriceMinor: minClientPrice,
       ...unitInfo,
-      listingCount: bucket.items.length,
     };
   }).sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name) || a.serviceKey.localeCompare(b.serviceKey));
 
-  const services = serviceBuckets.map(({ items: _items, sortOrder: _sortOrder, ...service }) => service);
+  const services = serviceBuckets.map(({ items: _items, sortOrder: _sortOrder, categoryCode: _category, ...service }) => service);
 
   // "Their work": shop's own listing photos + cover photo as "Shop front".
   // Never include GRIDGO template stockPhotos (Decision #2).
@@ -441,7 +433,6 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
           kind: 'listing_photo',
           serviceKey: bucket.serviceKey,
           serviceName: bucket.name,
-          listingId: item.id,
           listingName: item.name,
           altText: photo.altText ?? null,
         });
@@ -462,7 +453,6 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
         kind: 'shop_front',
         serviceKey: 'shop_front',
         serviceName: 'Shop front',
-        listingId: null,
         listingName: null,
         altText: 'Shop front',
       };

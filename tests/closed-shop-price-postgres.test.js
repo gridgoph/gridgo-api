@@ -701,6 +701,8 @@ test('Knock acceptance charges the exact totalMinor shown on the closed_hours ma
   const store = seedMarketStore(20);
   store.settings.closedShopPrice = { enabled: true };
   store.settings.knock = { enabled: true };
+  store.deviceTokens = [{ id: 'dev_16', userId: 'shop_16', token: 'tok_16', platform: 'android',
+    appRole: 'supplier', capabilities: ['express_knock'], createdAt: EVENING_AT, updatedAt: EVENING_AT }];
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(EVENING_AT));

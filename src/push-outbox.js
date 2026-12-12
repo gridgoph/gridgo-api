@@ -1,3 +1,4 @@
+import { waitingCapacity } from './clients-waiting.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { releaseSwitch } from './release-switches.js';
 import { expressAvailability, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
@@ -7,7 +8,7 @@ import { listWebSubscriptions } from "./web-push.js";
 import { seasonPushAllowed } from "./season-windows.js";
 import { activeShopMemberIds, notificationVisible } from "./notifications.js";
 import { supplierCanWork } from "./supplier-verification.js";
-import { installChannelOf, pushMessageFor } from "./push.js";
+import { acceptsExpressKnock, installChannelOf, pushMessageFor } from "./push.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 export function retryAt(attempts, at) {
   return at + Math.min(3600000, 30000 * 2 ** Math.max(0, attempts - 1));
@@ -37,8 +38,13 @@ export function deviceAcceptsNotification(store, device, notification, at) {
     // Clients waiting (version 3) is for a closed shop: once it opens, the push is moot.
     if (notification.demandVersion === 3 && (!releaseSwitch(store.settings, 'clientsWaiting').enabled
       || shopOpenForExpress(profile, store.settings, instant) || nightPingsMuted(profile, instant))) return false;
+    if (store.waitingMarket && notification.demandVersion === 3 && notification.demandProducts?.length) {
+      const fits = waitingCapacity(store.waitingMarket, instant);
+      if (!notification.demandProducts.every(product => fits(profile, product))) return false;
+    }
   }
   if (notification.type === 'express_knock') {
+    if (!releaseSwitch(store.settings, 'knock').enabled || !acceptsExpressKnock(device)) return false;
     const instant = at || new Date().toISOString();
     const instantMs = Date.parse(instant);
     const shopId = notification.shopId || notification.userId;
