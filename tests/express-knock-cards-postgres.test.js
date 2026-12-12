@@ -153,7 +153,33 @@ test('Night knocks off: no Knock from 21:00, with the next opening', { skip }, a
   const { cards } = await setup(t, { clock: manila(5, '21:30') });
   const card = (await cards()).night;
   assert.equal(card.nextOpeningAt, manila(6, '08:00'));
-  assert.deepEqual(card.knock, { ...NO_KNOCK, canKnock: false, reason: 'night_knocks_off' });
+  assert.deepEqual(card.knock, { ...NO_KNOCK, canKnock: false, reason: 'night_knocks_off', nightKnocksOff: true });
+});
+
+test('owner night setting controls the card, draft and send even when a client limit wins', { skip }, async t => {
+  const { api, cards, knock, drafts } = await setup(t, { clock: manila(5, '21:00') });
+  const before = await api('replacement', 'GET', '/me/shop-status');
+  assert.equal(before.body.nightKnocks, true);
+  const saved = await api('replacement', 'PATCH', '/me/shop-status', { expectedVersion: before.body.version, nightKnocks: false });
+  assert.equal(saved.body.nightKnocks, false);
+  const card = (await cards()).replacement;
+  assert.equal(card.knock.nightKnocksOff, true);
+  assert.equal(card.knock.reason, 'night_knocks_off');
+  for (const [path, body] of [
+    ['/express/drafts', DRAFT('client', 'replacement', { knock: true })],
+    ['/express/knocks', { cartId: drafts.client.cartId, supplierId: 'replacement' }],
+  ]) {
+    const result = await api('client', 'POST', path, body);
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error, 'night_knocks_off');
+    assert.equal(result.body.nextOpeningAt, manila(6, '08:00'));
+  }
+  for (const shop of ['k2', 'k3', 'k4']) await knock('client', shop, MON_19);
+  const limited = (await cards()).replacement.knock;
+  assert.equal(limited.reason, 'knock_daily_limit');
+  assert.equal(limited.nightKnocksOff, true);
+  await api('replacement', 'PATCH', '/me/shop-status', { expectedVersion: saved.body.version, nightKnocks: true });
+  assert.deepEqual((await cards('other')).replacement.knock, NO_KNOCK);
 });
 
 test('knock state is the reading client\'s own: waiting, then too soon on that shop only', { skip }, async t => {

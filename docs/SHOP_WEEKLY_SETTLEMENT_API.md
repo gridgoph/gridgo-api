@@ -158,6 +158,8 @@ midnight expiry; legacy night-window notifications retain their original expiry
 rules. Notifications offer availability choices, never reserve jobs or promise
 ranking priority.
 
+With `clientsWaiting` off, a request containing `job` is a silent acknowledgement for an authenticated client.
+Only legacy bodies without `job` use the ping above.
 With the `clientsWaiting` release switch on, demand carries the client's job
 facts and the alert becomes the counted Clients waiting push to closed shops:
 [Express API](EXPRESS_API.md#clients-waiting). It spends the same daily budget.

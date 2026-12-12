@@ -86,6 +86,36 @@ async function setup(t, { enabled = true, mutate = () => {}, http = false, clock
   return { db, store, drafts, users, knock, refused, rows, api };
 }
 
+for (const status of ['accepted', 'declined', 'expired', 'withdrawn', 'waiting at expiry', 'no knock']) {
+  test(`Express draft discard with ${status}`, { skip }, async t => {
+    const clock = status === 'waiting at expiry' ? manila(5, '19:15') : MON_19;
+    const { db, api, drafts, knock } = await setup(t, { http: true, clock });
+    const cartId = drafts.client.cartId;
+    const discard = () => api('client', 'DELETE', `/express/drafts/${cartId}`);
+    if (status !== 'no knock') {
+      const sent = await knock('client', 'replacement', MON_19);
+      if (status !== 'waiting at expiry') {
+        await db.query(`UPDATE express_knocks SET status=$2, closed_at=$3,
+          answered_at=CASE WHEN $2 IN ('declined','accepted') THEN $3::timestamptz END WHERE id=$1`,
+        [sent.knock.id, status, clock]);
+      }
+      if (status === 'accepted') {
+        // An accepted knock still needs its draft until the order is linked.
+        const blocked = await discard();
+        assert.equal(blocked.status, 409);
+        assert.equal(blocked.body.error, 'draft_has_waiting_knock');
+        await db.query("UPDATE express_knocks SET order_id='ordered' WHERE id=$1", [sent.knock.id]);
+      }
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await discard();
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.deepEqual(result.body, { cartId, state: 'discarded' });
+    }
+    assert.equal((await db.query('SELECT 1 FROM client_cart_lines WHERE cart_id=$1', [cartId])).rowCount, 0);
+  });
+}
+
 test('a client knocks on a shop closed by its weekly hours: one waiting knock with the job facts only', { skip }, async t => {
   const { db, knock, rows } = await setup(t);
   const result = await knock('client', 'replacement', MON_19);

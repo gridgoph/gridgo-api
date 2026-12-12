@@ -19,7 +19,7 @@ import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
 import { publicExpressLocation, appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
-import { assertKnockDraft, knockEnabled, readerKnockState } from './express-knocks.js';
+import { assertKnockDraft, draftHasWaitingKnock, knockEnabled, readerKnockState } from './express-knocks.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
@@ -2224,6 +2224,9 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       fail(409, "group_checkout_required", "Manage this shared draft through its Express group.");
     }
     const at = now();
+    if (database && knockEnabled(store.settings) && await draftHasWaitingKnock(database, user.id, cart.id, at)) {
+      fail(409, "draft_has_waiting_knock", "A knock still needs this draft. Check the shop's reply.");
+    }
     store.cartLines = store.cartLines.filter(line => line.cartId !== cart.id);
     releaseVoucherReservations(store, { id, at }, reservation => reservation.cartId === cart.id);
     cart.state = "discarded";
