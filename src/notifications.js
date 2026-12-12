@@ -95,7 +95,11 @@ export function publicNotification(notification, order) {
     at: notification.at,
   };
   if (notification.type) item.type = notification.type;
-  if (notification.type === 'printer_demand') {item.shopId=notification.shopId;item.expiresAt=notification.expiresAt;}
+  if (notification.type === 'printer_demand') {
+    item.shopId = notification.shopId;
+    item.expiresAt = notification.expiresAt;
+    if (notification.demandVersion != null) item.demandVersion = notification.demandVersion;
+  }
   if (notification.type === 'express_knock') {
     item.shopId = notification.shopId;
     if (notification.knockId) item.knockId = notification.knockId;
@@ -478,6 +482,12 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   if (['shop_job_assigned','shop_express_offer','express_knock'].includes(notification.type)) {
     const shop=notification.shopId || orderFromNotification(store,notification)?.supplierId || notification.userId;
     if ((store.shopTeamMemberSettings || []).some(m=>m.shopId===shop && m.userId===userId && m.jobAlerts===false))return false;
+  }
+  if (notification.type === 'clients_waiting_recap') {
+    const members = (store.shopMemberships || []).filter(m => m.shopId === notification.shopId);
+    if ((shopId && shopId !== notification.shopId) || (members.length
+      ? !members.some(m => m.userId === userId && m.status === 'active' && m.role === 'owner')
+      : notification.shopId !== userId)) return false;
   }
   if (notification.type === 'express_knock') {
     const knockShopId = notification.shopId || notification.userId;

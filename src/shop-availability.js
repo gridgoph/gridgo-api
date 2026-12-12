@@ -1,4 +1,4 @@
-import { defaultShopSchedule, isOpenAt, weeklyWindows } from './availability.js';
+import { AvailabilityError, addOpeningMilliseconds, defaultShopSchedule, isOpenAt, openStretchEnd, weeklyWindows } from './availability.js';
 import { operatingHours } from './operating-hours.js';
 
 export const NIGHT_MODES = ['off', 'until_21', 'until_23', 'all_night'];
@@ -55,4 +55,45 @@ export function expressAvailability(profile, settings, at, fulfillmentMode = 'pi
  * printer is open when online even though it takes no pickups. */
 export function shopOpenForExpress(profile, settings, at) {
   return Boolean(profile && (expressAvailability(profile, settings, at, 'pickup') || expressAvailability(profile, settings, at, 'delivery')));
+}
+
+/** The shop's weekly hours, as expressAvailability reads them (a shop without its own uses the default). */
+const alertSchedule = profile => profile.homePrinter ? profile.schedule || null : profile.schedule || defaultShopSchedule();
+
+const never = fn => { try { return fn(); } catch (error) { if (error instanceof AvailabilityError) return null; throw error; } };
+
+/** The shop's next opening by its weekly hours (as shopHoursStatus reads it), or null. */
+export function nextOpeningFrom(profile, from) {
+  const schedule = alertSchedule(profile);
+  return schedule ? never(() => addOpeningMilliseconds(schedule, from, 0)) : null;
+}
+
+/** The latest 9 PM Manila at or before `at`. */
+export function lastNightStart(at) {
+  const nine = Date.parse(`${manilaDay(at)}T21:00:00+08:00`);
+  return nine <= Date.parse(at) ? nine : nine - DAY;
+}
+
+/**
+ * Whether `at` falls between 9 PM and the shop's next opening. The night's
+ * open stretch is the one open at 9 PM, or one that opens later the same
+ * evening (before midnight); windows that run on through midnight are one
+ * stretch. The quiet lasts from 9 PM to the first opening after that stretch
+ * ends, so a late shop (18:00-02:00) with night alerts off is quiet from 02:00
+ * until 18:00. A shop with no opening ahead stays quiet.
+ */
+export function nightAlertsQuiet(profile, at) {
+  const schedule = alertSchedule(profile);
+  if (!schedule) return true;
+  const nineMs = lastNightStart(at), nine = new Date(nineMs).toISOString();
+  const evening = isOpenAt(schedule, nine) ? nine : never(() => addOpeningMilliseconds(schedule, nine, 0));
+  const lateStart = evening !== null && Date.parse(evening) < nineMs + 3 * 3600000 ? evening : null;
+  const end = lateStart === null ? nine : never(() => openStretchEnd(schedule, lateStart));
+  if (end === null) return false; // never closes: always open
+  const reopen = never(() => addOpeningMilliseconds(schedule, end, 0));
+  return reopen === null || Date.parse(at) < Date.parse(reopen);
+}
+
+export function nightPingsMuted(profile, at) {
+  return profile.availability?.clientsWaitingNight === false && nightAlertsQuiet(profile, at);
 }

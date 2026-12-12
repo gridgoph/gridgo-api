@@ -19,6 +19,7 @@ import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
 import { publicExpressLocation, appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
+import { assertKnockDraft, draftHasWaitingKnock, knockEnabled, readerKnockState } from './express-knocks.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
 import { publicColourQuote, publicColourListing } from './colour-projection.js';
@@ -2170,7 +2171,7 @@ export async function routeOrderMatch(args) {
   }
 }
 
-async function routeOrderMatchApproved({ req, url, store, user, readBody, id, now }) {
+async function routeOrderMatchApproved({ req, url, store, user, readBody, id, now, database = null }) {
   const { pathname } = url;
   if (!isOrderMatchRoute(req.method, pathname)) return null;
 
@@ -2223,6 +2224,9 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       fail(409, "group_checkout_required", "Manage this shared draft through its Express group.");
     }
     const at = now();
+    if (database && knockEnabled(store.settings) && await draftHasWaitingKnock(database, user.id, cart.id, at)) {
+      fail(409, "draft_has_waiting_knock", "A knock still needs this draft. Check the shop's reply.");
+    }
     store.cartLines = store.cartLines.filter(line => line.cartId !== cart.id);
     releaseVoucherReservations(store, { id, at }, reservation => reservation.cartId === cart.id);
     cart.state = "discarded";
@@ -2288,7 +2292,11 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     return { status: 200, body: { shops }, mutated: false };
   }
   if (pathname === '/express/shops' && req.method === 'POST') {
-    return {status:200,body:quotedExpressPrinters(store,user,record(await readBody(req)),now(),{forMap:true}),mutated:false};
+    const body=record(await readBody(req)), at=now();
+    // Knock's closed card facts (api#583 S7): the reading client's knocks in one query. Switch off: no read, same bytes.
+    const knocks=database&&body.includeUnavailable===true&&user?.role==='client'&&knockEnabled(store.settings)
+      ?await readerKnockState(database,{clientId:user.id,at,settings:store.settings}):null;
+    return {status:200,body:quotedExpressPrinters(store,user,body,at,{forMap:true,knocks}),mutated:false};
   }
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
@@ -2318,7 +2326,19 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const guide=req.method==='PATCH'?updateExpressGuide(store,user,await readBody(req),now()):expressGuide(store,user,now());
     return {status:200,body:{guide},mutated:req.method==='PATCH'};
   }
-  if(pathname==='/express/drafts' && req.method==='POST') return createExpressDraft(store,user,record(await readBody(req)),id,now(),null,null,{designLinks:'draft'});
+  if(pathname==='/express/drafts' && req.method==='POST') {
+    const body=record(await readBody(req)), at=now();
+    // A knock draft for a closed shop (api#583): switch on and `knock: true` only. Off, `knock` is ignored as before.
+    if(database&&knockEnabled(store.settings)&&Object.hasOwn(body,'knock')) {
+      if(typeof body.knock!=='boolean')fail(400,'invalid_knock','Send knock as true or false.');
+      if(body.knock) {
+        await assertKnockDraft(database,store,{client:user,body,at});
+        const result=createExpressDraft(store,user,body,id,at,null,null,{designLinks:'draft',allowClosedKnock:true});
+        return {...result,body:{...result.body,knockDraft:true}};
+      }
+    }
+    return createExpressDraft(store,user,body,id,at,null,null,{designLinks:'draft'});
+  }
   if (req.method === "POST" && pathname === "/me/catalog-quotes") {
     const body = record(await readBody(req));
     const item = (store.catalogItems || []).find((row) => row.id === body.catalogItemId);
@@ -3182,7 +3202,7 @@ function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPrevi
 
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
-export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
+export function quotedExpressPrinters(store,user,body,at,{forMap=false,knocks=null}={}) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
  for (const file of body.files) record(file, 'file');
  if(Object.hasOwn(body,'includeUnavailable')&&typeof body.includeUnavailable!=='boolean')fail(400,'invalid_express_filter');
@@ -3213,7 +3233,7 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false}={}) {
  const options={...body,location};
  const read=expressPrinterChoices(store,user,options,at,quoted);
  const priceClosedShop=candidate=>quoteExpressShop(store,user,body,at,{shop:candidate,location,minimum,pendingPreviews,shopRows:()=>[{...candidate}],allowClosedKnock:true});
- const map = includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted,{priceClosedShop}) : read;
+ const map = includeUnavailable ? appendUnavailableExpressShops(store,user,options,at,read,rows,quoted,{priceClosedShop,knocks}) : read;
  const result = forMap ? addAskPriceShops(map, askPriceShops(store,user,options,at)) : map;
  return pendingPreviews.length ? {...result,pricesPending:true,pendingPreviews:pendingPreviews.map(({index,...row})=>row)} : result;
 }
