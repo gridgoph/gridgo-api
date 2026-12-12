@@ -456,8 +456,7 @@ export function closedCardKnock(state, verdict, supplierId, at) {
   let again = row ? Math.max(Date.parse(row.created_at) + state.waitMs, waiting ? Date.parse(row.expires_at) : 0) : 0;
   if (!state.knocksLeftToday) again = Math.max(again, Date.parse(state.tomorrow));
   const nextKnockAt = again > now ? iso(again) : null;
-  // The released client shows a disabled button for limits. Hide it entirely
-  // when the shop has lost its last capable registration.
+  // Report lost support even when the card also carries a client limit.
   const reason = verdict.reason === 'shop_app_outdated' ? verdict.reason
     : nextKnockAt ? (state.knocksLeftToday ? 'knock_too_soon' : 'knock_daily_limit')
     : verdict.eligible ? null : knockRefusal(verdict.reason).code;

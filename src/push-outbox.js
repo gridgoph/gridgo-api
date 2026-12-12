@@ -44,7 +44,8 @@ export function deviceAcceptsNotification(store, device, notification, at) {
     }
   }
   if (notification.type === 'express_knock') {
-    if (!releaseSwitch(store.settings, 'knock').enabled || !acceptsExpressKnock(device)) return false;
+    // A capable phone enables Knock. The website already supports answering.
+    if (!releaseSwitch(store.settings, 'knock').enabled || (!device.endpoint && !acceptsExpressKnock(device))) return false;
     const instant = at || new Date().toISOString();
     const instantMs = Date.parse(instant);
     const shopId = notification.shopId || notification.userId;

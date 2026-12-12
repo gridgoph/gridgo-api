@@ -1160,8 +1160,10 @@ product whose Add products services (by Express product or its subcategory) are
 all shown as SOON is never matched.
 
 For a closed physical shop, the production queue and fastest eligible listing
-for the product must fit the one-hour opening offered by Clients waiting.
-A shop already open temporarily must fit the remaining time through `openUntil`.
+for the product must fit at least one available opening. The latest end is the
+later of the next Manila midnight and now plus the largest configured
+`shopMoney.openMinutes` duration (default choices of 60 and 180 minutes).
+Once the shop opens temporarily, only the remaining time through `openUntil` counts.
 An exact fit counts. The check runs before recording a match, spending a push
 budget slot or counting the look toward the morning recap. Grouped alerts and
 the live list recheck current capacity while keeping the original distances.
@@ -1415,9 +1417,9 @@ card needs no other read:
   `nextKnockAt` = next Manila midnight, or later if this shop's wait ends later),
   `shop_not_knockable`, `night_knocks_off` (hide Knock and show "Order the
   regular way" until `nextOpeningAt`), `shop_open`, or another knock code.
-  If the last capable device disappears, `canKnock: false` with
-  `reason: "shop_app_outdated"` hides the button even during a client limit.
-  Writes retain the existing limits-first precedence.
+  If the last capable device disappears, the card reports `canKnock: false`
+  and `reason: "shop_app_outdated"`. The client may still display a current
+  limit. Writes retain the existing limits-first precedence.
   When night knocks are suppressed, `knock.nightKnocksOff` is `true` even when
   `reason` reports a client limit first. Hide Knock and show "Order the regular way"
   in either case. The flag is omitted outside the quiet window and for other holds.
@@ -1445,11 +1447,12 @@ never expose client identity.
 The card, knock draft and send all require at least one active recipient below
 with a claimed [device](OPERATIONAL_MODEL_V2_API.md#post-devices) reporting
 `express_knock` and a compatible app role (supplier or unscoped). Only those
-devices receive the push. A web subscription alone cannot enable Knock.
-The website can still list and answer knocks through the shop panel.
+native devices receive the mobile push. A web subscription alone cannot enable
+Knock. Eligible members still receive browser pushes and can list and answer
+knocks through the shop panel.
 A registration refresh, sign-out, reassignment, removal or provider pruning
 takes effect on the next check. The outbox also rechecks the release switch
-and capability at delivery and retry.
+and native device capability at delivery and retry.
 
 When a knock is created, an inbox notice of type `express_knock` is written to the shop owner and every
 active staff member (including managers) whose `jobAlerts` preference is not

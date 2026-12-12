@@ -231,13 +231,16 @@ export function productShownSoon(store, productType) {
 const isShopMember = (store, shopId, userId) => shopId === userId
   || shopMembershipsFor(store, userId).some(m => m.shopId === shopId && m.status !== 'removed');
 
-// The screen offers a one-hour opening. Use the remaining time once opened.
+// A closed shop can pick any configured duration or the rest of the Manila
+// day. Use the longest option until it opens, then only the time remaining.
 // A normal daytime shop and an online home printer keep their own calendars.
 // Cache per pass only: a later grouped push or list read must see new work.
 export function waitingCapacity(source, at) {
   const store = approvedCatalogView(source);
   const cache = new Map();
-  const hour = new Date(Date.parse(at) + 60 * 60000).toISOString();
+  const longestMinutes = Math.max(...shopMoneySettings(store.settings).openMinutes);
+  const midnight = Date.parse(`${manilaDay(at)}T00:00:00+08:00`) + 86400000;
+  const latestClose = new Date(Math.max(Date.parse(at) + longestMinutes * 60000, midnight)).toISOString();
   return (profile, productType) => {
     const supplierId = profile.userId;
     const open = shopOpenForExpress(profile, store.settings, at);
@@ -255,7 +258,7 @@ export function waitingCapacity(source, at) {
     if (hours.length) {
       try {
         projectExpressWindowFinish(store, supplierId, Math.min(...hours), at,
-          { startsAt: at, endsAt: temporary ? profile.availability.openUntil : hour, temporary: true });
+          { startsAt: at, endsAt: temporary ? profile.availability.openUntil : latestClose, temporary: true });
         fits = true;
       } catch (error) {
         if (error.code !== 'express_night_capacity') throw error;

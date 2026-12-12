@@ -351,7 +351,7 @@ test('B1: a waiting alert is delivered by the outbox worker to the phone and to 
   assert.deepEqual(rows.map(row => row.status), ['delivered', 'delivered']);
 
   // Replay after a long job arrived. Neither destination should hear the stale count.
-  await db.query("UPDATE order_jobs SET state='production' WHERE id='job'");
+  await db.query("UPDATE order_jobs SET state='production', estimated_hours=25 WHERE id='job'");
   await db.query("UPDATE notification_push_outbox SET status='pending', next_attempt_at=now() WHERE notification_id=$1", [notice.id]);
   await createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, delivery: sender(phone), webDelivery: sender(web) })();
   const retry = await db.query('SELECT status FROM notification_push_outbox WHERE notification_id=$1', [notice.id]);
@@ -688,7 +688,7 @@ test('temporary opening needs room for both the queue and turnaround, even for a
       profile.isClosed = true;
     }
     store.orderJobs[0].state = 'production';
-    store.orderJobs[0].estimatedHours = 1;
+    store.orderJobs[0].estimatedHours = 4; // At 21:00 both the longest preset and midnight are three hours away.
     // The other shop fits exactly. The closing instant is inclusive.
     Object.assign(store.catalogItems.find(item => item.supplierId === 'replacement'), { turnaroundHours: 1, turnaroundMinutes: 60 });
     store.files.push({ fileId: 'art_c1', ownerId: 'c1', purpose: 'artwork', state: 'ready', objectKey: 'client/test.pdf',
@@ -730,12 +730,37 @@ test('temporary opening needs room for both the queue and turnaround, even for a
   assert.equal(await count('replacement'), 2);
 });
 
+test('a three-hour opening can fit work beyond midnight, until the shop chooses one hour', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: '2026-10-05T23:30:00+08:00', configure: store => {
+    for (const profile of store.supplierProfiles) profile.schedule = businessHours;
+    // Two hours of existing work plus one minute of printing.
+    store.orderJobs[0].state = 'production';
+  } });
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal((await alerts(db)).filter(n => n.shopId === 'supplier').length, 1);
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 1);
+  assert.equal((await api('supplier', 'PATCH', '/me/shop-status', { expectedVersion: 1, openFor: 60 })).status, 200);
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 0);
+});
+
+test('a closed shop can fit work until Manila midnight beyond its longest preset', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { clock: '2026-10-05T18:00:00+08:00', configure: store => {
+    for (const profile of store.supplierProfiles) profile.isClosed = true;
+    Object.assign(store.orderJobs[0], { state: 'production', estimatedHours: 4 });
+  } });
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal((await alerts(db)).filter(n => n.shopId === 'supplier').length, 1);
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 1);
+});
+
 test('a queue change rechecks existing matches for the waiting list and grouped alerts', { skip: !DATABASE_URL }, async t => {
   const { db, api } = await setup(t);
   await api('c1', 'POST', '/express/demand', look(docs()));
   await settled(db);
   assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 1);
-  await db.query("UPDATE order_jobs SET state='production' WHERE id='job'");
+  await db.query("UPDATE order_jobs SET state='production', estimated_hours=25 WHERE id='job'");
   assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 0);
   await api('c2', 'POST', '/express/demand', look(docs()));
   await settled(db);
