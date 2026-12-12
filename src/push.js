@@ -148,6 +148,16 @@ function deviceId() {
   return `dev_${crypto.randomBytes(6).toString("hex")}`;
 }
 
+export function validDeviceCapabilities(value) {
+  return Array.isArray(value) && value.length <= 16
+    && value.every(token => typeof token === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(token));
+}
+
+export function acceptsExpressKnock(device) {
+  return isClaimedDevice(device) && (!device.appRole || device.appRole === "supplier")
+    && device.capabilities?.includes("express_knock") === true;
+}
+
 export function normalizeDeviceToken(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -208,7 +218,7 @@ export function publicDevice(record) {
  *
  * Returns `{ device, created, reassignedFrom, changed }`.
  */
-export function registerDeviceToken(store, { userId, token, platform, at, appRole = null, tokenProvider = "fcm", installChannel = null }) {
+export function registerDeviceToken(store, { userId, token, platform, at, appRole = null, tokenProvider = "fcm", installChannel = null, capabilities = [] }) {
   ensureDeviceTokens(store);
   const existing = store.deviceTokens.find((record) => record.token === token);
 
@@ -218,7 +228,7 @@ export function registerDeviceToken(store, { userId, token, platform, at, appRol
       userId,
       token,
       platform,
-      appRole, tokenProvider, installChannel,
+      appRole, tokenProvider, installChannel, capabilities,
       createdAt: at,
       updatedAt: at,
     };
@@ -232,6 +242,8 @@ export function registerDeviceToken(store, { userId, token, platform, at, appRol
   const claimedFromUnclaimed = !isClaimedDevice(existing);
   existing.userId = userId;
   existing.platform = platform;
+  // A refresh replaces the whole set, including on downgrade or account change.
+  existing.capabilities = capabilities;
   existing.appRole = appRole; existing.tokenProvider = tokenProvider; existing.installChannel = installChannel;
   // `updatedAt` moves on every re-registration: the app refreshes its token on
   // a schedule, and that recency is the only staleness signal ops has.
@@ -357,6 +369,7 @@ export function releaseDeviceToken(store, { token, userId, at }) {
   );
   if (!record) return { device: null, released: false, changed: false };
   record.userId = null;
+  record.capabilities = [];
   record.updatedAt = at;
   return { device: record, released: true, changed: true };
 }

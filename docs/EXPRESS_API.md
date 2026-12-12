@@ -323,6 +323,7 @@ array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 | Reason | Meaning |
 | --- | --- |
 | `express_off` | The shop or the relevant listing has Express switched off. |
+| `express_night_capacity` | The shop opened temporarily but the queue and job cannot fit before `openUntil`. This is an unpriced, unselectable pin. Released clients show “Can't take this Express order right now”. |
 | `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
 | `closed_now` | Switch off (`closedShopPrice.enabled === false`): the shop or requested service is temporarily unavailable. |
 | `closed_hours` | Switch on (`closedShopPrice.enabled === true`): the shop is closed only by its weekly hours or a closed day and prices this job like an open shop (`closedPrice: true`, `selectable: false`, `expressAvailable: false`, non-empty `catalogItemIds`, `quote`, `price`, `paymentTiming`, `deliveryMinimumMet`, `paymentMethods`, `deliveryFareMinor`, `nextOpeningAt`, and `hours` for physical shops; home printers omit `hours` and keep barangay/approximate distance privacy). A closed-by-hours shop that cannot price the requested files falls back to `product_not_offered` without `closedPrice`. |
@@ -1158,6 +1159,17 @@ and fulfilment, closed or not, and shown to clients on the map) and is within
 product whose Add products services (by Express product or its subcategory) are
 all shown as SOON is never matched.
 
+For a closed physical shop, the production queue and fastest eligible listing
+for the product must fit at least one available opening. The latest end is the
+later of the next Manila midnight and now plus the largest configured
+`shopMoney.openMinutes` duration (default choices of 60 and 180 minutes).
+Once the shop opens temporarily, only the remaining time through `openUntil` counts.
+An exact fit counts. The check runs before recording a match, spending a push
+budget slot or counting the look toward the morning recap. Grouped alerts and
+the live list recheck current capacity while keeping the original distances.
+Delivery retries suppress a stale count if any included product no longer fits.
+A manual closure alone still allows demand alerts, as with legacy demand.
+
 A matched shop gets a push only when all of these hold: it is closed for Express
 (`shopOpenForExpress`: not open for pickup or delivery, not in its night
 window, and for a home printer not online), it has not muted
@@ -1304,6 +1316,7 @@ Refusals, each `{error, message}` plus the fields named:
 | 409 | `service_not_offered` | Its pin says `product_not_offered`: pickup from a home printer that offers none, plans from a home printer, or no listing that can price this job |
 | 409 | `shop_not_knockable` | Any standing the map folds into `closed_now`: the owner paused or closed the shop (a home printer offline or paused), GRIDGO paused it for missed jobs, it owes GRIDGO fees, another standing gate, or a home printer closed by GRIDGO's delivery hours rather than its own. No other field |
 | 409 | `shop_open` | Open now (including its night window or Open for a while): send the job the normal way |
+| 409 | `shop_app_outdated` | No active alert recipient has a claimed supplier-compatible device reporting `express_knock`. Hide Knock. |
 | 409 | `night_knocks_off` | The shop's own choice: Night knocks off, and it is between 9 PM Manila and its next opening. `nextOpeningAt` |
 
 The limits come first, then the draft, then the shop; a refusal stores nothing
@@ -1363,7 +1376,7 @@ refusals as `POST /express/knocks`, limits first: `409 knock_too_soon` /
 `409 knock_daily_limit` (`nextKnockAt`, `knocksLeftToday`), then the shop's
 codes `404 shop_not_found`, `409 shop_not_knockable`, `409 shop_open`,
 `409 express_off`, `409 service_not_offered`, `409 service_coming_soon`,
-`409 night_knocks_off` (`nextOpeningAt`); a non-boolean `knock` is
+`409 shop_app_outdated`, or `409 night_knocks_off` (`nextOpeningAt`); a non-boolean `knock` is
 `400 invalid_knock`, a draft without `supplierId` or with `selection` is
 `400 invalid_knock`, and a caller acting as anything but a client is
 `403 membership_required`. A refusal writes nothing. The draft is an ordinary
@@ -1404,15 +1417,18 @@ card needs no other read:
   `nextKnockAt` = next Manila midnight, or later if this shop's wait ends later),
   `shop_not_knockable`, `night_knocks_off` (hide Knock and show "Order the
   regular way" until `nextOpeningAt`), `shop_open`, or another knock code.
+  If the last capable device disappears, the card reports `canKnock: false`
+  and `reason: "shop_app_outdated"`. The client may still display a current
+  limit. Writes retain the existing limits-first precedence.
   When night knocks are suppressed, `knock.nightKnocksOff` is `true` even when
   `reason` reports a client limit first. Hide Knock and show "Order the regular way"
   in either case. The flag is omitted outside the quiet window and for other holds.
 
 A card without `knock` (switch off, another reason, a non-client reader, or no
 `includeUnavailable`) has no Knock button. Older apps ignore the new fields.
-The read adds one indexed query on `express_knocks` for the whole map (never
-one per shop) and none with the switch off; on_hold, express_off,
-product_not_offered and too_far_for_delivery cards are unchanged.
+The read checks team and device eligibility in bulk and adds one indexed
+query on `express_knocks` for the whole map. With the switch off it skips those reads.
+The `on_hold`, `express_off`, `product_not_offered` and `too_far_for_delivery` cards are unchanged.
 
 **Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered),
 `expired` (no answer by `expiresAt`), `withdrawn` (the client sent an Express
@@ -1426,8 +1442,19 @@ this costs no statement; a knock left waiting then ends by the sweep. Audit rows
 `express_knock.created`, `.accepted`, `.declined`, `.expired` and `.withdrawn`
 never expose client identity.
 
-**Shop alert (`express_knock`, piece S3)**: when a knock is created, an inbox
-and push notice of type `express_knock` is written to the shop owner and every
+**Shop alert (`express_knock`, piece S3)**
+
+The card, knock draft and send all require at least one active recipient below
+with a claimed [device](OPERATIONAL_MODEL_V2_API.md#post-devices) reporting
+`express_knock` and a compatible app role (supplier or unscoped). Only those
+native devices receive the mobile push. A web subscription alone cannot enable
+Knock. Eligible members still receive browser pushes and can list and answer
+knocks through the shop panel.
+A registration refresh, sign-out, reassignment, removal or provider pruning
+takes effect on the next check. The outbox also rechecks the release switch
+and native device capability at delivery and retry.
+
+When a knock is created, an inbox notice of type `express_knock` is written to the shop owner and every
 active staff member (including managers) whose `jobAlerts` preference is not
 `false` (CEO answer Q1 B), plus generic `ops_express_knock` rows to `ops_admin`
 and `super_admin` without client identity. All notices for one shop share the

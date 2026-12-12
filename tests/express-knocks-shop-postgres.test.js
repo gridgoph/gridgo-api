@@ -127,6 +127,7 @@ async function setup(t, {
   // Register device tokens for push/outbox verification.
   store.deviceTokens ||= [];
   for (const [userId, platform, appRole] of [
+    ...['k2', 'k3', 'k4', 'k5'].map(shop => [shop, 'android', 'supplier']),
     ['replacement', 'android', 'supplier'],
     ['replacement', 'ios', 'supplier'],
     ['staff_on', 'android', 'supplier'],
@@ -138,7 +139,7 @@ async function setup(t, {
   ]) {
     store.deviceTokens.push({
       id: `dev_${userId}_${platform}`, userId, token: `tok_${userId}_${platform}`,
-      platform, appRole, createdAt: AT, updatedAt: AT,
+      platform, appRole, capabilities: appRole === 'supplier' ? ['express_knock'] : [], createdAt: AT, updatedAt: AT,
     });
   }
 
@@ -861,4 +862,42 @@ test('F3 delivery minimum, F4 missing pricing_snapshot refusal, and F7 grouped i
     `SELECT o.id FROM notification_push_outbox o JOIN notifications n ON n.id=o.notification_id WHERE n.type='ops_express_knock_expired'`,
   )).rows;
   assert.equal(adminOutbox.length, 0);
+});
+
+test('an active opted-in staff device enables Knock and the owner keeps Web Push and panel access', { skip }, async t => {
+  const { api, db, drafts, shopHeaders } = await setup(t, { http: true, mutate: store => {
+    for (const device of store.deviceTokens) {
+      if (!['staff_off', 'staff_removed', 'client'].includes(device.userId)) device.capabilities = [];
+    }
+  } });
+  const supplierId = 'replacement';
+  await db.query(`INSERT INTO web_push_subscriptions (id, endpoint, p256dh, auth, user_id)
+    VALUES ('web_owner', 'https://push.example.invalid/owner', 'key', 'auth', $1)`, [supplierId]);
+  const body = { cartId: drafts.client.cartId, supplierId };
+  const card = async () => {
+    const res = await api('client', 'POST', '/express/shops', { location: SHOP, fulfillmentMode: 'pickup',
+      acceptFirst: true, includeUnavailable: true, files: [{ fileId: 'art_client', copies: 1, colour: 'bw',
+        paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+    assert.equal(res.status, 200);
+    return res.body.shops.find(shop => shop.supplierId === supplierId).knock;
+  };
+  assert.equal((await card()).reason, 'shop_app_outdated');
+  assert.equal((await api('client', 'POST', '/express/knocks', body)).body.error, 'shop_app_outdated');
+  await db.query("UPDATE device_tokens SET capabilities=ARRAY['express_knock'] WHERE user_id='staff_on'");
+  assert.equal((await card()).canKnock, true);
+  const sent = await api('client', 'POST', '/express/knocks', body);
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  assert.equal((await api('replacement', 'GET', '/me/knocks', undefined, shopHeaders)).body.count, 1);
+  const targets = () => db.query(`SELECT device_id, web_subscription_id, o.status FROM notification_push_outbox o
+    JOIN notifications n ON n.id=o.notification_id WHERE n.type='express_knock'`);
+  const { rows } = await targets();
+  assert.deepEqual(rows.map(r => r.device_id).filter(Boolean), ['dev_staff_on_android']);
+  assert.deepEqual(rows.map(r => r.web_subscription_id).filter(Boolean), ['web_owner']);
+  await db.query("UPDATE device_tokens SET capabilities='{}' WHERE user_id='staff_on'");
+  assert.equal((await card()).reason, 'shop_app_outdated');
+  const delivered = [];
+  await createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, clock: () => Date.parse(MON_19),
+    delivery: { configured: true, async send(message) { delivered.push(message); return []; } } })();
+  assert.deepEqual(delivered, []);
+  assert.equal((await targets()).rows.find(row => row.device_id === 'dev_staff_on_android').status, 'suppressed');
 });

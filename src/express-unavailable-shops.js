@@ -108,7 +108,7 @@ function unavailableReason(store, profile, listings, options, at, candidate, blo
 }
 
 /** These pins advertise public listings in the requested product family. */
-export function appendUnavailableExpressShops(source, user, options, at, read, candidates, quoted, { priceClosedShop = null, knocks = null } = {}) {
+export function appendUnavailableExpressShops(source, user, options, at, read, candidates, quoted, { priceClosedShop = null, knocks = null, capacityBlocked = null } = {}) {
   const store = approvedCatalogView(source);
   const splitClosed = closedShopPriceEnabled(store.settings);
   const available = read.shops.map(shop => ({ ...shop, expressAvailable: true }));
@@ -139,6 +139,8 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
     const barangay = home ? profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable' : null;
     const roundedDistance = home ? Math.max(500, Math.ceil(distance / 500) * 500) : distance;
     let reason = unavailableReason(store, profile, listings, options, at, candidate, blockers, splitClosed);
+    // Only a real capacity refusal can replace the generic listing fallback.
+    if (reason === 'product_not_offered' && capacityBlocked?.has(supplierId)) reason = 'express_night_capacity';
     // With the switch off (knocks null) the cards stay byte for byte as before.
     const knockFacts = knocks && ['closed_now', 'closed_hours'].includes(reason)
       ? knockCardFacts(store, user, profile, options, at, blockers, knocks) : null;

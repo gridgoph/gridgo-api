@@ -5,6 +5,7 @@ import { privilegedAdminMemberships, queueInvalidate } from './notifications.js'
 import { isReviewData } from './review-data.js';
 
 const DAY = 86400000;
+const CLIENT_LABEL = 'Founding User';
 const account = (store, clientId) => store.foundingTesters?.find(row => row.clientId === clientId);
 export function foundingTesterEligible(store, clientId) {
   const user = store.users.find(row => row.id === clientId);
@@ -48,7 +49,7 @@ export function testerProgress(store, clientId, { preserveAward = true } = {}) {
 export function publicFoundingTester(store, clientId, at) {
   const row = account(store, clientId), eligible = foundingTesterEligible(store, clientId);
   const reward = row?.rewardVoucherId && store.vouchers.find(v => v.id === row.rewardVoucherId);
-  return { eligible, label: row?.awardedAt ? 'Founding Tester' : null, awardedAt: row?.awardedAt || null,
+  return { eligible, label: row?.awardedAt ? CLIENT_LABEL : null, awardedAt: row?.awardedAt || null,
     ...(row?.awardedAt ? { missions: { added: true, placed: true, tracked: true, received: true, rated: true }, completedCount: 5 } : testerProgress(store, clientId)), reward: reward ? publicVoucher(store, reward, at) : null,
     rewardStatus: store.testerRewards?.find(r => r.kind === 'mission' && r.clientId === clientId)?.status === 'voided' ? 'voided'
       : row?.awardedAt ? (row.rewardReused ? 'existing_survey_reward' : 'issued')
@@ -60,8 +61,9 @@ function rowFor(store, clientId) {
   if (!row) { row = { clientId }; store.foundingTesters.push(row); }
   return row;
 }
-function notify(store, clientId, type, title, body, { id, at }, push = true) {
+function notify(store, clientId, type, copyForLabel, { id, at }, push = true) {
   for (const recipient of [{ userId: clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
+    const { title, body } = copyForLabel(recipient.role === 'client' ? CLIENT_LABEL : 'Founding Tester');
     store.notifications.push({ id: id('not'), userId: recipient.userId, appRole: recipient.role, type, title, body, at, read: false,
       ...(recipient.role === 'client' && !push ? { push: false } : {}) });
   }
@@ -87,8 +89,10 @@ export function reconcileFoundingTester(store, clientId, { id, at, resume = fals
   Object.assign(row, { awardedAt: at, rewardVoucherId: voucher.id });
   store.auditLog.push({ id: id('aud'), at, actorId: null, actorRole: 'system', action: 'founding_tester.awarded',
     entityType: 'user', entityId: clientId, detail: { voucherId: voucher.id, rewardReused: row.rewardReused } });
-  notify(store, clientId, 'founding_tester_awarded', 'You are a Founding Tester',
-    'You completed all five missions. View your label and reward in your account.', { id, at }, false);
+  notify(store, clientId, 'founding_tester_awarded', label => ({
+    title: `You are a ${label}`,
+    body: 'You completed all five missions. View your label and reward in your account.',
+  }), { id, at }, false);
   return true;
 }
 export function remindFoundingTesters(store, { id, at }) {
@@ -102,8 +106,10 @@ export function remindFoundingTesters(store, { id, at }) {
     const day = age >= 5 * DAY && age < 6 * DAY ? 5 : age >= 2 * DAY && age < 5 * DAY ? 2 : null;
     if (!day || account(store, user.id)?.[`reminded${day}At`] || account(store, user.id)?.reminded5At) continue;
     rowFor(store, user.id)[`reminded${day}At`] = at;
-    notify(store, user.id, 'founding_tester_reminder', 'Try your first GRIDGO order',
-      'Your Founding Tester missions are waiting. Place, receive and rate an order to complete them.', { id, at });
+    notify(store, user.id, 'founding_tester_reminder', label => ({
+      title: 'Try your first GRIDGO order',
+      body: `Your ${label} missions are waiting. Place, receive and rate an order to complete them.`,
+    }), { id, at });
     changed = true;
   }
   return changed;

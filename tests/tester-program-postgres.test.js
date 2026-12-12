@@ -107,7 +107,7 @@ test('real HTTP: positive device block, budget pause, explicit resume and eligib
   const resumed = await ok(api, 'admin', 'POST', `/admin/tester-rewards/${paused.id}/resume`, { reason: 'Approved budget' });
   assert.equal(resumed.reward.status, 'issued'); assert.equal(resumed.budget.usedMinor, 3000);
   assert.equal((await setting(api, { foundingTesterLaunchAt: '2020-01-01T00:00:00.000Z' })).status, 200);
-  assert.equal((await ok(api, 'client', 'GET', '/me/founding-tester', null)).foundingTester.label, 'Founding Tester');
+  assert.equal((await ok(api, 'client', 'GET', '/me/founding-tester', null)).foundingTester.label, 'Founding User');
 });
 
 test('unrelated settings writes and staff invite ingestion never bulk-award completed accounts', { skip: !DB }, async t => {

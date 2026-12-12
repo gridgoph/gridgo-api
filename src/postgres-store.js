@@ -19,6 +19,7 @@ import { bindClientSaveScope, clientSaveScope, isProfileSavePath } from './save-
 import { testerProgress, foundingTesterEligible } from './founding-testers.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { parseCatalogListQuery, parseStaffCatalogQuery } from './catalog-routes.js';
+import { releaseSwitch } from './release-switches.js';
 import { nightWindow } from './shop-availability.js';
 import { riderPickupShops } from './rider-pickup-shops.js';
 import { shopMapVisibility } from './shop-map-visibility.js';
@@ -188,7 +189,7 @@ const TABLES = [
   { name: "escalations", keys: ["id"], columns: ["id", "order_id", "rider_id", "status", "created_at", "updated_at", "position", "data"] },
   verificationLedgerTable,
   ...shopMoneyTables,
-  { name: "device_tokens", keys: ["id"], columns: ["id", "user_id", "token", "platform", "created_at", "updated_at", "position", "data"] },
+  { name: "device_tokens", keys: ["id"], columns: ["id", "user_id", "token", "platform", "capabilities", "created_at", "updated_at", "position", "data"] },
 ];
 
 export function emptyStore() {
@@ -951,11 +952,13 @@ function fileFromRow(row, references = []) {
 const DEVICE_TOKENS_TABLE = TABLES.find((table) => table.name === "device_tokens");
 
 function deviceTokenRow(item, position) {
-  return { id: item.id, user_id: item.userId ?? null, token: item.token, platform: item.platform, created_at: item.createdAt, updated_at: item.updatedAt, position, data: without(item, ["id", "userId", "token", "platform", "createdAt", "updatedAt"]) };
+  return { id: item.id, user_id: item.userId ?? null, token: item.token, platform: item.platform, capabilities: item.capabilities ?? [], created_at: item.createdAt, updated_at: item.updatedAt, position, data: without(item, ["id", "userId", "token", "platform", "capabilities", "createdAt", "updatedAt"]) };
 }
 
 function deviceTokenItem(row) {
-  return { ...row.data, id: row.id, userId: row.user_id, token: row.token, platform: row.platform, createdAt: row.created_at, updatedAt: row.updated_at };
+  // Keep legacy rows identical on a round trip. Only the column may grant a capability.
+  return { ...without(row.data, ["capabilities"]), id: row.id, userId: row.user_id, token: row.token, platform: row.platform,
+    ...(row.capabilities?.length ? { capabilities: row.capabilities } : {}), createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
 const domainBaselines = new WeakMap();
@@ -1576,6 +1579,12 @@ export async function loadPushDeliveryStore(database, rows) {
       userIds: [...new Set(rows.map(row => row.user_id))],
       notificationIds: rows.map(row => row.notification_id), activeRiders: true,
     });
+    const waitingShops = [...new Set(store.notifications.filter(n => n.type === 'printer_demand'
+      && n.demandVersion === 3 && n.demandProducts?.length).map(n => n.shopId))];
+    if (waitingShops.length) {
+      // Keep this queue separate from orders governing other pushes in the batch.
+      store.waitingMarket = await readWaitingMarket(database, readGraph(database), waitingShops);
+    }
     const table = DEVICE_TOKENS_TABLE;
     store.deviceTokens = (await database.query(`SELECT ${table.columns.join(', ')} FROM device_tokens WHERE id = ANY($1::text[])`, [rows.map(row => row.device_id).filter(Boolean)])).rows.map(deviceTokenItem);
     return store;
@@ -2714,10 +2723,17 @@ async function readExpressQueue(database, graph, suppliers, { includeLines = fal
   return active;
 }
 
+async function readWaitingMarket(database, graph, ids) {
+  await graph.read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [ids]);
+  await readCatalogueGraph(graph, ids, { supplierIds: ids, ratings: false, includeShopMedia: false });
+  await readExpressQueue(database, graph, ids);
+  return graph.finish();
+}
+
 /** Printer quotes reuse checkout's policy on the current catalogue and shop
  * workload. Only the file-aware read needs the client's discount/voucher facts.
  * Neither the directory nor a poll needs the platform audit/inbox histories. */
-async function readPrinterMarket(database, graph, actorIds, priced, { productType, at = new Date().toISOString() } = {}) {
+async function readPrinterMarket(database, graph, actorIds, priced, { productType, includeUnavailable, at = new Date().toISOString() } = {}) {
   const { loaded, read } = graph;
   // Ask-price can show approved physical shops without a priced listing. All
   // other directory candidates must at least publish in this product family.
@@ -2790,6 +2806,15 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
     return new Map(rows.map(row => [row.user_id, row.barangay]));
   }
   await read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]);
+  if (includeUnavailable && releaseSwitch(loaded.platform_settings[0]?.settings, 'knock').enabled) {
+    // Priced map only. Load team eligibility in bulk and never read token bytes.
+    await read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [suppliers]);
+    await read('shop_team_member_settings', 'WHERE shop_id=ANY($1::text[]) AND NOT job_alerts', [suppliers]);
+    const people = [...new Set([...loaded.users.map(row => row.id), ...loaded.shop_memberships.map(row => row.user_id)])];
+    await read('users', 'WHERE id=ANY($1::text[])', [people]);
+    await read('device_tokens', "WHERE user_id=ANY($1::text[]) AND 'express_knock'=ANY(capabilities)", [people],
+      { select: ['user_id', 'capabilities', "jsonb_build_object('appRole', data->>'appRole') AS data"] });
+  }
   await read('shop_leaderboard_months', '');
   await read('organization_accounts', 'WHERE user_id=ANY($1::text[])', [actorIds]);
   await read('vouchers', 'WHERE client_id=ANY($1::text[])', [actorIds]);
@@ -3810,6 +3835,13 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
         EXISTS (SELECT 1 FROM shop_memberships WHERE user_id = ANY($1::text[])
           AND (shop_id <> user_id OR status <> 'active' OR role <> 'owner')) AS linked`, [ids, sessionHash || '']);
       if (team.bound || team.linked) return loadReadOnlyStore(database);
+      if (pathname === '/me/clients-waiting') {
+        await read('platform_settings', 'WHERE singleton');
+        if (releaseSwitch(loaded.platform_settings[0]?.settings, 'clientsWaiting').enabled) {
+          return readWaitingMarket(database, graph, ids);
+        }
+        return graph.finish();
+      }
       return readShopHomeGraph(database, graph, ids);
     }
     if (pathname === '/ops/supplier-onboarding/waiting-shops') {

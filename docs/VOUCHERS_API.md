@@ -262,7 +262,7 @@ private owner code, expiry and current availability):
 ```json
 {
   "eligible": true,
-  "label": "Founding Tester",
+  "label": "Founding User",
   "awardedAt": "2026-10-20T08:00:00.000Z",
   "missions": {"added":true,"placed":true,"tracked":true,"received":true,"rated":true},
   "completedCount": 5,

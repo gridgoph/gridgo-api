@@ -31,6 +31,8 @@ async function setup(t, { enabled = true, mutate = () => {}, http = false, clock
   const store = fixture({ additionalSuppliers: CLOSED.filter(s => s !== 'replacement') });
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   store.settings.knock = { enabled };
+  store.deviceTokens = CLOSED.map(userId => ({ id: `dev_${userId}`, userId, token: `tok_${userId}`, platform: 'android',
+    appRole: 'supplier', capabilities: ['express_knock'], createdAt: AT, updatedAt: AT }));
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) Object.assign(item, { subcategoryCode: 'document_printing', express: true, pricingUnit: 'per_page',
     printLayouts: ['fit_to_paper'], basePriceMinor: 300, turnaroundMode: 'override', turnaroundMinutes: 1, turnaroundHours: 1 / 60 });
@@ -162,7 +164,7 @@ test('the client hears no more than the map: no pin is shop_not_found, every fol
     ['shop_paused', 'shop_paused', 'shop_paused_missed_jobs', 'shop_fees_overdue', 'shop_suspended', 'shop_suspended', 'shop_suspended',
       'shop_not_found', 'service_not_listed', 'express_off']);
   assert.deepEqual(Object.keys(KNOCK_REFUSALS).sort(), ['express_off', 'night_knocks_off', 'service_coming_soon', 'service_not_offered',
-    'shop_not_found', 'shop_not_knockable', 'shop_open']);
+    'shop_app_outdated', 'shop_not_found', 'shop_not_knockable', 'shop_open']);
 });
 
 test('a home printer is knockable only when closed by its own weekly hours', { skip }, async t => {
@@ -275,6 +277,7 @@ test('one knock per shop per wait, three per Manila day, and the day rolls over 
   assert.equal((await knock('client', 'k2', manila(5, '19:20'))).knocksLeftToday, 0);
   await assert.rejects(knock('client', 'k3', manila(5, '23:59')), error => {
     assert.equal(error.code, 'knock_daily_limit');
+    assert.match(error.message, /today.*tomorrow\./);
     assert.deepEqual(error.details, { nextKnockAt: manila(6, '00:00'), knocksLeftToday: 0 });
     return true;
   });
@@ -361,6 +364,7 @@ test('HTTP: knock, read it back; only that client reads it; nothing private reac
   assert.equal((await api('replacement', 'GET', `/express/knocks/${created.body.knock.id}`)).status, 403);
   // A refusal carries its facts in the body.
   const again = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'replacement' });
+  assert.match(again.body.message, /wait.*again\./);
   assert.deepEqual([again.status, again.body.error, again.body.nextKnockAt, again.body.knocksLeftToday], [409, 'knock_too_soon', manila(5, '19:15'), 2]);
   const open = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'supplier' });
   assert.deepEqual([open.status, open.body.error], [409, 'shop_open']);
