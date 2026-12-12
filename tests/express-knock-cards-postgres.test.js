@@ -22,7 +22,7 @@ const north = meters => ({ lat: SHOP.lat + meters / 111195, lng: SHOP.lng });
 // The draft's shop ('supplier') is open 06:00-22:00 every day; the others 08:00-17:00 Monday to Saturday.
 const LATE_HOURS = { utcOffsetMinutes: 480, closures: [], week: [0, 1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 360, closesMinute: 1320 })) };
 const DAY_HOURS = { utcOffsetMinutes: 480, closures: [], week: [1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 480, closesMinute: 1020 })) };
-const WEEKLY = [1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 480, closesMinute: 1020 }));
+const WEEKLY = [{ days: [1, 2, 3, 4, 5, 6], opensMinute: 480, closesMinute: 1020 }];
 const CLOSED = ['replacement', 'k2', 'k3', 'k4', 'night', 'paused', 'held', 'missed', 'fees', 'hidden'];
 const FILES = owner => [{ fileId: `art_${owner}`, copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }];
 const MAP = owner => ({ location: SHOP, fulfillmentMode: 'pickup', acceptFirst: true, includeUnavailable: true, files: FILES(owner) });
@@ -117,9 +117,13 @@ test('closed by its weekly hours: the next opening in Manila time, the weekly ho
 
 test('a closed day (Sunday) and a closure date give the next opening after them', { skip }, async t => {
   const { cards } = await setup(t, { clock: manila(11, '10:00'), mutate: store => {
-    store.supplierProfiles.find(p => p.userId === 'k2').schedule.closures = [{ startDay: '2026-10-12', endDay: '2026-10-12' }];
+    const k2 = store.supplierProfiles.find(p => p.userId === 'k2').schedule;
+    k2.closures = [{ startDay: '2026-10-12', endDay: '2026-10-12' }];
+    // Saturday is a half day: its own row in the summary.
+    k2.week = k2.week.map(row => row.weekday === 6 ? { ...row, closesMinute: 720 } : row);
   } });
   const closed = await cards();
+  assert.deepEqual(closed.k2.weeklyHours, [{ days: [1, 2, 3, 4, 5], opensMinute: 480, closesMinute: 1020 }, { days: [6], opensMinute: 480, closesMinute: 720 }]);
   assert.equal(closed.replacement.nextOpeningAt, manila(12, '08:00'));
   assert.equal(closed.k2.nextOpeningAt, manila(13, '08:00'));
   assert.equal(closed.replacement.knock.canKnock, true);

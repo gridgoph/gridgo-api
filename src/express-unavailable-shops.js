@@ -45,17 +45,26 @@ export function closedByHours(profile, at) {
 }
 
 /**
- * The shop's weekly hours for the closed card's "Hours" line: one row per open
- * window, weekday 0 = Sunday, minutes after Manila midnight. Null for a home
- * printer (its hours stay private, as on the priced closed card) or invalid hours.
+ * The shop's weekly hours for the closed card's "Hours" line, grouped: one row
+ * per distinct window with its weekdays (0 = Sunday), minutes after Manila
+ * midnight, so "Mon–Sat, 8:00 AM–5:00 PM" is one row. Days in no row are
+ * closed. Null for a home printer (its hours stay private, as on the priced
+ * closed card) or invalid hours.
  */
 export function weeklyHoursSummary(profile) {
   if (profile.homePrinter) return null;
   const schedule = profile.schedule || defaultShopSchedule();
   try { validateShopSchedule(schedule); }
   catch (error) { if (error instanceof AvailabilityError) return null; throw error; }
-  return [0, 1, 2, 3, 4, 5, 6].flatMap(weekday => weeklyWindows(schedule, weekday)
-    .map(({ opensMinute, closesMinute }) => ({ weekday, opensMinute, closesMinute })));
+  const rows = new Map();
+  for (const weekday of [0, 1, 2, 3, 4, 5, 6]) {
+    for (const { opensMinute, closesMinute } of weeklyWindows(schedule, weekday)) {
+      const key = `${opensMinute}-${closesMinute}`;
+      if (!rows.has(key)) rows.set(key, { days: [], opensMinute, closesMinute });
+      rows.get(key).days.push(weekday);
+    }
+  }
+  return [...rows.values()];
 }
 
 /**

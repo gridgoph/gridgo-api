@@ -1323,7 +1323,7 @@ card needs no other read:
 ```json
 {"supplierId":"shop_1","unavailableReason":"closed_now", "…":"the existing card fields",
  "nextOpeningAt":"2026-10-06T00:00:00.000Z",
- "weeklyHours":[{"weekday":1,"opensMinute":480,"closesMinute":1020}, "… one row per open window, weekday 0 = Sunday"],
+ "weeklyHours":[{"days":[1,2,3,4,5,6],"opensMinute":480,"closesMinute":1020}],
  "knock":{"canKnock":true,"reason":null,"id":null,"status":null,"expiresAt":null,"nextKnockAt":null,"knocksLeftToday":3}}
 ```
 
@@ -1331,8 +1331,10 @@ card needs no other read:
   dates, or `null` when the shop is not closed by its hours: manually closed,
   paused, missed-jobs pause, overdue fees or any other hold (the card never says
   which), or a home printer closed by GRIDGO's delivery hours.
-- `weeklyHours`: the shop's weekly windows in Manila minutes after midnight
-  (days without a row are closed); `null` for a home printer.
+- `weeklyHours`: the shop's weekly hours grouped, one row per distinct window
+  with its `days` (0 = Sunday) and Manila minutes after midnight, so
+  "Mon–Sat, 8:00 AM–5:00 PM" is one row; days in no row are closed. `null` for
+  a home printer.
 - `knock`: only the reading client's own knocks. `status` is their latest knock
   on this shop made this Manila day, within the wait, or still waiting
   (`waiting`, `accepted`, `declined`, `expired`, `withdrawn`; `waiting` past
