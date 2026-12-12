@@ -329,6 +329,10 @@ array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 | `on_hold` | Switch on (`closedShopPrice.enabled === true`): manual temporary close, owner pause, missed-jobs pause, overdue fees, any other standing gate, or a shop/home printer unavailable for delivery outside GRIDGO rider hours. Always returns the minimal unpriced shape (`catalogItemIds: []`, no `quote`, `price`, `closedPrice`, `nextOpeningAt`, or `hours`) and never reveals which hold applies. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 
+With the `knock` release switch on, `closed_now` (and priced `closed_hours`)
+cards on a client's read also carry `nextOpeningAt`, `weeklyHours` and `knock`;
+see [Knock a closed shop](#knock-a-closed-shop).
+
 Unpriced unavailable cards (`on_hold`, `express_off`, `product_not_offered`,
 `too_far_for_delivery`, and `closed_now` while the switch is off) carry no
 Express quote, payment option or fare. Open Express choices still sort first
@@ -1281,6 +1285,71 @@ knocksLeftToday}` in the same shape (`knock.orderId` is included once accepted).
 Anyone else gets `404 knock_not_found` (a shop or other role `403 membership_required`).
 The read takes no lock and shows `expired` from the exact end of the wait,
 before the sweep runs.
+
+**Knock draft for a closed shop** (`POST /express/drafts` with `knock: true`).
+A knock needs a draft, and a normal draft refuses a closed shop
+(`409 express_shop_unavailable`), so at night or on a closed day the client asks
+for a knock draft for the shop it will knock. Same body as any Express draft
+(`supplierId` required, no `selection`), plus `"knock": true`:
+
+```json
+{"acceptFirst":true,"supplierId":"shop_1","location":{"lat":7.06,"lng":125.6},"fulfillmentMode":"pickup",
+ "files":[{"fileId":"file_…","copies":1,"colour":"bw","paper":"a4","sides":"one","layout":"fit_to_paper","acceptedWarnings":[]}],
+ "knock":true}
+```
+
+Returns `201` with the normal draft body plus `"knockDraft":true`:
+`{cartId, confirmation, paymentTiming, acceptFirst, quote, shop, printPreview, knockDraft:true}`.
+It is made only when this client could knock on this shop now, with the same
+refusals as `POST /express/knocks`, limits first: `409 knock_too_soon` /
+`409 knock_daily_limit` (`nextKnockAt`, `knocksLeftToday`), then the shop's
+codes `404 shop_not_found`, `409 shop_not_knockable`, `409 shop_open`,
+`409 express_off`, `409 service_not_offered`, `409 service_coming_soon`,
+`409 night_knocks_off` (`nextOpeningAt`); a non-boolean `knock` is
+`400 invalid_knock`, a draft without `supplierId` or with `selection` is
+`400 invalid_knock`, and a caller acting as anything but a client is
+`403 membership_required`. A refusal writes nothing. The draft is an ordinary
+Express draft priced like the shop's open price; checkout and send still refuse
+it with `409 express_shop_unavailable` while the shop is closed, so only
+`POST /express/knocks` can use it. `knock: false` makes a normal draft. With the
+switch off `knock` is ignored and the route answers exactly as before.
+
+**Closed card facts on the map** (piece S7). With the switch on, a client's
+`POST /express/shops` with `includeUnavailable: true` adds three fields to each
+`closed_now` card, and to each priced `closed_hours` card when the
+`closedShopPrice` switch is on (that card already has `nextOpeningAt`), so the
+card needs no other read:
+
+```json
+{"supplierId":"shop_1","unavailableReason":"closed_now", "…":"the existing card fields",
+ "nextOpeningAt":"2026-10-06T00:00:00.000Z",
+ "weeklyHours":[{"weekday":1,"opensMinute":480,"closesMinute":1020}, "… one row per open window, weekday 0 = Sunday"],
+ "knock":{"canKnock":true,"reason":null,"id":null,"status":null,"expiresAt":null,"nextKnockAt":null,"knocksLeftToday":3}}
+```
+
+- `nextOpeningAt`: the next opening by the shop's weekly hours and closure
+  dates, or `null` when the shop is not closed by its hours: manually closed,
+  paused, missed-jobs pause, overdue fees or any other hold (the card never says
+  which), or a home printer closed by GRIDGO's delivery hours.
+- `weeklyHours`: the shop's weekly windows in Manila minutes after midnight
+  (days without a row are closed); `null` for a home printer.
+- `knock`: only the reading client's own knocks. `status` is their latest knock
+  on this shop made this Manila day, within the wait, or still waiting
+  (`waiting`, `accepted`, `declined`, `expired`, `withdrawn`; `waiting` past
+  `expiresAt` reads `expired`), else `null`, with its `id` and `expiresAt`
+  (`orderId` once accepted). `knocksLeftToday` is the client's knocks left this
+  Manila day. `canKnock` is whether `POST /express/knocks` would take a knock now;
+  otherwise `reason` is the code it would answer: `knock_too_soon`
+  (`nextKnockAt` = end of the wait), `knock_daily_limit` (no knocks left;
+  `nextKnockAt` = next Manila midnight, or later if this shop's wait ends later),
+  `shop_not_knockable`, `night_knocks_off` (hide Knock and show "Order the
+  regular way" until `nextOpeningAt`), `shop_open`, or another knock code.
+
+A card without `knock` (switch off, another reason, a non-client reader, or no
+`includeUnavailable`) has no Knock button. Older apps ignore the new fields.
+The read adds one indexed query on `express_knocks` for the whole map (never
+one per shop) and none with the switch off; on_hold, express_off,
+product_not_offered and too_far_for_delivery cards are unchanged.
 
 **Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered),
 `expired` (no answer by `expiresAt`), `withdrawn` (the client sent an Express

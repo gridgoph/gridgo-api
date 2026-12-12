@@ -145,7 +145,7 @@ export function nightKnockQuiet(profile, at) {
  * times come from the shop's hours (addOpeningMilliseconds), never a second
  * reading.
  */
-export function knockEligibility(source, { client, supplierId, productType = 'documents', fulfillmentMode = 'pickup', at }) {
+export function knockEligibility(source, { client, supplierId, productType = 'documents', fulfillmentMode = 'pickup', at, blockers: shopBlockers = null }) {
   const store = approvedCatalogView(source);
   const refuse = (reason, extra = {}) => ({ eligible: false, reason, nextOpeningAt: null, ...extra });
   const profile = (store.supplierProfiles || []).find(p => p.userId === supplierId);
@@ -167,7 +167,8 @@ export function knockEligibility(source, { client, supplierId, productType = 'do
   const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
   if (home && ((fulfillmentMode !== 'delivery' && !home.allowHomePickup) || productType !== 'documents')) return refuse('service_not_offered');
   // Standing the map folds into closed_now: every case reaches the same answer.
-  const blockers = supplierMatchBlockersFor(store, at)(supplierId, profile);
+  // The map passes its own blockers so a read with many closed pins builds them once.
+  const blockers = (shopBlockers || supplierMatchBlockersFor(store, at))(supplierId, profile);
   const standing = blockers.includes('shop_missed_jobs') ? 'shop_paused_missed_jobs'
     : blockers.includes('shop_payment_overdue') ? 'shop_fees_overdue'
       : profile.isClosed === true || shopPaused(profile, at) || (home && (!profile.homePrinter.online || home.newOrdersPaused)) ? 'shop_paused'
@@ -437,6 +438,68 @@ export async function readKnock(database, { id, clientId, at, settings }) {
   if (!row) fail(404, 'knock_not_found');
   const limits = await knockLimits(database, { clientId, supplierId: row.supplier_id, at, settings });
   return { knock: publicKnock(row, at), nextKnockAt: limits.nextKnockAt, knocksLeftToday: limits.knocksLeftToday };
+}
+
+/* ------------------------------------------------------------------ */
+/* Closed card facts on the Express map (piece S7)                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The reading client's knocks for every closed card of one map read, in one
+ * indexed query (never one per shop): this Manila day's count, and per shop the
+ * latest knock that still matters (made today, within the wait, or waiting).
+ */
+export async function readerKnockState(database, { clientId, at, settings }) {
+  const { knockWaitMinutes, knocksPerClientPerDay } = shopMoneySettings(settings);
+  const midnight = manilaMidnight(at), waitMs = knockWaitMinutes * 60000;
+  const { rows } = await database.query(`SELECT DISTINCT ON (supplier_id) id, supplier_id, status, created_at, expires_at, order_id,
+      count(*) FILTER (WHERE created_at >= $2) OVER () AS today
+    FROM express_knocks WHERE client_id=$1 AND (created_at >= $3 OR status='waiting')
+    ORDER BY supplier_id, created_at DESC, id DESC`, [clientId, iso(midnight), iso(Math.min(midnight, Date.parse(at) - waitMs))]);
+  return { knocksLeftToday: Math.max(0, knocksPerClientPerDay - (rows[0] ? Number(rows[0].today) : 0)),
+    tomorrow: iso(midnight + DAY), waitMs, bySupplier: new Map(rows.map(row => [row.supplier_id, row])) };
+}
+
+/**
+ * The `knock` object of one closed card: the reading client's latest knock on
+ * this shop and whether `POST /express/knocks` would take one now. `reason` is
+ * the code that route would answer, in its order (limits first, then the shop).
+ */
+export function closedCardKnock(state, verdict, supplierId, at) {
+  const row = state.bySupplier.get(supplierId) || null;
+  const now = Date.parse(at);
+  const waiting = row?.status === 'waiting' && Date.parse(row.expires_at) > now;
+  let again = row ? Math.max(Date.parse(row.created_at) + state.waitMs, waiting ? Date.parse(row.expires_at) : 0) : 0;
+  if (!state.knocksLeftToday) again = Math.max(again, Date.parse(state.tomorrow));
+  const nextKnockAt = again > now ? iso(again) : null;
+  const reason = nextKnockAt ? (state.knocksLeftToday ? 'knock_too_soon' : 'knock_daily_limit')
+    : verdict.eligible ? null : knockRefusal(verdict.reason).code;
+  return { canKnock: reason === null, reason, id: row?.id ?? null,
+    status: !row ? null : row.status === 'waiting' && !waiting ? 'expired' : row.status,
+    expiresAt: row ? iso(Date.parse(row.expires_at)) : null, nextKnockAt, knocksLeftToday: state.knocksLeftToday,
+    ...(row?.order_id ? { orderId: row.order_id } : {}) };
+}
+
+/**
+ * `POST /express/drafts` with `knock: true` (switch on only): the client may
+ * make the draft a knock needs for a shop that is closed, only when that client
+ * could knock on it now. Same refusals as POST /express/knocks, in its order
+ * (limits, then the shop); nothing is written by a refusal. The draft itself is
+ * an ordinary Express draft: checkout and send still refuse a closed shop with
+ * `express_shop_unavailable`, so only POST /express/knocks can use it.
+ */
+export async function assertKnockDraft(database, store, { client, body, at }) {
+  if (!client || client.role !== 'client') fail(403, 'membership_required');
+  if (typeof body.supplierId !== 'string' || !body.supplierId.trim() || body.supplierId.length > 200 || body.selection != null) fail(400, 'invalid_knock');
+  const limits = await knockLimits(database, { clientId: client.id, supplierId: body.supplierId, at, settings: store.settings });
+  if (limits.nextKnockAt) fail(409, 'knock_too_soon', { nextKnockAt: limits.nextKnockAt, knocksLeftToday: limits.knocksLeftToday });
+  if (!limits.knocksLeftToday) fail(409, 'knock_daily_limit', { nextKnockAt: limits.tomorrow, knocksLeftToday: 0 });
+  const verdict = knockEligibility(store, { client, supplierId: body.supplierId, productType: body.productType || 'documents',
+    fulfillmentMode: body.fulfillmentMode, at });
+  if (!verdict.eligible) {
+    const { code, status } = knockRefusal(verdict.reason);
+    fail(status, code, code === 'night_knocks_off' && verdict.nextOpeningAt ? { nextOpeningAt: verdict.nextOpeningAt } : {});
+  }
 }
 
 export function knockBody(body) {

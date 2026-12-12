@@ -4493,6 +4493,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       readBody,
       id,
       now,
+      database,
     });
     if (orderMatchResponse) {
       // A lock-free preview poll that queued a preparation commits it as a mutation.
