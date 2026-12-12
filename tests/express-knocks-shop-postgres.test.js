@@ -18,6 +18,8 @@ import { shopJobPerformance } from '../src/shop-job-policy.js';
 import { expressOfferOutcomes } from '../src/express-checkout-rules.js';
 import { ensureExpressPreview } from '../src/express-print.js';
 import { createKnock, expireKnocks } from '../src/express-knocks.js';
+import { syncSupplierPerformance } from '../src/supplier-performance.js';
+import { assessProductionLapses } from '../src/production-penalties.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const skip = !DATABASE_URL;
@@ -446,6 +448,46 @@ test('S3 decline ("Not today"), withdrawn copy (Q8), and expiry copy (Q11)', { s
   assert.equal(perf.consecutiveMisses, 0);
   assert.equal(perf.missedToday.length, 0);
   assert.equal(perf.paused, false);
+});
+
+test('Knock accept preserves a prior late finish and production lapse at another shop', { skip }, async t => {
+  // Keep the finish after the database performance launch, at 18:00 Manila.
+  const clock = '2099-10-05T11:00:00.000Z';
+  const { api, db, drafts, shopHeaders } = await setup(t, {
+    http: true, clock, replacementRateMinor: 500,
+    mutate(store) {
+      const { orders, orderJobs, orderLineItems, orderLineItemOptions } = fixture();
+      Object.assign(store, { orders, orderJobs, orderLineItems, orderLineItemOptions });
+      Object.assign(orders[0], {
+        readyBy: '2099-10-05T08:00:00.000Z', readyAt: '2099-10-05T10:00:00.000Z',
+        state: 'ready_for_dispatch', shopClock: { version: 1, supplierId: 'supplier', schedule: LATE_HOURS },
+      });
+      store.supplierPerformanceLaunchedAt = AT;
+      syncSupplierPerformance(store, { at: clock, id });
+      assessProductionLapses(store, { at: clock, createId: id });
+    },
+  });
+  const cartId = drafts.client.cartId;
+  const sent = await api('client', 'POST', '/express/knocks', { cartId, supplierId: 'replacement' });
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  await db.query(`UPDATE supplier_catalog_items SET base_price_minor = 900 WHERE supplier_id = 'replacement' AND subcategory_code = 'document_printing'`);
+  const before = await loadStore(db);
+  assert.deepEqual(before.supplierPerformanceEvents.map(event => event.kind), ['late_finish']);
+  assert.equal(before.productionLapses.length, 1);
+
+  const accepted = await api('staff_on', 'POST', `/me/knocks/${sent.body.knock.id}/accept`, {}, shopHeaders);
+  assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+  const after = await loadStore(db);
+  assert.equal(after.orders.length, 2);
+  const order = after.orders.find(row => row.id === accepted.body.orderId);
+  assert.equal(order.supplierId, 'replacement');
+  assert.equal(order.supplierSubtotalMinor, 6000);
+  assert.deepEqual(after.supplierPerformanceEvents, before.supplierPerformanceEvents);
+  assert.deepEqual(after.productionLapses, before.productionLapses);
+  const scoped = await db.transaction(() => loadKnockAcceptStore(db, {
+    clientId: 'client', cartId, supplierId: 'replacement', callerUserId: 'staff_on', at: clock,
+  }));
+  assert.deepEqual(scoped.productionLapses, before.productionLapses);
 });
 
 test('S4 accept: creates one-shop order at list price snapshot, ready from now, stays closed to other clients, and normal 60s accept works', { skip }, async t => {

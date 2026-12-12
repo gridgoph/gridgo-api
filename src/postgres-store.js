@@ -3035,7 +3035,9 @@ export async function loadKnockAcceptStore(database, { clientId, cartId, supplie
   if (ownOrders.length) {
     for (const name of ['order_payments', 'order_payment_allocations', 'payout_milestones', 'claims', 'issues',
       'escalations', 'refund_requests', 'refund_supplier_payouts', 'refund_settlements', 'order_change_requests',
-      'order_change_payments', 'order_change_payouts', 'delivery_pin_payments', 'supplier_invoices', 'order_surveys']) {
+      'order_change_payments', 'order_change_payouts', 'delivery_pin_payments', 'supplier_invoices', 'order_surveys',
+      // Save reconciles every client order, including finishes at earlier shops.
+      'supplier_performance_events', 'production_lapses']) {
       await read(name, 'WHERE order_id=ANY($1::text[])', [ownOrders]);
     }
     const ownLineIds = loaded.order_line_items.filter(row => ownOrders.includes(row.order_id)).map(row => row.id);
