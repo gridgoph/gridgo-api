@@ -1,6 +1,7 @@
 import { approvedCatalogView } from './catalog-review-state.js';
 import { expressFlag } from './add-products-express.js';
-import { defaultShopSchedule, isOpenAt } from './availability.js';
+import { AvailabilityError, defaultShopSchedule, isOpenAt, validateShopSchedule, weeklyWindows } from './availability.js';
+import { closedCardKnock, knockEligibility, knockRefusal, nextOpeningFrom } from './express-knocks.js';
 import { expressProductListing } from './express-orders.js';
 import { expressShopLogo } from './express-shop-facts.js';
 import { homePrinterStatus } from './home-printers.js';
@@ -43,6 +44,44 @@ export function closedByHours(profile, at) {
   return !nightWindow(profile, at) && !isOpenAt(profile.schedule || defaultShopSchedule(), at);
 }
 
+/**
+ * The shop's weekly hours for the closed card's "Hours" line, grouped: one row
+ * per distinct window with its weekdays (0 = Sunday), minutes after Manila
+ * midnight, so "Mon–Sat, 8:00 AM–5:00 PM" is one row. Days in no row are
+ * closed. Null for a home printer (its hours stay private, as on the priced
+ * closed card) or invalid hours.
+ */
+export function weeklyHoursSummary(profile) {
+  if (profile.homePrinter) return null;
+  const schedule = profile.schedule || defaultShopSchedule();
+  try { validateShopSchedule(schedule); }
+  catch (error) { if (error instanceof AvailabilityError) return null; throw error; }
+  const rows = new Map();
+  for (const weekday of [0, 1, 2, 3, 4, 5, 6]) {
+    for (const { opensMinute, closesMinute } of weeklyWindows(schedule, weekday)) {
+      const key = `${opensMinute}-${closesMinute}`;
+      if (!rows.has(key)) rows.set(key, { days: [], opensMinute, closesMinute });
+      rows.get(key).days.push(weekday);
+    }
+  }
+  return [...rows.values()];
+}
+
+/**
+ * Knock's closed card facts (api#583 piece S7), only for a client's read with
+ * the `knock` switch on (`knocks` is then readerKnockState). The opening time
+ * is the weekly hours' and never shown for a hold the map folds into closed
+ * (manual close, pauses, missed jobs, fees): those read `null`.
+ */
+function knockCardFacts(store, user, profile, options, at, blockers, knocks) {
+  const verdict = knockEligibility(store, { client: user, supplierId: profile.userId, productType: options.productType || 'documents',
+    fulfillmentMode: options.fulfillmentMode, at, blockers });
+  const knock = closedCardKnock(knocks, verdict, profile.userId, at);
+  const folded = !verdict.eligible && ['shop_not_knockable', 'shop_open'].includes(knockRefusal(verdict.reason).code);
+  return { nextOpeningAt: !folded && closedByHours(profile, at) ? nextOpeningFrom(profile, at) : null,
+    weeklyHours: weeklyHoursSummary(profile), knock };
+}
+
 function unavailableReason(store, profile, listings, options, at, candidate, blockers, splitClosed) {
   if (profile.expressEnabled === false || !listings.some(item => expressFlag(store.settings, item))) return 'express_off';
   const home = profile.homePrinter ? homePrinterStatus(store, profile, at) : null;
@@ -69,7 +108,7 @@ function unavailableReason(store, profile, listings, options, at, candidate, blo
 }
 
 /** These pins advertise public listings in the requested product family. */
-export function appendUnavailableExpressShops(source, user, options, at, read, candidates, quoted, { priceClosedShop = null } = {}) {
+export function appendUnavailableExpressShops(source, user, options, at, read, candidates, quoted, { priceClosedShop = null, knocks = null } = {}) {
   const store = approvedCatalogView(source);
   const splitClosed = closedShopPriceEnabled(store.settings);
   const available = read.shops.map(shop => ({ ...shop, expressAvailable: true }));
@@ -100,6 +139,9 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
     const barangay = home ? profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable' : null;
     const roundedDistance = home ? Math.max(500, Math.ceil(distance / 500) * 500) : distance;
     let reason = unavailableReason(store, profile, listings, options, at, candidate, blockers, splitClosed);
+    // With the switch off (knocks null) the cards stay byte for byte as before.
+    const knockFacts = knocks && ['closed_now', 'closed_hours'].includes(reason)
+      ? knockCardFacts(store, user, profile, options, at, blockers, knocks) : null;
 
     if (splitClosed && reason === 'closed_hours' && priceClosedShop) {
       const pricedClosed = candidate ? priceClosedShop(candidate) : null;
@@ -115,6 +157,7 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
           closedPrice: true,
           unavailableReason: 'closed_hours',
           nextOpeningAt: hours.nextOpeningAt,
+          ...(knockFacts ? { weeklyHours: knockFacts.weeklyHours, knock: knockFacts.knock } : {}),
           ...(home ? {
             printerType: 'home',
             barangay,
@@ -130,6 +173,7 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
       }
       reason = 'product_not_offered';
     }
+    const closedCard = knockFacts && reason !== 'product_not_offered' ? knockFacts : null;
 
     unavailable.push({ supplierId, verified, verificationLevel: verified ? 'verified' : 'starter',
       printerType: home ? 'home' : 'shop', barangay, catalogItemIds: [],
@@ -138,6 +182,7 @@ export function appendUnavailableExpressShops(source, user, options, at, read, c
       distanceMeters: roundedDistance, distanceApproximate: home,
       logo: expressShopLogo(store, supplierId, home),
       expressAvailable: false, selectable: false, unavailableReason: reason,
+      ...(closedCard || {}),
     });
   }
   unavailable.sort((a, b) => a.distanceMeters - b.distanceMeters || a.supplierId.localeCompare(b.supplierId));
