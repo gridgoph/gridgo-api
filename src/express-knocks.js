@@ -348,6 +348,16 @@ export async function knocksDue(database, at) {
   return (await database.query("SELECT 1 FROM express_knocks WHERE status='waiting' AND expires_at <= $1 LIMIT 1", [at])).rowCount > 0;
 }
 
+/** Discard holds the same domain lock as knock creation and acceptance.
+ * A waiting row stops protecting the draft at expiry, even before the sweep. */
+export async function draftHasWaitingKnock(database, clientId, cartId, at) {
+  const result = await database.query(`SELECT 1 FROM express_knocks
+    WHERE client_id=$1 AND cart_id=$2
+      AND ((status='waiting' AND expires_at > $3) OR (status='accepted' AND order_id IS NULL))
+    LIMIT 1`, [clientId, cartId, at]);
+  return result.rowCount > 0;
+}
+
 /**
  * CEO answer Q8: when the client sends a job to a shop (an Express order is
  * created for them), each of their waiting knocks ends at once, in the same

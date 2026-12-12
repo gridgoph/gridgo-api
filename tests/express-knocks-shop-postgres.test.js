@@ -499,6 +499,11 @@ test('S4 accept: creates one-shop order at list price snapshot, ready from now, 
   assert.equal(k1.status, 201);
   assert.equal(k2.status, 201);
 
+  // A timed-out client may try to clean up its draft after the knock committed.
+  const discard = await api('client', 'DELETE', `/express/drafts/${drafts.client.cartId}`);
+  assert.equal(discard.status, 409);
+  assert.equal(discard.body.error, 'draft_has_waiting_knock');
+
   // Shop raises its catalog rate AFTER the knock from 500 to 900 minor/page:
   // the order MUST still lock the knock's 6000 list_price_minor snapshot.
   await db.query(`UPDATE supplier_catalog_items SET base_price_minor = 900 WHERE supplier_id = 'replacement' AND subcategory_code = 'document_printing'`);

@@ -520,6 +520,14 @@ of that cart and releases its voucher reservation in the same transaction.
 An owner retry returns the same response. The cart reads back with zero lines,
 and checkout returns `409 cart_discarded`.
 
+With `knock.enabled` on, discard returns `409 draft_has_waiting_knock` while
+any knock on this draft is waiting or has been accepted without an order ID.
+The lines and voucher reservation stay intact so the shop can accept the job.
+After a send timeout, refresh the knock status before retrying. Declined,
+withdrawn and expired knocks do not block discard. Expiry takes effect at
+`expiresAt` even if the sweep has yet to run. An accepted knock with a linked
+order adds no restriction to the existing cart state checks.
+
 Creating a replacement still creates an independent draft. Once the client has
 the new cart ID, it can explicitly discard the old ID. A file shared with
 another active draft stays in use. An active member's file selection also
