@@ -74,7 +74,8 @@ export function installChannelOf(record) {
  * added to those records must not reach a device by default — see the money
  * visibility rules in `operational-model.js`.
  */
-const PUSH_DATA_FIELDS = ["notificationId", "type", "orderId", "at", "releaseChannel", "storeTarget"];
+const PUSH_DATA_FIELDS = ["notificationId", "type", "orderId", "at", "releaseChannel", "storeTarget", "demandVersion"];
+export const PUSH_ACTION_CATEGORIES = Object.freeze(["gridgo_express_offer", "gridgo_express_knock", "gridgo_clients_waiting"]);
 
 /**
  * The `data` an *unclaimed* device may receive: the message type, plus the
@@ -505,8 +506,10 @@ export function resolveFcmImageUrl(imageUrl, env = process.env) {
  * right screen, and nothing else regardless of what the record carries.
  */
 export function pushMessageFor(notification, env = process.env, { at = notification.at } = {}) {
+  const clientsWaiting = notification.type === 'printer_demand' && notification.demandVersion === 3;
   const data = {
     notificationId: String(notification.id),
+    ...(clientsWaiting ? { demandVersion: '3' } : {}),
     type: trimmedString(notification.type),
     orderId: trimmedString(notification.orderId),
     at: trimmedString(notification.at),
@@ -560,7 +563,8 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
   if (notification.type === 'printer_demand' || notification.type === 'clients_waiting_recap') return {
     title: reviewPrefix + notification.title, body: notification.body, data, ...presentation,
     // Clients waiting: each counted push replaces the shop's previous one on the lock screen.
-    ...(notification.demandVersion === 3 ? { collapseKey: `clients-waiting-${notification.shopId || notification.userId}` } : {}),
+    ...(clientsWaiting ? { collapseKey: `clients-waiting-${notification.shopId || notification.userId}` } : {}),
+    ...(clientsWaiting && notification.demandCount > 1 ? { category: 'gridgo_clients_waiting' } : {}),
     ttlSeconds: Math.max(0, Math.floor((Date.parse(notification.expiresAt) - Date.parse(at)) / 1000)),
     expiresAt: notification.expiresAt,
   };
@@ -662,6 +666,7 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
   if (platform === 'android' && (
     (message.category === 'gridgo_express_offer' && message.data?.type === 'shop_express_offer')
     || message.data?.type === 'express_knock'
+    || (message.category === 'gridgo_clients_waiting' && message.data?.type === 'printer_demand')
   )) {
     return {
       ...(validateOnly ? { validate_only: true } : {}),
@@ -671,7 +676,9 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
         channelId: 'gridgo_express', sound: 'default', vibrate: '[0,500,200,500]',
         // Expo uses `tag` as the tray identity, so the same order or shop knock replaces its notification.
         ...(message.collapseKey ? { tag: message.collapseKey } : {}),
-      }, android: { priority: 'high', ...(message.data?.type === 'express_knock' && message.collapseKey ? { collapse_key: message.collapseKey } : {}), ...(Number.isFinite(message.ttlSeconds) ? { ttl: `${message.ttlSeconds}s` } : {}) } },
+      }, android: { priority: 'high',
+        ...(['express_knock', 'printer_demand'].includes(message.data?.type) && message.collapseKey ? { collapse_key: message.collapseKey } : {}),
+        ...(Number.isFinite(message.ttlSeconds) ? { ttl: `${message.ttlSeconds}s` } : {}) } },
     };
   }
   const notification = { title: message.title, body: message.body };
@@ -680,7 +687,7 @@ export function fcmRequestBody(message, token, { validateOnly = false, platform 
     sound: message.sound || "default",
   };
   const aps = { sound: message.sound || "default" };
-  if (["gridgo_express_offer", "gridgo_express_knock"].includes(message.category)) {
+  if (PUSH_ACTION_CATEGORIES.includes(message.category)) {
     aps.category = message.category;
     androidNotification.click_action = message.category;
     androidNotification.visibility = "PUBLIC";

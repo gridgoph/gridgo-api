@@ -154,6 +154,14 @@ test('one counted push per new client within the daily budget and radius; the re
   sent = (await alerts(db)).filter(n => n.shopId === 'supplier');
   assert.equal(sent.length, 2);
   assert.equal(sent[1].title, '2 clients near you want to print now');
+  assert.equal(sent[0].demandCount, 1);
+  assert.equal(pushMessageFor(sent[0]).category, undefined);
+  assert.equal(sent[1].demandCount, 2);
+  assert.equal(pushMessageFor(sent[1]).category, 'gridgo_clients_waiting');
+  const inbox = await api('supplier', 'GET', '/notifications?role=supplier');
+  const grouped = inbox.body.notifications.find(n => n.id === sent[1].id);
+  assert.equal(grouped.demandVersion, 3);
+  assert.equal(grouped.demandCount, undefined);
   assert.equal(sent[1].body, "You're closed. 12 pages B&W and 2 A1 plans. Nearest is 400 m away.");
   // Budget of 2 spent: later clients are counted but not pushed.
   await api('c3', 'POST', '/express/demand', look(docs(1, 'colour'), 1200));
@@ -278,7 +286,7 @@ test('delivery drops a waiting push once the shop opens; each push replaces the 
   profile.schedule = { utcOffsetMinutes: 480, week: [0, 1, 2, 3, 4, 5, 6].map(weekday => ({ weekday, opensMinute: 0, closesMinute: 1439 })), closures: [] };
   assert.equal(deviceAcceptsNotification(loaded, device, loaded.notifications[0], at), false);
   const message = pushMessageFor(notice, {}, { at });
-  assert.deepEqual(Object.keys(message.data).sort(), ['at', 'notificationId', 'type']);
+  assert.deepEqual(message.data, { notificationId: notice.id, at: notice.at, type: 'printer_demand', demandVersion: '3' });
   assert.equal(message.collapseKey, 'clients-waiting-supplier');
   const body = fcmRequestBody(message, 'token');
   assert.equal(body.message.android.notification.tag, 'clients-waiting-supplier');

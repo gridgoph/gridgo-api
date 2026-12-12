@@ -1175,7 +1175,16 @@ active Owners (`clientsWaitingRecipients`). The words are screen 5 of the report
 (CEO question Q11); the per-job words and the three-job limit are interim
 wording awaiting the CEO. All of it is in `clientsWaitingCopy`.
 
-Push data keeps the allowlist (`notificationId`, `type`, `at`). Each counted push
+For `printer_demand`, the inbox and stream return the stored numeric `demandVersion` when present.
+Version 3 pushes carry `notificationId`, `type`, `at` and `demandVersion: "3"`.
+Route these to `/clients-waiting` without matching title text.
+Legacy pushes keep their original data and presentation.
+Only the multi-client form has the `gridgo_clients_waiting` category for **Open for 1 hour** and **Not today**.
+Android receives the Expo data envelope with `categoryId` and a JSON `body` containing the routing data.
+Both native APNs and FCM for iOS set `aps.category`.
+The stored `demandCount` is internal. A missing count or a single client yields an ordinary alert with no buttons.
+
+Each counted push
 carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
 `apns-collapse-id`), so the newest replaces the last on the lock screen. It
 expires with the latest waiting client. Delivery rechecks mute, owner
@@ -1194,6 +1203,8 @@ It respects `clientsWaiting.enabled` and `printerDemandPings`, even at delivery.
 It can arrive before the shop opens with night pings muted.
 The notice says **You missed 5 clients yesterday** and **They looked for prints near you while you were closed. Turn on Open for a while next time.**
 It has no action buttons or client details.
+A tap on `clients_waiting_recap` should open `/clients-waiting` for the current live list and opening choices.
+The recap count belongs to yesterday and can differ from the current list.
 Push delivery expires at noon Manila.
 Operations and Super Admin receive a grouped inbox-only event.
 

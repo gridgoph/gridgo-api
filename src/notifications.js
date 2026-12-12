@@ -95,7 +95,11 @@ export function publicNotification(notification, order) {
     at: notification.at,
   };
   if (notification.type) item.type = notification.type;
-  if (notification.type === 'printer_demand') {item.shopId=notification.shopId;item.expiresAt=notification.expiresAt;}
+  if (notification.type === 'printer_demand') {
+    item.shopId = notification.shopId;
+    item.expiresAt = notification.expiresAt;
+    if (notification.demandVersion != null) item.demandVersion = notification.demandVersion;
+  }
   if (notification.type === 'express_knock') {
     item.shopId = notification.shopId;
     if (notification.knockId) item.knockId = notification.knockId;

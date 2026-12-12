@@ -1,4 +1,4 @@
-import { assertStrangerSafeMessage, isClaimedDevice } from "./push.js";
+import { assertStrangerSafeMessage, isClaimedDevice, PUSH_ACTION_CATEGORIES } from "./push.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http2 from "node:http2";
@@ -16,7 +16,7 @@ export function apnsPayload(message) {
     aps: {
       alert: { title: message.title, body: message.body },
       sound: message.sound || "default",
-      ...(["gridgo_express_offer", "gridgo_express_knock"].includes(message.category) ? { category: message.category } : {}),
+      ...(PUSH_ACTION_CATEGORIES.includes(message.category) ? { category: message.category } : {}),
     },
     ...message.data,
   };

@@ -305,7 +305,7 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
     const copy = clientsWaitingCopy(waiting);
     for (const userId of recipients) (store.notifications ||= []).push({ id: id('ntf'), userId, appRole: 'supplier', shopId,
       type: 'printer_demand', title: copy.title, body: copy.body, at, read: false, occurrenceKey,
-      demandVersion: 3, night: day, expiresAt });
+      demandVersion: 3, demandCount: waiting.length, night: day, expiresAt });
     notifyAdmins(store, 'ops_printer_demand', 'Nearby printing demand', null, occurrenceKey, { createId: id, at });
     queueInvalidate(store, { resource: 'notifications', userIds: recipients });
     changed = true;
