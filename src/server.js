@@ -3124,8 +3124,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (req.gridgoClientsWaitingDemand) {
-      // Switch on (dispatchRequest checked it): one row under the demand lock,
-      // never the domain store. The alerts follow after commit.
+      // Authenticate even a silent look. Never route a new client through
+      // the legacy printer ping when Clients waiting is disabled.
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
       const identityStore = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified?.claims?.sub || null));
@@ -3137,6 +3137,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (role !== 'client' || req.headers['x-gridgo-shop-id'] || req.headers['x-gridgo-worker-token'] || !hasRole(identityStore, auth.user.id, 'client')) {
         return send(res, 403, { error: 'membership_required', message: 'A GRIDGO client membership is required.', requiredRole: 'client' });
       }
+      if (!clientsWaitingEnabled(req.gridgoClientsWaitingSettings)) return send(res, 200, { ok: true });
       const demand = demandFromBody(await readBody(req), req.gridgoClientsWaitingSettings);
       // A flooding client is answered the same way but writes nothing.
       if (tooManyRequests(`express-demand:${auth.user.id}`, DEMAND_RATE_LIMIT, DEMAND_RATE_WINDOW_MS)) return send(res, 200, { ok: true });
@@ -9678,15 +9679,19 @@ function dispatchRequest(req, res, expectContinue = false) {
     return;
   }
   if (req.method === "POST" && pathname === "/express/demand") {
-    // Clients waiting on: the look writes its own table under its own lock, so
-    // the client never waits behind the domain lock. Off: exactly as before.
+    // Only legacy requests without a job may use the old demand ping.
+    // readBody caches the parsed JSON for both dispatch paths.
     void database.query("SELECT settings FROM platform_settings WHERE singleton")
-      .then(({ rows }) => {
+      .then(async ({ rows }) => {
         const settings = rows[0]?.settings || {};
-        if (!clientsWaitingEnabled(settings)) return dispatchDomainMutation(req, res, pathname);
+        const body = await readBody(req);
+        if (!clientsWaitingEnabled(settings) && !Object.hasOwn(body ?? {}, 'job')) {
+          return dispatchDomainMutation(req, res, pathname);
+        }
         req.gridgoClientsWaitingDemand = true;
         req.gridgoClientsWaitingSettings = settings;
-        return readBody(req).then(() => verifyClerkBeforeMutation(req, pathname)).then(() => handleRequest(req, res));
+        await verifyClerkBeforeMutation(req, pathname);
+        return handleRequest(req, res);
       })
       .catch((error) => {
         if (res.headersSent) {

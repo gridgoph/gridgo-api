@@ -1095,15 +1095,18 @@ browser TTL; shorter hours shorten retries, and later extensions never extend
 an already-issued notice. All implemented demand events also create current Operations/Super Admin inbox rows.
 
 With the `clientsWaiting` switch on, the demand route follows
-[Clients waiting](#clients-waiting) instead; with it off, it behaves as
-described here and in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
+[Clients waiting](#clients-waiting) instead. With it off, only legacy requests
+without a `job` field follow [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
 
 ### Clients waiting
 
-Piece S5 of api#583, behind the Super Admin release switch `clientsWaiting`
-(`{enabled:false}` by default). With it off, `POST /express/demand` and its
-pushes are unchanged, no demand row is stored and `GET /me/clients-waiting`
-answers `404`.
+The Super Admin release switch `clientsWaiting` defaults to `{enabled:false}`.
+When disabled, `GET /me/clients-waiting` returns `404`.
+An authenticated client sending `POST /express/demand` with the new top-level `job` field gets `200 {ok:true}` silently.
+The API still checks client membership and account standing, but takes neither the domain nor demand lock.
+It writes no demand event, consumes no alert budget and sends no notification.
+Requests without `job` retain the existing printer-demand behavior.
+The following job validation, recording and matching rules apply when the switch is enabled.
 
 **The look.** The client app sends, once per "Who prints it?" session when the
 client has a job:

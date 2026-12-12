@@ -9,7 +9,7 @@ import { deviceAcceptsNotification } from '../src/push-outbox.js';
 import { pushMessageFor, fcmRequestBody } from '../src/push.js';
 import { createRecapSweep } from '../src/clients-waiting-recap.js';
 import { nightPingsMuted } from '../src/shop-availability.js';
-import { clientsWaitingCopy, distanceWords, CLIENT_WAITING_MINUTES } from '../src/clients-waiting.js';
+import { clientsWaitingCopy, distanceWords, CLIENT_WAITING_MINUTES, DEMAND_LOCK } from '../src/clients-waiting.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const ENV = { GRIDGO_FCM_SERVICE_ACCOUNT_FILE: '', GRIDGO_WEB_PUSH_VAPID_PRIVATE_KEY: '' };
@@ -82,17 +82,32 @@ async function settled(db) {
 }
 const alerts = async db => (await loadStore(db)).notifications.filter(n => n.type === 'printer_demand').sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
 
-test('switch off: demand behaves exactly as on dev, stores no event, and the read is 404', { skip: !DATABASE_URL }, async t => {
+test('switch off: a job look is authenticated but takes neither lock and sends no legacy alerts', { skip: !DATABASE_URL }, async t => {
   const { db, api } = await setup(t, { enabled: false });
-  // Today's body, and a body with job facts (ignored as today), both answer {ok:true}.
-  assert.deepEqual((await api('c1', 'POST', '/express/demand', { location: near(400), fulfillmentMode: 'pickup' })).body, { ok: true });
-  assert.deepEqual((await api('c2', 'POST', '/express/demand', look(docs()))).body, { ok: true });
+  // Hold the domain and demand locks in another session throughout the HTTP call.
+  await db.transaction(async () => {
+    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DEMAND_LOCK]);
+    const response = await api('c2', 'POST', '/express/demand', look(docs()), { signal: AbortSignal.timeout(10000) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { ok: true });
+  });
+  const store = await loadStore(db);
+  assert.deepEqual(store.notifications.filter(n => ['printer_demand', 'ops_printer_demand'].includes(n.type)), []);
+  assert.ok(store.supplierProfiles.every(p => !p.availability.demandPings?.length));
+  assert.equal((await db.query('SELECT 1 FROM notification_push_outbox')).rowCount, 0);
   assert.equal((await api(null, 'POST', '/express/demand', look(docs()))).status, 401);
   assert.equal((await api('supplier', 'POST', '/express/demand', look(docs()))).status, 403);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM express_demand_events')).rows[0].n, 0);
-  const sent = await alerts(db);
-  assert.ok(sent.length >= 2 && sent.every(n => n.demandVersion === 2 && n.body === 'A client nearby is looking for printing. Open Jobs to choose your availability.'));
   assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).status, 404);
+});
+
+test('switch off: legacy demand without job still sends the original ping to each nearby owner', { skip: !DATABASE_URL }, async t => {
+  const { db, api } = await setup(t, { enabled: false });
+  assert.deepEqual((await api('c1', 'POST', '/express/demand', { location: near(400), fulfillmentMode: 'pickup' })).body, { ok: true });
+  const sent = await alerts(db);
+  assert.deepEqual(sent.map(n => n.userId).sort(), ['replacement', 'supplier']);
+  assert.ok(sent.every(n => n.demandVersion === 2 && n.body === 'A client nearby is looking for printing. Open Jobs to choose your availability.'));
+  assert.equal((await db.query('SELECT 1 FROM express_demand_events')).rowCount, 0);
 });
 
 test('facts are validated; signed-out, shop and job-less looks are refused', { skip: !DATABASE_URL }, async t => {
