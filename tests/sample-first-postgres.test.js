@@ -553,8 +553,12 @@ test("the shop's paged listing list carries the stored sample offer and pricing 
     }
     for (const row of listed.body.items) {
       const single = (await call("clerk_supplier_a", "GET", `/me/catalog-items/${row.id}`)).body.item;
-      // Photo URLs are signed per response; everything else must match.
-      const unsigned = (item) => ({ ...item, photos: item.photos.map(({ downloadUrl, downloadUrlExpiresAt, ...photo }) => photo) });
+      // Photo links are signed per response: the signature query carries the signing second (X-Amz-Date),
+      // so two reads either side of a second boundary differ there. Compare each link without its query,
+      // which still proves both reads link the same stored objects; everything else must match.
+      const unsignedUrl = (url) => url?.split("?")[0];
+      const unsigned = (item) => ({ ...item, photos: item.photos.map(({ downloadUrl, downloadUrlExpiresAt, thumbUrl, mediumUrl, ...photo }) =>
+        ({ ...photo, downloadUrl: unsignedUrl(downloadUrl), thumbUrl: unsignedUrl(thumbUrl), mediumUrl: unsignedUrl(mediumUrl) })) });
       assert.deepEqual(unsigned(row), unsigned(single), `${query} ${row.id}`);
     }
   }

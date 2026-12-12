@@ -21,7 +21,7 @@ const plans = (quantity = 2) => ({ productType: 'plans', paper: 'a1', quantity, 
 const look = (job, meters = 400, fulfillmentMode = 'pickup') => ({ location: near(meters), fulfillmentMode, job });
 const staff = { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' } };
 
-async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false, clock, configure } = {}) {
+async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false, clock, configure, env } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -69,7 +69,7 @@ async function setup(t, { enabled = true, open = false, alertsPerDay, soon = fal
   // that inserts looks to be matched in one pass first waits for that boot pass: a far
   // look (no shop within the radius) is pending at boot and matched only by it.
   if (bootLook) await insertLook(db, 'dem_boot', `c${clients}`, docs(1), 500000);
-  const api = await apiForTest(t, clock ? { ...ENV, ...domainClockEnv(clock) } : ENV);
+  const api = await apiForTest(t, { ...ENV, ...env, ...(clock ? domainClockEnv(clock) : {}) });
   if (bootLook) await settled(db);
   return { db, api };
 }
@@ -322,21 +322,20 @@ const insertLook = (db, id, clientId, job, meters, minutesAgo = 0) => db.query(`
 test('B1: a waiting alert is delivered by the outbox worker to the phone and to Web Push', { skip: !DATABASE_URL }, async t => {
   const { createOutboxWorker } = await import('../src/push-outbox.js');
   const { loadPushDeliveryStore } = await import('../src/postgres-store.js');
-  const { db, api } = await setup(t);
+  // The worker under test must be the only drain. The API has no FCM account here, and an incomplete VAPID
+  // configuration leaves its Web Push unconfigured too, so its own drain never claims an outbox row. With Web
+  // Push live, the API drain was still mid-pass when the test reset the rows and claimed the printer_demand
+  // row through its real sender, leaving the fake sender with nothing to count.
+  const { db, api } = await setup(t, { env: { VAPID_SUBJECT: 'mailto:incomplete@example.invalid' } });
   const store = await loadStore(db), at = new Date().toISOString();
   store.deviceTokens.push({ id: 'phone_supplier', userId: 'supplier', platform: 'android', appRole: 'supplier', token: 'token_supplier', createdAt: at, updatedAt: at });
   await db.transaction(() => saveStore(db, store));
   await db.query(`INSERT INTO web_push_subscriptions (id, endpoint, p256dh, auth, user_id) VALUES ('web_supplier', 'https://push.example.invalid/1', 'key', 'auth', 'supplier')`);
   await api('c1', 'POST', '/express/demand', look(docs()));
   await settled(db);
-  // The API's own drain tries the fake subscription first (it has Web Push keys but no FCM); once it has
-  // finished, retry every row through the worker under test.
-  for (let n = 0; ; n++) {
-    const { rows } = await db.query("SELECT status, web_subscription_id, attempts FROM notification_push_outbox");
-    if (rows.some(r => r.web_subscription_id && r.attempts > 0) && !rows.some(r => r.status === 'sending')) break;
-    assert.ok(n < 500, 'the API drain did not run'); await new Promise(r => setTimeout(r, 10));
-  }
-  await db.query("UPDATE notification_push_outbox SET next_attempt_at = now(), attempts = 0, last_code = NULL WHERE status = 'pending'");
+  // Nothing has touched the queued rows: both destinations wait, untried, for the worker under test.
+  const queued = await db.query('SELECT 1 FROM notification_push_outbox WHERE status <> $1 OR attempts > 0', ['pending']);
+  assert.equal(queued.rowCount, 0);
   const phone = [], web = [];
   const sender = list => ({ configured: true, send: async (message, devices) => { list.push(message); return devices.map(d => ({ deviceId: d.id, ok: true, prune: false })); } });
   await createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, delivery: sender(phone), webDelivery: sender(web) })();
