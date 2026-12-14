@@ -1,8 +1,7 @@
 /**
- * The Invite a friend link base address (docs/INVITE_FRIEND_API.md#invite-link).
- * A Super Admin setting, empty by default, so the release can wait on the
- * chosen GRIDGO address without a code change. Import-free so operational
- * settings can load it without a cycle.
+ * Invite page address (docs/INVITE_FRIEND_API.md#release-order).
+ * Super Admin can move the page without changing shared codes.
+ * Import-free so operational settings can load it without a cycle.
  */
 export function validInviteLinkBaseUrl(value) {
   if (typeof value !== 'string' || !value || value.length > 2048 || value !== value.trim()) return false;

@@ -2515,6 +2515,58 @@ test("Clerk activation provisions only a client through the live API and Postgre
   }
 });
 
+test("only first client activation can bind an invite, and a retry cannot replace it", { skip: !DATABASE_URL }, async t => {
+  const database = createDatabase({ DATABASE_URL });
+  t.after(() => database.close());
+  await clearAndFixture(database);
+  const subjects = ["clerk_invited", "clerk_plain", "clerk_invalid"];
+  const clerk = await startMockClerkApi(Object.fromEntries(subjects.map(subject =>
+    [subject, clerkUserJson(subject, [subject, "example.invalid"].join("@"))])));
+  t.after(() => new Promise(resolve => clerk.server.close(resolve)));
+  const { api, child } = await startApi({ CLERK_API_URL: clerk.url });
+  t.after(() => { child.kill("SIGTERM"); return new Promise(resolve => child.once("exit", resolve)); });
+  const post = (subject, path, body) => request(api, path, { subject, method: "POST", body });
+  const activate = (subject, inviteCode) => post(subject, "/auth/clerk/activate", { inviteCode });
+  const claim = (subject, code) => post(subject, "/me/invite-friend/claim", {
+    code, installationId: "00000000-0000-4000-8000-00000000000b",
+  });
+  const settings = await request(api, "/settings", { subject: "clerk_super" });
+  const patch = await request(api, "/settings", { method: "PATCH", subject: "clerk_super", body: {
+    reason: "Test signup attribution", expectedVersion: settings.body.version,
+    inviteFriend: { enabled: true }, inviteFriendSignupOnly: { enabled: true },
+    inviteLinkBaseUrl: "https://gridgo.talasora.com/invite",
+  } });
+  assert.equal(patch.status, 200, JSON.stringify(patch.body));
+  const { code, link } = (await post("clerk_client", "/me/invite-friend/code", {})).body;
+  assert.match(code, /^[0-9A-F]{24}$/);
+  assert.equal(link, `https://gridgo.talasora.com/invite?code=${code}`);
+  const second = (await post("clerk_promote", "/me/invite-friend/code", {})).body.code;
+
+  // Both accounts are minutes old and newer than the code, but neither
+  // presented a valid code at signup. Adding a client role is not signup.
+  assert.equal((await activate("clerk_plain")).status, 200);
+  assert.equal((await activate("clerk_invalid", "invalid")).status, 200);
+  for (const subject of ["clerk_plain", "clerk_invalid", "clerk_ops"]) {
+    assert.equal((await activate(subject, code)).status, 200);
+    assert.equal((await claim(subject, code)).body.error, "referral_account_not_new");
+  }
+  const friend = await activate("clerk_invited", ` ${code.toLowerCase()} `);
+  assert.equal(friend.status, 200);
+  assert.equal((await activate("clerk_invited", second)).status, 200);
+  const me = await request(api, "/auth/me/client", { subject: "clerk_invited" });
+  assert.equal(me.status, 200);
+  assert.doesNotMatch(JSON.stringify([friend.body, me.body]), /signupInviterId|user_client/);
+  assert.equal((await claim("clerk_invited", second)).body.error, "referral_already_claimed");
+  assert.equal((await database.query("SELECT 1 FROM client_referrals")).rowCount, 0);
+  const result = await claim("clerk_invited", code);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.invitedBy.status, "counted");
+  assert.equal((await claim("clerk_invited", code)).status, 200);
+  assert.equal((await database.query("SELECT 1 FROM notifications WHERE type='invite_friend_joined'")).rowCount, 1);
+  assert.equal((await database.query("SELECT 1 FROM client_referrals r JOIN users u ON u.id=r.client_id WHERE u.created_at=r.created_at")).rowCount, 1);
+  await assert.rejects(database.query("UPDATE client_profiles SET signup_inviter_id=NULL WHERE user_id=$1", [friend.body.user.id]), /signup inviter is immutable/);
+});
+
 test("fixed enrollment and reapplication persist exact role-safe workflows in PostgreSQL", { skip: !DATABASE_URL }, async () => {
   const database = createDatabase({ DATABASE_URL });
   await clearAndFixture(database);

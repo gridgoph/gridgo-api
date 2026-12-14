@@ -96,7 +96,7 @@ const TABLES = [
   { name: "organization_accounts", keys: ["user_id"], columns: ["user_id", "name_key", "school_key", "data"] },
   { name: "organization_email_challenges", keys: ["user_id"], columns: ["user_id", "data"] },
   { name: "user_role_memberships", keys: ["user_id", "role"], columns: ["user_id", "role", "created_at", "created_by"] },
-  { name: "client_profiles", keys: ["user_id"], columns: ["user_id", "client_kind", "business_name", "business_nature", "theme_preference", "updated_at"] },
+  { name: "client_profiles", keys: ["user_id"], columns: ["user_id", "client_kind", "business_name", "business_nature", "theme_preference", "signup_inviter_id", "updated_at"] },
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
@@ -362,7 +362,7 @@ function rowsFromStore(store) {
     rows.user_role_memberships.push({ user_id: membership.userId, role: membership.role, created_at: membership.createdAt, created_by: membership.createdBy ?? null });
   }
   for (const profile of (store.clientProfiles || [])) {
-    rows.client_profiles.push({ user_id: profile.userId, client_kind: profile.clientKind, business_name: profile.businessName ?? null, business_nature: profile.businessNature ?? null, theme_preference: profile.themePreference ?? "system", updated_at: profile.updatedAt });
+    rows.client_profiles.push({ user_id: profile.userId, client_kind: profile.clientKind, business_name: profile.businessName ?? null, business_nature: profile.businessNature ?? null, theme_preference: profile.themePreference ?? "system", signup_inviter_id: profile.signupInviterId ?? null, updated_at: profile.updatedAt });
   }
   for (const selection of (store.matchSelections || [])) {
     rows.client_match_selections.push({ token_hash: selection.tokenHash, client_id: selection.clientId,
@@ -4358,6 +4358,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     const item = { userId: row.user_id, clientKind: row.client_kind, themePreference: row.theme_preference ?? "system", updatedAt: row.updated_at };
     present(item, "businessName", row.business_name);
     present(item, "businessNature", row.business_nature);
+    present(item, "signupInviterId", row.signup_inviter_id);
     return item;
   });
   store.matchSelections = orderedBy(loaded.client_match_selections, "token_hash").map((row) => ({

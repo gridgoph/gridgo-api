@@ -33,6 +33,18 @@ const isClient = (store, userId) => { const user = userOf(store, userId);
 export const referralFor = (store, clientId) => (store.clientReferrals || []).find(r => r.clientId === clientId) || null;
 export const normalizeInviteCode = code => typeof code === 'string' ? code.trim().toUpperCase() : '';
 
+// Only called for a newly created identity. Keep invalid or absent codes
+// non-blocking: the ordinary claim endpoint supplies the client-facing error.
+export function bindSignupInvite(store, clientId, input) {
+  if (!inviteFriendEnabled(store)) return;
+  const code = normalizeInviteCode(input);
+  if (!code) return;
+  const owner = store.testerInviteCodes.find(row => row.code === code);
+  if (!owner || !isClient(store, owner.clientId)) return;
+  const profile = store.clientProfiles.find(row => row.userId === clientId);
+  profile.signupInviterId = owner.clientId;
+}
+
 /** Settlements that only adjust a delivery or price are not refunds of the order. */
 export const REFERRAL_ADJUSTMENT_DISPOSITIONS = Object.freeze(['delivery_adjustment', 'price_adjustment']);
 /**
@@ -97,6 +109,9 @@ export function claimReferral(store, clientId, body, ctx) {
   if (owner.clientId === clientId) fail(409, 'referral_own_code');
   if (store.testerInvites.some(i => i.clientId === clientId)) fail(409, 'referral_already_claimed');
   const user = userOf(store, clientId);
+  const signupInviter = store.clientProfiles.find(row => row.userId === clientId)?.signupInviterId;
+  if (signupInviter && signupInviter !== owner.clientId) fail(409, 'referral_already_claimed');
+  if (!signupInviter && releaseSwitch(store.settings, 'inviteFriendSignupOnly').enabled) fail(409, 'referral_account_not_new');
   if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || hasEverPaid(store, clientId)
     // Older than the inviter's code: the account existed before the link did. This also refuses every loop.
     || !(Date.parse(user.createdAt) >= Date.parse(owner.createdAt))) fail(409, 'referral_account_not_new');
@@ -104,7 +119,7 @@ export function claimReferral(store, clientId, body, ctx) {
   recordTesterInstallation(store, clientId, body.installationId, ctx);
   if (earlierAccountOnSamePhone(store, clientId, owner.clientId)) fail(409, 'referral_same_phone');
   const referral = { id: id('ref'), inviterId: owner.clientId, clientId, code, source: 'link', testerInviteId: null, legacyRewardId: null,
-    installationId: String(body.installationId).toLowerCase(), status: 'counted', reason: null, createdAt: at, firstOrderId: null, firstPaidAt: null,
+    installationId: String(body.installationId).toLowerCase(), status: 'counted', reason: null, createdAt: user.createdAt, firstOrderId: null, firstPaidAt: null,
     amountMinor: null, rewardedAt: null, voucherId: null, inviterVoucherId: null, cancelledAt: null, cancelledBy: null, cancelReason: null, updatedAt: at };
   store.clientReferrals.push(referral);
   referralEvent(store, referral, 'counted', ctx);
