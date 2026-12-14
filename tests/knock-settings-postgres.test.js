@@ -10,9 +10,13 @@ import { fixture } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
-const OFF = { knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
+const OFF = {
+  fixedPriceExpress: { enabled: false }, heldPayments: { enabled: false },
+  knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
 
 const SWITCH_ERRORS = {
+  fixedPriceExpress: 'invalid_fixed_price_express_settings',
+  heldPayments: 'invalid_held_payments_settings',
   knock: 'invalid_knock_settings',
   clientsWaiting: 'invalid_clients_waiting_settings',
   shopProfile: 'invalid_shop_profile_settings',
