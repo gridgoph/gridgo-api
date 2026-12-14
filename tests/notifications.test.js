@@ -329,3 +329,19 @@ test("client and rider notification event state does not disclose the shop payou
     assert.doesNotMatch(JSON.stringify(result), /payout|milestone/);
   }
 });
+
+test("old programme and voucher inbox copy displays Founding User without rewriting the event", () => {
+  for (const [type, field, text] of [
+    ["founding_tester_awarded", "title", "You are a Founding Tester"],
+    ["founding_tester_reminder", "body", "Your Founding Tester missions are waiting."],
+    ["voucher_issued", "body", "Thank you, Founding Tester: issued."],
+    ["voucher_expiry_24h", "body", "Founding Tester invite reward: expiry_24h."],
+  ]) {
+    const event = Object.freeze({ type, [field]: text });
+    assert.equal(publicNotification(event)[field], text.replace("Founding Tester", "Founding User"));
+  }
+  const manual = { type: "voucher_issued", body: "Founding Tester discount: issued." };
+  assert.equal(publicNotification(manual).body, manual.body);
+  const announcement = { type: "announcement", title: "Founding Tester" };
+  assert.equal(publicNotification(announcement).title, announcement.title);
+});
