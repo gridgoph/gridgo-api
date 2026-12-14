@@ -76,6 +76,29 @@ test('rule 2: a person cannot use their own code', () => {
   fails(() => claimReferral(s, 'client', { code, installationId: INVITER_PHONE }, ctx), 'referral_own_code');
 });
 
+test('signup binding ignores missing codes, missing profiles and own codes', () => {
+  const { s, code } = setup();
+  bindSignupInvite(s, 'client', code);
+  assert.equal(s.clientProfiles.find(row => row.userId === 'client').signupInviterId, undefined);
+  s.clientProfiles = [];
+  bindSignupInvite(s, 'other', code);
+  assert.deepEqual(s.clientProfiles, []);
+  delete s.clientProfiles;
+  bindSignupInvite(s, 'other', code);
+  delete s.testerInviteCodes;
+  bindSignupInvite(s, 'other', code);
+});
+
+test('claims without a profile follow the signup-only switch', () => {
+  const { s, code } = setup();
+  delete s.clientProfiles;
+  const claim = () => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx);
+  s.settings.inviteFriendSignupOnly = { enabled: true };
+  fails(claim, 'referral_account_not_new');
+  s.settings.inviteFriendSignupOnly.enabled = false;
+  assert.equal(claim().referral.status, 'counted');
+});
+
 test('rule 3: an account that existed before the link does not count', () => {
   const { s, code } = setup();
   const late = new Date(Date.parse(AT) + REFERRAL_CLAIM_WINDOW_MS + 1000).toISOString();

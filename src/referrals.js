@@ -28,6 +28,7 @@ export const REFERRAL_STATUSES = Object.freeze(['counted', 'paused', 'rewarded',
 export const inviteFriendEnabled = store => releaseSwitch(store.settings, 'inviteFriend').enabled === true;
 const init = store => { for (const key of ['clientReferrals', 'testerInviteCodes', 'testerInvites', 'testerInstallations', 'testerRewards']) store[key] ||= []; };
 const userOf = (store, userId) => store.users.find(u => u.id === userId);
+const clientProfile = (store, clientId) => store.clientProfiles?.find(row => row.userId === clientId);
 const isClient = (store, userId) => { const user = userOf(store, userId);
   return Boolean(user) && !isReviewData(user) && store.userRoleMemberships.some(m => m.userId === userId && m.role === 'client'); };
 export const referralFor = (store, clientId) => (store.clientReferrals || []).find(r => r.clientId === clientId) || null;
@@ -39,10 +40,11 @@ export function bindSignupInvite(store, clientId, input) {
   if (!inviteFriendEnabled(store)) return;
   const code = normalizeInviteCode(input);
   if (!code) return;
+  init(store);
   const owner = store.testerInviteCodes.find(row => row.code === code);
-  if (!owner || !isClient(store, owner.clientId)) return;
-  const profile = store.clientProfiles.find(row => row.userId === clientId);
-  profile.signupInviterId = owner.clientId;
+  if (!owner || owner.clientId === clientId || !isClient(store, owner.clientId)) return;
+  const profile = clientProfile(store, clientId);
+  if (profile) profile.signupInviterId = owner.clientId;
 }
 
 /** Settlements that only adjust a delivery or price are not refunds of the order. */
@@ -109,7 +111,7 @@ export function claimReferral(store, clientId, body, ctx) {
   if (owner.clientId === clientId) fail(409, 'referral_own_code');
   if (store.testerInvites.some(i => i.clientId === clientId)) fail(409, 'referral_already_claimed');
   const user = userOf(store, clientId);
-  const signupInviter = store.clientProfiles.find(row => row.userId === clientId)?.signupInviterId;
+  const signupInviter = clientProfile(store, clientId)?.signupInviterId;
   if (signupInviter && signupInviter !== owner.clientId) fail(409, 'referral_already_claimed');
   if (!signupInviter && releaseSwitch(store.settings, 'inviteFriendSignupOnly').enabled) fail(409, 'referral_account_not_new');
   if (!(Date.parse(at) - Date.parse(user.createdAt) <= REFERRAL_CLAIM_WINDOW_MS) || hasEverPaid(store, clientId)

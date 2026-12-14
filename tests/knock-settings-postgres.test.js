@@ -12,6 +12,15 @@ import { apiForTest } from './fixtures/reschedule-http.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const OFF = { knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
 
+const SWITCH_ERRORS = {
+  knock: 'invalid_knock_settings',
+  clientsWaiting: 'invalid_clients_waiting_settings',
+  shopProfile: 'invalid_shop_profile_settings',
+  inviteFriend: 'invalid_invite_friend_settings',
+  inviteFriendSignupOnly: 'invalid_invite_friend_signup_only_settings',
+  closedShopPrice: 'invalid_closed_shop_price_settings',
+};
+
 test('Knock settings: defaults, an explicit stored value wins, and bounds', () => {
   const p = shopMoneySettings({});
   assert.equal(p.demandAlertsPerDay, 3);
@@ -32,7 +41,7 @@ test('Knock settings: defaults, an explicit stored value wins, and bounds', () =
   assert.deepEqual(releaseSwitches({ knock: { enabled: true } }).knock, { enabled: true });
   assert.deepEqual(defaultOperationalSettings().knock, { enabled: false });
   assert.doesNotThrow(() => validateOperationalSettings(defaultOperationalSettings()));
-  for (const [key, code] of [['knock', 'invalid_knock_settings'], ['clientsWaiting', 'invalid_clients_waiting_settings'], ['shopProfile', 'invalid_shop_profile_settings'], ['closedShopPrice', 'invalid_closed_shop_price_settings']])
+  for (const [key, code] of Object.entries(SWITCH_ERRORS))
     for (const value of [null, true, [], {}, { enabled: 'yes' }, { enabled: true, extra: 1 }])
       assert.throws(() => validateReleaseSwitches({ [key]: value }), { code }, `${key} ${JSON.stringify(value)}`);
 });
@@ -72,7 +81,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
 
   let version = shop.version;
   const patch = (actor, body) => api(actor, 'PATCH', '/settings', { expectedVersion: version, reason: 'Knock rollout', ...body });
-  for (const body of [{ shopMoney: { knockWaitMinutes: 20 } }, { shopMoney: { demandAlertsPerDay: 3 } }, { knock: { enabled: true } }, { clientsWaiting: { enabled: true } }, { closedShopPrice: { enabled: true } }]) {
+  for (const body of [{ shopMoney: { knockWaitMinutes: 20 } }, { shopMoney: { demandAlertsPerDay: 3 } }, ...Object.keys(SWITCH_ERRORS).map(key => ({ [key]: { enabled: true } }))]) {
     const res = await patch('ops', body);
     assert.equal(res.status, 403, JSON.stringify(body));
     assert.deepEqual(res.body, { error: 'forbidden' });
@@ -82,7 +91,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
     assert.equal(res.status, 400, JSON.stringify(shopMoney));
     assert.equal(res.body.error, 'invalid_shop_money_settings');
   }
-  for (const [key, code] of [['knock', 'invalid_knock_settings'], ['clientsWaiting', 'invalid_clients_waiting_settings'], ['shopProfile', 'invalid_shop_profile_settings'], ['closedShopPrice', 'invalid_closed_shop_price_settings']])
+  for (const [key, code] of Object.entries(SWITCH_ERRORS))
     for (const value of [null, { enabled: 'yes' }, { enabled: true, extra: true }]) {
       const res = await patch('admin', { [key]: value });
       assert.equal(res.status, 400, `${key} ${JSON.stringify(value)}`);

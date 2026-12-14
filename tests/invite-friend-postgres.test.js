@@ -34,6 +34,19 @@ const waitFor = async (check, what) => {
   assert.fail(`timed out waiting for ${what}`);
 };
 
+test('saveStore writes a new invite code and its bound client profile in one transaction', { skip: !DB }, async t => {
+  const db = createDatabase({ DATABASE_URL: DB }); t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, voucher_campaigns, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store = fixture();
+  const { code } = createInviteCode(store, 'client', { at: '2026-10-01T00:00:00.000Z' });
+  store.clientProfiles.find(profile => profile.userId === 'other').signupInviterId = 'client';
+  await db.transaction(() => saveStore(db, store));
+  const loaded = await db.transaction(() => loadStore(db));
+  const profile = loaded.clientProfiles.find(row => row.userId === 'other');
+  assert.equal(profile.signupInviterId, 'client');
+  assert.equal(loaded.testerInviteCodes.find(row => row.clientId === profile.signupInviterId).code, code);
+});
+
 test('Invite a friend over HTTP: switch off, settings, sign-up push, award on payment, staff list and cancel, SQL guards', { skip: !DB }, async t => {
   const db = createDatabase({ DATABASE_URL: DB }); t.after(() => db.close());
   await setup(db);
@@ -72,6 +85,13 @@ test('Invite a friend over HTTP: switch off, settings, sign-up push, award on pa
   const claimed = await api('other', 'POST', '/me/invite-friend/claim', { code: mine.body.code, installationId: FRIEND_PHONE });
   assert.equal(claimed.status, 200, JSON.stringify(claimed.body));
   assert.equal(claimed.body.invitedBy.status, 'counted');
+  // An existing unbound claim remains retryable after enforcing signup attribution.
+  const strict = await patch('admin', { inviteFriendSignupOnly: { enabled: true } });
+  assert.equal(strict.status, 200, JSON.stringify(strict.body));
+  assert.equal(strict.body.settings.inviteFriendSignupOnly.enabled, true);
+  const retry = await api('other', 'POST', '/me/invite-friend/claim', { code: mine.body.code, installationId: FRIEND_PHONE });
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body.invitedBy, claimed.body.invitedBy);
   assert.deepEqual((await api('client', 'GET', '/me/invite-friend')).body.counts, { downloaded: 1, firstOrder: 0, vouchersEarned: 0 });
   const joined = (await db.query("SELECT id, user_id, data FROM notifications WHERE type = 'invite_friend_joined'")).rows;
   assert.equal(joined.length, 1); assert.equal(joined[0].user_id, 'client');
