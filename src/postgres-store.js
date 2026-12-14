@@ -3688,13 +3688,43 @@ async function readTeamRoute(graph, ids, pathname) {
 // Operations view, shop team or device binding, or home-printer facts. Every
 // other caller reads the complete read-only graph. The server's team/worker
 // preflight ran before this snapshot, so all of these are rechecked inside it.
-const SHOP_HISTORY_READS = new Set(['/me/shop-money', '/me/shop-failures', '/me/reschedule-requests']);
+const SHOP_HISTORY_READS = new Set(['/me/shop-money', '/me/shop-failures', '/me/reschedule-requests',
+  '/me/performance', '/me/production-lapses']);
+const CLIENT_REWARD_READS = new Set(['/me/founding-tester', '/me/vouchers', '/me/invite-friend']);
 const PLAIN_CALLER_READS = new Map([['/me/surveys', ['client']],
   ...Array.from(SHOP_HISTORY_READS, path => [path, ['supplier']]),
+  ...Array.from(CLIENT_REWARD_READS, path => [path, ['client']]),
   ['/me/promotions/home', ['client']], ['/me/express-groups', ['client']],
   ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
 export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
 const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
+
+async function readClientRewards(graph, clientId, pathname) {
+  const { loaded, read } = graph;
+  if (pathname === '/me/founding-tester') {
+    // Same missions, fault decisions and reward as Home, plus the form invites.
+    await readClientHomeGraph(graph, [clientId]);
+    await read('tester_invite_codes', 'WHERE client_id = $1', [clientId]);
+    await read('tester_invites', 'WHERE inviter_id = $1', [clientId]);
+  } else if (pathname === '/me/invite-friend') {
+    await read('platform_settings', 'WHERE singleton');
+    if (releaseSwitch(loaded.platform_settings[0]?.settings, 'inviteFriend').enabled) {
+      await read('promotion_settings', "WHERE id = 'launch'");
+      await read('tester_invite_codes', 'WHERE client_id = $1', [clientId]);
+      await read('client_referrals', 'WHERE client_id = $1 OR inviter_id = $1', [clientId]);
+      // Outgoing referrals contribute counts only. The incoming one shows
+      // the status and dates of the friend's own voucher.
+      const own = loaded.client_referrals.find(row => row.client_id === clientId);
+      if (own?.voucher_id) await read('vouchers', 'WHERE id = $1', [own.voucher_id]);
+    }
+  } else {
+    // The wallet preserves the full scan's order, even when the wallet
+    // index would otherwise group rows by status and expiry.
+    await read('vouchers', 'WHERE client_id = $1 ORDER BY ctid', [clientId]);
+    await readVoucherContext(graph);
+  }
+  return graph.finish();
+}
 
 async function readShopMoney(graph, supplierId) {
   const { loaded, read } = graph;
@@ -3721,11 +3751,34 @@ const HAS_SHOP_FAILURES = `jsonb_array_length(CASE WHEN jsonb_typeof(data->'shop
 
 async function readShopHistory(database, graph, supplierId, pathname) {
   const { loaded, read } = graph;
+  const options = {};
   // A reassignment changes supplier_id, not the owner of a past event.
   if (pathname === '/me/shop-money') {
     await readShopMoney(graph, supplierId);
   } else if (pathname === '/me/shop-failures') {
     await read('orders', `WHERE ${HAS_SHOP_FAILURES} AND data->'shopFailureEvents' @> $1::jsonb`, [JSON.stringify([{ supplierId }])]);
+  } else if (pathname === '/me/performance' || pathname === '/me/production-lapses') {
+    // Exemptions use the incident's original parent and line snapshots.
+    // Express offers can count even without a performance event.
+    const performance = pathname === '/me/performance';
+    const table = performance ? 'supplier_performance_events' : 'production_lapses';
+    await read(table, 'WHERE supplier_id = $1', [supplierId]);
+    const parents = loaded[table].map(row => row.order_id);
+    if (performance) {
+      await read('orders', `WHERE id = ANY($1::text[]) OR (data ? 'shopAcceptance'
+        AND data #>> '{shopAcceptance,supplierId}' = $2 AND data->>'orderType' = 'express')`, [parents, supplierId]);
+    } else {
+      // The route's stable sort preserves scan order for equal milliseconds.
+      // The order-removal anti-join can reorder rows, so only in that case
+      // repeat the original lapse query and filter its result in memory.
+      if (new Set(loaded.production_lapses.map(row => row.detected_at)).size < parents.length) {
+        await read('production_lapses', '');
+        loaded.production_lapses = loaded.production_lapses.filter(row => row.supplier_id === supplierId);
+      }
+      await read('orders', 'WHERE id = ANY($1::text[])', [parents]);
+      options.supplierPerformanceLaunchedAt = (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null;
+    }
+    await read('order_line_items', 'WHERE order_id = ANY($1::text[])', [parents]);
   } else {
     // The supplier expression index covers only orders with a request.
     await read('orders', "WHERE data->'rescheduleRequest' IS NOT NULL AND data#>>'{rescheduleRequest,supplierId}' = $1", [supplierId]);
@@ -3737,7 +3790,7 @@ async function readShopHistory(database, graph, supplierId, pathname) {
     return loadReadOnlyStore(database);
   }
   if (new Set(loaded.orders.map(row => row.position)).size < loaded.orders.length) await inHeapOrder(database, 'orders', loaded.orders);
-  return graph.finish();
+  return graph.finish(options);
 }
 
 // The complete read sorts orders by position (ordered()), so a scoped read
@@ -3795,6 +3848,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       // The caller's own active owner row, if any: the shop actor resolves from it.
       await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
       if (SHOP_HISTORY_READS.has(pathname)) return readShopHistory(database, graph, caller.id, pathname);
+      if (CLIENT_REWARD_READS.has(pathname)) return readClientRewards(graph, caller.id, pathname);
       if (pathname === '/me/promotions/home') {
         // The handler selects live rows at request time and signs ready media.
         await read('files', `WHERE file_id IN (
@@ -4061,6 +4115,10 @@ async function readClientHomeGraph(graph, ids, { surveys = false } = {}) {
     ...(surveys ? loaded.order_surveys.map(row => row.reward_voucher_id) : []),
   ].filter(Boolean))];
   await read('vouchers', 'WHERE id = ANY($1::text[]) AND client_id = ANY($2::text[])', [voucherIds, ids]);
+  await readVoucherContext(graph);
+}
+
+async function readVoucherContext({ loaded, read }) {
   await read('voucher_campaigns', 'WHERE id = ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
   await read('voucher_reservations', "WHERE voucher_id = ANY($1::text[]) AND status = 'reserved'", [loaded.vouchers.map(row => row.id)]);
 }
