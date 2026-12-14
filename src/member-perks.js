@@ -40,6 +40,26 @@ export function activePerk(store, organizationUserId, at) {
   const perk = perkSettingFor(store, organizationUserId);
   return perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at) ? perk : null;
 }
+export const monthlyTerms = Object.freeze({ rateBps: 1000, maxOrdersPerMonth: 4 });
+export function monthlyPerkFor(partner) {
+  return partner?.data?.monthlyPerk && { ...partner.data.monthlyPerk, ...monthlyTerms, budgetCapMinor: partner.monthlyBudgetCapMinor };
+}
+export const monthAt = at => manilaDay(at).slice(0, 7);
+export function membershipPerk(store, row, at) {
+  if (row.data?.monthlyPerkTerm !== row.term) return activePerk(store, row.organizationUserId, at);
+  const perk = monthlyPerkFor(partnerFor(store, row.organizationUserId));
+  return perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at) ? perk : null;
+}
+export function usedCount(store, row, at) {
+  const uses = perkUses(store, row);
+  return row.data?.monthlyPerkTerm === row.term ? uses.filter(use => use.data.month === monthAt(at)).length : uses.length;
+}
+export function perkTerms(perk) {
+  return perk.maxOrdersPerMonth ? monthlyTerms : { amountMinor: perk.amountMinor, maxOrdersPerTerm: perk.maxOrdersPerTerm };
+}
+export function logoFor(store, organizationUserId) {
+  return partnerFor(store, organizationUserId)?.data?.logoFileId ?? null;
+}
 const kept = row => row.status !== 'returned';
 export const perkUses = (store, membership, term = membership.term) => (store.memberPerkUses || [])
   .filter(row => row.membershipId === membership.id && row.term === term && kept(row));
@@ -53,26 +73,33 @@ export function usablePerk(store, membership, at) {
   const organization = store.users.find(row => row.id === membership.organizationUserId);
   // Review data never spends GRIDGO money.
   if (!client || isReviewData(client) || isReviewData(organization)) return null;
-  const perk = activePerk(store, membership.organizationUserId, at);
-  if (!perk) return null;
-  const used = perkUses(store, membership).length;
-  if (used >= perk.maxOrdersPerTerm) return null;
+  const perk = membershipPerk(store, membership, at);
+  if (!perk || !Number.isSafeInteger(perk.budgetCapMinor)) return null;
+  const used = usedCount(store, membership, at);
+  if (used >= (perk.maxOrdersPerMonth ?? perk.maxOrdersPerTerm)) return null;
   return { perk, used, remainingBudgetMinor: Math.max(0, perk.budgetCapMinor - perkSpentMinor(store, membership.organizationUserId)) };
 }
 
-/** The single largest usable perk for this checkout. GRIDGO's own service fee is the ceiling. */
-export function selectMemberPerk(store, clientId, money, at) {
+/** Eligible perks in descending order of savings. GRIDGO's own service fee is the ceiling. */
+export function memberPerkChoices(store, clientId, money, at) {
   const feeMinor = sumMinor(money.map(group => group.grossServiceFeeMinor ?? group.serviceFeeMinor));
   const choices = [];
   for (const membership of (store.organizationMemberships || []).filter(row => row.clientId === clientId)) {
     const usable = usablePerk(store, membership, at);
     if (!usable) continue;
-    const amountMinor = Math.min(usable.perk.amountMinor, feeMinor);
+    // Round once on printing plus the gross fee, never on fulfillment.
+    const saving = usable.perk.maxOrdersPerMonth
+      ? Number((BigInt(sumMinor([feeMinor, ...money.map(group => group.supplierSubtotalMinor)])) * BigInt(usable.perk.rateBps) + 5000n) / 10000n)
+      : usable.perk.amountMinor;
+    const amountMinor = Math.min(saving, feeMinor);
     if (amountMinor <= 0 || amountMinor > usable.remainingBudgetMinor) continue;
     choices.push({ membership, perk: usable.perk, amountMinor, useNumber: usable.used + 1 });
   }
   return choices.sort((a, b) => b.amountMinor - a.amountMinor
-    || a.membership.createdAt.localeCompare(b.membership.createdAt) || a.membership.id.localeCompare(b.membership.id))[0] || null;
+    || a.membership.createdAt.localeCompare(b.membership.createdAt) || a.membership.id.localeCompare(b.membership.id));
+}
+export function selectMemberPerk(store, clientId, money, at) {
+  return memberPerkChoices(store, clientId, money, at)[0] ?? null;
 }
 /** Groups repriced with the perk instead of the organization discount. */
 export function withMemberPerk(money, choice) {
@@ -84,14 +111,19 @@ export function perkLabel(store, organizationUserId) {
   return `${(store.organizationPartners || []).find(row => row.userId === organizationUserId)?.label || 'Organization'} member`;
 }
 export function publicPerkChoice(store, choice) {
-  return choice && { membershipId: choice.membership.id, label: perkLabel(store, choice.membership.organizationUserId),
-    amountMinor: choice.amountMinor, useNumber: choice.useNumber, maxOrdersPerTerm: choice.perk.maxOrdersPerTerm, fundedBy: 'GRIDGO' };
+  if (!choice) return null;
+  const logoFileId = logoFor(store, choice.membership.organizationUserId);
+  return { ...(logoFileId ? { logoFileId } : {}), membershipId: choice.membership.id, label: perkLabel(store, choice.membership.organizationUserId),
+    amountMinor: choice.amountMinor, useNumber: choice.useNumber,
+    ...(choice.perk.maxOrdersPerMonth ? { ...monthlyTerms, left: choice.perk.maxOrdersPerMonth - choice.useNumber + 1 }
+      : { maxOrdersPerTerm: choice.perk.maxOrdersPerTerm }), fundedBy: 'GRIDGO' };
 }
 /** Immutable order snapshot: later perk or membership changes never reprice it. */
 export function perkSnapshot(store, choice, useId, amountMinor) {
   return { useId, membershipId: choice.membership.id, organizationUserId: choice.membership.organizationUserId,
     label: perkLabel(store, choice.membership.organizationUserId), term: choice.membership.term, amountMinor,
-    checkoutAmountMinor: choice.amountMinor, useNumber: choice.useNumber, maxOrdersPerTerm: choice.perk.maxOrdersPerTerm,
+    checkoutAmountMinor: choice.amountMinor, useNumber: choice.useNumber,
+    ...(choice.perk.maxOrdersPerMonth ? monthlyTerms : { maxOrdersPerTerm: choice.perk.maxOrdersPerTerm }),
     perkVersion: choice.perk.version, fundedBy: 'GRIDGO' };
 }
 
@@ -114,7 +146,7 @@ export function memberEvent(store, type, { id, at, actor = null, entityId, entit
 export function reserveMemberPerk(store, choice, useId, orders, { id, at }) {
   (store.memberPerkUses ||= []).push({ id: useId, membershipId: choice.membership.id, organizationUserId: choice.membership.organizationUserId,
     clientId: choice.membership.clientId, term: choice.membership.term, amountMinor: choice.amountMinor, status: 'reserved', createdAt: at,
-    data: { orderIds: orders.map(order => order.id) } });
+    data: { orderIds: orders.map(order => order.id), ...(choice.perk.maxOrdersPerMonth ? { month: monthAt(at) } : {}) } });
   memberEvent(store, 'member_perk.reserved', { id, at, actor: store.users.find(row => row.id === choice.membership.clientId), entityType: 'member_perk_use',
     entityId: useId, organizationUserId: choice.membership.organizationUserId, detail: { orderIds: orders.map(order => order.id), amountMinor: choice.amountMinor } });
 }
@@ -166,10 +198,13 @@ export function restoreMemberPerkForRefund(store, order, { id, at, actorId, clie
 }
 
 export function perkOffer(store, organizationUserId, at) {
-  const perk = partnerFor(store, organizationUserId) && activePerk(store, organizationUserId, at);
+  const partner = partnerFor(store, organizationUserId);
+  const monthly = monthlyPerkFor(partner);
+  const perk = monthly ? (monthly.enabled && Date.parse(monthly.endsAt) > Date.parse(at) && monthly)
+    : partner && activePerk(store, organizationUserId, at);
   if (!perk) return null;
   const term = schoolYear(at);
   const left = perk.budgetCapMinor - perkSpentMinor(store, organizationUserId);
-  return { amountMinor: perk.amountMinor, maxOrdersPerTerm: perk.maxOrdersPerTerm, currency: 'PHP', fundedBy: 'GRIDGO',
-    validUntil: Date.parse(perk.endsAt) < Date.parse(term.endsAt) ? perk.endsAt : term.endsAt, budgetAvailable: left > 0 };
+  return { ...perkTerms(perk), currency: 'PHP', fundedBy: 'GRIDGO',
+    validUntil: Date.parse(perk.endsAt) < Date.parse(term.endsAt) ? perk.endsAt : term.endsAt, ...(perk.maxOrdersPerMonth ? { available: left > 0 } : { budgetAvailable: left > 0 }) };
 }

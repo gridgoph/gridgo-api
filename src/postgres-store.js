@@ -148,7 +148,7 @@ const TABLES = [
   ...staffTables,
   ...shopTeamTables.filter(table => table.name !== 'order_actions'),
   ...groupTables,
-  { name: "client_carts", keys: ["id"], columns: ["id", "client_id", "state", "version", "service_level", "scheduled_for", "fulfillment_mode", "default_dropoff_lat", "default_dropoff_lng", "default_dropoff_label", "checked_out_order_id", "created_at", "updated_at", "checked_out_at", "deadline", "request_fulfillment", "order_type", "express_location"] },
+  { name: "client_carts", keys: ["id"], columns: ["id", "client_id", "state", "version", "service_level", "scheduled_for", "fulfillment_mode", "default_dropoff_lat", "default_dropoff_lng", "default_dropoff_label", "checked_out_order_id", "created_at", "updated_at", "checked_out_at", "deadline", "request_fulfillment", "order_type", "express_location", "member_perk_choice"] },
   { name: "client_cart_lines", keys: ["id"], columns: ["id", "cart_id", "supplier_id", "catalog_item_id", "option_ids", "speed_tier_id", "quantity", "service_fee_snapshot", "structured_spec", "artwork_file_id", "artwork_links", "artwork_attachments", "artwork_warning_acceptances", "express_print", "print_layout", "quantity_mode", "color_targets", "cover_spine", "special_instructions", "document_pages", "match_deadline", "deadline", "delivery_key", "sample", "sample_batch_draft_id", "sample_batch_pricing", "mockup_file_id", "dropoff_lat", "dropoff_lng", "dropoff_label", "measure_pages", "measure_width_milli", "measure_height_milli", "measure_length_milli", "sort_order", "created_at", "updated_at"] },
   { name: "order_jobs", keys: ["id"], columns: ["id", "order_id", "supplier_id", "rider_id", "state", "fulfillment_mode", "pickup_lat", "pickup_lng", "pickup_label", "dropoff_lat", "dropoff_lng", "dropoff_label", "supplier_subtotal_minor", "delivery_distance_meters", "delivery_fee_minor", "rider_commission_bps", "estimated_hours", "estimated_production_minutes", "scheduled_for", "deadline", "created_at", "updated_at"] },
   { name: "order_line_items", keys: ["id"], columns: ["id", "order_id", "job_id", "source_catalog_item_id", "source_supplier_service_id", "item_name_snapshot", "description_snapshot", "pricing_basis_snapshot", "pricing_unit_snapshot", "package_qty_snapshot", "turnaround_hours_snapshot", "speed_tier_snapshot", "turnaround_days_snapshot", "turnaround_minutes_snapshot", "production_day_minutes_snapshot", "base_unit_price_minor", "effective_unit_price_minor", "quantity", "line_subtotal_minor", "accepted_format_codes_snapshot", "structured_spec_snapshot", "artwork_file_id", "artwork_links", "artwork_attachments", "artwork_guidance", "express_print", "express_original_file_id", "express_original_guidance", "print_layout", "quantity_mode", "colour_pricing", "color_targets", "cover_spine", "special_instructions", "document_pages", "mockup_file_id", "dropoff_lat", "dropoff_lng", "dropoff_label", "measure_pages", "measure_width_milli", "measure_height_milli", "measure_length_milli", "sort_order", "snapshot_finalized", "created_at"] },
@@ -748,6 +748,7 @@ function rowsFromStore(store) {
       request_fulfillment: cart.requestFulfillment ?? null,
       order_type: cart.orderType ?? null,
       express_location: cart.expressLocation ?? null,
+      member_perk_choice: cart.memberPerkChoice ?? null,
     });
   }
   for (const line of (store.cartLines || [])) {
@@ -4065,6 +4066,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     } else if (pathname.startsWith('/auth/me') || pathname === '/me') {
       await read('platform_settings', 'WHERE singleton');
       for (const name of ['client_profiles', 'supplier_profiles', 'rider_profiles', 'organization_accounts']) await read(name, 'WHERE user_id = ANY($1::text[])', [ids]);
+      if (loaded.organization_accounts.length && pathname === '/auth/me/client') await read('organization_partners', 'WHERE user_id = ANY($1::text[])', [ids]);
       if (pathname === '/auth/me/rider') await readRiderStarterContext(database, graph, ids);
       else await read('rider_documents', 'WHERE rider_id = ANY($1::text[])', [ids]);
       if (pathname === '/auth/me/supplier') {
@@ -4160,6 +4162,7 @@ export async function loadClientBootstrapStore(database, clientId) {
     await readIdentity(graph, [clientId]);
     await read('platform_settings', 'WHERE singleton');
     for (const name of ['client_profiles', 'supplier_profiles', 'rider_profiles', 'organization_accounts']) await read(name, 'WHERE user_id = $1', [clientId]);
+    if (loaded.organization_accounts.length) await read('organization_partners', 'WHERE user_id = $1', [clientId]);
     await read('rider_documents', 'WHERE rider_id = $1', [clientId]);
     await read('founding_testers', 'WHERE client_id = $1', [clientId]);
     await read('tester_rewards', 'WHERE client_id = $1', [clientId]);
@@ -4609,6 +4612,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     };
     present(item, "orderType", row.order_type);
     present(item, "expressLocation", row.express_location);
+    present(item, "memberPerkChoice", row.member_perk_choice);
     present(item, "requestFulfillment", row.request_fulfillment);
     present(item, "scheduledFor", row.scheduled_for);
     if (row.default_dropoff_lat != null) item.defaultDropoff = { lat: row.default_dropoff_lat, lng: row.default_dropoff_lng, label: row.default_dropoff_label };

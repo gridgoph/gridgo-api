@@ -130,6 +130,7 @@ export const PURPOSE_POLICIES = Object.freeze({
     maxBytes: 15 * 1024 * 1024,
     contentTypes: ["image/jpeg", "image/png", "image/webp"],
   },
+  organization_logo: { roles: ['client'], maxBytes: 5 * 1024 * 1024, contentTypes: ['image/jpeg', 'image/png', 'image/webp'] },
   promotion_logo: { roles: ['ops_admin', 'super_admin'], maxBytes: 5 * 1024 * 1024, contentTypes: ['image/jpeg', 'image/png', 'image/webp'] },
   promotion_card_image: { roles: ['ops_admin', 'super_admin'], maxBytes: 15 * 1024 * 1024, contentTypes: ['image/jpeg', 'image/png', 'image/webp'] },
   promotion_image: { roles: ['ops_admin', 'super_admin'], maxBytes: 15 * 1024 * 1024, contentTypes: ['image/jpeg', 'image/png', 'image/webp'] },
@@ -631,13 +632,16 @@ function manilaDate(value = new Date()) {
 // File registry contract. Parent records contain only opaque file IDs; object keys never cross the API boundary.
 export function authorizeFileUpload(user, purpose) {
   assertStaffFile(user, null, null, { upload: true, purpose });
+  const organization = user?.role === 'client' && user.accountType === 'organization';
   if (!Object.hasOwn(PURPOSE_POLICIES, purpose)) {
     fail(400, "invalid_file_purpose", "Choose a supported file purpose, including rider_verification_document for rider evidence.", {
       allowedPurposes: Object.entries(PURPOSE_POLICIES)
-        .filter(([, candidate]) => candidate.roles.some(role => hasRole(user, role)))
+        .filter(([name, candidate]) => (name !== 'organization_logo' || organization)
+          && candidate.roles.some(role => hasRole(user, role)))
         .map(([name]) => name),
     });
   }
+  if (purpose === 'organization_logo' && !organization) forbidden();
   const policy = PURPOSE_POLICIES[purpose];
   if (!user || !policy.roles.some((role) => hasRole(user, role))) forbidden();
 }
@@ -779,6 +783,8 @@ export function markFileDeleted(file, at) {
 
 export function publicFile(file, user = null) {
   if (!file) return null;
+  if (file.purpose === 'organization_logo') return { fileId: file.fileId, purpose: file.purpose, state: file.state,
+    detectedContentType: file.detectedContentType, size: file.size, createdAt: file.createdAt, readyAt: file.readyAt };
   if (file.purpose === CLIENT_SHOP_CHAT_PURPOSE) return { fileId: file.fileId, purpose: file.purpose,
     originalFilename: file.detectedContentType === 'application/pdf' ? 'document.pdf' : 'image.png',
     detectedContentType: file.detectedContentType, size: file.size, state: file.state, createdAt: file.createdAt, readyAt: file.readyAt };
@@ -1463,6 +1469,12 @@ export function authorizeFileRead(user, store, file) {
   }
   if (file.purpose === 'product_setup') {
     if (file.ownerId === user.id || ['ops_admin', 'super_admin'].some(role => identityHasMembership(user, role))) return;
+    forbidden();
+  }
+  if (file.purpose === 'organization_logo') {
+    if (['ops_admin', 'super_admin'].some(role => hasRole(user, role)) || file.ownerId === user.id) return;
+    if ((file.references || []).some(ref => ref.field === 'organizationLogo' && ref.approved)
+        && (hasRole(user, 'client') || hasRole(user, 'staff'))) return;
     forbidden();
   }
   if (file.purpose==='shop_team_photo') {

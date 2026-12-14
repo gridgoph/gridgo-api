@@ -1,7 +1,7 @@
 // Members and the perk ledger are priced synchronously, so they live in the
 // domain store. List contacts and invite mail never do: see member-list.js.
 const mappings = [
-  ['organization_partners', 'organizationPartners', ['user_id'], { user_id: 'userId', label: 'label', status: 'status', partner_since: 'partnerSince', version: 'version', created_at: 'createdAt', updated_at: 'updatedAt', data: 'data' }],
+  ['organization_partners', 'organizationPartners', ['user_id'], { user_id: 'userId', label: 'label', status: 'status', partner_since: 'partnerSince', monthly_budget_cap_minor: 'monthlyBudgetCapMinor', version: 'version', created_at: 'createdAt', updated_at: 'updatedAt', data: 'data' }],
   ['member_perk_settings', 'memberPerkSettings', ['id'], { id: 'id', organization_user_id: 'organizationUserId', enabled: 'enabled', amount_minor: 'amountMinor', max_orders_per_term: 'maxOrdersPerTerm', ends_at: 'endsAt', budget_cap_minor: 'budgetCapMinor', version: 'version', updated_at: 'updatedAt', updated_by: 'updatedBy' }],
   ['organization_memberships', 'organizationMemberships', ['id'], { id: 'id', organization_user_id: 'organizationUserId', client_id: 'clientId', status: 'status', source: 'source', term: 'term', term_ends_at: 'termEndsAt', member_since: 'memberSince', requested_at: 'requestedAt', version: 'version', created_at: 'createdAt', updated_at: 'updatedAt', data: 'data' }],
   ['member_perk_uses', 'memberPerkUses', ['id'], { id: 'id', membership_id: 'membershipId', organization_user_id: 'organizationUserId', client_id: 'clientId', term: 'term', amount_minor: 'amountMinor', status: 'status', created_at: 'createdAt', data: 'data' }],

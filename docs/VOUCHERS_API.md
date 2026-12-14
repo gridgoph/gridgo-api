@@ -139,7 +139,7 @@ Orders also store `voucherDiscountMinor`, `voucherServiceFeeMinor`, `voucherDeli
 
 Client/Operations order and invoice projections include the voucher line. Ordinary supplier/rider projections omit wallet identifiers and discount funding fields. Operations money reporting additionally includes `voucherFunding`, while platform revenue reports the voucher discount and net fee. Supplier settlement and rider entitlements are unchanged.
 
-A member perk may be used with a voucher. The perk comes off GRIDGO's fee first; the
+The monthly percentage perk and a voucher are mutually exclusive. A legacy fixed member perk may be used with a voucher. The perk comes off GRIDGO's fee first; the
 voucher's service-fee capacity is what is left. If the perk would not lower the total, its
 use is not spent. See [organization members](ORGANIZATION_MEMBERS_API.md#perk-at-checkout).
 

@@ -405,6 +405,7 @@ import {
 } from "./qa-review.js";
 import { isPickupChatRoute, pickupChatUnread, pickupChatUnreadCounts, purgeClosedPickupChats, routePickupChat } from "./pickup-chat.js";
 import { routeClientShopChat, isClientShopChatRoute } from './client-shop-chat-routes.js';
+import { prepareOrganizationLogo } from './organization-logo.js';
 import { sanitizeChatUpload } from './chat-image-sanitizer.js';
 import { purgeClosedDeliveryChats, routeDeliveryChat } from "./delivery-chat.js";
 import { isOrderCallRoute, routeOrderCalls, reconcileCalls, callParty } from "./order-calls.js";
@@ -1289,6 +1290,8 @@ function publicOperationalSettings(settings, store = null, user = null) {
   } = settings || {};
   if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) delete rest.supplierOnboarding;
   if (!['ops_admin', 'super_admin'].includes(user?.role)) {
+    delete rest.officialReceiptsReleased;
+    delete rest.organizationTiersEnabled;
     delete rest.expressRates;
     delete rest.expressCheckout;
     delete rest.shopLeaderboard;
@@ -4762,6 +4765,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         ])).digest('hex');
         const pending = await timeRequestPhase('check', async () => {
           let detectedContentType = await validateUploadFromDisk(file, purpose);
+          if (purpose === 'organization_logo') detectedContentType = await prepareOrganizationLogo(file);
           if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
           if (storageInitializing) {
             throw new AttachmentError(503, "storage_initializing", "MinIO file recovery is still finishing. Wait a moment, then try the file action again.");
@@ -4795,6 +4799,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
           const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
+          if (purpose === 'organization_logo' && latestUser) {
+            const { rowCount } = await database.query(`SELECT 1 FROM organization_partners p JOIN organization_accounts a USING(user_id)
+              WHERE p.user_id=$1 AND p.status='active' AND jsonb_typeof(a.data->'currentOfficer')='object'`, [latestUser.id]);
+            if (!rowCount) throw new AttachmentError(403, 'organization_partner_required', 'Only a partner officer can upload a logo.');
+          }
           return work(latestStore, latestUser);
         }, uploadLock && { lockKey: uploadLock }));
         const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
@@ -4978,6 +4987,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (serveContent) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       const file = findFile(store, pathname.split("/")[2]);
       authorizeFileRead(user, store, file);
+      if (file.purpose === 'organization_logo') res.setHeader('Cache-Control', 'private, no-store');
       if (serveContent && !["payment_proof", "payout_receipt", "refund_receipt"].includes(file.purpose)) {
         throw new AttachmentError(400, "file_content_not_supported", "Only payment proofs and payout or refund receipts can be read through this route.");
       }
@@ -8509,7 +8519,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           supplierDownpaymentRateBps,
           pickup: quote.supplierShop,
           dropoff: order.dropoff,
-          settings: feeSettings({ ...store.settings, organizationDiscountRateBps: quote.organizationDiscountRateBps ?? store.settings.organizationDiscountRateBps },
+          settings: feeSettings({ ...store.settings, organizationTiersEnabled: false, organizationDiscountRateBps: quote.organizationDiscountRateBps ?? store.settings.organizationDiscountRateBps },
             quote.serviceFeeSchedule || { version: 1, rateBps: quote.serviceFeeRateBps ?? store.settings.serviceFeeRateBps }),
         });
         let money = orderMoney();

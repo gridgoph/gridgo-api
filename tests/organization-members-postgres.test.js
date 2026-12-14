@@ -1,3 +1,4 @@
+import sharp from 'sharp';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -24,7 +25,7 @@ const person = (store, key, extra = {}) => {
   store.userRoleMemberships.push({ userId: key, role: 'client', createdAt: AT });
   store.clientProfiles.push({ userId: key, clientKind: 'personal', updatedAt: AT });
 };
-async function setup(t, change = () => {}, { env = {}, server = true } = {}) {
+async function setup(t, change = () => {}, { env = {}, server = true, storageHandler } = {}) {
   const db = createDatabase({ DATABASE_URL: DB }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, voucher_campaigns, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = checkoutFixture(); store.vouchers = []; store.voucherLedger = []; store.voucherCampaigns = [];
@@ -44,7 +45,7 @@ async function setup(t, change = () => {}, { env = {}, server = true } = {}) {
   });
   await new Promise(resolve => clerk.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => clerk.close(resolve)));
-  const api = await apiForTest(t, { CLERK_API_URL: `http://127.0.0.1:${clerk.address().port}`, ...env });
+  const api = await apiForTest(t, { CLERK_API_URL: `http://127.0.0.1:${clerk.address().port}`, ...env }, { storageHandler });
   return { db, store, api };
 }
 async function mutate(db, action) { return db.transaction(async () => { const s = await loadStore(db); const result = await action(s); await saveStore(db, s); return result; }); }
@@ -486,4 +487,174 @@ test('the migration is additive and forward only', async () => {
   const sql = []; await up({ sql: text => sql.push(text) });
   assert.doesNotMatch(sql.join('\n'), /\b(DROP TABLE|DROP COLUMN|TRUNCATE|DELETE FROM|ALTER TABLE orders|UPDATE orders)\b/i);
   await assert.rejects(down(), /forward migration/);
+});
+
+test('partner logo requires a square officer upload and a versioned review, keeping the approved logo on rejection', { skip }, async t => {
+  let stored;
+  const { api, db, store } = await setup(t, s => {
+    addMember(s, 'client', { at: NOW() });
+    setPerk(s, null, PERK, AT);
+  }, { storageHandler: async (req, res) => {
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      stored = Buffer.concat(chunks);
+      return res.writeHead(200, { ETag: '"logo"' }).end();
+    }
+    if (req.method === 'HEAD') return res.writeHead(200, { 'Content-Length': stored?.length ?? 100, ETag: '"logo"' }).end();
+    res.writeHead(404).end();
+  } });
+  const upload = async (actor, width, status) => {
+    const bytes = await sharp({ create: { width, height: 32, channels: 3, background: '#123456' } }).png().toBuffer();
+    const form = new FormData();
+    form.append('purpose', 'organization_logo');
+    form.append('file', new Blob([bytes], { type: 'image/png' }), 'square.png');
+    return (await ok(api, actor, 'POST', '/files', form, status)).file?.fileId;
+  };
+  await upload('client', 32, 403);
+  await upload('org', 48, 422);
+  const fileId = await upload('org', 32, 201);
+  assert.equal((await sharp(stored).metadata()).format, 'webp');
+  const path = '/me/organization/partnership/logo', review = '/ops/organization-partners/org/logo';
+  const mine = async () => (await ok(api, 'client', 'GET', '/me/memberships')).memberships[0];
+  await refused(api, 'org', 'PUT', path, { fileId: 'artwork', expectedVersion: 1 }, 404, 'file_not_found');
+  await ok(api, 'org', 'PUT', path, { fileId, expectedVersion: 1 });
+  assert.equal((await mine()).logoFileId, null);
+  await refused(api, 'client', 'GET', '/files/' + fileId, undefined, 403, 'forbidden');
+  const decision = { fileId, expectedVersion: 2, decision: 'approved', reason: 'Reviewed' };
+  await refused(api, 'ops', 'PUT', review, decision, 403, 'forbidden');
+  await refused(api, 'admin', 'PUT', review, { ...decision, expectedVersion: 1 }, 409, 'organization_partner_stale');
+  assert.equal((await ok(api, 'admin', 'PUT', review, decision)).partner.logoFileId, fileId);
+  const approved = await ok(api, 'client', 'GET', '/files/' + fileId);
+  assert.doesNotMatch(JSON.stringify(approved), /ownerId|references|objectKey/);
+  await ok(api, 'client', 'GET', '/files/' + fileId + '/download-url');
+  for (const route of ['/auth/me/client', '/me/organization']) {
+    assert.equal((await ok(api, 'org', 'GET', route)).organization.logoFileId, fileId);
+  }
+  assert.equal((await ok(api, 'client', 'POST', '/me/memberships/mem_org_client/card', {})).card.logoFileId, fileId);
+  assert.equal((await mine()).logoFileId, fileId);
+  const basket = await cart(api, store);
+  assert.equal((await ok(api, 'client', 'GET', basket)).cart.clientQuote.memberPerk.logoFileId, fileId);
+  const next = await upload('org', 32, 201);
+  await ok(api, 'org', 'PUT', path, { fileId: next, expectedVersion: 3 });
+  await ok(api, 'admin', 'PUT', review, { ...decision, fileId: next, expectedVersion: 4, decision: 'rejected' });
+  assert.equal((await mine()).logoFileId, fileId);
+  const { partnership } = await ok(api, 'org', 'GET', '/me/organization/partnership');
+  assert.equal(partnership.logoReview.status, 'rejected');
+  await refused(api, 'client', 'GET', '/files/' + next, undefined, 403, 'forbidden');
+  assert.equal((await rows(db, 'audit_log', "action LIKE 'organization_logo.%'")).length, 4);
+});
+
+test('member card rotates, expires, is consumed once by the owning officer or booth staff and never survives removal', { skip }, async t => {
+  const { db, api } = await setup(t, s => {
+    addPartner(s, { orgId: 'club', at: AT });
+    addMember(s, 'member', { at: NOW() });
+    setPerk(s, null, PERK, AT);
+    s.staffRoles.push({ code: 'booth_staff', name: 'Booth', canHandout: false });
+    s.staffProfiles.push({ userId: 'other', roleCode: 'booth_staff', active: true, updatedAt: AT });
+    s.userRoleMemberships.push({ userId: 'other', role: 'staff', createdAt: AT });
+  });
+  const path = '/me/memberships/mem_org_member/card', scan = '/staff/member-cards/scan';
+  await refused(api, 'client', 'POST', path, {}, 404, 'membership_not_found');
+  const issue = async () => {
+    const { card, serverTime } = await ok(api, 'member', 'POST', path, {});
+    assert.equal(Date.parse(card.expiresAt) - Date.parse(serverTime), 60000);
+    assert.equal(card.membershipId, 'mem_org_member');
+    assert.doesNotMatch(JSON.stringify(card), /budget|clientId|organizationUserId/i);
+    return card.token;
+  };
+  const first = await issue(), token = await issue();
+  assert.notEqual(first, token);
+  await refused(api, 'org', 'POST', scan, { token: first }, 404, 'member_card_invalid');
+  await refused(api, 'club', 'POST', scan, { token }, 404, 'member_card_invalid');
+  await refused(api, 'member', 'POST', scan, { token }, 403, 'forbidden');
+  const { card } = await ok(api, 'org', 'POST', scan, { token });
+  assert.deepEqual([card.name, card.status, card.perk.left, card.token], ['Person member', 'active', 5, undefined]);
+  await refused(api, 'org', 'POST', scan, { token }, 404, 'member_card_invalid');
+  await ok(api, 'other', 'POST', scan, { token: await issue() }, 200, { headers: { 'X-GRIDGO-Role': 'staff' } });
+  const expired = await issue();
+  await db.query("UPDATE member_card_codes SET expires_at=now()-interval '1 second'");
+  await refused(api, 'org', 'POST', scan, { token: expired }, 404, 'member_card_invalid');
+  const last = await issue();
+  await ok(api, 'member', 'DELETE', '/me/memberships/mem_org_member', {});
+  await refused(api, 'org', 'POST', scan, { token: last }, 404, 'member_card_invalid');
+  await refused(api, 'member', 'POST', path, {}, 404, 'member_card_invalid');
+});
+
+test('organization discount tiers require a Super Admin, receipts, a reason and current version', { skip }, async t => {
+  const { db, api, store } = await setup(t, s => {
+    for (const name of ['artwork', 'receipt']) s.files.push({ ...s.files.find(file => file.fileId === name),
+      fileId: name + '_org', objectKey: 'private/' + name + '_org', ownerId: 'org' });
+  });
+  const path = '/ops/organization-discount';
+  const initial = await ok(api, 'ops', 'GET', path);
+  assert.equal(initial.status, 'starting_soon');
+  const body = { enabled: true, officialReceiptsReleased: true, expectedVersion: initial.version, reason: 'Release' };
+  await refused(api, 'ops', 'PUT', path, body, 403, 'forbidden');
+  await refused(api, 'admin', 'PUT', path, { ...body, reason: '' }, 400, 'reason_required');
+  await refused(api, 'admin', 'PUT', path, { ...body, officialReceiptsReleased: false }, 409, 'official_receipts_required');
+  const draft = await cart(api, store, 'org', 5);
+  const quote = async () => (await ok(api, 'org', 'GET', draft)).cart.clientQuote;
+  assert.equal((await quote()).organizationDiscountMinor, 250);
+  const enabled = await ok(api, 'admin', 'PUT', path, body);
+  assert.equal((await quote()).organizationDiscountMinor, 500);
+  const { settings } = await ok(api, 'client', 'GET', '/settings');
+  assert.equal(settings.officialReceiptsReleased, undefined);
+  assert.equal(settings.organizationTiersEnabled, undefined);
+  const personal = await cart(api, store);
+  assert.equal((await ok(api, 'client', 'GET', personal)).cart.clientQuote.organizationDiscountMinor, 0);
+  const { order } = await ok(api, 'org', 'POST', draft + '/checkout', pay('tiers', {}, 'receipt_org'), 201);
+  assert.equal(order.organizationDiscountMinor, 500);
+  await refused(api, 'admin', 'PUT', path, body, 409, 'settings_version_conflict');
+  assert.equal((await ok(api, 'org', 'GET', '/me/organization/partnership')).partnership.printingDiscount.status, 'live');
+  await ok(api, 'admin', 'PUT', path, { ...body, enabled: false, expectedVersion: enabled.version });
+  assert.equal((await ok(api, 'org', 'GET', '/orders/' + order.id)).order.organizationDiscountMinor, 500);
+  assert.equal((await rows(db, 'audit_log', "action='organization_discount.set'")).length, 2);
+});
+
+test('monthly perk settings, approval, Change, checkout and ledger guards agree and hide the budget', { skip }, async t => {
+  const { db, api, store } = await setup(t, s => {
+    addPartner(s, { orgId: 'club', at: AT, override: { ...PERK, amountMinor: 300 } });
+    addMember(s, 'client', { orgId: 'club', at: NOW() });
+  });
+  const settings = '/ops/organization-partners/org/monthly-perk';
+  const perk = { ...PERK, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, enabled: true, expectedVersion: 1, reason: 'Start' };
+  await refused(api, 'ops', 'PUT', settings, perk, 403, 'forbidden');
+  await refused(api, 'admin', 'PUT', settings, { ...perk, rateBps: 1200 }, 400, 'invalid_member_perk');
+  await ok(api, 'admin', 'PUT', settings, perk);
+  await refused(api, 'admin', 'PUT', settings, perk, 409, 'organization_partner_stale');
+  const { partnership } = await ok(api, 'org', 'GET', '/me/organization/partnership');
+  assert.equal(partnership.perkStatus.live, true);
+  assert.equal(partnership.perk.rateBps, 1000);
+  assert.doesNotMatch(JSON.stringify(partnership), /budget/i);
+  const { membership } = await ok(api, 'client', 'POST', '/me/memberships', { token: await inviteToken(api), source: 'qr' }, 201);
+  await ok(api, 'org', 'POST', '/me/organization/members/' + membership.id + '/approve', { expectedVersion: 1, memberSince: '2024-02-01' });
+  const path = await cart(api, store);
+  const quote = async () => (await ok(api, 'client', 'GET', path)).cart.clientQuote;
+  assert.deepEqual((await quote()).memberPerkChoices.map(row => row.amountMinor), [725, 300]);
+  await refused(api, 'client', 'PUT', path + '/member-perk', { membershipId: 'absent' }, 409, 'member_perk_unavailable');
+  await ok(api, 'client', 'PUT', path + '/member-perk', { membershipId: 'mem_club_client' });
+  assert.equal((await quote()).memberPerkMinor, 300);
+  await ok(api, 'client', 'DELETE', path + '/member-perk');
+  assert.equal((await quote()).memberPerkMinor, 725);
+  await refused(api, 'client', 'POST', path + '/checkout', pay('stale', { expectedMembershipId: 'mem_club_client' }), 409, 'member_perk_changed');
+  const placed = await ok(api, 'client', 'POST', path + '/checkout', pay('monthly', { expectedMembershipId: membership.id }), 201);
+  assert.equal(placed.invoice.memberPerk.rateBps, 1000);
+  await assert.rejects(db.query("UPDATE orders SET data=jsonb_set(data,'{voucher}','{}') WHERE id=$1", [placed.order.id]),
+    { code: '23514' });
+  const mine = (await ok(api, 'client', 'GET', '/me/memberships')).memberships.find(m => m.id === membership.id);
+  assert.deepEqual([mine.perk.used, mine.perk.left], [1, 3]);
+  assert.doesNotMatch(JSON.stringify(mine), /budget/i);
+  const [use] = await rows(db, 'member_perk_uses');
+  const another = key => db.query(`INSERT INTO member_perk_uses
+    SELECT $1,membership_id,organization_user_id,client_id,term,amount_minor,status,created_at,data
+    FROM member_perk_uses WHERE id=$2`, [key, use.id]);
+  await assert.rejects(db.query("UPDATE member_perk_uses SET data=data-'month'"), { code: '23514' });
+  await ok(api, 'admin', 'PUT', settings, { ...perk, expectedVersion: 2, budgetCapMinor: 725 });
+  await assert.rejects(another('over-budget'), { code: '23514' });
+  await ok(api, 'admin', 'PUT', settings, { ...perk, expectedVersion: 3 });
+  for (const key of ['second', 'third', 'fourth']) await another(key);
+  await assert.rejects(another('fifth'), { code: '23514' });
+  assert.equal((await ok(api, 'client', 'GET', '/orders/' + placed.order.id)).order.memberPerkMinor, 725);
+  assert.equal((await rows(db, 'audit_log', "action='member_perk.monthly_set'")).length, 3);
 });
