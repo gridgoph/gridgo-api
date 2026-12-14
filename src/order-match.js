@@ -252,9 +252,8 @@ export function projectShopFinish(store, { supplierId, turnaroundHours, turnarou
  * `acceptFirst` (an accept-first Express send) has no manual file review: it
  * starts the shop's production after the accept-and-pay allowance, elapsed from
  * the send (`acceptFirstAcceptAndPayAllowanceMs`), then counts it in the shop's
- * own hours with its queue and capacity like `ownHours`. Its client promise
- * still adds GRIDGO's allowance and dispatch cutoff below, as for every other
- * listing. Every other listing is projected as before.
+ * own hours with its queue and capacity like `ownHours`. The shop's finish
+ * is also the client promise for pickup and delivery.
  */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
   minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
@@ -282,7 +281,7 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
         preserveSeconds: true, queueMinutes: queue.minutes, turnaroundMinutes: duration * 60,
         units: Number.isSafeInteger(units) && units > 0 ? units : null, capacityDaily: capacityDaily || null });
       projection.review = review;
-      if (ownHours) return { ...projection, promiseBy: projection.readyBy, sameDay };
+      if (ownHours || acceptFirst) return { ...projection, promiseBy: projection.readyBy, sameDay };
       const dispatchStart = hasWeekdayOverrides(schedule)
         ? nextShopDispatchAt(store.settings, schedule, projection.readyBy) : projection.readyBy;
       projection.promiseBy = dispatchReadyAt(store.settings, addOpeningMilliseconds(policy.schedule,
@@ -696,8 +695,8 @@ export function deadlineDays(store, { subcategoryCode, dropoff = null, now, days
   return schedulingCalendar(store, choices, { now: at, days });
 }
 
-function calendarDay(store, choices, end, at) {
-  const day = schedulingDay(end), closed = deadlineDayReason(store.settings, end, at);
+function calendarDay(store, choices, end, at, acceptFirst) {
+  const day = schedulingDay(end), closed = acceptFirst ? null : deadlineDayReason(store.settings, end, at);
   const ordinary = choices.filter(row => Date.parse(row.projection?.scheduling.earliestReadyBy) <= Date.parse(end));
   const secured = ordinary.filter(row => Date.parse(row.projection.scheduling.securedReadyBy) <= Date.parse(end));
   const rush = choices.flatMap(row => row.rushChoices).filter(row => Date.parse(row.promiseBy) <= Date.parse(end))
@@ -711,18 +710,18 @@ function calendarDay(store, choices, end, at) {
     status, reason, readyBy, rushTier: status === 'rush' ? rush[0].scheduling.rushTier : null };
 }
 
-function sameDayOrderBy(store, choices, at, start) {
+function sameDayOrderBy(store, choices, at, start, acceptFirst) {
   if (!choices.length) return null;
   const end = new Date(start + 86400000 - 1).toISOString();
-  // Today is deliberately unavailable before opening. Start the search at the
-  // first opening today, including when the caller is already past closing.
-  let low = Date.parse(reviewTiming(store.settings, new Date(start).toISOString()).scheduledReviewAt);
+  // Reviewed orders start at GRIDGO's first opening. The Express finish
+  // follows the shop calendar throughout the day.
+  let low = acceptFirst ? start : Date.parse(reviewTiming(store.settings, new Date(start).toISOString()).scheduledReviewAt);
   let high = start + 86400000;
   if (low >= high) return null;
   const offered = instant => {
     const now = new Date(instant).toISOString();
-    if (deadlineDayReason(store.settings, end, now)) return false;
-    return calendarDay(store, choices.map(row => row.projectAt(now)), end, now).state !== 'cannot';
+    if (!acceptFirst && deadlineDayReason(store.settings, end, now)) return false;
+    return calendarDay(store, choices.map(row => row.projectAt(now)), end, now, acceptFirst).state !== 'cannot';
   };
   if (!offered(low)) return null;
   // Fixed queues and a single daytime opening make readiness monotone from
@@ -737,15 +736,15 @@ function sameDayOrderBy(store, choices, at, start) {
 }
 
 /** Shared calendar projection for client search and the shop editor preview. */
-export function schedulingCalendar(store, choices, { now: at, days }) {
+export function schedulingCalendar(store, choices, { now: at, days, acceptFirst = false }) {
   const manilaDay = schedulingDay(at), start = Date.parse(`${manilaDay}T00:00:00+08:00`);
   const out = [];
   for (let index = 0; index < days; index++) {
     const end = new Date(start + (index + 1) * 86400000 - 1).toISOString();
-    out.push(calendarDay(store, choices, end, at));
+    out.push(calendarDay(store, choices, end, at, acceptFirst));
   }
   return { days: out, operatingStatus: reviewTiming(store.settings, at),
-    sameDayOrderBy: sameDayOrderBy(store, choices, at, start),
+    sameDayOrderBy: sameDayOrderBy(store, choices, at, start, acceptFirst),
     earliest: choices.flatMap(row => [row.projection.scheduling.earliestReadyBy, ...row.rushChoices.map(fast => fast.promiseBy)]).sort()[0] ?? null,
     expressAvailable: choices.some(row => row.listing.express === true) };
 

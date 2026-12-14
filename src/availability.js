@@ -12,11 +12,12 @@
  * supplier's own phone (`gridgo-supplier/lib/blackouts.ts` says so outright),
  * so the platform had no idea a shop was shut. Hours and closures move here.
  *
- * Two dates come out of this file and they are deliberately different:
+ * The scheduling projection uses two dates:
  *
  *   readyBy  -- what the shop's own board promised. The shop sees this, and its
  *               on-time record is measured against it.
- *   promiseBy -- readyBy plus the platform's allowance. The client sees this.
+ *   promiseBy -- what the client sees. Accept-first Express uses the shop's
+ *                finish. Regular orders add the platform's allowance.
  *
  * The gap is GRIDGO's insurance and stays GRIDGO's. A shop shown the padded
  * date works to the padded date, and the allowance is spent before the job

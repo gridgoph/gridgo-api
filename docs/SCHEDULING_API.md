@@ -255,8 +255,12 @@ listed faster tiers at quantity `minimumOrderQuantity ?? 1` from the approved
 listing (or the draft if there is no approved version). It also works for drafts and hidden
 listings; it is advisory and grants no matching eligibility or reservation.
 No request-supplied clock, price or additional fee is supported.
-The proposed choice clears Express, so `calendar.expressAvailable` is always
-false. `scheduling.sameDay` describes effort shorter than a shop working day;
+For a listing enabled for Documents or Plans Express, the preview applies
+the proposed duration to the accept-first day projection and sets
+`calendar.expressAvailable` to true. This estimates the shop finish without
+the dispatch cutoff, promise allowance, or regular rush tiers. Saving a
+production-time choice through the ordinary listing edit still clears Express.
+`scheduling.sameDay` describes effort shorter than a shop working day;
 it is not inferred from the editor mode's name. A long legacy exact-hours
 choice can therefore have `mode: "same_day"` and `scheduling.sameDay: false`.
 
