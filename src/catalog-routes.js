@@ -1066,7 +1066,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     const choice = Object.fromEntries([...parameters].filter(([key]) => key !== 'days').map(([key, value]) => [key, key === 'mode' ? value : Number(value)]));
     const days = parameters.has('days') ? Number(parameters.get('days')) : 14;
     if (!Number.isSafeInteger(days) || days < 1 || days > 120) fail(400, 'invalid_production_time', 'days must be 1 through 120.');
-    return { status: 200, body: previewProductionTime(store, item, choice, { now: now(), days }) };
+    return { status: 200, body: previewProductionTime(store, item, choice, { now: now(), days, previewExpress: true }) };
   }
 
   if (req.method === "GET" && pathname === "/me/catalog-items") {

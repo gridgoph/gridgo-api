@@ -55,7 +55,9 @@ The estimate proceeds in this order:
   production starts after an accept-and-pay allowance counted as elapsed time
   from the send. The allowance is the larger of the review duration and the
   bounded accept, discussion, pay and receipt-check windows at their configured
-  limits. Steps 3–4 then apply unchanged.
+  limits. Step 3 then applies. The shop finish is the client promise for
+  pickup and delivery, so step 4 is skipped. Rider dispatch uses its existing
+  schedule.
 - **Night windows:** these count from the send within the night window.
 - **Same day on Plans:** this counts from the send in the shop's hours and
   promises the shop's closing time, with no step 4.
@@ -63,7 +65,11 @@ The estimate proceeds in this order:
 All other estimates, including Express drafts made without `acceptFirst`,
 follow steps 1–4.
 
-`readyBy` stored on an order remains the internal shop production deadline. `promiseBy` remains the immutable client promise including review, wait and delivery allowance. Client-facing listing and summary `readyBy` means this client promise; never display the internal shop deadline. Settings edits never silently amend a committed promise or its money/stage snapshots. Existing reschedule consent remains required to amend promises.
+`readyBy` stored on an order remains the internal shop production deadline.
+`promiseBy` is the immutable client promise under the order's timing rule.
+Client-facing listing and summary `readyBy` means the client promise.
+Settings edits never silently amend a committed promise or its money/stage
+snapshots. Existing reschedule consent remains required to amend promises.
 
 For example, with launch hours and a Monday closure, a Saturday 16:30:15 order completes its one-hour review Tuesday 08:30:15. One shop working hour of production completes Tuesday 09:30:15; a one-hour configured delivery allowance produces Tuesday 10:30:15 as the client promise.
 

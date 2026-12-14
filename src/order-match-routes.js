@@ -1246,8 +1246,7 @@ function matchedOrderInternal(store, order) {
     ...(order.hubPickup ? { hubPickup: structuredClone(order.hubPickup), pickupFeeMinor: order.pickupFeeMinor } : {}),
     serviceLevel: order.serviceLevel,
     scheduledFor: order.scheduledFor ?? null,
-    // The promised date, never the shop's own. A client who can see both can
-    // see the allowance.
+    // The checkout summary calls the client promise readyBy.
     readyBy: order.promiseBy ?? null,
     express: order.express === true,
     scheduling: order.scheduling ?? null,
@@ -1532,7 +1531,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     : distanceZoneForDistance(job.deliveryDistanceMeters, store.settings);
   // The shop's own date, which it is held to. Never shown to the client.
   order.readyBy = projection.readyBy;
-  // The padded date the client was promised. Never shown to the shop.
+  // The client promise, which equals the shop finish on accept-first Express.
   order.promiseBy = projection.promiseBy;
   // Compatibility tag: new orders never use the retired Express override.
   order.express = projection.express === true;
