@@ -91,7 +91,7 @@ export async function routeWebPush({ database, store, user, method, pathname, bo
   return { status: 404, body: { error: 'not_found' } };
 }
 
-export function createWebPushDelivery({ vapid, sendNotification = webpush.sendNotification.bind(webpush) } = {}) {
+export function createWebPushDelivery({ vapid = null, sendNotification = webpush.sendNotification.bind(webpush) } = {}) {
   return {
     configured: Boolean(vapid), publicKey: vapid?.publicKey,
     async send(message, [subscription]) {
@@ -99,10 +99,18 @@ export function createWebPushDelivery({ vapid, sendNotification = webpush.sendNo
       // Derive navigation only from allowlisted data, never an input URL.
       const url = message.data?.orderId
         ? `/supplier/jobs/${encodeURIComponent(message.data.orderId)}` : '/supplier';
-      const payload = JSON.stringify({ title: message.title, body: message.body, data: message.data, url });
+      // Web Push accepts up to 32 URL-safe characters for replacing a
+      // pending message. Keep the shop identifier out of provider headers.
+      const topic = message.collapseKey && ['express_knock', 'printer_demand'].includes(message.data?.type)
+        ? crypto.createHash('sha256').update(message.collapseKey).digest('base64url').slice(0, 32) : null;
+      // The browser can also replace an already displayed alert. Older
+      // workers ignore tag and keep routing by notificationId.
+      const payload = JSON.stringify({ title: message.title, body: message.body, data: message.data, url,
+        ...(topic ? { tag: `gridgo-desk:${topic}` } : {}) });
       try {
         await sendNotification({ endpoint: subscription.endpoint, keys: subscription.keys }, payload,
-          { vapidDetails: vapid, TTL: Number.isFinite(message.ttlSeconds) ? Math.min(3600, message.ttlSeconds) : 3600, timeout: 10000, urgency: 'normal' });
+          { vapidDetails: vapid, ...(topic ? { topic } : {}),
+            TTL: Number.isFinite(message.ttlSeconds) ? Math.min(3600, message.ttlSeconds) : 3600, timeout: 10000, urgency: 'normal' });
         return [{ ok: true, prune: false, code: null }];
       } catch (error) {
         const status = Number(error?.statusCode);

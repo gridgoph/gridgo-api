@@ -313,6 +313,61 @@ test('S3: recipients (Q1 B), grouping/collapse key, privacy/payload allowlist, a
   assert.equal(listTwo.body.knocks.length, 2);
 });
 
+test('delayed knock delivery sends only the current group per shop and destination, including retries', { skip }, async t => {
+  const { api, db, drafts, shopHeaders } = await setup(t, { http: true,
+    extraEnv: { VAPID_SUBJECT: 'mailto:incomplete@example.invalid' } });
+  await db.query(`INSERT INTO web_push_subscriptions (id, endpoint, p256dh, auth, user_id)
+    VALUES ('web_owner', 'https://push.example.invalid/1', 'key', 'auth', 'replacement')`);
+  const send = (user, draft, supplierId = 'replacement') =>
+    api(user, 'POST', '/express/knocks', { cartId: draft.cartId, supplierId });
+  const first = await send('client', drafts.client);
+  assert.equal(first.status, 201);
+  assert.equal((await send('client', drafts.client, 'k2')).status, 201);
+  assert.equal((await send('other', drafts.otherPlans)).status, 201);
+
+  const sent = [];
+  const delivery = { configured: true, async send(message, [device]) {
+    if (message.data.type === 'express_knock') sent.push({ message, id: device.id });
+    return [{ ok: true }];
+  } };
+  const drain = createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, delivery,
+    webDelivery: delivery, clock: () => Date.parse(MON_19) });
+  await drain();
+  const group = sent.filter(s => s.message.collapseKey === 'express-knock-replacement');
+  assert.deepEqual(group.map(s => s.id).sort(), [
+    'dev_manager_on_ios', 'dev_replacement_android', 'dev_replacement_ios', 'dev_staff_on_android', 'web_owner',
+  ]);
+  assert.ok(group.every(s => s.message.title === '2 clients are knocking' && !s.message.category));
+  assert.equal(sent.filter(s => s.message.collapseKey === 'express-knock-k2').length, 1);
+
+  const retry = async count => {
+    await db.query(`UPDATE notification_push_outbox o SET status='pending', next_attempt_at=now()
+      FROM notifications n WHERE n.id=o.notification_id AND n.type='express_knock'
+        AND n.data->>'shopId'='replacement' AND n.data->>'knockCount'=$1`, [String(count)]);
+    sent.length = 0;
+    await drain();
+  };
+  // The first alert retries alone in a later batch. Its knock is still
+  // live, but the grouped alert has already replaced it on every device.
+  await retry(1);
+  assert.equal(sent.length, 0);
+
+  // A retry after one client leaves must not repeat the old count, or
+  // attach a single-job decline action to an inbox entry for a group.
+  assert.equal((await api('replacement', 'POST', `/me/knocks/${first.body.knock.id}/decline`, {}, shopHeaders)).status, 200);
+  await retry(2);
+  assert.equal(sent.length, group.length);
+  for (const { message } of sent) {
+    assert.match(message.body, /3 sheets A1 Whiteprint/);
+    assert.equal(message.category, undefined);
+    assert.deepEqual(Object.keys(message.data).sort(), ['at', 'notificationId', 'type']);
+  }
+  await db.query(`INSERT INTO add_products_services (id, subcategory_code, version, data)
+    VALUES ('ap_plans', 'blueprint_cad_plotting', 1, '{"status":"soon"}')`);
+  await retry(2);
+  assert.equal(sent.length, 0);
+});
+
 test('S3 delivery recheck: suppresses expired, answered, withdrawn, removed-member, muted-member and suspended-shop knocks', { skip }, async t => {
   const { api, db, drafts, shopHeaders } = await setup(t, { http: true });
 

@@ -74,6 +74,13 @@ limit, five-minute lease and 48-hour outbox expiry. Each provider request has a
 10-second timeout and a one-hour delivery TTL. HTTP 404/410 deletes the dead
 subscription and cascades its outbox records. Other failures retain it for retry.
 
+For `express_knock` and version 3 `printer_demand`, the provider `Topic` groups
+pending pushes by shop and alert type. It is the first 32 base64url characters
+of the SHA-256 digest of the native collapse key. These pushes also include a
+top-level `tag` of `gridgo-desk:<topic>`. Pass it to `showNotification` to replace
+an already displayed alert. Older workers can ignore it. Keep using
+`data.notificationId` for navigation and as the fallback when `tag` is absent.
+
 The encrypted JSON payload is:
 
 ```json
