@@ -1,11 +1,14 @@
 /**
- * Release switches for Knock, Clients waiting, the shop profile (api#583),
+ * Release switches for fixed-price Express and held payments (api#562),
+ * Knock, Clients waiting, the shop profile (api#583),
  * closed-shop Express pricing (api#597) and Invite a friend (api#596,
  * docs/INVITE_FRIEND_API.md). Each is `{enabled}`, off by default; absent on
  * an older database means off. Kept import-free so operational settings can
  * load it without a cycle.
  */
 export const RELEASE_SWITCHES = Object.freeze({
+  fixedPriceExpress: 'invalid_fixed_price_express_settings',
+  heldPayments: 'invalid_held_payments_settings',
   knock: 'invalid_knock_settings',
   clientsWaiting: 'invalid_clients_waiting_settings',
   shopProfile: 'invalid_shop_profile_settings',

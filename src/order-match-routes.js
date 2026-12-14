@@ -56,7 +56,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { publicShopRating } from "./shop-rating.js";
 import { validateArtworkLinks, hasShortArtworkLinks, resolveArtworkLinks, checkArtworkLinkForUser, EXPRESS_LINK_FORMATS } from "./artwork-links.js";
 import { gridgoOfficePoint } from "./gridgo-office.js";
-import { applyBigOrderAtCheckout } from "./big-orders.js";
+import { heldPayment } from './held-payments.js';
+import { applyBigOrderAtCheckout, snapshotExpressPriceMode } from "./big-orders.js";
 import { publicBigOrderFor } from "./big-orders-settings.js";
 import { measurementKindFor } from "./pricing.js";
 import { acceptArtworkWarnings, artworkGuidanceSnapshot, evaluateLineArtwork } from "./artwork-guidance.js";
@@ -1225,6 +1226,7 @@ function matchedOrderInternal(store, order) {
       scheduledFor: job.scheduledFor ?? null,
       deadline: job.deadline ?? order.deadline ?? null,
     }));
+  const payment = heldPayment(store, order);
   const awaitingAskPrice = order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed';
   return {
     id: order.id,
@@ -1268,6 +1270,7 @@ function matchedOrderInternal(store, order) {
     invoiceNumber: order.invoiceNumber,
     organizationOfficer: structuredClone(order.organizationOfficer || null),
     fileCheck: { status: order.fileCheck.status, requestedAt: order.fileCheck.requestedAt, waitingSeconds: fileCheckProjection(order).waitingSeconds },
+    ...(payment ? { heldPayment: payment } : {}),
     ...(order.bigOrder ? { bigOrder: publicBigOrderFor(order, { id: order.clientId, role: "client" }) } : {}),
     createdAt: order.createdAt,
   };
@@ -1296,6 +1299,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   // Accept-first is paid in one step after acceptance, at the counter or by QR.
   const downpaymentPercent = cash || basketId || acceptFirst ? 100 : downpaymentPercentSetting(store.settings);
   const order = {
+    ...(store.settings.heldPayments?.enabled === true ? { heldPaymentVersion: 1 } : {}),
     id: orderId,
     ...(cart.orderType === "express" ? {orderType:"express", expressOrder:createExpressSnapshot(cart,cartLines,at,{pickupPin:wantsPickupPin(body,{fulfillmentMode:cart.fulfillmentMode,group})})} : {}),
     ...(group?{groupOrder:{id:group.id,hostId:group.hostId,hostName:user.name,memberCount:(store.expressGroupMembers||[]).filter(m=>m.groupId===group.id&&m.active).length,backupReceiver:structuredClone(group.backupReceiver)}}:{}),
@@ -1719,7 +1723,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     updateCart(cart, at);
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
-  applyBigOrderAtCheckout(store, order, [...grouped.values()].flat(), { user, at, createId });
+  const limitEntries = [...grouped.values()].flat();
+  applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
+  snapshotExpressPriceMode(store, order, limitEntries);
   store.auditLog ||= [];
   store.auditLog.push({
     id: createId("aud"), at, actorId: user.id, actorRole: "client", action: "order_match.checkout",

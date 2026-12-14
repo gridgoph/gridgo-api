@@ -219,3 +219,56 @@ test('daily transfer preparation rechecks signup holds after the settlement run 
   assert.equal(s.shopMoneyEvents.some(e=>e.kind==='transfer_reserved'),false);
  }
 });
+
+test('a timely report stops the 4 PM stage, bonus, reservation replay and late transfer', async () => {
+  const s = setup({ bonus: true }), order = s.orders[0];
+  order.heldPaymentVersion = 1;
+  order.state = 'issue_window_open';
+  const report = { orderId: order.id, status: 'open', createdAt: AT };
+  s.issues.push(report);
+  const held = rowFor(runShopSettlement(structuredClone(s), ctx));
+  assert.equal(held.amountMinor, 0);
+  assert.deepEqual(held.items, []);
+  s.issues.pop();
+  const run = runShopSettlement(s, ctx);
+  assert.equal(rowFor(run).amountMinor, 36000);
+  const path = `/ops/shop-money/runs/${run.id}/shops/supplier/prepare`;
+  s.issues.push(report);
+  await assert.rejects(call(s, path), { code: 'settlement_minimum_not_met' });
+  s.issues.pop();
+  const { transfer } = (await call(s, path)).body;
+  receipt(s);
+  s.issues.push(report);
+  await assert.rejects(call(s, path), { code: 'payout_held' });
+  const pay = { amountMinor: 36000, reference: 'TRANSFER', receiptFileId: 'receipt',
+    fundsSentConfirmed: true, paidAt: AT, reason: 'Bank verified' };
+  const confirm = `/ops/shop-money/transfers/${transfer.id}/confirm`;
+  await assert.rejects(call(s, confirm, pay), { code: 'payout_held' });
+  assert.equal(shopMoneyBalances(s, 'supplier', AT).paidMinor, 0);
+  report.status = 'dismissed';
+  assert.equal((await call(s, confirm, pay)).status, 200);
+});
+
+test('a report prevents a reserved debt offset and permits evidence of an earlier bank transfer', async () => {
+  for (const offset of [true, false]) {
+    const s = setup(), order = s.orders[0];
+    order.heldPaymentVersion = 1;
+    if (offset) recordShopRecovery(s, 'supplier', 'fault', 30000, ctx, { debt: true });
+    syncShopMoney(s, ctx);
+    const run = runShopSettlement(s, ctx);
+    const { transfer } = (await call(s, `/ops/shop-money/runs/${run.id}/shops/supplier/prepare`)).body;
+    receipt(s);
+    s.issues.push({ orderId: order.id, status: 'open', createdAt: '2026-11-23T08:01:00.000Z' });
+    const pay = offset ? { amountMinor: 0, offsetConfirmed: true } :
+      { amountMinor: 30000, reference: 'EARLIER', receiptFileId: 'receipt', fundsSentConfirmed: true };
+    const confirm = call(s, `/ops/shop-money/transfers/${transfer.id}/confirm`,
+      { ...pay, paidAt: AT, reason: 'Check transfer' }, actors.ops, '2026-11-23T08:02:00.000Z');
+    if (offset) {
+      await assert.rejects(confirm, { code: 'payout_held' });
+      assert.notEqual(order.payoutMilestones[0].status, 'released');
+    } else {
+      assert.equal((await confirm).status, 200);
+      assert.equal(order.payoutMilestones[0].releasedAt, AT);
+    }
+  }
+});

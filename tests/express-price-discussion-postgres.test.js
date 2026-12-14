@@ -1,3 +1,4 @@
+import { defaultAddProductsServices } from '../src/add-products.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
@@ -14,7 +15,7 @@ const skip = !process.env.DATABASE_URL;
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 const offer = { printingMinor: 5001, reason: 'heavy_ink_or_photos', note: 'Full-page photos' };
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', basePriceMinor = 300, copies = 1, configure = null } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -369,4 +370,65 @@ test('the Price changes list respects review-data reporting access', { skip }, a
   assert.deepEqual((await api('ops', 'GET', report)).body.priceChanges.map(row => row.orderId), [orderId]);
   assert.deepEqual((await api('admin', 'GET', report)).body.priceChanges, []);
   assert.deepEqual((await api('admin', 'GET', report + '?includeReviewData=1')).body.priceChanges.map(row => row.orderId), [orderId]);
+});
+
+for (const [productType, paper] of [['documents', 'a4'], ['plans', 'a2']]) {
+  for (const limit of [24, 25]) {
+    test(`fixed Express: 24 ${productType} units at limit ${limit}, existing orders keep their mode`, { skip }, async t => {
+      const { api, path, post, db } = await setup(t, { productType, paper, copies: 2, configure(store) {
+        store.settings.fixedPriceExpress = { enabled: true };
+        store.settings.expressPriceLoweringEnabled = true;
+        store.settings.bigOrders = { enabled: productType === 'plans' };
+        store.addProductsServices = defaultAddProductsServices();
+        store.addProductsServices.find(service => service.express === productType).bigOrderLimit.quantity = limit;
+      } });
+      const mode = limit === 24 ? 'discussion' : 'fixed';
+      const initial = (await api('client', 'GET', path)).body.order;
+      assert.equal(initial.expressOrder.priceMode, mode);
+      assert.equal(initial.expressOrder.acceptBy, at(60));
+      assert.equal(Boolean(initial.bigOrder), productType === 'plans' && limit === 24);
+      await db.transaction(async () => {
+        const store = await loadStore(db);
+        store.settings.fixedPriceExpress.enabled = false;
+        await saveStore(db, store);
+      });
+      assert.equal((await api('supplier', 'GET', path)).body.order.expressOrder.priceMode, mode);
+      const start = await post('supplier', 'price-discussion');
+      if (limit === 24) {
+        assert.equal(start.status, 200, JSON.stringify(start.body));
+        assert.equal((await post('supplier', 'price-offer', { ...offer, printingMinor: 9500 })).status, 200);
+        return;
+      }
+      assert.equal(start.body.error, 'express_fixed_price');
+      assert.equal((await post('client', 'price-offer/respond', { decision: 'agree', offerId: 'unused' })).body.error, 'express_fixed_price');
+      assert.equal((await post('supplier', 'price-offer', { ...offer, printingMinor: 9500 })).body.error, 'express_fixed_price');
+      assert.equal((await api('supplier', 'PATCH', path + '/express/extras', { expectedVersion: 0, items: [] })).body.error, 'express_fixed_price');
+      const accepted = await post('supplier', 'accept');
+      assert.equal(accepted.body.state, 'awaiting_initial_payment');
+      assert.equal((await api('client', 'GET', path)).body.order.expressOrder.payment.options.amountMinor, initial.totalMinor);
+      assert.equal(accepted.body.expressOrder.priceDiscussion, undefined);
+      const lowered = await post('supplier', 'price-offer', { printingMinor: 6900 });
+      assert.equal(lowered.status, 200, JSON.stringify(lowered.body));
+      assert.ok((await api('client', 'GET', path)).body.order.expressOrder.payment.options.amountMinor < initial.totalMinor);
+      assert.equal(lowered.body.expressOrder.priceDiscussion, undefined);
+    });
+  }
+}
+
+test('fixed price rollout preserves an open discussion and its accepted offer', { skip }, async t => {
+  const { api, post, path } = await setup(t);
+  assert.equal((await post('supplier', 'price-discussion')).status, 200);
+  const settings = (await api('admin', 'GET', '/settings')).body;
+  assert.deepEqual(settings.settings.fixedPriceExpress, { enabled: false });
+  assert.deepEqual(settings.settings.heldPayments, { enabled: false });
+  const patch = { expectedVersion: settings.version, reason: 'Enable for future orders', fixedPriceExpress: { enabled: true }, heldPayments: { enabled: true } };
+  assert.equal((await api('ops', 'PATCH', '/settings', patch)).status, 403);
+  for (const key of ['fixedPriceExpress', 'heldPayments']) {
+    assert.equal((await api('admin', 'PATCH', '/settings', { ...patch, [key]: { enabled: 'true' } })).status, 400);
+  }
+  assert.equal((await api('admin', 'PATCH', '/settings', patch)).status, 200);
+  const sent = await post('supplier', 'price-offer', offer);
+  const agreed = await post('client', 'price-offer/respond', { offerId: sent.body.expressOrder.priceDiscussion.offer.id, decision: 'agree' });
+  assert.equal(agreed.body.state, 'awaiting_initial_payment');
+  assert.equal((await api('supplier', 'GET', path)).body.order.expressOrder.priceMode, undefined);
 });

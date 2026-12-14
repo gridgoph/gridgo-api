@@ -25,11 +25,12 @@ test.after(async () => {
  * One accept-first Express order at `supplier`. With `replacementPriceMinor`, a second shop lists the same
  * item and options (Size, Colour, Sides), so a shop recovery offers it at that per-page price.
  */
-async function placeOrder(t, { instantMaxMinor = 30000, replacementPriceMinor = null } = {}) {
+async function placeOrder(t, { instantMaxMinor = 30000, replacementPriceMinor = null, held = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
   const store = fixture();
+  store.settings.heldPayments = { enabled: held };
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) {
@@ -260,8 +261,8 @@ async function confirmedSupplement(api, db, path, orderId) {
   return amountMinor;
 }
 
-async function supplementOrder(t) {
-  const { db, orderId } = await placeOrder(t);
+async function supplementOrder(t, held = false) {
+  const { db, orderId } = await placeOrder(t, { held });
   const path = `/orders/${orderId}`;
   const api = await apiForTest(t, domainClockEnv(at(30)));
   check(await api('supplier', 'POST', `${path}/express/accept`, {}), 200);
@@ -309,3 +310,42 @@ for (const recovery of [false, true]) {
     assert.equal(check(await preview(request.version), 200).availableTotalMinor, current.payments.initial.amountMinor + supplementMinor);
   });
 }
+
+for (const decision of ['confirm', 'reject']) {
+  test(`held Express: wait for Operations to ${decision} a receipt before refunding a shop cancellation`, { skip }, async t => {
+    const { db, orderId } = await placeOrder(t, { held: true });
+    const api = await apiForTest(t, domainClockEnv(at(30)));
+    const path = '/orders/' + orderId;
+    check(await api('supplier', 'POST', path + '/express/accept', {}), 200);
+    check(await api('client', 'POST', path + '/express/pay', { method: 'qr_ph', reference: 'CHECK', proofFileId: 'sc_proof' }), 200);
+    check(await api('supplier', 'POST', path + '/shop-cancel', { reason: 'Cannot finish' }), 200);
+    assert.equal((await loadStore(db)).refundRequests.length, 0);
+    check(await api('ops', 'POST', path + '/payments/initial/' + decision, { reason: 'Receipt checked' }), 200);
+    const store = await loadStore(db);
+    assert.equal(store.refundRequests.length, decision === 'confirm' ? 1 : 0);
+    assert.equal(store.refundPayments.length, 0);
+    if (decision === 'confirm') {
+      assert.equal(store.orders[0].shopRecovery.refundRequestId, store.refundRequests[0].id);
+      assert.equal((await api('client', 'GET', path)).body.order.heldPayment.status, 'refund_pending');
+    } else {
+      assert.equal(store.orders[0].state, 'cancelled');
+      assert.equal(store.notifications.some(row => row.type === 'order_payment_rejected'), false);
+      assert.ok(store.notifications.some(row => row.type === 'refund_unpaid'));
+    }
+  });
+}
+
+test('held Express: an earlier supplement cannot displace the automatic full refund while a receipt is pending', { skip }, async t => {
+  const { db, api, path, supplementMinor } = await supplementOrder(t, true);
+  check(await api('supplier', 'POST', path + '/shop-cancel', { reason: 'Cannot finish' }), 200);
+  const early = await api('client', 'POST', path + '/refund-requests', { kind: 'cancellation', reason: 'Cancel' });
+  assert.equal(check(early, 409).error, 'refund_collection_reconciliation_required');
+  check(await api('ops', 'POST', path + '/payments/initial/reject', { reason: 'No matching transfer arrived' }), 200);
+  const store = await loadStore(db);
+  assert.equal(store.refundRequests.length, 1);
+  const [request] = store.refundRequests;
+  assert.equal(store.orders[0].shopFailureRefund.requestId, request.id);
+  const preview = check(await api('ops', 'POST', `/refund-requests/${request.id}/settlement-preview`,
+    { expectedVersion: request.version, shopEntitlementMinor: 0, riderEntitlementMinor: 0 }), 200);
+  assert.equal(preview.availableTotalMinor, supplementMinor);
+});
