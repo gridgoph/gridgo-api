@@ -18,7 +18,7 @@ import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-che
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
-import { publicExpressLocation, appendUnavailableExpressShops, outsideNearbyDelivery } from './express-unavailable-shops.js';
+import { publicExpressLocation, appendUnavailableExpressShops, closedShopPriceEnabled, outsideNearbyDelivery } from './express-unavailable-shops.js';
 import { assertKnockDraft, draftHasWaitingKnock, knockEnabled, readerKnockState } from './express-knocks.js';
 import { isReviewData, markReviewPayment, reviewCatalogView, REVIEW_CATALOG_TABLES } from './review-data.js';
 import { approvalPolicy, recordApprovalProof } from './approval-proof.js';
@@ -2281,22 +2281,31 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const capacityBlocked = new Set();
     const candidates = expressShopList(store, user, { ...options, includeClosed: true, forMap: true, capacityBlocked }, at);
     const approved = approvedCatalogView(store);
-    const open = candidates.filter(shop => shop.selectable && directoryOffersPaper(approved, shop.supplierId, config, paper, at));
+    const offersPaper = shop => directoryOffersPaper(approved, shop.supplierId, config, paper, at);
+    const open = candidates.filter(shop => shop.selectable && offersPaper(shop));
     const directory = appendUnavailableExpressShops(store, user, options, at, { shops: open }, candidates, open, { capacityBlocked });
     const listed = new Set(directory.shops.map(shop => shop.supplierId));
     const inquiries = askPriceShops(store, user, options, at).filter(shop => !listed.has(shop.supplierId));
     const shops = addAskPriceShops(directory, inquiries).shops.map(shop => {
       const barangay = store.directoryPrivateLocations?.get(shop.supplierId);
-      return publicExpressLocation(barangay ? { ...shop, printerType: 'home', barangay } : shop);
+      const pin = publicExpressLocation(barangay ? { ...shop, printerType: 'home', barangay } : shop);
+      // Hours must be the only obstacle. Preserve the opaque hold and legacy statuses.
+      if (pin.availability === 'closed_hours' && !offersPaper(shop)) pin.availability = 'product_not_offered';
+      return pin;
     }).sort((a, b) => a.supplierId.localeCompare(b.supplierId));
     return { status: 200, body: { shops }, mutated: false };
   }
+  async function fileAwareMap(body) {
+    const at = now();
+    // POST also supports Knock on legacy closed_now cards. GET keeps its old
+    // shape until closed prices are on. One reader query covers the whole map.
+    const knocks = database && body.includeUnavailable === true && user?.role === 'client'
+      && knockEnabled(store.settings) && (req.method === 'POST' || closedShopPriceEnabled(store.settings))
+      ? await readerKnockState(database, { clientId: user.id, at, settings: store.settings }) : null;
+    return { status: 200, body: quotedExpressPrinters(store, user, body, at, { forMap: true, knocks }), mutated: false };
+  }
   if (pathname === '/express/shops' && req.method === 'POST') {
-    const body=record(await readBody(req)), at=now();
-    // Knock's closed card facts (api#583 S7): the reading client's knocks in one query. Switch off: no read, same bytes.
-    const knocks=database&&body.includeUnavailable===true&&user?.role==='client'&&knockEnabled(store.settings)
-      ?await readerKnockState(database,{clientId:user.id,at,settings:store.settings}):null;
-    return {status:200,body:quotedExpressPrinters(store,user,body,at,{forMap:true,knocks}),mutated:false};
+    return fileAwareMap(record(await readBody(req)));
   }
   if (pathname === '/express/shops' && req.method === 'GET') {
     if(!url.searchParams.has('lat')||!url.searchParams.has('lng'))fail(400,'invalid_express_location','Send lat and lng.');
@@ -2311,7 +2320,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       let files;try{files=JSON.parse(url.searchParams.get('files'));}catch{fail(400,'invalid_express_files');}
       const productType=url.searchParams.get('productType')||'documents';
       const dropoff=options.fulfillmentMode==='delivery'?{...options.location,label:'Delivery destination'}:undefined;
-      return {status:200,body:quotedExpressPrinters(store,user,{...options,files,productType,dropoff},now(),{forMap:true}),mutated:false};
+      return fileAwareMap({ ...options, files, productType, dropoff });
     }
     // Released clients do not understand disabled cards or automatic widening.
     // Keep their three legacy sorts open-only; the file-aware POST opts in.

@@ -26,6 +26,9 @@ const WEEKLY = [{ days: [1, 2, 3, 4, 5, 6], opensMinute: 480, closesMinute: 1020
 const CLOSED = ['replacement', 'k2', 'k3', 'k4', 'night', 'paused', 'held', 'missed', 'fees', 'hidden'];
 const FILES = owner => [{ fileId: `art_${owner}`, copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }];
 const MAP = owner => ({ location: SHOP, fulfillmentMode: 'pickup', acceptFirst: true, includeUnavailable: true, files: FILES(owner) });
+const mapPath = (owner, includeUnavailable = true) => '/express/shops?' + new URLSearchParams({
+  lat: SHOP.lat, lng: SHOP.lng, acceptFirst: true, includeUnavailable, files: JSON.stringify(FILES(owner)),
+});
 const DRAFT = (owner, supplierId, extra = {}) => ({ acceptFirst: true, supplierId, location: SHOP, fulfillmentMode: 'pickup', files: FILES(owner), ...extra });
 // The unavailable card's keys before S7, exactly.
 const LEGACY_CARD_KEYS = ['address', 'barangay', 'catalogItemIds', 'distanceApproximate', 'distanceMeters', 'expressAvailable', 'location', 'logo',
@@ -92,6 +95,9 @@ test('switch off: the closed cards are exactly as before', { skip }, async t => 
 test('switch on: the new fields are additive; everything else is the same bytes as switch off', { skip }, async t => {
   const { api, db } = await setup(t);
   const onBody = (await api('client', 'POST', '/express/shops', MAP('client'))).body;
+  const legacyGet = await api('client', 'GET', mapPath('client'));
+  assert.equal(legacyGet.status, 200);
+  assert.deepEqual(Object.keys(legacyGet.body.shops.find(s => s.supplierId === 'replacement')).sort(), LEGACY_CARD_KEYS);
   await db.query(`UPDATE platform_settings SET settings = jsonb_set(settings, '{knock}', '{"enabled":false}') WHERE singleton`);
   const offBody = (await api('client', 'POST', '/express/shops', MAP('client'))).body;
   assert.equal(JSON.stringify(offBody).includes('knocksLeftToday'), false);
@@ -284,7 +290,10 @@ test('switch off: knock: true is ignored and the route answers as before', { ski
 });
 
 test('closedShopPrice on: the priced closed_hours card carries the knock facts; on_hold never does', { skip }, async t => {
-  const { cards } = await setup(t, { mutate: store => { store.settings.closedShopPrice = { enabled: true }; } });
+  const { cards, api, knock, db } = await setup(t, { mutate: store => {
+    store.settings.closedShopPrice = { enabled: true };
+    store.deviceTokens = store.deviceTokens.filter(device => device.userId !== 'k3');
+  } });
   const closed = await cards();
   assert.equal(closed.replacement.unavailableReason, 'closed_hours');
   assert.equal(closed.replacement.nextOpeningAt, manila(6, '08:00'));
@@ -294,6 +303,25 @@ test('closedShopPrice on: the priced closed_hours card carries the knock facts; 
     assert.equal(closed[shop].unavailableReason, 'on_hold', shop);
     assert.deepEqual(Object.keys(closed[shop]).sort(), LEGACY_CARD_KEYS, shop);
   }
+
+  const made = await knock('client', 'replacement', MON_19);
+  for (const owner of ['client', 'other']) {
+    const get = await api(owner, 'GET', mapPath(owner));
+    assert.equal(get.status, 200);
+    const byId = Object.fromEntries(get.body.shops.filter(s => !s.expressAvailable).map(s => [s.supplierId, s]));
+    assert.equal(byId.replacement.knock?.id, owner === 'client' ? made.knock.id : null);
+    assert.equal(byId.k2.knock.canKnock, true);
+    assert.equal(byId.k3.knock.reason, 'shop_app_outdated');
+    assert.deepEqual(byId, await cards(owner));
+  }
+  const legacy = await api('client', 'GET', mapPath('client', false));
+  assert.equal(legacy.status, 200);
+  assert.ok(legacy.body.shops.every(shop => !shop.knock && !shop.closedPrice));
+  await db.query(`UPDATE platform_settings SET settings = jsonb_set(settings, '{knock}', '{"enabled":false}') WHERE singleton`);
+  const off = await api('client', 'GET', mapPath('client'));
+  assert.equal(off.status, 200);
+  assert.ok(off.body.shops.find(s => s.supplierId === 'replacement').closedPrice);
+  assert.ok(off.body.shops.every(shop => !shop.knock && !shop.weeklyHours));
 });
 
 test('device registration controls the card and both writes without changing the public device', { skip }, async t => {

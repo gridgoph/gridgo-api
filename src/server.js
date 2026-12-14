@@ -3379,6 +3379,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         } catch (error) { req.gridgoBodyError = error; }
       } else {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
+        includeUnavailable = Array.isArray(expressFiles) && url.searchParams.get('includeUnavailable') === 'true';
       }
     }
     // GET /orders/:id/calls answers lock-free from one snapshot unless a call
