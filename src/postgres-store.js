@@ -3768,9 +3768,12 @@ async function readShopHistory(database, graph, supplierId, pathname) {
       await read('orders', `WHERE id = ANY($1::text[]) OR (data ? 'shopAcceptance'
         AND data #>> '{shopAcceptance,supplierId}' = $2 AND data->>'orderType' = 'express')`, [parents, supplierId]);
     } else {
-      // The route sorts newest first and keeps scan order for tied times.
+      // The route's stable sort preserves scan order for equal milliseconds.
+      // The order-removal anti-join can reorder rows, so only in that case
+      // repeat the original lapse query and filter its result in memory.
       if (new Set(loaded.production_lapses.map(row => row.detected_at)).size < parents.length) {
-        await inHeapOrder(database, table, loaded.production_lapses);
+        await read('production_lapses', '');
+        loaded.production_lapses = loaded.production_lapses.filter(row => row.supplier_id === supplierId);
       }
       await read('orders', 'WHERE id = ANY($1::text[])', [parents]);
       options.supplierPerformanceLaunchedAt = (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null;

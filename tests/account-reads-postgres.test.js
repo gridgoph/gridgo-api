@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { isHotReadPath, loadHotReadStore, saveStore } from '../src/postgres-store.js';
+import { isHotReadPath, loadHotReadStore, loadReadOnlyStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, AT } from './fixtures/reschedule.js';
 import { instrument } from './fixtures/order-reads.js';
@@ -103,4 +103,27 @@ test('account reads exclude unrelated history, reject saves and retain team and 
     assert.ok(store.users.some(row => row.id === 'other'), path);
     await assert.rejects(db.transaction(() => saveStore(db, store)), /read-only/);
   }
+});
+
+test('equal lapse times retain the active-order query ordering even under a merge anti-join', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  const store = fixture();
+  for (const orderId of ['z_last', 'a_first', 'other_shop']) {
+    store.orders.push({ ...structuredClone(store.orders[0]), id: orderId });
+    store.productionLapses.push({ id: 'late_' + orderId, orderId, supplierId: orderId === 'other_shop' ? 'replacement' : 'supplier',
+      tier: 'minor', deadlineAt: AT, detectedAt: AT, rateBps: 0, deductionMinor: 0,
+      remainingBalanceMinor: 0, appliedAt: null, policy: { deductionsEnabled: false } });
+  }
+  await db.transaction(() => saveStore(db, store));
+  await db.snapshot(async () => {
+    await db.query('SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off; SET LOCAL jit = off');
+    const full = await loadReadOnlyStore(db);
+    const scoped = await loadHotReadStore(db, 'clerk_supplier', '/me/production-lapses');
+    const expected = full.productionLapses.filter(row => row.supplierId === 'supplier');
+    assert.deepEqual(expected.map(row => row.orderId), ['a_first', 'z_last']);
+    assert.deepEqual(scoped.productionLapses, expected);
+    assert.deepEqual(scoped.users.map(row => row.id), ['supplier']);
+  });
 });
