@@ -1414,7 +1414,6 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     }
     const knockNotes = loaded.notifications.filter(row => row.type === 'express_knock');
     const knockShopIds = [...new Set(knockNotes.map(row => row.data?.shopId || row.user_id).filter(Boolean))];
-    const knockIds = [...new Set(knockNotes.flatMap(row => [row.data?.knockId, ...(Array.isArray(row.data?.knockIds) ? row.data.knockIds : [])]).filter(Boolean))];
     if (knockShopIds.length) {
       await readIdentity(graph, [...new Set([...userIds, ...knockShopIds])]);
     }
@@ -1429,19 +1428,6 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     const seasonIds = loaded.notifications.map(row => row.data?.seasonWindowId).filter(Boolean);
     if (seasonIds.length) await read('season_windows', 'WHERE id = ANY($1::text[])', [seasonIds]);
     const store = graph.finish();
-    if (knockShopIds.length) {
-      const { rows: knockRows } = await database.query(
-        `SELECT id, supplier_id, status, expires_at FROM express_knocks
-         WHERE id = ANY($1::text[]) OR (supplier_id = ANY($2::text[]) AND status = 'waiting')`,
-        [knockIds, knockShopIds],
-      );
-      store.expressKnocks = knockRows.map(row => ({
-        id: row.id,
-        supplierId: row.supplier_id,
-        status: row.status,
-        expiresAt: new Date(row.expires_at).toISOString(),
-      }));
-    }
     if (subjectId) await attachOrderRemovalContext(database, store, { subjectId });
     return store;
   });
@@ -1572,6 +1558,24 @@ export async function loadExpressGroupSweepStore(database, cursor = null) {
   });
 }
 
+// A provider collapse key alone cannot stop a late retry replacing a newer
+// alert. Check across lease batches, including notifications already sent.
+// The sequence breaks ties when two requests share a clock tick.
+async function currentShopAlerts(database, notifications) {
+  const ids = notifications.filter(n => n.type === 'express_knock'
+    || (n.type === 'printer_demand' && n.demandVersion === 3)).map(n => n.id);
+  if (!ids.length) return notifications;
+  const { rows } = await database.query(`SELECT n.id FROM notifications n
+    WHERE n.id = ANY($1::text[]) AND EXISTS (
+      SELECT 1 FROM notifications newer
+      WHERE newer.user_id = n.user_id AND newer.deleted_at IS NULL AND newer.sequence > n.sequence
+        AND newer.type = n.type AND newer.data->>'shopId' = n.data->>'shopId'
+        AND (n.type = 'express_knock' OR newer.data->>'demandVersion' = '3')
+    )`, [ids]);
+  const superseded = new Set(rows.map(row => row.id));
+  return notifications.filter(n => !superseded.has(n.id));
+}
+
 /** Bounded outbox batch; token ownership is rechecked after the lease claim. */
 export async function loadPushDeliveryStore(database, rows) {
   return database.snapshot(async () => {
@@ -1579,11 +1583,33 @@ export async function loadPushDeliveryStore(database, rows) {
       userIds: [...new Set(rows.map(row => row.user_id))],
       notificationIds: rows.map(row => row.notification_id), activeRiders: true,
     });
-    const waitingShops = [...new Set(store.notifications.filter(n => n.type === 'printer_demand'
-      && n.demandVersion === 3 && n.demandProducts?.length).map(n => n.shopId))];
-    if (waitingShops.length) {
+    store.notifications = await currentShopAlerts(database, store.notifications);
+    const waiting = store.notifications.filter(n => n.type === 'printer_demand'
+      && n.demandVersion === 3 && n.demandProducts?.length);
+    if (waiting.length) {
+      const waitingShops = [...new Set(waiting.map(n => n.shopId))];
       // Keep this queue separate from orders governing other pushes in the batch.
       store.waitingMarket = await readWaitingMarket(database, readGraph(database), waitingShops);
+      // Recheck the original look window, excluding orders sent since the
+      // match. No client identifiers, files or coordinates enter this graph.
+      const { rows: counts } = await database.query(`SELECT n.id, count(*)::int AS total, min(e.expires_at) AS first_expiry
+        FROM notifications n JOIN express_demand_events e ON e.expires_at > n.created_at
+          AND e.evaluated_at <= n.created_at AND (n.data->>'shopId') = ANY(e.matched_shop_ids)
+          AND (n.data->'demandProducts') ? e.product_type
+        WHERE n.id = ANY($1::text[])
+          AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.client_id=e.client_id AND o.created_at >= e.created_at)
+        GROUP BY n.id`, [waiting.map(n => n.id)]);
+      store.waitingCounts = new Map(counts.map(row => [row.id, row]));
+    }
+    const knocks = store.notifications.filter(n => n.type === 'express_knock');
+    if (knocks.length) {
+      const ids = [...new Set(knocks.flatMap(n => n.knockIds || [n.knockId]))];
+      store.expressKnocks = (await database.query(`SELECT id, supplier_id AS "supplierId", status,
+        expires_at AS "expiresAt", facts, distance_meters AS "distanceMeters"
+        FROM express_knocks WHERE id = ANY($1::text[]) AND status = 'waiting'`, [ids])).rows;
+      store.addProductsServices = store.waitingMarket?.addProductsServices ?? (await database.query(
+        `SELECT subcategory_code AS "subcategoryCode", data->>'express' AS express, data->>'status' AS status
+          FROM add_products_services WHERE active`)).rows;
     }
     const table = DEVICE_TOKENS_TABLE;
     store.deviceTokens = (await database.query(`SELECT ${table.columns.join(', ')} FROM device_tokens WHERE id = ANY($1::text[])`, [rows.map(row => row.device_id).filter(Boolean)])).rows.map(deviceTokenItem);
@@ -2725,6 +2751,7 @@ async function readExpressQueue(database, graph, suppliers, { includeLines = fal
 
 async function readWaitingMarket(database, graph, ids) {
   await graph.read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [ids]);
+  await graph.read('add_products_services', 'WHERE active');
   await readCatalogueGraph(graph, ids, { supplierIds: ids, ratings: false, includeShopMedia: false });
   await readExpressQueue(database, graph, ids);
   return graph.finish();

@@ -223,6 +223,30 @@ test('HTTP Web Push requires Clerk supplier membership, keeps credentials privat
   }
 });
 
+test('Web Push groups queued knocks and counted demand separately by shop', async () => {
+  const topics = [];
+  const delivery = createWebPushDelivery({ vapid: {}, sendNotification: async (_sub, payload, options) => {
+    topics.push(options.topic);
+    const parsed = JSON.parse(payload);
+    assert.equal(parsed.tag, options.topic ? `gridgo-desk:${options.topic}` : undefined);
+    assert.deepEqual(Object.keys(parsed.data), ['type']);
+    assert.ok(!payload.includes('express-knock-'));
+  } });
+  const browser = subscription();
+  const send = (type, collapseKey) => delivery.send({ title: 'Update', body: 'Job', data: { type }, collapseKey }, [browser]);
+  const key = 'express-knock-' + 'x'.repeat(64);
+  await send('express_knock', key);
+  await send('express_knock', key);
+  await send('express_knock', key + '2');
+  await send('printer_demand', 'clients-waiting-shop');
+  await send('printer_demand');
+  await send('shop_express_offer', 'express-offer-order');
+  assert.equal(topics[0], topics[1]);
+  assert.equal(new Set(topics.slice(1, 4)).size, 3);
+  for (const topic of topics.slice(0, 4)) assert.match(topic, /^[A-Za-z0-9_-]{1,32}$/);
+  assert.deepEqual(topics.slice(4), [undefined, undefined]);
+});
+
 test('Web Push click URLs open the order and failures never reveal provider secrets', async () => {
   const vapid = { ...webpush.generateVAPIDKeys(), subject: 'mailto:test@example.com' };
   const messages = [];

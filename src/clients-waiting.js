@@ -28,11 +28,7 @@ import { notifyAdmins } from './domain-events.js';
 import { queueInvalidate } from './notifications.js';
 import { shopMembershipsFor } from './shop-team.js';
 
-/**
- * CEO question Q10, built as the plan recommends (option A): a client counts as
- * waiting until they send any job, or for one hour after they last looked.
- * One constant, so the answer is a one-line change.
- */
+/** A sent order ends the wait, otherwise it ends one hour after the first look. */
 export const CLIENT_WAITING_MINUTES = 60;
 /** The screen shows at most this many rows; the count covers every client. */
 export const CLIENTS_WAITING_ROWS = 50;
@@ -162,9 +158,7 @@ export async function purgeDemandEvents(database, at) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Copy: screen 5 of the report (api#583). Interim wording for the      */
-/* points the CEO has not answered (firstmate decision s5-copy, A/A/A): */
-/* "now" instead of "by 4 PM", the per-job words below, first 3 jobs.   */
+/* Screen 5 (api#583): "now" for Express and at most three named jobs.  */
 /* ------------------------------------------------------------------ */
 
 const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -211,10 +205,7 @@ export function shopDistance(profile, location) {
   return Math.max(step, Math.ceil(distanceMetersBetween(location, profile.shop) / step) * step);
 }
 
-/**
- * CEO question Q1 is open: the alert goes to the shop's active Owners only, as
- * the demand ping always has. Staff on duty would be added here, nowhere else.
- */
+/** Demand pings and recaps go to active owners. Knock has its own recipients. */
 export function clientsWaitingRecipients(store, shopId) {
   const members = (store.shopMemberships || []).filter(m => m.shopId === shopId);
   return members.length ? members.filter(m => m.status === 'active' && m.role === 'owner').map(m => m.userId) : [shopId];
@@ -242,6 +233,9 @@ export function waitingCapacity(source, at) {
   const midnight = Date.parse(`${manilaDay(at)}T00:00:00+08:00`) + 86400000;
   const latestClose = new Date(Math.max(Date.parse(at) + longestMinutes * 60000, midnight)).toISOString();
   return (profile, productType) => {
+    // A previously matched product can become SOON before the next list,
+    // counted push or retry, even when the shop has room for the work.
+    if (productShownSoon(store, productType)) return false;
     const supplierId = profile.userId;
     const open = shopOpenForExpress(profile, store.settings, at);
     const temporary = open && Date.parse(profile.availability?.openUntil) > Date.parse(at);
@@ -364,7 +358,7 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
 /**
  * Screen 6: the shop's waiting clients, nearest first, at most 50 rows; the
  * count covers all of them. Job facts and a rounded distance only. Express has
- * no "needed by" time yet (CEO Q11), so every row is `needed:"now"`.
+ * no "needed by" time yet (decision 7), so every row is `needed:"now"`.
  */
 export async function clientsWaitingFor(database, store, profile, at) {
   const { rows } = await database.query(`SELECT e.client_id, e.product_type, e.facts, (e.matched_distances->>$2)::int AS distance, e.created_at
