@@ -1132,6 +1132,84 @@ function pendingCompleteRows(database) {
   return completeRowFills.get(database);
 }
 
+export function loadPaymentQrStore(database) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database);
+    await graph.read('platform_settings', 'WHERE singleton');
+    await graph.read('files', "WHERE file_id=$1", [graph.loaded.platform_settings[0]?.settings?.paymentQrFileId || null]);
+    return graph.finish();
+  });
+}
+
+// Preserve the ordinary order save boundary, including the global payment
+// reference checks, dispatch, shop liabilities, budget and referral rules.
+// Only partial positioned tables need ordinal repair in saveStore.
+const orderWriteScopes = new WeakMap();
+export async function loadOrderMutationStore(database, subject, pathname, body) {
+  if (!database.inWriteTransaction()) throw new Error('Order mutation requires the domain write transaction');
+  const actor = (await database.query('SELECT id FROM users WHERE clerk_user_id=$1', [subject])).rows[0]?.id;
+  if (!actor) return loadStore(database);
+  const orderId = pathname.startsWith('/orders/') ? pathname.split('/')[2] : null;
+  const owner = orderId && (await database.query('SELECT client_id FROM orders WHERE id=$1', [orderId])).rows[0]?.client_id;
+  const people = [...new Set([actor, owner].filter(Boolean))];
+  const loaded = Object.fromEntries(TABLES.map(table => [table.name, []]));
+  const read = async (name, filter = '', values = []) => {
+    const table = TABLES.find(row => row.name === name);
+    loaded[name] = (await database.query(orderReadQuery(table, filter), values)).rows;
+  };
+  const partial = new Set(['audit_log', 'notifications', 'location_pings', 'files', 'file_references']);
+  const excluded = new Set(['device_tokens','approval_case_events','staff_invites','shop_invites',
+    'refund_commands','voucher_email_outbox','order_share_taps',
+    'listing_starter_groups','listing_starter_options',
+    'organization_email_challenges','product_setup_requests','product_type_requests']);
+  for (const { name } of TABLES) {
+    if (partial.has(name) || excluded.has(name)) continue;
+    // Checkout honors the cart's held projection until the matching token expires.
+    if (['client_saved_addresses','client_match_preferences','client_carts','client_match_selections'].includes(name)) {
+      await read(name, 'WHERE client_id=ANY($1::text[])', [people]);
+    } else if (name === 'order_actions' || name === 'shop_file_accesses') {
+      await read(name, 'WHERE order_id=$1', [orderId]);
+    } else if (['client_cart_lines','checkout_visits','checkout_exit_prompts'].includes(name)) {
+      await read(name, 'WHERE cart_id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
+    } else await read(name);
+  }
+  await read('audit_log', "WHERE action='staff.sign_in' AND actor_id=$1", [actor]);
+  await read('notifications', `WHERE order_id=$1 OR type IN ('order_call_incoming','order_ready_for_pickup')
+    OR data ?| ARRAY['occurrenceKey','domainEventKey']`, [orderId]);
+  // Files supplied with this request or the cart, rendered output, current
+  // evidence and members of shared orders. Exclude other personal libraries.
+  const ids = new Set();
+  const pending = [body, loaded.client_cart_lines, loaded.orders.find(row => row.id === orderId)];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === 'string' && !value.includes('\0')) ids.add(value);
+    else if (value && typeof value === 'object') for (const child of Object.values(value)) pending.push(child);
+  }
+  await read('files', `WHERE purpose NOT IN ('artwork','mockup','payment_proof')
+    OR owner_id=ANY($1::text[]) OR file_id=ANY($2::text[])
+    OR owner_id IN (SELECT id FROM users WHERE account_status='removed')
+    OR file_id IN (SELECT file_id FROM file_references WHERE reference_type='order' AND reference_id=$3)`,
+  [people, [...ids], orderId]);
+  await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+  const store = storeFromRows(loaded, { legalPenaltyGate: await loadLegalPenaltyGate(database),
+    supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null,
+    surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
+  await attachOrderRemovalContext(database, store, { retention: true });
+  orderWriteScopes.set(store, { partial, allowOrderAppend: true, allowFileAppend: true, rawRows: loaded,
+    normalizationToken: database.writeTransactionToken() });
+  return store;
+}
+
+// Order handlers do not operate on devices. Resolve destinations only once
+// the transaction knows the recipients (including team and staff copies).
+export async function orderPushStore(database, store, notices) {
+  if (!orderWriteScopes.has(store) || !notices.length) return store;
+  const owners = [...new Set(notices.map(row => row.userId))];
+  const { rows } = await database.query(`SELECT ${DEVICE_TOKENS_TABLE.columns.join(', ')}
+    FROM device_tokens WHERE user_id=ANY($1::text[])`, [owners]);
+  return { ...store, deviceTokens: ordered(rows).map(deviceTokenItem) };
+}
+
 async function readCompleteRows(database) {
   const loaded = {};
   for (const table of TABLES) {
@@ -2798,11 +2876,11 @@ async function readWaitingMarket(database, graph, ids) {
 /** Printer quotes reuse checkout's policy on the current catalogue and shop
  * workload. Only the file-aware read needs the client's discount/voucher facts.
  * Neither the directory nor a poll needs the platform audit/inbox histories. */
-async function readPrinterMarket(database, graph, actorIds, priced, { productType, includeUnavailable, at = new Date().toISOString() } = {}) {
+async function readPrinterMarket(database, graph, actorIds, priced, { productType, includeUnavailable, selectedSupplier, at = new Date().toISOString() } = {}) {
   const { loaded, read } = graph;
   // Ask-price can show approved physical shops without a priced listing. All
   // other directory candidates must at least publish in this product family.
-  const suppliers = (priced ? await database.query('SELECT user_id FROM supplier_profiles') :
+  const suppliers = selectedSupplier ? [selectedSupplier] : (priced ? await database.query('SELECT user_id FROM supplier_profiles') :
     await database.query(`SELECT p.user_id FROM supplier_profiles p JOIN users u ON u.id=p.user_id
       WHERE p.visible_to_clients AND u.review_data=$1 AND (
         ($2 AND p.home_printer IS NULL AND EXISTS (SELECT 1 FROM approval_cases a
@@ -3330,8 +3408,9 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   };
   const { read } = graph;
   await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
+  const preview = pathname === '/express/preview', draft = pathname === '/express/drafts';
   const profileSave = isProfileSavePath('PATCH', pathname)
-    || ['/auth/clerk/activate', '/devices', '/me/preferences', '/me/express-guide'].includes(pathname);
+    || preview || draft || ['/auth/clerk/activate', '/devices', '/me/preferences', '/me/express-guide'].includes(pathname);
   // Reserve the new identity only as a query key. The activation handler still
   // creates it after checking the subject, email conflicts and consent.
   const signup = !loaded.users.length && activation;
@@ -3376,6 +3455,14 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   if (pathname === '/files' && (actor.role !== 'client' || loaded.user_role_memberships.some(row => row.user_id === clientId && row.role !== 'client'))) return null;
   await readClientHomeGraph(graph, [clientId]);
   const ownOrders = loaded.orders.map(row => row.id);
+  if (draft) {
+    // Automatic selection compares every printer. An explicit selection
+    // checks just that printer with the same market and workload policies.
+    const selectedSupplier = typeof body?.supplierId === 'string' && sqlReadText(body.supplierId);
+    await readPrinterMarket(database, graph, [clientId], true, { selectedSupplier });
+    await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
+    await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
+  }
   if (!profileSave) {
     let cartId = pathname.startsWith('/me/carts/') ? pathname.split('/')[3] : body?.cartId == null ? null : String(body.cartId);
     try { if (pathname.startsWith('/me/carts/')) cartId = decodeURIComponent(cartId); } catch { cartId = null; }
@@ -3452,6 +3539,12 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   const strings = new Set(loaded.files.map(row => row.file_id));
   const collect = value => { if (typeof value === 'string' && !value.includes('\0')) strings.add(value); else if (value && typeof value === 'object') for (const child of Object.values(value)) collect(child); };
   collect(body); collect(loaded.client_cart_lines); collect(loaded.sample_batch_drafts);
+  if (preview || draft) {
+    await read('files', 'WHERE file_id=ANY($1::text[])', [[...strings]]);
+    for (const row of loaded.files) for (const job of row.data?.colourAnalyses || []) {
+      if (job.outputFileId) strings.add(job.outputFileId);
+    }
+  }
   await read('files', `WHERE file_id=ANY($1::text[]) OR (owner_id=$2 AND (data ? 'savedAt' OR data ? 'saveToMyFilesRequestedAt'))
     OR file_id IN (SELECT file_id FROM file_references WHERE reference_type='order' AND reference_id=ANY($3::text[]))`, [[...strings], clientId, ownOrders]);
   await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
@@ -3496,7 +3589,7 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   // Reward issuance needs shared monthly/referral budgets. Keep that rare,
   // unproved money graph on the complete writer, rather than approximate it.
   const progress = testerProgress(store, clientId);
-  if (pathname.endsWith('/lines') && foundingTesterEligible(store, clientId)
+  if ((draft || pathname.endsWith('/lines')) && foundingTesterEligible(store, clientId)
     && !store.foundingTesters.find(row => row.clientId === clientId)?.awardedAt
     && !progress.missions.added && progress.completedCount === 4) return null;
   return bindClientSaveScope(store, { clientId, supplierProfileSave, signupId: signup?.id,
@@ -5114,9 +5207,10 @@ export async function saveStore(database, store, { tables: only, finalSave = fal
   const currentRows = rowsFromStore(store);
   const baselineRows = store[BASELINE] || Object.fromEntries(TABLES.map(({ name }) => [name, []]));
   const PER_PARENT_POSITIONED = new Set(['order_basket_groups', 'order_payments', 'payout_milestones', 'file_references']);
-  const scope = clientSaveScope(store);
+  const scope = clientSaveScope(store) || orderWriteScopes.get(store);
   if (scope) {
     for (const table of TABLES) {
+      if (scope.partial && !scope.partial.has(table.name)) continue;
       if (!table.columns.includes('position')) continue;
       const raw = rowMap(scope.rawRows[table.name], table);
       const before = rowMap(baselineRows[table.name], table);
@@ -5206,7 +5300,10 @@ export async function saveStore(database, store, { tables: only, finalSave = fal
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (!only && completeTransaction && completeTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
+  // The order writer includes every productionHoursSynchronized input (even
+  // listing starters), but must not claim the rest of the store is complete.
+  const normalizationTransaction = completeTransaction || orderWriteScopes.get(store)?.normalizationToken;
+  if (!only && normalizationTransaction && normalizationTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
     await database.query(`UPDATE store_production_normalization SET dirty=false WHERE singleton AND dirty`);
   }
   // A terminal HTTP save still runs the entire diff and all database checks.

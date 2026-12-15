@@ -19,7 +19,7 @@ import { fixture as committedOrderFixture } from '../tests/fixtures/reschedule.j
 
 export const database = createDatabase(process.env);
 const pad = n => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
-export async function fixture() {
+export async function fixture(configure) {
   await resetDatabase(database, 'TRUNCATE users, platform_settings RESTART IDENTITY CASCADE');
   await seedReferenceData(database);
   const at = new Date().toISOString();
@@ -61,6 +61,7 @@ export async function fixture() {
     }
     for (let i = 0; i < 1133; i++) store.files.push({ ...ex.files[0], fileId: `perf_art_${i}`, ownerId: `perf_client_${i % 85}`, purpose: 'artwork', objectKey: `private/perf_art_${i}`, originalFilename: `artwork-${i}-${pad(40)}.pdf`, savedAt: at, note: pad(500) });
     for (let i = 0; i < 689; i++) store.deviceTokens.push({ id: `perf_device_${i}`, userId: `perf_client_${i % 85}`, token: `tok_${i}_${pad(150)}`, platform: 'android', createdAt: at, updatedAt: at });
+    configure?.(store);
     await saveStore(database, store);
   });
   const users = `(ARRAY(SELECT id FROM users ORDER BY id))`;
@@ -83,18 +84,18 @@ export function token(subject) {
   return `${payload}.${crypto.sign('RSA-SHA256', Buffer.from(payload), privateKey).toString('base64url')}`;
 }
 async function freePort() { const s = net.createServer(); s.listen(0, '127.0.0.1'); await once(s, 'listening'); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
-export async function startApi({ cwd, clerkHandler } = {}) {
+export async function startApi({ cwd, clerkHandler, storageHandler, env = {} } = {}) {
   const port = Number(process.env.PERF_PORT) || await freePort();
   const clerk = http.createServer(clerkHandler || ((req, res) => { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"errors":[{"code":"not_found"}]}'); }));
   clerk.listen(0, '127.0.0.1'); await once(clerk, 'listening');
-  const storage = http.createServer((req, res) => { res.writeHead(req.method === 'HEAD' ? 200 : 404, { 'Content-Length': req.method === 'HEAD' ? '100' : '0', ETag: 'benchmark' }); res.end(); });
+  const storage = http.createServer(storageHandler || ((req, res) => { res.writeHead(req.method === 'HEAD' ? 200 : 404, { 'Content-Length': req.method === 'HEAD' ? '100' : '0', ETag: 'benchmark' }); res.end(); }));
   storage.listen(0, '127.0.0.1'); await once(storage, 'listening');
   const hook = `import { registerHooks } from 'node:module'; import { execFileSync } from 'node:child_process'; import { fileURLToPath } from 'node:url'; import { relative } from 'node:path';
     registerHooks({load(url, context, next) { if (!url.startsWith('file:')) return next(url,context);
       const path = relative(process.cwd(), fileURLToPath(url)); if (!path.startsWith('src/') || !path.endsWith('.js')) return next(url,context);
       return {format:'module',source:execFileSync('git', ['show', process.env.PERF_SERVER_REF + ':' + path], {encoding:'utf8'}),shortCircuit:true}; }});`;
   const args = [...(process.env.PERF_SERVER_REF ? ['--import', `data:text/javascript,${encodeURIComponent(hook)}`] : []), 'src/server.js'];
-  const child = spawn(process.execPath, args, { cwd, env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', CLERK_SECRET_KEY: 'test-only-placeholder', CLERK_ISSUER: issuer, CLERK_AUTHORIZED_PARTIES: party, CLERK_JWT_KEY: publicKey.export({ type: 'spki', format: 'pem' }), CLERK_API_URL: `http://127.0.0.1:${clerk.address().port}`, GRIDGO_PUSH_TOKEN_CHECK_INTERVAL_MS: '0', GRIDGO_FCM_SERVICE_ACCOUNT_FILE: '', GRIDGO_APNS_KEY_FILE: '',
+  const child = spawn(process.execPath, args, { cwd, env: { ...process.env, ...env, PORT: String(port), HOST: '127.0.0.1', NODE_ENV: 'test', CLERK_SECRET_KEY: 'test-only-placeholder', CLERK_ISSUER: issuer, CLERK_AUTHORIZED_PARTIES: party, CLERK_JWT_KEY: publicKey.export({ type: 'spki', format: 'pem' }), CLERK_API_URL: `http://127.0.0.1:${clerk.address().port}`, GRIDGO_PUSH_TOKEN_CHECK_INTERVAL_MS: '0', GRIDGO_FCM_SERVICE_ACCOUNT_FILE: '', GRIDGO_APNS_KEY_FILE: '',
     MINIO_ENDPOINT: `http://127.0.0.1:${storage.address().port}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid', MINIO_ACCESS_KEY: 'benchmark', MINIO_SECRET_KEY: 'benchmark-test-only', MINIO_BUCKET: 'benchmark' }, stdio: ['ignore', 'pipe', 'pipe'] });
   const api = { port, child, output: '', lines: [] };
   const onData = chunk => { api.output += chunk; for (const l of String(chunk).split('\n')) if (l.startsWith('[gridgo-api]')) api.lines.push(l); };

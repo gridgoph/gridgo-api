@@ -51,6 +51,9 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
     let uuid=0;const bytes=new Map();
     crypto.randomUUID = () => '00000000-0000-4000-8000-'+String(++uuid).padStart(12,'0');
     crypto.randomBytes = n => { const out=Buffer.alloc(n); const next=(bytes.get(n)||0)+1;bytes.set(n,next);out.writeUInt32BE(next,n-4); return out; };
+    // Express pickup codes also enter the persisted order snapshot.
+    const originalInt = crypto.randomInt;
+    crypto.randomInt = (...args) => args.at(-1) === 1000000 ? 123456 : originalInt(...args);
     syncBuiltinESMExports();
     registerHooks({ load(url, context, next) {
       const path=url.startsWith('file:') ? relative(process.cwd(),fileURLToPath(url)) : '';
@@ -58,6 +61,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       if(url.endsWith('/src/server.js')) {
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
+        ${full ? `source=source.replace('await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))', 'await load()');` : ''}
         ${legacyRouteScope ? `source=source
           .replace('&& isClientSavePath(req.method, pathname);', '&& isClientSavePath(req.method, pathname) && !["/me", "/me/supplier-profile"].includes(pathname);')
           .replace('await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname))', 'await load()');` : ''}
