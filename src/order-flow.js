@@ -184,7 +184,7 @@ function expectVersion(row, body, at) {
 }
 
 function recheck(ctx, row) {
-  const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, ctx.one);
+  const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, ctx.one || row.customListing);
   if (row.oneOrderFlow && !job.listings.some(r => r.item.id === row.selection.itemId
     && r.item.version === row.listingVersion)) fail('order_flow_changed');
   if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== (row.oneOrderFlow ? row.job.service.express : row.express)) fail('order_flow_changed');
@@ -217,12 +217,17 @@ function submit(ctx) {
   }
   const { serviceId, fileIds, specs, quantity } = body;
   const input = { serviceId, fileIds, specs, quantity, artworkLinks: probedLinks(ctx, body.artworkLinks ?? []) };
-  const job = prepareJob(store, client, ctx.one ? { ...body, ...input } : input, at, ctx.one);
-  if (ctx.one) {
+  const admin = body.target === 'admin';
+  // Only new listing-backed Admin requests use the Preview catalogue.
+  // Keep the existing Admin assignment, offer and payment lifecycle.
+  const customListing = admin && enabled(store, true) && typeof serviceId === 'string' && serviceId.startsWith('listing_');
+  const preview = ctx.one || customListing;
+  const job = prepareJob(store, client, preview ? { ...body, ...input } : input, at, preview);
+  if (customListing && job.job.measurement) job.job.measurement.unit = job.print.measureUnit;
+  if (preview) {
     for (const key of ['specialInstructions', 'measurement', 'sizeOverrideFileIds', 'sizeCounts'])
       if (job.job[key] != null) input[key] = job.job[key];
   }
-  const admin = body.target === 'admin';
   if (!ctx.one && !admin && body.target !== 'shop') fail('invalid_target', 400);
   if (admin !== job.limit.isBigOrder) fail('order_flow_target_changed');
   if (admin) prepareFlowPreview(store, job);
@@ -244,6 +249,7 @@ function submit(ctx) {
     expiresAt: plus(at, fixed ? shopMoneySettings(store.settings).acceptanceSeconds * 1000 : quoteValidityDays(store.settings) * 86400000),
     ...(old ? { replaces: old.id } : {}),
     ...(admin ? { bigOrder: newBigOrder(job.limit.triggers, at) } : {}),
+    ...(customListing ? { customListing: true } : {}),
     ...(priced ? { original: facts(priced), shopPayMinor: priced.shopPayMinor } : {}),
   };
   if (ctx.one) {
@@ -518,12 +524,10 @@ function checkout(ctx, row) {
     Object.assign(store, original);
   }
   const order = store.orders.find(o => o.id === result.order.id);
-  if (row.oneOrderFlow) {
-    order.oneOrderFlow = true;
-    if (resultQuote.quote.priceChange) row.acceptedPriceChange = {
-      ...resultQuote.quote.priceChange, acceptedTotalMinor: body.acceptedTotalMinor, quoteId: body.quoteId, at,
-    };
-  }
+  if (row.oneOrderFlow || row.customListing) order.oneOrderFlow = true;
+  if (row.oneOrderFlow && resultQuote.quote.priceChange) row.acceptedPriceChange = {
+    ...resultQuote.quote.priceChange, acceptedTotalMinor: body.acceptedTotalMinor, quoteId: body.quoteId, at,
+  };
   if (order.totalMinor !== (row.oneOrderFlow ? payment.totalMinor : row.offerMinor) || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
       || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');
