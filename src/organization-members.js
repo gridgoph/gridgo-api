@@ -1,3 +1,6 @@
+import { issueMemberCard, scanMemberCard } from './member-cards.js';
+import { changeLogo, logoReview } from './organization-logo.js';
+import { organizationDiscount } from './organization-money.js';
 import { randomBytes } from 'node:crypto';
 import { identityHasMembership } from './authorization-context.js';
 import { requestClientKey, tooManyRequests } from './support-rate-limit.js';
@@ -5,7 +8,11 @@ import { verifiedIdentities } from './shop-team.js';
 import { sameReviewData } from './review-data.js';
 import { activeOrderSql } from './order-removal.js';
 import { sumMinor } from './refund-policy.js';
-import { memberFail as fail, memberEvent, manilaDay, schoolYear, termFromCode, partnerFor, perkSettingFor, activePerk, usablePerk, perkUses, perkSpentMinor, perkLabel, perkOffer, membershipLive } from './member-perks.js';
+import {
+  memberFail as fail, memberEvent, schoolYear, termFromCode, partnerFor, perkSettingFor, activePerk,
+  usablePerk, membershipPerk, monthlyTerms, monthlyPerkFor, liveMonthlyPerk, usedCount, perkTerms, logoFor,
+  perkSpentMinor, perkLabel, perkOffer, membershipLive,
+} from './member-perks.js';
 import { checkMemberList, saveMemberList, listOpenEntries, removeEntry, closeOrganizationEntries, closeClientEntries, matchEntries, matchedEntries, parseMemberSince, sweepMemberList } from './member-list.js';
 import { routeOrganizationEvents, eventSummaries } from './organization-events.js';
 
@@ -17,8 +24,8 @@ const BENEFITS = ['badge', 'jointPromos', 'boothSupport'];
 
 const CLIENT = /^\/me\/memberships(?:\/|$)/;
 const OFFICER = /^\/me\/organization\/(members|partnership|events)(?:\/|$)/;
-const STAFF = /^\/ops\/(?:member-perk|organization-partners)(?:\/|$)/;
-export const isMemberRoute = path => CLIENT.test(path) || OFFICER.test(path) || STAFF.test(path);
+const STAFF = /^\/ops\/(?:member-perk|organization-partners|organization-discount)(?:\/|$)/;
+export const isMemberRoute = path => path === '/staff/member-cards/scan' || CLIENT.test(path) || OFFICER.test(path) || STAFF.test(path);
 /** The only two writes that need the caller's Clerk-verified addresses. */
 export const needsVerifiedAddresses = path => path === '/me/memberships/matches' || /^\/me\/memberships\/matches\/[^/]+\/confirm$/.test(path);
 
@@ -32,23 +39,23 @@ const bump = (row, at) => { row.version += 1; row.updatedAt = at; };
 
 /** The perk on one membership as its own member sees it. Budget figures stay with GRIDGO. */
 function memberPerkView(store, row, at) {
-  const perk = activePerk(store, row.organizationUserId, at);
-  const used = perkUses(store, row).length, totalSavedMinor = sumMinor((store.memberPerkUses || [])
+  const perk = membershipPerk(store, row, at);
+  const used = usedCount(store, row, at), totalSavedMinor = sumMinor((store.memberPerkUses || [])
     .filter(use => use.membershipId === row.id && use.status === 'confirmed').map(use => use.amountMinor));
   if (!perk || !partnerFor(store, row.organizationUserId)) return { perk: null, totalSavedMinor };
   const usable = usablePerk(store, row, at);
-  return { totalSavedMinor, perk: { amountMinor: perk.amountMinor, maxOrdersPerTerm: perk.maxOrdersPerTerm, used, left: Math.max(0, perk.maxOrdersPerTerm - used),
+  return { totalSavedMinor, perk: { ...perkTerms(perk), used, left: Math.max(0, (perk.maxOrdersPerMonth ?? perk.maxOrdersPerTerm) - used),
     validUntil: Date.parse(perk.endsAt) < Date.parse(row.termEndsAt) ? perk.endsAt : row.termEndsAt,
     available: Boolean(usable && usable.remainingBudgetMinor > 0), fundedBy: 'GRIDGO' } };
 }
 function ownMembership(store, row, at) {
-  return { id: row.id, label: perkLabel(store, row.organizationUserId), organizationName: (store.organizationAccounts || [])
+  return { id: row.id, logoFileId: logoFor(store, row.organizationUserId), label: perkLabel(store, row.organizationUserId), organizationName: (store.organizationAccounts || [])
     .find(account => account.userId === row.organizationUserId)?.name || null, partner: Boolean(partnerFor(store, row.organizationUserId)),
   status: statusAt(row, at), memberSince: row.memberSince, term: publicTerm(row.term), termsCount: termsCount(row),
   requestedAt: row.requestedAt, ...(row.status === 'removed' ? { removedReason: row.data.removedReason || null } : {}), ...memberPerkView(store, row, at) };
 }
 function publicMatch(store, entry, at) {
-  return { id: entry.id, label: perkLabel(store, entry.organization_user_id), organizationName: (store.organizationAccounts || [])
+  return { id: entry.id, logoFileId: logoFor(store, entry.organization_user_id), label: perkLabel(store, entry.organization_user_id), organizationName: (store.organizationAccounts || [])
     .find(account => account.userId === entry.organization_user_id)?.name || null, memberSince: entry.member_since, term: publicTerm(entry.term),
   expiresAt: entry.expires_at, perk: perkOffer(store, entry.organization_user_id, at) };
 }
@@ -93,6 +100,11 @@ async function inviteFor(store, database, user, token, at) {
 
 /** The single way a person becomes a member: an officer's approval or their own list confirmation. */
 function activate(store, row, { memberSince, term, by, at }) {
+  // A partner setting alone cannot switch an existing fixed-perk membership.
+  const firstMembership = !termsCount(row);
+  if ((firstMembership || row.data.monthlyPerkTerm) && liveMonthlyPerk(partnerFor(store, row.organizationUserId), at)) {
+    row.data.monthlyPerkTerm = term.code;
+  }
   const terms = (row.data.terms || []).filter(entry => entry.term !== term.code);
   Object.assign(row, { status: 'active', memberSince, term: term.code, termEndsAt: term.endsAt,
     data: { ...row.data, removedReason: null, terms: [...terms, { term: term.code, approvedAt: at, approvedBy: by }] } });
@@ -103,12 +115,23 @@ function removeMembership(row, removedReason, at, by) {
   bump(row, at);
 }
 
+function memberCard(store, row, at) {
+  const { label, logoFileId, status, perk, organizationName } = ownMembership(store, row, at);
+  return { membershipId: row.id, name: usersName(store, row.clientId), label, organizationName, logoFileId, status, perk };
+}
+
 async function routeClient({ req, path, store, user, input, database, at, id, clerk }) {
   const result = (body, status = 200, mutated = true) => ({ status, body, mutated });
   const own = membershipId => {
     const row = (store.organizationMemberships || []).find(item => item.id === membershipId && item.clientId === user.id);
     return row || fail(404, 'membership_not_found');
   };
+  const card = /^\/me\/memberships\/([^/]+)\/card$/.exec(path);
+  if (card && req.method === 'POST') {
+    const row = own(card[1]);
+    const qr = await issueMemberCard(store, database, row, at);
+    return result({ serverTime: at, card: { ...memberCard(store, row, at), ...qr } }, 200, false);
+  }
   if (path === '/me/memberships' && req.method === 'GET') return result(await clientBody(store, database, user, at), 200, false);
   if (path === '/me/memberships/preview' && req.method === 'POST') {
     const body = await input(), limited = await joinAttempt(database, req, user.id, at);
@@ -116,7 +139,7 @@ async function routeClient({ req, path, store, user, input, database, at, id, cl
     const link = await inviteFor(store, database, user, body.token, at);
     if (!link) return joinFailure(database, user.id, at);
     const existing = rowsFor(store, link.organization_user_id).find(row => row.clientId === user.id);
-    return result({ invite: { label: perkLabel(store, link.organization_user_id), organizationName: (store.organizationAccounts || [])
+    return result({ invite: { logoFileId: logoFor(store, link.organization_user_id), label: perkLabel(store, link.organization_user_id), organizationName: (store.organizationAccounts || [])
       .find(account => account.userId === link.organization_user_id)?.name || null, term: publicTerm(link.term),
     perk: perkOffer(store, link.organization_user_id, at), membershipStatus: existing ? statusAt(existing, at) : null } }, 200, false);
   }
@@ -207,10 +230,10 @@ async function orderCounts(database, organizationUserId, at) {
   return new Map(rows.map(row => [row.id, row.count]));
 }
 function officerMember(store, row, counts, at) {
-  const perk = activePerk(store, row.organizationUserId, at);
+  const perk = membershipPerk(store, row, at);
   return { id: row.id, name: usersName(store, row.clientId), status: statusAt(row, at), memberSince: row.memberSince, source: row.source,
     term: publicTerm(row.term), termsCount: termsCount(row), requestedAt: row.requestedAt, version: row.version,
-    ordersThisTerm: counts.get(row.id) ?? 0, perksUsed: perkUses(store, row).length, perksPerTerm: perk?.maxOrdersPerTerm ?? null };
+    ordersThisTerm: counts.get(row.id) ?? 0, perksUsed: usedCount(store, row, at), perksPerTerm: perk?.maxOrdersPerTerm ?? null, ...(perk?.maxOrdersPerMonth ? { perksPerMonth: perk.maxOrdersPerMonth } : {}) };
 }
 async function results(store, database, organizationUserId, at) {
   const counts = await orderCounts(database, organizationUserId, at), term = schoolYear(at);
@@ -238,15 +261,23 @@ async function routeOfficer({ req, url, path, store, user, input, database, at, 
   const versioned = (row, body) => { if (row.version !== body.expectedVersion) fail(409, 'membership_stale', undefined, { currentVersion: row.version }); };
 
   if (path.startsWith('/me/organization/events')) return routeOrganizationEvents({ req, url, path, store, user, input, database, at, id, now });
+  if (path === '/me/organization/partnership/logo' && req.method === 'PUT') {
+    changeLogo(store, partner, await input(), { user, at, id });
+    return result({ ...logoReview(partner), version: partner.version });
+  }
   if (path === '/me/organization/partnership' && req.method === 'GET') {
-    const perk = activePerk(store, user.id, at);
+    const perk = liveMonthlyPerk(partner, at) ?? activePerk(store, user.id, at)
+      ?? monthlyPerkFor(partner) ?? perkSettingFor(store, user.id);
+    const live = Boolean(perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at));
     return result({ partnership: { label: partner.label, partnerSince: partner.partnerSince, benefits: Object.fromEntries(BENEFITS.map(key => [key, partner.data.benefits?.[key] === true])),
-      perk: perk ? { amountMinor: perk.amountMinor, maxOrdersPerTerm: perk.maxOrdersPerTerm, endsAt: perk.endsAt, setBy: 'GRIDGO', editable: false } : null,
+      ...logoReview(partner), version: partner.version, printingDiscount: organizationDiscount(store.settings),
+      perkStatus: { live, endsAt: perk?.endsAt ?? null },
+      perk: live ? { ...perkTerms(perk), endsAt: perk.endsAt, setBy: 'GRIDGO', editable: false } : null,
       results: await results(store, database, user.id, at), events: await eventSummaries(database, store, user.id) } }, 200, false);
   }
   if (path === `${base}/summary` && req.method === 'GET') {
     const rows = rowsFor(store, user.id);
-    return result({ label: partner.label, term: publicTerm(term.code), memberCount: liveMemberships(store, user.id, at).length,
+    return result({ label: partner.label, logoFileId: partner.data.logoFileId ?? null, term: publicTerm(term.code), memberCount: liveMemberships(store, user.id, at).length,
       requestCount: rows.filter(row => row.status === 'pending').length, expiredCount: rows.filter(row => statusAt(row, at) === 'expired').length }, 200, false);
   }
   if (path === `${base}/invite` && ['GET', 'POST'].includes(req.method)) {
@@ -366,12 +397,13 @@ async function routeOfficer({ req, url, path, store, user, input, database, at, 
   fail(404, 'not_found');
 }
 
-function perkInput(body, at) {
+function perkInput(body, at, monthly = false) {
   const integer = (key, min, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(body[key]) && body[key] >= min && body[key] <= max ? body[key] : fail(400, 'invalid_member_perk', undefined, { field: key });
   if (typeof body.enabled !== 'boolean') fail(400, 'invalid_member_perk', undefined, { field: 'enabled' });
   const ends = typeof body.endsAt === 'string' && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(body.endsAt) ? Date.parse(body.endsAt) : NaN;
   if (!Number.isFinite(ends) || body.enabled && ends <= Date.parse(at)) fail(400, 'invalid_member_perk', undefined, { field: 'endsAt' });
-  return { enabled: body.enabled, amountMinor: integer('amountMinor', 1), maxOrdersPerTerm: integer('maxOrdersPerTerm', 1, 1000),
+  if (monthly && (body.rateBps !== monthlyTerms.rateBps || body.maxOrdersPerMonth !== monthlyTerms.maxOrdersPerMonth)) fail(400, 'invalid_member_perk');
+  return { enabled: body.enabled, ...(monthly ? monthlyTerms : { amountMinor: integer('amountMinor', 1), maxOrdersPerTerm: integer('maxOrdersPerTerm', 1, 1000) }),
     endsAt: new Date(ends).toISOString(), budgetCapMinor: integer('budgetCapMinor', 1) };
 }
 const reasonText = body => typeof body.reason === 'string' && body.reason.trim() && body.reason.length <= 2000 ? body.reason.trim() : fail(400, 'reason_required');
@@ -388,13 +420,19 @@ async function routeStaff({ req, path, store, user, input, database, at, id }) {
   const standard = () => store.memberPerkSettings.find(row => row.id === 'standard');
   // A review-only desk may read configuration without identifying its real editor.
   const deskPerk = row => row && { ...publicPerk(row), updatedBy: store.users.some(person => person.id === row.updatedBy) ? row.updatedBy : null };
-  const partnerView = async row => ({ userId: row.userId, organizationName: (store.organizationAccounts || []).find(account => account.userId === row.userId)?.name || null,
-    label: row.label, status: row.status, live: Boolean(partnerFor(store, row.userId)), partnerSince: row.partnerSince, version: row.version,
-    benefits: Object.fromEntries(BENEFITS.map(key => [key, row.data.benefits?.[key] === true])),
-    perkOverride: deskPerk(store.memberPerkSettings.find(perk => perk.organizationUserId === row.userId)) ?? null,
-    perk: deskPerk(activePerk(store, row.userId, at)) ?? null, budgetUsedMinor: perkSpentMinor(store, row.userId),
-    budgetLeftMinor: perkSettingFor(store, row.userId) ? Math.max(0, perkSettingFor(store, row.userId).budgetCapMinor - perkSpentMinor(store, row.userId)) : null,
-    results: await results(store, database, row.userId, at) });
+  const partnerView = async row => {
+    const spent = perkSpentMinor(store, row.userId);
+    const fixed = perkSettingFor(store, row.userId);
+    return { userId: row.userId, organizationName: (store.organizationAccounts || []).find(account => account.userId === row.userId)?.name || null,
+      label: row.label, status: row.status, live: Boolean(partnerFor(store, row.userId)), partnerSince: row.partnerSince, version: row.version,
+      benefits: Object.fromEntries(BENEFITS.map(key => [key, row.data.benefits?.[key] === true])),
+      ...logoReview(row), monthlyPerk: monthlyPerkFor(row) ?? null,
+      monthlyBudgetLeftMinor: row.monthlyBudgetCapMinor == null ? null : Math.max(0, row.monthlyBudgetCapMinor - spent),
+      perkOverride: deskPerk(store.memberPerkSettings.find(perk => perk.organizationUserId === row.userId)) ?? null,
+      perk: deskPerk(activePerk(store, row.userId, at)) ?? null, budgetUsedMinor: spent,
+      budgetLeftMinor: fixed ? Math.max(0, fixed.budgetCapMinor - spent) : null,
+      results: await results(store, database, row.userId, at) };
+  };
   const setPerk = (key, organizationUserId, body) => {
     const why = reasonText(body), values = perkInput(body, at);
     let row = store.memberPerkSettings.find(perk => perk.id === key);
@@ -406,17 +444,51 @@ async function routeStaff({ req, path, store, user, input, database, at, id }) {
       staffBody: organizationUserId ? 'A member perk override was set.' : 'The standard member perk was set.' });
     return row;
   };
+  if (path === '/ops/organization-discount') {
+    const view = () => ({ ...organizationDiscount(store.settings), version: store.version });
+    if (req.method === 'GET') return result(view(), 200, false);
+    if (req.method !== 'PUT') fail(404, 'not_found');
+    const body = await input(), reason = reasonText(body), before = view();
+    if (body.expectedVersion !== store.version) fail(409, 'settings_version_conflict', undefined, { version: store.version });
+    if (typeof body.officialReceiptsReleased !== 'boolean' || typeof body.enabled !== 'boolean') fail(400, 'invalid_organization_discount');
+    if (body.enabled && !body.officialReceiptsReleased) fail(409, 'official_receipts_required');
+    store.settings.officialReceiptsReleased = body.officialReceiptsReleased;
+    store.settings.organizationTiersEnabled = body.enabled;
+    store.version++;
+    memberEvent(store, 'organization_discount.set', { id, at, actor: user, entityType: 'settings', entityId: 'organization_discount',
+      reason, before, after: view(), staffBody: 'Organization printing discount settings changed.' });
+    return result(view());
+  }
   if (path === '/ops/member-perk' && req.method === 'GET') return result({ standard: deskPerk(standard()) ?? null }, 200, false);
   if (path === '/ops/member-perk' && req.method === 'PUT') return result({ standard: publicPerk(setPerk('standard', null, await input())) });
   if (path === '/ops/organization-partners' && req.method === 'GET') {
     return result({ partners: await Promise.all([...store.organizationPartners].sort((a, b) => a.label.localeCompare(b.label) || a.userId.localeCompare(b.userId)).map(partnerView)) }, 200, false);
   }
-  const item = /^\/ops\/organization-partners\/([^/]+)(\/perk)?$/.exec(path);
+  const item = /^\/ops\/organization-partners\/([^/]+)(\/(?:perk|monthly-perk|logo))?$/.exec(path);
   if (!item) fail(404, 'not_found');
   const organizationUserId = decodeURIComponent(item[1]);
   let row = store.organizationPartners.find(partner => partner.userId === organizationUserId);
   if (item[2]) {
     if (!row) fail(404, 'organization_partner_not_found');
+    if (item[2] === '/logo') {
+      if (req.method !== 'PUT') fail(404, 'not_found');
+      const body = await input();
+      changeLogo(store, row, body, { user, at, id, reason: reasonText(body), decision: body.decision ?? '' });
+      return result({ partner: await partnerView(row) });
+    }
+    if (item[2] === '/monthly-perk') {
+      if (req.method !== 'PUT') fail(404, 'not_found');
+      const body = await input(), reason = reasonText(body);
+      if (body.expectedVersion !== row.version) fail(409, 'organization_partner_stale', undefined, { currentVersion: row.version });
+      const before = monthlyPerkFor(row) ?? null;
+      const { budgetCapMinor, ...terms } = perkInput(body, at, true);
+      row.monthlyBudgetCapMinor = budgetCapMinor;
+      row.data.monthlyPerk = { ...terms, version: row.version + 1 };
+      bump(row, at);
+      memberEvent(store, 'member_perk.monthly_set', { id, at, actor: user, entityType: 'organization', entityId: organizationUserId,
+        organizationUserId, reason, before, after: monthlyPerkFor(row), staffBody: 'A monthly member perk was updated.' });
+      return result({ partner: await partnerView(row) });
+    }
     if (req.method === 'PUT') { setPerk(organizationUserId, organizationUserId, await input()); return result({ partner: await partnerView(row) }); }
     if (req.method === 'DELETE') {
       const body = await input(), why = reasonText(body), perk = store.memberPerkSettings.find(setting => setting.id === organizationUserId);
@@ -465,6 +537,10 @@ export async function routeOrganizationMembers({ req, url, store, user, readBody
   };
   store.organizationMemberships ||= [];
   const args = { req, url, path, store, user, input, database, at, id, secret, now, clerk };
+  if (path === '/staff/member-cards/scan' && req.method === 'POST') {
+    const row = await scanMemberCard(store, database, user, (await input()).token, at);
+    return { status: 200, body: { card: memberCard(store, row, at) }, mutated: false };
+  }
   if (STAFF.test(path)) return routeStaff(args);
   if (!identityHasMembership(user, 'client')) fail(403, 'membership_required');
   return OFFICER.test(path) ? routeOfficer(args) : routeClient(args);

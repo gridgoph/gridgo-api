@@ -12,6 +12,24 @@ application, an organization name, nor Clerk claims grant these benefits. Approv
 is checked again at checkout and at every statement/export request. Existing order
 snapshots survive a later suspension or settings change.
 
+## Organization printing tiers
+
+Both switches default off. Operations and Super Admin can read
+`GET /ops/organization-discount` for `version`, `officialReceiptsReleased`,
+`enabled`, `status` and `tiers`. After official receipts launch, a Super Admin
+can attest to the release and enable tiers with `PUT /ops/organization-discount`
+and `{ expectedVersion, reason, officialReceiptsReleased, enabled }`. This uses
+the platform settings version and writes a before/after audit record.
+Enabling tiers without the receipt confirmation returns
+`409 official_receipts_required`. This endpoint does not issue receipts.
+
+Only an eligible organization's own printing subtotal qualifies. Apply one
+rate per shop delivery group, excluding delivery and pickup. Below PHP 5,000
+the rate is 10%, from PHP 5,000 to below PHP 10,000 it is 12%, and from
+PHP 10,000 it is 15%. The saving can never exceed the group's gross GRIDGO
+fee. Existing orders and quoted rate snapshots keep their amounts. While
+either switch is off, the existing configured flat rate applies.
+
 ## Discount and checkout
 
 `organizationDiscountRateBps` defaults to **500 (5%)**. Like the service fee, its

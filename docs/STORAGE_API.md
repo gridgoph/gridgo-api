@@ -139,6 +139,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 
 | Purpose | Upload role | Allowed detected types | Maximum |
 |---|---|---|---|
+| `organization_logo` | live partner officer | square JPEG, PNG or WebP, [review required](ORGANIZATION_MEMBERS_API.md#logo-and-partnership) | 5 MiB |
 | `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 100 MB (`99000000` bytes), DOCX 16 MiB (`16777216` bytes) |
 | `mockup` | client | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `payment_proof` | client | JPEG, PNG, WebP | 15 MiB (`15728640`) |

@@ -1,3 +1,4 @@
+import { organizationFeeMoney } from '../src/organization-money.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AT, checkoutFixture, makeCart } from './helpers/promotion-checkout.mjs';
@@ -266,4 +267,86 @@ test('legacy quote money takes the perk from the fee only and voucher money keep
   const [group] = voucherMoney([{ supplierSubtotalMinor: 1000, grossServiceFeeMinor: 450, deliveryFeeMinor: 0, memberPerkMinor: 400, organizationDiscountMinor: 0 }], 100).groups;
   assert.deepEqual([group.voucherServiceFeeMinor, group.clientServiceFeeMinor, group.memberPerkMinor, group.totalMinor], [50, 0, 400, 1000]);
   assert.equal(clientInvoice({ itemSubtotalMinor: 1000, serviceFeeMinor: 50, grossServiceFeeMinor: 450, serviceFeeRateBps: 4500, lines: [], memberPerk: { useId: 'x', organizationUserId: 'org', label: 'L', amountMinor: 400 } }).memberPerk.useId, undefined);
+});
+
+function monthlySetup(options) {
+  const { store } = setup(options);
+  const row = store.organizationMemberships[0];
+  row.data.monthlyPerkTerm = row.term;
+  const perk = { enabled: true, endsAt: '2027-01-01T00:00:00Z', version: 1 };
+  store.organizationPartners[0].monthlyBudgetCapMinor = 100000;
+  store.organizationPartners[0].data.monthlyPerk = perk;
+  return { store, row, perk };
+}
+
+test('monthly perk is rounded once, excludes delivery, respects the fee ceiling and the full remaining budget', () => {
+  const { store, row, perk } = monthlySetup();
+  const quote = (fee, at = AT) => selectMemberPerk(store, 'client', [
+    { supplierSubtotalMinor: 1005, grossServiceFeeMinor: fee, deliveryFeeMinor: 5000 },
+  ], at);
+  assert.equal(quote(450).amountMinor, 146);
+  assert.equal(quote(50).amountMinor, 50);
+  assert.equal(quote(0), null);
+  store.organizationPartners[0].monthlyBudgetCapMinor = 145;
+  assert.equal(quote(450), null);
+  store.organizationPartners[0].monthlyBudgetCapMinor = 100000;
+  for (let i = 0; i < 4; i++) store.memberPerkUses.push({ membershipId: row.id, organizationUserId: 'org',
+    term: row.term, amountMinor: 146, status: i ? 'confirmed' : 'reserved', data: { month: '2026-10' } });
+  assert.equal(quote(450, '2026-10-31T15:59:59Z'), null);
+  assert.equal(quote(450, '2026-10-31T16:00:00Z').useNumber, 1);
+  store.memberPerkUses[0].status = 'returned';
+  assert.equal(quote(450).useNumber, 4);
+  assert.equal(quote(450, perk.endsAt), null);
+  perk.enabled = false;
+  assert.equal(quote(450), null);
+});
+
+test('monthly perk compares voucher and member discounts, honors Change and protects shop and rider payouts', async () => {
+  const { store, row } = monthlySetup({ voucher: true });
+  for (const voucher of store.vouchers) Object.assign(voucher, { valueMinor: 300, data: {}, promotionKind: null });
+  for (const campaign of store.voucherCampaigns) campaign.coversOrderTotal = false;
+  const { call, path } = await makeCart(store, [5, 2]);
+  const quote = async () => (await call('GET', path)).body.cart.clientQuote;
+  const initial = await quote();
+  assert.deepEqual([initial.memberPerkMinor, initial.voucherDiscountMinor, initial.memberPerk.left], [1015, 0, 4]);
+  assert.doesNotMatch(JSON.stringify(initial), /budget|organizationUserId/);
+  await call('POST', path + '/voucher', { voucherId: store.vouchers[0].id });
+  assert.deepEqual([(await quote()).memberPerkMinor, (await quote()).voucherDiscountMinor], [0, 300]);
+  await call('PUT', path + '/member-perk', { membershipId: row.id });
+  assert.equal((await quote()).voucherDiscountMinor, 0);
+  await call('DELETE', path + '/member-perk');
+  for (const voucher of store.vouchers) voucher.valueMinor = 2000;
+  assert.equal((await quote()).memberPerkMinor, 0);
+  await call('PUT', path + '/member-perk', { membershipId: row.id });
+  await call('POST', path + '/checkout', pay);
+  const orders = lastOrders(store, 2);
+  assert.equal(sumMinor(orders.map(order => order.memberPerkMinor)), 1015);
+  assert.equal(store.memberPerkUses.length, 1);
+  assert.equal(store.memberPerkUses[0].data.month, '2026-10');
+  const plain = checkoutFixture(); plain.vouchers = [];
+  const baseline = await makeCart(plain, [5, 2]);
+  await baseline.call('POST', baseline.path + '/checkout', pay);
+  for (const [i, order] of orders.entries()) {
+    assert.equal(order.voucherDiscountMinor || 0, 0);
+    for (const key of ['supplierSubtotalMinor', 'riderPayoutMinor', 'deliveryFeeMinor', 'supplierPlatformPayoutMinor']) {
+      assert.equal(order[key], lastOrders(plain, 2)[i][key]);
+    }
+  }
+});
+
+test('tier thresholds use the approved organization printing subtotal and leave the flat discount until both switches are on', () => {
+  const settings = checkoutFixture().settings;
+  const fee = (amount, eligible = true) => organizationFeeMoney(amount, settings, eligible);
+  assert.equal(fee(1000000).organizationDiscountRateBps, 500);
+  settings.organizationTiersEnabled = true;
+  assert.equal(fee(1000000).organizationDiscountRateBps, 500);
+  settings.officialReceiptsReleased = true;
+  for (const [subtotal, rate] of [[499999, 1000], [500000, 1200], [999999, 1200], [1000000, 1500]]) {
+    const money = fee(subtotal);
+    assert.equal(money.organizationDiscountRateBps, rate);
+    assert.equal(money.serviceFeeMinor + money.organizationDiscountMinor, money.grossServiceFeeMinor);
+    assert.equal(fee(subtotal, false).organizationDiscountMinor, 0);
+  }
+  settings.serviceFeeSchedule = { version: 1, rateBps: 500 };
+  assert.equal(fee(1000000).serviceFeeMinor, 0);
 });

@@ -5,8 +5,98 @@ accounts and officers ([ORGANIZATION_ACCOUNTS_API](ORGANIZATION_ACCOUNTS_API.md)
 the organization discount and statements ([ORGANIZATION_MONEY_API](ORGANIZATION_MONEY_API.md))
 and voucher arithmetic ([VOUCHERS_API](VOUCHERS_API.md)).
 
-Official receipts, text messages and kiosk work are out of scope. Money fields are
+Receipt issuance, text messages and kiosk work are out of scope. Money fields are
 integer centavos. All routes answer `Cache-Control: private, no-store`.
+
+## Partner features and rollout
+
+Apply migration `1797290000000_partner_members` before deploying this API.
+No partner, perk, receipt release or tier switch is created by migration or
+seed. Keep the monthly program and tiers off during the app rollout. Older
+servers can omit new fields or return `404` on the new routes. Clients should
+hide unavailable controls and continue using existing checkout totals.
+
+### Logo and Partnership
+
+1. A live partner officer uploads a square image with `POST /files` and
+   `purpose=organization_logo`. The server accepts single-frame JPEG, WebP or
+   PNG up to 5 MiB and 16,777,216 pixels. It stores a metadata-free WebP up to
+   512 pixels square. Invalid images return `422 invalid_organization_logo`.
+2. Send `{ fileId, expectedVersion }` to `PUT /me/organization/partnership/logo`
+   using `partnership.version`. The officer and staff see `logoReview` with
+   `status`, `fileId`, `submittedAt`, and the decision time and rejection reason
+   once applicable. A replacement keeps the approved image visible until approval.
+3. The dashboard reads the existing partner list or detail. A Super Admin sends
+   `{ fileId, expectedVersion, decision, reason }` to
+   `PUT /ops/organization-partners/:userId/logo`. Use `approved` or `rejected`.
+   The partner version protects both submission and review. A stale write returns
+   `409 organization_partner_stale`. Both actions write an audit record.
+4. Resolve an approved `logoFileId` through authenticated
+   `GET /files/:fileId/download-url`. It appears on the officer's organization
+   in `/auth/me/client` and `/me/organization`, the member summary, Partnership,
+   membership lists, join previews, cards, checkout choices and staff organization
+   and business approval details. Render initials on a coloured tile when absent.
+   Pending images stay with the owner and reviewers. Suspending approval or ending
+   the partnership stops officer uploads and new member download links. Previously
+   signed links expire normally.
+
+The officer reads `partnership.perkStatus` with `live` and `endsAt`,
+the active `perk` and `printingDiscount.status` (`starting_soon` or `live`).
+The [printing tiers](ORGANIZATION_MONEY_API.md#organization-printing-tiers)
+have a separate receipts gate.
+
+### Personal member card
+
+`POST /me/memberships/:id/card` returns `{ serverTime, card }`. The owner
+must be an active member of a live partner. The card contains `name`,
+`membershipId`, `organizationName`, `label`, `logoFileId`, `status`, `perk`,
+`token` and `expiresAt`. Encode only the opaque token in the QR. Refresh by
+the expiry time, at most 60 seconds after issue. Refresh replaces the code.
+
+Send `{ token }` to `POST /staff/member-cards/scan` as the owning officer
+or an active staff member with the configured role code `booth_staff`
+and selected role `staff`. Provision this role through the existing staff
+desk without handout permission. The first valid scan consumes the code and
+returns current `{ card }` details without the token or expiry. Expired,
+replaced, used, out-of-scope or inactive cards return `404 member_card_invalid`.
+A screenshot can still be presented before the first scan or expiry. The
+server keeps only the token hash. Scanning spends no perk use.
+
+### Monthly percentage perk
+
+Super Admin uses `PUT /ops/organization-partners/:userId/monthly-perk`
+with `{ enabled, rateBps: 1000, maxOrdersPerMonth: 4, endsAt, budgetCapMinor,
+expectedVersion, reason }` and the current partner version. The dashboard
+reads `monthlyPerk`, `monthlyBudgetLeftMinor` and cumulative `budgetUsedMinor`.
+The member and officer see the percentage, limit and validity. Only staff
+receive the budget. The existing fixed standard and overrides remain available.
+Saving disabled settings leaves enrollment and fixed perks unchanged. Only
+first-time approvals or list confirmations while the monthly program is live
+start a monthly membership. Existing fixed memberships keep their term limit
+and voucher rules, including on renewal. This release has no automatic cutover.
+
+The monthly program takes 10% of the printing subtotal plus gross service fee,
+rounded half up once across the checkout. Fulfillment is excluded. Savings
+are capped at the gross fee and split by fee using largest remainders. The
+entire saving must fit the organization's remaining budget. A basket spends
+one use. Reserved and confirmed uses count in the month of placement, starting
+at midnight on the first in Asia/Manila. Returned uses free their original
+month and budget. Orders and invoices retain their original amounts.
+
+Monthly perks never stack with vouchers or the organization discount.
+The server selects the highest usable perk and compares it with other savings.
+A tie keeps the use. `clientQuote.memberPerkChoices` lists available memberships
+with amounts. Monthly choices include `rateBps`, `maxOrdersPerMonth` and
+`left` before placing the order. Use `PUT /me/carts/:id/member-perk` with
+`{ membershipId }` to change the choice or `DELETE` to restore automatic
+selection. Picking a monthly perk releases a voucher reservation. Picking a
+voucher clears an explicit membership choice. At checkout send
+`expectedMembershipId` and `expectedMemberPerkMinor` to detect changes
+even between equally priced memberships. On `409 member_perk_changed`,
+refresh the quote and confirm the new selection before paying. Send the refreshed
+membership ID and amount, or `expectedMembershipId: null` and
+`expectedMemberPerkMinor: 0` when no perk remains. This confirmation supersedes
+a stale saved choice. Omitting the ID keeps the saved choice as a checkout guard.
 
 ## Terms
 
@@ -153,7 +243,7 @@ configured (`EMAIL_USER`, `EMAIL_PASSWORD`).
 
 ## Perk at checkout
 
-Automatic, like the organization discount. Rules:
+These rules cover the existing fixed perk. The [monthly program](#monthly-percentage-perk) uses the same ledger, returns and payout protections.
 
 1. The larger single one applies: the organization discount **or** one member perk.
    A tie keeps the discount and keeps the use. Two organizations never add up.

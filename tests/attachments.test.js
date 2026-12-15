@@ -928,6 +928,7 @@ test('invalid upload purpose hints list only the caller memberships, including s
     assert.equal(failure?.code, 'invalid_file_purpose');
     return failure.details.allowedPurposes;
   }
+  assert.ok(allowed({ ...client, accountType: 'organization' }).includes('organization_logo'));
   assert.deepEqual(allowed(client), [
     'cash_remedy_qr', 'cash_repayment_proof',
     'approval_signature', 'approval_sample_photo', 'artwork', 'mockup', 'payment_proof',

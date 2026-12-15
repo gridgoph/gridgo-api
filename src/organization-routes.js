@@ -1,3 +1,4 @@
+import { logoFor } from './member-perks.js';
 import { identityHasMembership } from "./authorization-context.js";
 import { applyForBusiness, requireIdempotencyKey } from './enrollment.js';
 import { APPLICATION_DOCUMENTS, applicationError as fail, clientApplicationView, currentApplication, nextQuarter } from './client-applications.js';
@@ -15,7 +16,8 @@ export function organizationProjection(store, userId, { includeHistory = false }
   const account = organizationAccount(store, userId);
   if (!account) return null;
   const approvalCase = (store.approvalCases || []).find((row) => row.userId === userId && row.kind === 'business_client');
-  return { userId, name: account.name, school: account.school, email: account.email,
+  const logoFileId = logoFor(store, userId);
+  return { userId, ...(logoFileId ? { logoFileId } : {}), name: account.name, school: account.school, email: account.email,
     currentOfficer: account.currentOfficer, confirmedAt: account.confirmedAt || null,
     nextConfirmationAt: account.nextConfirmationAt || null, confirmationRequestedAt: account.confirmationRequestedAt || null,
     approvalCase: approvalCase ? { id: approvalCase.id, status: approvalCase.status, version: approvalCase.version,
