@@ -124,7 +124,10 @@ creates a shop capability or a default extra charge.
 ## Calendar
 
 Client `POST /calendar` takes the job plus optional `from` (Manila day,
-default today) and `days` (1–120, default 120). Example for a two-day query:
+default today) and `days` (1–120, default 120). Optionally pass the picked
+`date` (Manila day) and `verifiedOnly:true` to narrow the finishing estimates.
+These two fields leave the calendar days and earliest dates unchanged.
+Here is a two-day query with an optional finish.
 
 ```json
 {
@@ -132,12 +135,28 @@ default today) and `days` (1–120, default 120). Example for a two-day query:
   "earliestDay": "2026-12-17",
   "earliestSecuredDay": "2026-12-18",
   "expressAvailable": false,
+  "finishingPrices": [{"controlKey":"option_fold","optionId":"half","fromMinor":1450}],
   "days": [
     {"day":"2026-12-17","status":"rush","reason":null,"readyBy":"2026-12-17T06:00:00.000Z","priceMinor":92000},
     {"day":"2026-12-18","status":"secured","reason":null,"readyBy":"2026-12-18T02:00:00.000Z","priceMinor":87000}
   ]
 }
 ```
+
+Join each `finishingPrices` entry to an optional service control by `controlKey`
+and its choice by `optionId`. An empty array means there are no optional choices.
+Show `fromMinor:1450` as “From +₱14.50” for the whole job. Zero is valid.
+Hide the amount for `null`, including when no comparable pair exists, a day
+is unavailable or the difference cannot be shown as a nonnegative surcharge.
+
+Each comparison uses two complete client printing quotes at the same listing
+and speed, with the choice and with its control omitted. All other specs stay
+fixed. The server takes the smallest difference across eligible pairs, including
+fees and applicable discounts. Without a date it compares ordinary speeds.
+For a picked date it uses matching speeds that meet the date, preferring
+ordinary work whenever that listing can do it. Refresh after each change.
+Never sum these hints or use them for Pay. The best price for each finish
+can come from a different printer.
 
 Both earliest fields are nullable and independent of the display slice.
 `earliestDay` is the first selectable day including priced rush. These
@@ -188,7 +207,7 @@ Example with a single eligible printer:
   "ranking": ["speed","distance","quality","cost"],
   "earliestDay": "2026-12-17",
   "earliestSecuredDay": "2026-12-18",
-  "pick": {"supplierId":"shop_1","factor":null,"reason":"Can meet your date"},
+  "pick": {"supplierId":"shop_1","factor":null,"reason":"Can meet your date","reasons":["Can meet your date"]},
   "shops": [{
     "supplierId":"shop_1","name":"Print shop","printerType":"shop","verified":true,
     "location":{"lat":7.06,"lng":125.6},"address":"Shop address",
@@ -225,6 +244,13 @@ shorter distance, higher quality and lower actual job price respectively.
 Break complete ties by stable ID. No weights. Explain the first difference
 from the runner-up, e.g. “Ready sooner”. Use a factual fallback with
 `factor:null` for ties, a sole candidate or a policy restriction.
+
+Use `pick.reasons` for one to three short facts in priority order, e.g.
+`["Can meet your date","Nearest","Top rated"]`. Print now uses “Can print today”.
+“Nearest”, “Top rated” and “Lowest printing total” require a strict win across
+all selectable pins and at least one other printer. Approximate distances
+or missing public ratings rule out the corresponding comparison. Keep
+`pick.reason` and `pick.factor` for the existing runner-up explanation.
 
 ## Send and respond
 
