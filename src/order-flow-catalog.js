@@ -23,7 +23,7 @@ import { listingPrintLayouts } from './print-layout.js';
 import { homePrinterStatus } from './home-printers.js';
 import { expressLinePrice, expressPoint } from './express-orders.js';
 import { expressPaymentMethods } from './express-shop-facts.js';
-import { expressCheckoutFeeSchedule, expressPaymentOptions } from './express-checkout-rules.js';
+import { expressCheckoutFeeSchedule, expressPaymentOptions, publicExpressFeeRule } from './express-checkout-rules.js';
 import { serviceFeeMoney } from './service-fee.js';
 import { sumMinor } from './refund-policy.js';
 import { availableVouchers } from './vouchers.js';
@@ -47,6 +47,7 @@ export function catalogue(store, client, at, category, serviceId) {
     if (!categoryCode || service.active === false || (serviceId && service.id !== serviceId)
         || (category && categoryCode !== category)) continue;
     const express = service.express ?? null;
+    const schedule = express ? expressCheckoutFeeSchedule(store.settings) : null;
     const listings = [], rates = new Map(), codes = new Set(), offered = new Set(), minimums = new Map();
     const open = service.status === 'open' && categoryCode !== 'recognition_awards_signage';
     for (const item of open ? store.catalogItems : []) {
@@ -63,11 +64,12 @@ export function catalogue(store, client, at, category, serviceId) {
           const key = item.templateData.optionKeys?.[option.id];
           if (!key) continue;
           const price = item.basePriceMinor + option.priceModifierMinor;
-          const amount = express ? price + serviceFeeMoney(price, expressCheckoutFeeSchedule(store.settings)).grossServiceFeeMinor
+          const amount = express ? price + serviceFeeMoney(price, schedule).grossServiceFeeMinor
             : clientMoneyMinor(store, price);
           if (!positive(amount)) continue;
           const unit = 'per ' + item.unitName + (pack(item) > 1 ? ' of ' + pack(item) : '');
-          rates.set(unit, Math.min(amount, rates.get(unit) ?? amount));
+          const best = rates.get(unit);
+          if (!best || amount < best.amount || (amount === best.amount && price < best.price)) rates.set(unit, { amount, price });
           offered.add(key);
           options.set(key, option.id);
         }
@@ -105,7 +107,12 @@ export function catalogue(store, client, at, category, serviceId) {
       serviceId: service.id, name: service.name, symbol: service.symbol, description: service.subtitle || '',
       status: options.length ? 'open' : 'soon', express,
       readyLine: Number.isFinite(fastest) ? 'From ' + fastest + ' minutes' : chip?.label ?? 'Coming soon',
-      rates: [...rates].map(([unit, clientBasePriceMinor]) => ({ unit, clientBasePriceMinor })),
+      rates: [...rates].map(([unit, { amount, price }]) => ({
+        unit, clientBasePriceMinor: amount,
+        // Detail jobs are shared with the shop. Only the client category
+        // catalogue gets the public Express page rate and fee terms.
+        ...(category && express === 'documents' ? { perPageMinor: price, gridgoFeeRule: publicExpressFeeRule(schedule) } : {}),
+      })),
       formats: publicAcceptedFormats(store).filter(f => codes.has(f.code)), controls,
       quantityStep: listings.map(({ item }) => pack(item)).reduce(gcd, 0) || 1,
       quantityUnit: express ? 'copies' : 'pcs', perPage: !!express,

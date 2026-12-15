@@ -90,6 +90,10 @@ export function expressCheckoutFeeSchedule(settings) {
   return expressFeeSchedule({ minimumMinor: rules.feeMinimumMinor, rateBps: rules.feeRateBps, roundTotalUpToMinor: rules.roundTotalUpTo50Centavos ? 50 : 1 });
 }
 
+export function publicExpressFeeRule(schedule) {
+  return { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, roundTotalUpToMinor: schedule.roundTotalUpToMinor };
+}
+
 // Manual QR review has its own daily Manila window, independent of
 // shop and artwork-review calendars. Manila is UTC+8 year round.
 function nextManualReview(rules, at) {

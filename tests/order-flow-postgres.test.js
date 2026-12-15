@@ -700,3 +700,36 @@ test('each option shows its lowest open shop minimum in typed units without nami
   });
   assert.equal((await shirtOptions())[0].minimumOrderPieces, 10);
 });
+
+test('Documents show the page rate behind the minimum and the same fee rule as live Express and checkout', { skip }, async t => {
+  const { add, client, reply, db, call } = await setup(t);
+  await add(documentTable);
+  const read = async () => (await client('/services?categoryCode=document_publication')).services
+    .find(s => s.serviceId === documents.serviceId).rates;
+  assert.deepEqual(await read(), [{ unit: 'per page', clientBasePriceMinor: 800, perPageMinor: 300,
+    gridgoFeeRule: { minimumMinor: 500, rateBasisPoints: 2000, roundTotalUpToMinor: 50 } }]);
+  const { version } = await call('admin', 'GET', '/settings');
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Test custom Documents price',
+    expressCheckout: { feeMinimumMinor: 375, feeRateBps: 1800, roundTotalUpTo50Centavos: false } });
+  const [rate] = await read();
+  assert.equal(rate.clientBasePriceMinor, 675);
+  const live = await call('client', 'POST', '/express/shops', { acceptFirst: true, fulfillmentMode: 'pickup',
+    location: { lat: 7.06, lng: 125.6 }, files: [{ fileId: 'art', copies: 3, colour: 'bw', paper: 'a4',
+      sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+  const { price, quote } = live.shops.find(shop => shop.supplierId === 'supplier');
+  assert.equal(rate.perPageMinor, price.perPageMinor);
+  assert.deepEqual(rate.gridgoFeeRule, { rateBasisPoints: 1800, minimumMinor: 375, roundTotalUpToMinor: 1 });
+  for (const key of Object.keys(rate.gridgoFeeRule)) assert.equal(rate.gridgoFeeRule[key], quote.gridgoFeeRule[key]);
+  const { id } = (await client('/requests', { ...documents, quantity: 3 }, 201)).deal;
+  const shop = await call('supplier', 'GET', '/supplier/order-flow/requests/' + id);
+  assert.doesNotMatch(JSON.stringify(shop), /perPageMinor|gridgoFeeRule|rateBasisPoints/);
+  await reply('supplier', id, { expectedVersion: 1, action: 'accept', fileChecked: true });
+  const { payment } = (await client('/requests/' + id)).deal;
+  await client('/requests/' + id + '/checkout', { expectedVersion: 2, looksRight: true,
+    expressConfirmation: payment.expressConfirmation, payment: { method: 'qr' } });
+  const [order] = (await loadStore(db)).orders;
+  assert.equal(order.supplierSubtotalMinor, rate.perPageMinor * 12);
+  assert.equal(order.serviceFeeMinor, 648);
+  assert.equal(order.totalMinor, price.totalMinor);
+  assert.equal(order.totalMinor, 4248);
+});

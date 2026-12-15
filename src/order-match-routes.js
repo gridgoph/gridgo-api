@@ -14,7 +14,7 @@ import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
 import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, directoryOffersPaper } from './express-ask-price.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
-import { expressCheckoutFeeSchedule, expressQrTiming, homePrinterLimitMinor } from './express-checkout-rules.js';
+import { expressCheckoutFeeSchedule, expressQrTiming, homePrinterLimitMinor, publicExpressFeeRule } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
@@ -955,7 +955,7 @@ export function clientCartQuote(store, cart, lines, at) {
       const printingMinor = addMinor(subtotals, "quote.printing");
       const fee = serviceFeeMoney(printingMinor, schedule);
       Object.assign(projected, { ...(qrOpensAt ? { qrOpensAt } : {}), printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,
-        gridgoFeeRule: { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, applied: fee.serviceFeeWorking[0].applied, roundTotalUpToMinor: schedule.roundTotalUpToMinor },
+        gridgoFeeRule: { ...publicExpressFeeRule(schedule), applied: fee.serviceFeeWorking[0].applied },
         printingLines: lines.map((line, index) => ({ lineId: line.id, pages: line.documentPages?.printed ?? null, copies: line.quantity,
           unitPriceMinor: line.expressPrint?.rateMinor ?? null, amountMinor: subtotals[index] })) });
     }

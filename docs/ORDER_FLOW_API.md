@@ -40,6 +40,14 @@ All paths in this section start with `/me/order-flow`.
   enters. Two packs of 100 give 200. No shop is identified. Omit the field
   when there is no minimum or no open listing. Express page counts do not
   imply a copy minimum. Shirt listings specify style and print sides only.
+  Documents rates add `perPageMinor` and the same public `gridgoFeeRule`
+  as Express. The existing `clientBasePriceMinor` includes the fee for one
+  page. For multiple pages the fee applies once to the printing subtotal.
+  Use the actual quote at checkout. An example with default settings follows.
+
+  ```json
+  {"unit":"per page","clientBasePriceMinor":800,"perPageMinor":300,"gridgoFeeRule":{"rateBasisPoints":2000,"minimumMinor":500,"roundTotalUpToMinor":50}}
+  ```
 - `POST /shops` accepts `{ serviceId, fileIds, artworkLinks, specs, quantity, origin }`.
   Use pieces for packs, copies for Documents and Plans. An uploaded file is
   required. Origin is a coordinate pair or null. The distance fallback is
