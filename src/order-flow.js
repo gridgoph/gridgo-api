@@ -283,12 +283,14 @@ function supersede(row) {
   for (const event of row.events) if (event.status === 'open') event.status = 'superseded';
 }
 
-function offer(ctx, row) {
+// Preview runs the same eligibility, timing and whole-job pricing checks.
+// Only sending an offer requires the shop to confirm its file review.
+function offerTerms(ctx, row, { preview = false } = {}) {
   const { store, at, id, body } = ctx;
   const job = recheck(ctx, row);
   const selection = row.bigOrder ? selectionFor(body) : row.selection;
   if (row.bigOrder && (row.bigOrder.assignedAdminId !== ctx.user.id || body.shopConfirmed !== true)) fail('shop_confirmation_required');
-  if (body.fileChecked !== true && (!row.fileChecked || body.fileChecked === false)) fail('file_review_required');
+  if (!preview && body.fileChecked !== true && (!row.fileChecked || body.fileChecked === false)) fail('file_review_required');
   const fixed = row.fixed;
   const direct = row.oneOrderFlow && body.action === 'accept';
   if (direct && (body.unitMinor != null || body.totalMinor != null || row.status !== 'waiting')) fail('offer_not_current');
@@ -305,6 +307,12 @@ function offer(ctx, row) {
       || (direct && !fixed && priced.projection.scheduling.tightDeadline))) fail('deadline_not_met');
   if ((fixed || direct) && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
+  return { selection, unitMinor, priced, promise, fixed, direct };
+}
+
+function offer(ctx, row) {
+  const { at, id, body } = ctx;
+  const { selection, unitMinor, priced, promise, fixed, direct } = offerTerms(ctx, row);
   supersede(row);
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
     readyAt: promise, payment: priced.payment,
@@ -558,12 +566,18 @@ function response(row, side, at, action) {
   return action === 'checkout' ? { orderId: row.orderId, express: !!row.express } : { deal: deal(row, side, at) };
 }
 
+export function isOrderFlowOfferPreview(method, pathname) {
+  return method === 'POST' && /^\/supplier\/one-order-flow\/requests\/[^/]+\/offer-preview$/.test(pathname);
+}
+
 export async function routeOrderFlow(args) {
   const { req, url, store, user, readBody, now, id, presign } = args;
-  const match = /^\/(me|supplier|ops)\/((?:one-)?order-flow)\/(services|calendar|shops|requests)(?:\/([^/]+)(?:\/(reply|quote|checkout))?)?$/.exec(url.pathname);
+  const match = /^\/(me|supplier|ops)\/((?:one-)?order-flow)\/(services|calendar|shops|requests)(?:\/([^/]+)(?:\/(reply|quote|checkout|offer-preview))?)?$/.exec(url.pathname);
   if (!match) return null;
   const [, scope, flow, route, requestId, action] = match;
   const one = flow === 'one-order-flow';
+  const previewOffer = isOrderFlowOfferPreview(req.method, url.pathname);
+  if (action === 'offer-preview' && !previewOffer) fail('not_found', 404);
   if (!enabled(store, one) || (!one && route === 'calendar') || (one && scope === 'ops') || (!one && action === 'quote')
       || (requestId && route !== 'requests')) fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
@@ -616,7 +630,7 @@ export async function routeOrderFlow(args) {
     return { status: 200, body };
   }
   if (req.method !== 'POST' && !(read && route === 'services')) fail('not_found', 404);
-  if (side !== 'client' && !(route === 'requests' && action === 'reply')) fail('forbidden', 403);
+  if (side !== 'client' && !previewOffer && !(route === 'requests' && action === 'reply')) fail('forbidden', 403);
   const client = store.users.find(u => u.id === (row?.clientId ?? user.id));
   if (!client || (row && !sameReviewData(row, client)) || (client.accountStatus ?? 'active') !== 'active') fail('client_unavailable');
   ctx.client = selectActorRole(store, client, 'client', { restrictMemberships: true });
@@ -645,6 +659,15 @@ export async function routeOrderFlow(args) {
       return { status: 200, body: { shops: shopQuotes(store, job, ctx.body.origin, id) }, mutated: !!preview?.mutated };
     }
     if (route !== 'requests' || (!!row !== !!action)) fail('not_found', 404);
+    if (previewOffer) {
+      if (!record(ctx.body) || Object.keys(ctx.body).some(key => !['expectedVersion', 'unitMinor', 'readyAt'].includes(key))) fail('invalid_request', 400);
+      expectVersion(row, ctx.body, at);
+      if (!editable(row.status)) fail('request_closed');
+      if (row.fixed) fail('express_fixed_price');
+      if (!positive(ctx.body.unitMinor)) fail('invalid_shop_price', 400);
+      const { priced } = offerTerms(ctx, row, { preview: true });
+      return { status: 200, body: { shopPayMinor: priced.shopPayMinor } };
+    }
     if (action === 'quote') {
       if (!record(ctx.body)) fail('invalid_request', 400);
       expectVersion(row, ctx.body, at);
