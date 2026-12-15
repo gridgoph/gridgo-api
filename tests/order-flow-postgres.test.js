@@ -780,7 +780,7 @@ async function secondPrinter(add) {
 }
 
 test('one flow map ranks whole jobs by saved priorities and only suggests eligible printers', { skip }, async t => {
-  const { call, add } = await setup(t, s => {
+  const { call, add, db } = await setup(t, s => {
     enableFlow(s);
     s.supplierProfiles.find(p => p.userId === 'replacement').shop.lat += 0.01;
   });
@@ -789,6 +789,7 @@ test('one flow map ranks whole jobs by saved priorities and only suggests eligib
   const first = await map();
   assert.equal(first.pick.supplierId, 'supplier');
   assert.equal(first.pick.factor, 'distance');
+  assert.deepEqual(first.pick.reasons, ['Can meet your date', 'Nearest']);
   assert.equal(first.shops[0].price.totalMinor, 87000);
   assert.equal(first.shops[0].readyAt, '2026-10-08T02:00:00.000Z');
   assert.ok(!JSON.stringify(first).includes('shopPayMinor'));
@@ -796,7 +797,18 @@ test('one flow map ranks whole jobs by saved priorities and only suggests eligib
   const updated = await map({ verifiedOnly: true });
   assert.equal(updated.pick.supplierId, 'replacement');
   assert.equal(updated.pick.factor, 'cost');
+  assert.deepEqual(updated.pick.reasons, ['Lowest printing total', 'Can meet your date']);
   assert.equal(updated.shops[0].price.totalMinor, 72500);
+  // All four facts apply. Only the first three in saved priority order should appear.
+  const store = await loadStore(db);
+  store.supplierProfiles.find(p => p.userId === 'supplier').shop.lat += 0.03;
+  store.shopReviews = ['supplier', 'replacement'].flatMap((supplierId, i) =>
+    Array.from({ length: 5 }, () => ({ supplierId, qualityStars: 4 + i })));
+  const rated = async () => (await routeOrderFlow({ store, user: actors.client, req: { method: 'POST' },
+    url: new URL(flow + '/shops', 'http://test'), readBody: async () => datedJob, now: () => AT, id: createId })).body;
+  assert.deepEqual((await rated()).pick.reasons, ['Lowest printing total', 'Top rated', 'Can meet your date']);
+  for (const review of store.shopReviews) review.qualityStars = 5;
+  assert.deepEqual((await rated()).pick.reasons, ['Lowest printing total', 'Can meet your date', 'Nearest']);
   const early = await map({ date: '2026-10-06' });
   assert.equal(early.pick, null);
   assert.ok(early.shops.every(s => !s.selectionToken && s.unavailabilityReason === 'deadline_not_met'));
@@ -813,6 +825,7 @@ test('one flow keeps review printers out of live recommendations and calendar pr
   await secondPrinter(add);
   const result = await call('client', 'POST', flow + '/shops', datedJob);
   assert.deepEqual(result.shops.map(c => c.supplierId), ['supplier']);
+  assert.deepEqual(result.pick.reasons, ['Can meet your date']);
   const calendar = await call('client', 'POST', flow + '/calendar', { ...job, days: 5 });
   assert.equal(calendar.days.at(-1).priceMinor, 87000);
 });
@@ -860,12 +873,18 @@ test('one flow price cards require explicit agreement and actionable counters', 
   const shop = input => call('supplier', 'POST', shopRequests + '/' + id + '/reply', input);
   const offer = (await shop({ action: 'offer', expectedVersion: 1, fileChecked: true, readyAt, unitMinor: 35000 })).deal;
   assert.equal(offer.status, 'discussing');
+  assert.equal(offer.regularShopPayMinor, 70000);
+  assert.equal(offer.rushShopPayMinor, 0);
+  assert.equal(offer.neededBy, null);
   assert.equal(offer.expiresAt, offer.acceptBy);
   const counter = await call('client', 'POST', requests + '/' + id + '/reply',
     { action: 'counter', expectedVersion: 2, offerId: offer.events[0].id, totalMinor: 80000, date: datedJob.date });
   assert.equal(counter.deal.events[0].status, 'superseded');
   const accepted = await shop({ action: 'accept_counter', expectedVersion: 3, counterId: counter.deal.events[1].id });
   assert.ok(accepted.deal.agreedMinor > 0 && accepted.deal.agreedMinor <= 80000);
+  assert.equal(accepted.deal.regularShopPayMinor, accepted.deal.shopPayMinor);
+  assert.equal(accepted.deal.rushShopPayMinor, 0);
+  assert.equal(accepted.deal.neededBy, readyAt);
   assert.equal((await loadStore(db)).orders.length, 0);
 });
 
@@ -948,8 +967,18 @@ const documentJob = { ...datedJob, serviceId: 'ap_document_printing', quantity: 
 for (const mode of ['now','dated']) test('one flow document pickup uses the correct clock, fee and payout for ' + mode, { skip }, async t => {
   const { call, db, add } = await setup(t, paymentSetup);
   await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const map = await call('client', 'POST', flow + '/shops', { ...documentJob, mode });
+  assert.deepEqual(map.pick.reasons, [mode === 'now' ? 'Can print today' : 'Can meet your date']);
   const { path, quote, deal } = await agreedJob(call, { ...documentJob, mode });
   const express = mode === 'now';
+  if (express) assert.equal(deal.usualProductionHours, undefined);
+  else {
+    assert.equal(deal.usualProductionHours, 0.25);
+    assert.equal(deal.usualProductionDays, null);
+    assert.equal(deal.rushShopPayMinor, 0);
+    assert.equal(deal.regularShopPayMinor, deal.shopPayMinor);
+    assert.equal(deal.neededBy, (await call('client', 'GET', path)).deal.readyAt);
+  }
   assert.equal(Date.parse(deal.acceptBy) - Date.parse(AT), express ? 60000 : 900000);
   if (express) assert.equal(Date.parse(deal.expiresAt) - Date.parse(AT), 300000);
   const pickup = await quote('pickup');
@@ -1005,8 +1034,20 @@ test('one flow uses only a published speed and exempts a rush refusal', { skip }
   const { id } = (await call('client', 'POST', requests, await sendBody(call, rushJob), 201)).deal;
   const detail = await call('supplier', 'GET', shopRequests + '/' + id);
   assert.equal(detail.deal.rush, true);
-  assert.equal(detail.deal.regularShopPayMinor, 60000);
-  assert.equal(detail.deal.shopPayMinor, 65000);
+  const client = await call('client', 'GET', requests + '/' + id);
+  const list = (await call('supplier', 'GET', shopRequests)).requests;
+  for (const card of [list.find(r => r.id === id), detail.deal]) {
+    assert.equal(card.regularShopPayMinor, 60000);
+    assert.equal(card.rushShopPayMinor, 5000);
+    assert.equal(card.shopPayMinor, 65000);
+    assert.equal(card.usualProductionDays, 3);
+    assert.equal(card.usualProductionHours, null);
+    assert.equal(card.estimatedReadyAt, client.request.shop.readyAt);
+    assert.equal(card.neededBy, null);
+  }
+  for (const response of [client, await call('client', 'GET', requests)]) {
+    assert.doesNotMatch(JSON.stringify(response), /shopPayMinor|usualProduction/i);
+  }
   assert.ok(detail.request.usualReadyAt.startsWith('2026-10-08'));
   await call('supplier', 'POST', shopRequests + '/' + id + '/reply', { action: 'decline', reason: 'too_rush', expectedVersion: 1 });
   const store = await loadStore(db);
@@ -1015,11 +1056,34 @@ test('one flow uses only a published speed and exempts a rush refusal', { skip }
   assert.equal(expressOfferOutcomes(store, 'supplier', AT).length, 0);
 });
 
+test('one flow supplier card keeps a negotiated rush reduction signed and private', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const { id } = (await call('client', 'POST', requests, await sendBody(call, rushJob), 201)).deal;
+  const { deal } = await call('supplier', 'POST', shopRequests + '/' + id + '/reply', {
+    action: 'offer', unitMinor: 25000, fileChecked: true, readyAt: '2026-10-06T04:00:00.000Z', expectedVersion: 1,
+  });
+  assert.equal(deal.regularShopPayMinor, 60000);
+  assert.equal(deal.rushShopPayMinor, -5000);
+  assert.equal(deal.shopPayMinor, 55000);
+  assert.equal(deal.neededBy, null);
+  const { deal: agreed } = await call('client', 'POST', requests + '/' + id + '/reply',
+    { action: 'accept', offerId: deal.events[0].id, expectedVersion: 2 });
+  assert.doesNotMatch(JSON.stringify(agreed), /shopPayMinor|usualProduction/i);
+  const card = (await call('supplier', 'GET', shopRequests)).requests.find(row => row.id === id);
+  assert.equal(card.neededBy, agreed.readyAt);
+  assert.equal(card.regularShopPayMinor + card.rushShopPayMinor, card.shopPayMinor);
+  assert.equal(card.shopPayMinor, deal.shopPayMinor);
+});
+
 test('one flow locks a replacement rush rate, duration and current price into checkout', { skip }, async t => {
   const { db, call } = await setup(t, enableFlow);
   await publishRush(call, db, { priceMinor: 40000 });
   const { path, quote, deal } = await agreedJob(call, rushJob);
   assert.equal(deal.shopPayMinor, 80000);
+  assert.equal(deal.regularShopPayMinor, 60000);
+  assert.equal(deal.rushShopPayMinor, 20000);
+  assert.equal(deal.neededBy, (await call('client', 'GET', path)).deal.readyAt);
   const pickup = await quote('pickup');
   assert.equal(pickup.payment.totalMinor, 116000);
   await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId, payment: { method: 'qr' } });
@@ -1038,12 +1102,19 @@ test('one flow only exposes approved finishing choices and prices the selected a
   await call('supplier', 'PATCH', path + '/' + item.templateData.groupId, { expectedVersion: item.version, name: 'Replace grid' }, 409);
   await call('supplier', 'POST', path, { expectedVersion: item.version, name: 'Fold', kind: 'addon',
     options: [{ label: 'Half fold', priceModifierMinor: 500 }] }, 201);
+  const prices = async body => (await call('client', 'POST', flow + '/calendar', body)).finishingPrices;
   assert.ok(!(await service()).controls.some(c => c.label === 'Fold'));
+  assert.deepEqual(await prices(job), []);
   await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
     { expectedVersion: (await current()).version, status: 'approved', photosUnbranded: true });
   const fold = (await service()).controls.find(c => c.label === 'Fold');
   assert.ok(fold?.optional);
   const input = { ...datedJob, specialInstructions: 'Fold before packing', specs: { ...job.specs, [fold.key]: fold.options[0].id } };
+  const hint = fromMinor => [{ controlKey: fold.key, optionId: fold.options[0].id, fromMinor }];
+  assert.deepEqual(await prices(job), hint(1450));
+  assert.deepEqual(await prices(input), hint(1450));
+  assert.deepEqual(await prices(rushJob), hint(null));
+  assert.deepEqual(await prices({ ...job, quantity: 100 }), hint(null));
   const { path: request, quote } = await agreedJob(call, input);
   const pickup = await quote('pickup');
   assert.equal(pickup.payment.totalMinor, 88450);
@@ -1052,6 +1123,37 @@ test('one flow only exposes approved finishing choices and prices the selected a
   assert.equal(stored.orderLineItems[0].specialInstructions, input.specialInstructions);
   assert.equal(stored.orders[0].supplierSubtotalMinor, 61000);
   assert.ok(stored.orderLineItemOptions.some(o => o.optionLabelSnapshot === 'Half fold'));
+});
+
+test('one flow pairs finishing quotes by listing and speed before taking the minimum', { skip }, async t => {
+  const { call, db, add } = await setup(t, enableFlow);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  await secondPrinter(add);
+  for (const supplierId of ['supplier', 'replacement']) {
+    const current = async () => (await loadStore(db)).catalogItems.find(i =>
+      i.supplierId === supplierId && i.templateData?.addProductsServiceId === job.serviceId);
+    const item = await current();
+    await call(supplierId, 'POST', '/me/catalog-items/' + item.id + '/option-groups', {
+      expectedVersion: item.version, name: 'Fold', kind: 'addon', options: [
+        { label: 'Half fold', priceModifierMinor: supplierId === 'supplier' ? 500 : 1000 },
+        { label: 'Gate fold', sortOrder: 1, priceModifierMinor: supplierId === 'supplier' ? 4000 : 0 }
+      ] }, 201);
+    await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+      { expectedVersion: (await current()).version, status: 'approved', photosUnbranded: true });
+  }
+  const prices = async body => (await call('client', 'POST', flow + '/calendar', body)).finishingPrices
+    .map(hint => hint.fromMinor).sort((a, b) => a - b);
+  // Cheapest overall and cheapest finish are at different printers.
+  assert.deepEqual(await prices(datedJob), [0, 1450]);
+  assert.deepEqual(await prices(rushJob), [1450, 11600]);
+  // The larger finish crosses the fee bracket at PHP 2,000.
+  assert.deepEqual(await prices({ ...rushJob, quantity: 600 }), [4350, 33000]);
+  assert.deepEqual(await prices({ ...datedJob, date: '2026-10-11' }), [null, null]);
+  const store = await loadStore(db);
+  store.users.find(u => u.id === 'replacement').reviewData = true;
+  const { body } = await routeOrderFlow({ store, user: actors.client, req: { method: 'POST' },
+    url: new URL(flow + '/calendar', 'http://test'), readBody: async () => datedJob, now: () => AT, id: createId });
+  assert.deepEqual(body.finishingPrices.map(h => h.fromMinor).sort((a, b) => a - b), [1450, 11600]);
 });
 
 test('one flow sized listings require a size choice, apply printer width and retain the override', { skip }, async t => {
