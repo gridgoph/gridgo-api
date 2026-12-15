@@ -77,7 +77,7 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
       const selectionToken = hash([job.client.id, job.print.serviceId, job.job.specs, job.job.quantity,
         job.job.files.map(f => f.file.fileId), job.job.links, job.job.measurement, job.job.sizeOverrideFileIds,
         job.job.sizeCounts, job.job.specialInstructions, mode, date, supplierId, item.id, item.version,
-        speedTierId, priceMinor, priced.shopPayMinor]);
+        speedTierId, priceMinor]);
       const card = { ...priced.card, readyAt: readyBy, verified, rush, speedTierId, selectionToken,
         price: { totalMinor: priceMinor }, unavailabilityReason: null };
       const candidate = { choice, card, hidden: performanceTopPick(store, supplierId, job.at).hidden,

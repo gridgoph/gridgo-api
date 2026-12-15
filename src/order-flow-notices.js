@@ -31,8 +31,14 @@ export function notifyRequest({ store, id, at, side }, row, action) {
   const name = row.bigOrder ? 'GRIDGO' : row.shop?.name || 'Your shop';
   switch (action) {
     case 'request':
-      if (row.oneOrderFlow && !row.fixed) send(team, row.rush ? 'New rush request' : 'New print request', 'Review the files and answer in 15 minutes.');
-      else if (row.fixed) {
+      if (row.oneOrderFlow && !row.fixed) {
+        const waiting = Date.parse(row.acceptStartsAt) > Date.parse(at);
+        const when = waiting ? new Date(row.acceptStartsAt).toLocaleString('en-PH', {
+          timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+        }) : null;
+        send(team, row.rush ? 'New rush request' : 'New print request',
+          waiting ? 'Your 15 minutes to answer start at ' + when + ' (Manila).' : 'Review the files and answer in 15 minutes.');
+      } else if (row.fixed) {
         const seconds = (Date.parse(row.expiresAt) - Date.parse(row.createdAt)) / 1000;
         send(team, 'New Express request', 'Answer in ' + seconds + ' seconds.');
       } else if (row.bigOrder) send(team, 'New big order request', 'Review the request in Big orders.', 'ops_big_order_queued');

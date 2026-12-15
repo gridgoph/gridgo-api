@@ -1167,3 +1167,73 @@ test('one flow keeps the same measured document when Print now cannot finish bef
   assert.equal(dated.pick.supplierId, 'supplier');
   assert.equal(dated.shops[0].price.totalMinor, calendar.days[1].priceMinor);
 });
+
+test('one flow dated requests wait for the shop opening and keep a running timer across closing', { skip }, async t => {
+  const { db, add } = await setup(t, enableFlow);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { defaultShopSchedule } = await import('../src/availability.js');
+  const { approvalSnapshotSha256 } = await import('../src/approval-proof.js');
+  const { expireOrderFlowRequests } = await import('../src/order-flow.js');
+  const initial = await loadStore(db);
+  for (const [scenario, sent, start] of [
+    ['night', '2026-10-05T14:00:00.000Z', '2026-10-06T00:00:00.000Z'],
+    ['Sunday', '2026-10-11T01:00:00.000Z', '2026-10-12T00:00:00.000Z'],
+    ['holiday', '2026-10-05T01:00:00.000Z', '2026-10-07T01:30:00.000Z'],
+    ['before closing', '2026-10-05T09:55:00.000Z', '2026-10-05T09:55:00.000Z'],
+  ]) await t.test(scenario, async () => {
+    const store = structuredClone(initial);
+    const profile = store.supplierProfiles.find(p => p.userId === 'supplier');
+    profile.schedule = defaultShopSchedule();
+    if (scenario === 'holiday') {
+      profile.schedule.closures.push({ startDay: '2026-10-05', endDay: '2026-10-06' });
+      profile.schedule.week.find(w => w.weekday === 3).opensMinute = 570;
+    }
+    const run = async (at, actor, path, body) => (await routeOrderFlow({
+      store, user: actors[actor], req: { method: body ? 'POST' : 'GET', headers: { 'idempotency-key': createId('tap') } },
+      url: new URL(path, 'http://test'), readBody: async () => body, presign: async () => ({ url: 'signed' }),
+      now: () => at, id: createId, audit,
+    })).body;
+    const calendar = await run(sent, 'client', flow + '/calendar', { ...documentJob, days: 12 });
+    assert.equal(calendar.expressAvailable, false);
+    assert.ok(calendar.earliestDay);
+    const immediate = await run(sent, 'client', flow + '/shops', { ...documentJob, mode: 'now' });
+    assert.equal(immediate.pick, null);
+    assert.equal(immediate.earliestDay, calendar.earliestDay);
+    const input = { ...documentJob, date: calendar.earliestDay };
+    const map = await run(sent, 'client', flow + '/shops', input);
+    assert.equal(map.pick.supplierId, 'supplier');
+    const [card] = map.shops;
+    assert.equal(card.isOpenNow, sent === start);
+    assert.equal(card.selectable, true);
+    assert.equal(card.acceptStartsAt, start);
+    const listing = store.catalogItems.find(item => item.templateData?.addProductsServiceId === input.serviceId);
+    // Only the client price belongs in the digest, never supplier pay.
+    assert.equal(card.selectionToken, approvalSnapshotSha256([
+      actors.client.id, input.serviceId, input.specs, input.quantity, input.fileIds, input.artworkLinks,
+      undefined, undefined, undefined, '', input.mode, input.date, card.supplierId, listing.id, listing.version,
+      card.speedTierId, card.price.totalMinor,
+    ]));
+    const { deal } = await run(sent, 'client', requests, { ...input, supplierId: card.supplierId, selectionToken: card.selectionToken });
+    const deadline = new Date(Date.parse(start) + 900000).toISOString();
+    assert.equal(deal.acceptStartsAt, start);
+    assert.equal(deal.acceptBy, deadline);
+    assert.equal(deal.expiresAt, deadline);
+    const notice = store.notifications.find(n => n.orderFlowRequestId === deal.id && n.appRole === 'supplier');
+    assert.equal(notice.body.includes('Manila'), sent !== start);
+    for (const [actor, path] of [['client', requests], ['supplier', shopRequests]]) {
+      const list = await run(sent, actor, path);
+      const detail = await run(sent, actor, path + '/' + deal.id);
+      for (const row of [list.requests[0], detail.deal]) {
+        assert.equal(row.acceptStartsAt, start);
+        assert.equal(row.acceptBy, deadline);
+      }
+    }
+    const reply = at => run(at, 'supplier', shopRequests + '/' + deal.id + '/reply',
+      { action: 'accept', expectedVersion: 1, fileChecked: true });
+    assert.equal(expireOrderFlowRequests(store, { at: start, id: createId, audit }), false);
+    await assert.rejects(reply(deadline), { code: 'request_closed' });
+    const accepted = await reply(new Date(Date.parse(start) + 600000).toISOString());
+    assert.equal(accepted.deal.status, 'agreed');
+    assert.equal(accepted.deal.acceptBy, deadline);
+  });
+});

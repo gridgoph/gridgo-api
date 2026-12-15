@@ -71,7 +71,8 @@ function probedLinks(ctx, raw) {
 
 function flowSummary(row) {
   const actionBy = row.status === 'agreed' || row.events.some(e => e.status === 'open') ? 'client' : 'supplier';
-  return { mode: row.mode, date: row.date, rush: row.rush, acceptBy: row.acceptBy, actionBy };
+  return { mode: row.mode, date: row.date, rush: row.rush,
+    acceptStartsAt: row.acceptStartsAt ?? row.createdAt, acceptBy: row.acceptBy, actionBy };
 }
 
 function deal(row, side, at) {
@@ -219,9 +220,12 @@ function submit(ctx) {
     ...(priced ? { original: facts(priced), shopPayMinor: priced.shopPayMinor } : {}),
   };
   if (ctx.one) {
-    const acceptBy = body.mode === 'now' ? row.expiresAt : plus(at, 900000);
+    // Freeze the opening at send. Once started, the 15 minutes run through
+    // closing and do not move with later schedule changes or replies.
+    const acceptStartsAt = body.mode === 'now' ? at : selected.card.acceptStartsAt;
+    const acceptBy = body.mode === 'now' ? row.expiresAt : plus(acceptStartsAt, 900000);
     Object.assign(row, { oneOrderFlow: true, mode: body.mode, excluded: [...excluded],
-      acceptBy, expiresAt: acceptBy, rush: selected.card.rush, listingVersion: priced.itemVersion, shop: selected.card,
+      acceptStartsAt, acceptBy, expiresAt: acceptBy, rush: selected.card.rush, listingVersion: priced.itemVersion, shop: selected.card,
       usualReadyAt: selected.choice.ordinary.readyBy, regularShopPayMinor: selected.choice.ordinary.shopPayMinor,
       express: body.mode === 'now' ? job.print.express : null, fixed: body.mode === 'now' });
   }

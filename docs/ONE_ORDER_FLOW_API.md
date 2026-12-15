@@ -143,7 +143,10 @@ Both earliest fields are nullable and independent of the display slice.
 `earliestDay` is the first selectable day including priced rush. These
 are the fallback for **Pick a date instead** when no shop can print now.
 Keep files and specs. `expressAvailable` requires a selectable Print now
-candidate today. Estimates reserve neither capacity nor price.
+candidate today. Clients can request dated work at any hour, including
+nights, Sundays and holidays. The server uses shop hours and closures to
+project production. A closed shop can still offer a feasible later date.
+Manual pauses, disabled shops and the normal eligibility checks still apply. Estimates reserve neither capacity nor price.
 
 | Day status | Meaning |
 | --- | --- |
@@ -190,14 +193,22 @@ Example with a single eligible printer:
     "supplierId":"shop_1","name":"Print shop","printerType":"shop","verified":true,
     "location":{"lat":7.06,"lng":125.6},"address":"Shop address",
     "distanceMeters":1200,"distanceApproximate":false,"rating":{"average":4.8,"count":12},
-    "isOpenNow":true,"selectable":true,"unavailabilityReason":null,
+    "isOpenNow":false,"selectable":true,"unavailabilityReason":null,
+    "acceptStartsAt":"2026-12-15T02:00:00.000Z",
     "readyAt":"2026-12-18T02:00:00.000Z","price":{"totalMinor":87000},
     "rush":false,"speedTierId":null,"selectionToken":"selection_1"
   }]
 }
 ```
 
-Return one coherent listing per visible printer. A disabled pin has
+Return one coherent listing per visible printer. Use `selectable` to
+enable Send. A dated pin can have `isOpenNow:false` and `selectable:true`.
+On a selectable dated pin, `acceptStartsAt` previews the next opening or
+the current time if open. Print now still requires an open printer.
+The selection token binds the client price and listing revision. It
+excludes private shop pay. Send rechecks the listing and price under lock.
+
+A disabled pin has
 `selectable:false`, a reason such as `shop_closed`, `specs_unavailable`,
 `express_unavailable` or `deadline_not_met`, and no usable token. Unavailable
 facts may be null. Preserve home-printer location masking, approximate
@@ -227,7 +238,7 @@ No send, acceptance, message or expiry creates an order or collects money.
    `supplierId` and the selected `selectionToken`. The server verifies the
    client, specs, files, date, listing revision, tier and price again.
    Omit address, method and payment. Return `201 {deal}`.
-2. Both sides `GET /requests` → `{requests:[{id,version,summary,mode,date,rush,status,actionBy,expiresAt}]}`
+2. Both sides `GET /requests` → `{requests:[{id,version,summary,mode,date,rush,status,actionBy,acceptStartsAt,acceptBy,expiresAt}]}`
    for live requests. `GET /requests/:id` → `{deal,request}` also restores
    `request.job`, `request.date`, `request.shop` and `request.usualReadyAt`.
    Only the selected owner gets fresh signed file reads while live.
@@ -240,6 +251,7 @@ No send, acceptance, message or expiry creates an order or collects money.
   "deal": {
     "id":"ofr_1","version":2,"supplierId":"shop_1","mode":"dated","date":"2026-12-18",
     "rush":false,"status":"discussing","actionBy":"client","priceMode":"negotiable",
+    "acceptStartsAt":"2026-12-15T02:00:00.000Z",
     "acceptBy":"2026-12-15T02:15:00.000Z","expiresAt":"2026-12-15T02:15:00.000Z",
     "readyAt":null,"agreedMinor":null,"fileChecked":true,
     "events":[{"id":"offer_1","kind":"price","status":"open","totalMinor":86000,
@@ -269,11 +281,21 @@ date before agreement. A changed price requires a fresh client decision.
 
 ### Timers and retry
 
-- Send starts `waiting` with `actionBy:"supplier"`. Dated requests, including
-  rush, get 900 elapsed seconds. Print now snapshots the existing
-  `shopMoney.acceptanceSeconds` (default 60). Use `acceptBy` on both apps.
-  `discussing` alternates between client and supplier. Messages, offers
-  and counters do not reset the deadline.
+- Send starts `waiting` with `actionBy:"supplier"`. Both request lists and
+  both sides' deals include `acceptStartsAt` and `acceptBy`. Use the values
+  saved at send, even if the shop edits its schedule later. Before the timer
+  starts, show the opening time in Manila on both apps. The request is live
+  immediately and the shop may answer early.
+- Dated work, including rush, gets 900 elapsed seconds from `acceptStartsAt`.
+  If the shop is open, the timer starts at send. Otherwise it starts at that
+  shop's next scheduled opening, respecting its closures and special hours.
+  Once running, it continues through closing. A request sent at 17:55 to a
+  shop closing at 18:00 can be accepted at 18:05. Without agreement it
+  expires at 18:10. A request sent at 22:00 to a shop reopening at 08:00
+  has an acceptance deadline of 08:15.
+- Print now starts at send and uses the existing `shopMoney.acceptanceSeconds`
+  (default 60). In both modes, `discussing` alternates between client and
+  supplier. Messages, offers and counters do not reset the deadline.
 - On agreement return `agreed`, `actionBy:"client"`, `readyAt` and
   `agreedMinor`. The client also gets `fulfillmentModes`, an array of
   available choices from `delivery` and `pickup`. Use `expiresAt` for the

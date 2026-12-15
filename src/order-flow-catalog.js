@@ -323,13 +323,18 @@ export function priceJob(store, ctx, selection, id) {
   const home = !!profile.homePrinter || profile.supplierType === 'home';
   const distance = distanceMetersBetween(origin, profile.shop);
   const pickup = express ? (destination.fulfillmentMode === 'pickup' ? 'shop' : null) : store.settings.hubPickupEnabled ? 'office' : null;
-  const open = shop?.isOpenNow ?? shopHoursStatus(profile, store.settings, at).isOpenNow;
+  const hours = shop ?? shopHoursStatus(profile, store.settings, at);
+  const open = hours.isOpenNow;
+  // Only dated requests can queue for a future opening. The shop's manual
+  // pause, listing eligibility and deadline checks still apply.
+  const acceptStartsAt = open ? at : selection.dated ? hours.nextOpeningAt : null;
   const card = {
     serviceId: print.serviceId, supplierId, name: home ? (profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable') : profile.shopName, printerType: home ? 'home' : 'shop',
     address: home ? '' : profile.shop.label || '', location: home ? null : { lat: profile.shop.lat, lng: profile.shop.lng },
     distanceMeters: home ? Math.max(500, Math.ceil(distance / 500) * 500) : distance, distanceApproximate: home,
     catalogItemIds: [], rating: publicShopRating(store, supplierId), jobsAhead: shop?.jobsAhead ?? 0, busy: !!shop?.busy,
-    isNew: !!shop?.isNew, selectable: open, isOpenNow: open, openStatus: open ? 'open' : 'closed', readyAt: projection.promiseBy,
+    isNew: !!shop?.isNew, selectable: !!acceptStartsAt, isOpenNow: open, openStatus: open ? 'open' : 'closed', readyAt: projection.promiseBy,
+    ...(selection.dated ? { acceptStartsAt } : {}),
     minimumOrderPieces: minimumOrderPieces(item) ?? pack(item), acceptedCodes: row.acceptedCodes, pickup,
     deliveryAvailable: !express || (shop.deliveryAvailable &&
       lines.reduce((sum, line) => sum + BigInt(expressLinePrice(line).lineSubtotalMinor), 0n) >= BigInt(lines[0].expressPrint.deliveryMinimumMinor ?? 0)),
