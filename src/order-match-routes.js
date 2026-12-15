@@ -31,7 +31,7 @@ import { snapshotShopClock } from './shop-hours.js';
 import { feeSchedule, feeSettings, groupLevelFee, serviceFeeMoney } from './service-fee.js';
 import { voucherMoney, applyVoucherMoney, splitVoucherMinor } from './voucher-money.js';
 import { clientVoucher } from './voucher-projection.js';
-import { selectMemberPerk, withMemberPerk, publicPerkChoice, perkSnapshot, reserveMemberPerk } from './member-perks.js';
+import { memberPerkChoices, withMemberPerk, publicPerkChoice, perkSnapshot, reserveMemberPerk } from './member-perks.js';
 import { publicMemberPerk } from './member-perk-projection.js';
 import { selectVoucher, settleVoucherInitial, reserveVoucher, releaseVoucherReservations, availableVouchers, addVoucherCode, publicVoucher, confirmVoucher } from './vouchers.js';
 import { cashSettings, requireCashCheckout, cashFail } from './cash-policy.js';
@@ -56,7 +56,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { publicShopRating } from "./shop-rating.js";
 import { validateArtworkLinks, hasShortArtworkLinks, resolveArtworkLinks, checkArtworkLinkForUser, EXPRESS_LINK_FORMATS } from "./artwork-links.js";
 import { gridgoOfficePoint } from "./gridgo-office.js";
-import { applyBigOrderAtCheckout } from "./big-orders.js";
+import { heldPayment } from './held-payments.js';
+import { applyBigOrderAtCheckout, snapshotExpressPriceMode } from "./big-orders.js";
 import { publicBigOrderFor } from "./big-orders-settings.js";
 import { measurementKindFor } from "./pricing.js";
 import { acceptArtworkWarnings, artworkGuidanceSnapshot, evaluateLineArtwork } from "./artwork-guidance.js";
@@ -836,18 +837,22 @@ export function cartVoucherPlan(store, cart, lines, at) {
     return { voucher, money: groupMoney, memberPerk: null, ...voucherMoney(groupMoney, voucher?.valueMinor || 0, voucher?.data) };
   };
   const plan = voucherPlan(money);
-  const perk = selectMemberPerk(store, cart.clientId, money, at);
-  if (!perk) return plan;
-  // The larger of the organization discount and one member perk applies (a tie
-  // keeps the discount and the perk use). A voucher still stacks on a perk, and
-  // where a voucher already replaced the discount the perk is free to apply.
-  const organizationMinor = addMinor(money.map(group => group.organizationDiscountMinor), 'perk.organizationDiscount');
-  if (perk.amountMinor <= organizationMinor && !plan.voucherDiscountMinor) return plan;
-  const withPerk = voucherPlan(withMemberPerk(money, perk));
+  const choices = memberPerkChoices(store, cart.clientId, money, at);
+  if (!choices.length) return plan;
+  const picked = choices.find(choice => choice.membership.id === cart.memberPerkChoice);
+  const perk = picked ?? choices[0];
   const totalOf = candidate => addMinor(candidate.groups.map(group => group.totalMinor), 'perk.total');
-  // Never spend a use that changes nothing, such as under a voucher that covers everything.
-  return totalOf(withPerk) < totalOf(plan)
-    ? { ...withPerk, memberPerk: perk, discountKind: withPerk.discountKind ?? 'member_perk' } : plan;
+  const discounted = withMemberPerk(money, perk);
+  // A monthly perk is one discount. An explicit voucher or membership choice
+  // wins, otherwise compare totals and save the use on a tie.
+  const monthly = Boolean(perk.perk.maxOrdersPerMonth);
+  const withPerk = monthly
+    ? { money: discounted, voucher: null, ...voucherMoney(discounted) }
+    : voucherPlan(discounted);
+  const pickedVoucher = monthly && plan.voucher && store.voucherCartChoices?.some(row => row.id === cart.id && row.voucherId === plan.voucher.id);
+  const apply = (picked && monthly) || (!pickedVoucher && totalOf(withPerk) < totalOf(plan));
+  return { ...(apply ? { ...withPerk, memberPerk: perk, discountKind: withPerk.discountKind ?? 'member_perk' } : plan),
+    memberPerkChoices: choices };
 }
 
 function clientCartLineAmounts(store,cart,lines,at) {
@@ -926,6 +931,7 @@ export function clientCartQuote(store, cart, lines, at) {
     voucherDiscountMinor: voucherPlan?.voucherDiscountMinor || 0,
     discountKind: voucherPlan?.discountKind || null,
     memberPerk: publicPerkChoice(store, voucherPlan?.memberPerk ?? null),
+    ...(voucherPlan?.memberPerkChoices ? { memberPerkChoices: voucherPlan.memberPerkChoices.map(choice => publicPerkChoice(store, choice)) } : {}),
     memberPerkMinor: voucherPlan?.memberPerk?.amountMinor ?? 0,
     voucherGroups: voucherPlan?.groups.map((group, index) => {
       const { voucherSupplierMinor: _supplierFunding, clientSupplierSubtotalMinor: _supplierCash, ...visible } = group;
@@ -1225,6 +1231,7 @@ function matchedOrderInternal(store, order) {
       scheduledFor: job.scheduledFor ?? null,
       deadline: job.deadline ?? order.deadline ?? null,
     }));
+  const payment = heldPayment(store, order);
   const awaitingAskPrice = order.expressOrder?.askPrice && order.expressOrder.priceDiscussion?.status !== 'agreed';
   return {
     id: order.id,
@@ -1268,6 +1275,7 @@ function matchedOrderInternal(store, order) {
     invoiceNumber: order.invoiceNumber,
     organizationOfficer: structuredClone(order.organizationOfficer || null),
     fileCheck: { status: order.fileCheck.status, requestedAt: order.fileCheck.requestedAt, waitingSeconds: fileCheckProjection(order).waitingSeconds },
+    ...(payment ? { heldPayment: payment } : {}),
     ...(order.bigOrder ? { bigOrder: publicBigOrderFor(order, { id: order.clientId, role: "client" }) } : {}),
     createdAt: order.createdAt,
   };
@@ -1296,6 +1304,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   // Accept-first is paid in one step after acceptance, at the counter or by QR.
   const downpaymentPercent = cash || basketId || acceptFirst ? 100 : downpaymentPercentSetting(store.settings);
   const order = {
+    ...(store.settings.heldPayments?.enabled === true ? { heldPaymentVersion: 1 } : {}),
     id: orderId,
     ...(cart.orderType === "express" ? {orderType:"express", expressOrder:createExpressSnapshot(cart,cartLines,at,{pickupPin:wantsPickupPin(body,{fulfillmentMode:cart.fulfillmentMode,group})})} : {}),
     ...(group?{groupOrder:{id:group.id,hostId:group.hostId,hostName:user.name,memberCount:(store.expressGroupMembers||[]).filter(m=>m.groupId===group.id&&m.active).length,backupReceiver:structuredClone(group.backupReceiver)}}:{}),
@@ -1713,13 +1722,16 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   if (!basketId) store.orderInvoices.push({ orderId, invoiceNumber: order.invoiceNumber, issuedAt: at, snapshot: invoice });
   if (!basketId) {
     cart.state = "checked_out";
+    delete cart.memberPerkChoice;
     cart.checkedOutOrderId = orderId;
     cart.checkedOutAt = at;
     lockCartFeeSchedules(store, cart, at);
     updateCart(cart, at);
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
-  applyBigOrderAtCheckout(store, order, [...grouped.values()].flat(), { user, at, createId });
+  const limitEntries = [...grouped.values()].flat();
+  applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
+  snapshotExpressPriceMode(store, order, limitEntries);
   store.auditLog ||= [];
   store.auditLog.push({
     id: createId("aud"), at, actorId: user.id, actorRole: "client", action: "order_match.checkout",
@@ -1905,7 +1917,10 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   // A perk can end between the quote and this moment; a client that sends what it
   // showed is stopped here instead of being charged a different total.
   const perkMinor = memberPerk?.amountMinor ?? 0;
-  if (body.expectedMemberPerkMinor !== undefined && body.expectedMemberPerkMinor !== perkMinor) {
+  // A refreshed quote can explicitly confirm a replacement or null (no perk).
+  const { expectedMembershipId = cart.memberPerkChoice } = body;
+  if ((body.expectedMemberPerkMinor !== undefined && body.expectedMemberPerkMinor !== perkMinor)
+      || (expectedMembershipId !== undefined && expectedMembershipId !== (memberPerk?.membership.id ?? null))) {
     fail(409, 'member_perk_changed', 'Your member perk changed. Check the new total before you pay.', { memberPerkMinor: perkMinor });
   }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
@@ -2008,6 +2023,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   for (const order of orders) order.invoiceNumber = first.invoiceNumber;
   store.orderInvoices.push({ orderId: first.id, invoiceNumber: first.invoiceNumber, issuedAt: at, snapshot: invoice });
   cart.state = "checked_out";
+  delete cart.memberPerkChoice;
   cart.checkedOutOrderId = first.id;
   cart.checkedOutAt = at;
   lockCartFeeSchedules(store, cart, at);
@@ -2744,6 +2760,25 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     return { status: 200, body: { cart: publicCart(store, cart, at) }, mutated: true };
   }
 
+  const perkRoute = /^\/me\/carts\/([^/]+)\/member-perk$/.exec(pathname);
+  if (perkRoute && ['PUT', 'DELETE'].includes(req.method)) {
+    const cart = ownCart(store, user, perkRoute[1], { draft: true }), at = now();
+    if (req.method === 'DELETE') delete cart.memberPerkChoice;
+    else {
+      const { membershipId } = record(await readBody(req));
+      const lines = store.cartLines.filter(line => line.cartId === cart.id);
+      const plan = cartVoucherPlan(store, { ...cart, memberPerkChoice: membershipId }, lines, at);
+      if (!membershipId || plan?.memberPerk?.membership.id !== membershipId) fail(409, 'member_perk_unavailable');
+      cart.memberPerkChoice = membershipId;
+      if (plan.memberPerk.perk.maxOrdersPerMonth) {
+        releaseVoucherReservations(store, { id, at }, row => row.cartId === cart.id);
+        store.voucherCartChoices = (store.voucherCartChoices || []).filter(row => row.id !== cart.id);
+      }
+    }
+    updateCart(cart, at);
+    return { status: 200, body: { cart: publicCart(store, cart, at) }, mutated: true };
+  }
+
   const voucherRoute = /^\/me\/carts\/([^/]+)\/voucher$/.exec(pathname);
   if (voucherRoute && ['GET', 'POST', 'DELETE'].includes(req.method)) {
     const cart = ownCart(store, user, voucherRoute[1], { draft: true });
@@ -2761,6 +2796,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
         voucher = availableVouchers(store, user.id, at, cart.id).find(v => v.id === body.voucherId);
         if (!voucher) fail(409, 'voucher_unavailable', 'Choose an available voucher.');
       }
+      if (voucher) delete cart.memberPerkChoice;
       let choice = store.voucherCartChoices.find(c => c.id === cart.id);
       if (!choice) { choice = { id: cart.id }; store.voucherCartChoices.push(choice); }
       Object.assign(choice, { voucherId: voucher?.id || null, removed: req.method === 'DELETE' });

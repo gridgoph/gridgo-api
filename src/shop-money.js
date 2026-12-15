@@ -1,3 +1,4 @@
+import { paymentDispute } from './held-payments.js';
 import {randomUUID} from 'node:crypto';
 import {appendAudit} from './audit.js';
 import {privilegedAdminMemberships,queueInvalidate} from './notifications.js';
@@ -372,7 +373,13 @@ export async function routeShopMoney({req,url,store,user,readBody,now,id,databas
     if(!row)fail('settlement_not_found',404);
     assertSupplierPayoutAllowed(store,row.supplierId,c.at);
     const key=`transfer:${run.id}:${row.supplierId}`,existing=events(store).find(e=>e.key===key);
-    if(existing) {if(existing.data.payerId!==user.id)fail('verification_payer_required',403);return {status:200,body:{transfer:existing,status:events(store).findLast(e=>e.data?.transferId===existing.id)?.kind||'reserved'}};}
+    if (existing) {
+      if (existing.data.payerId !== user.id) fail('verification_payer_required', 403);
+      const status = events(store).findLast(e => e.data?.transferId === existing.id)?.kind || 'reserved';
+      if (!['transfer_paid', 'transfer_cancelled'].includes(status)
+        && existing.data.items.some(item => paymentDispute(store, store.orders.find(o => o.id === item.orderId)))) fail('payout_held');
+      return { status: 200, body: { transfer: existing, status } };
+    }
     const account=opsPayoutAccountProjection(store,row.supplierId);if(!account?.qr)fail('payout_qr_required');
     const transferId=id('money');
     if(database)await database.query("SELECT set_config('gridgo.shop_money_transfer',$1,true)",[transferId]);
@@ -408,6 +415,7 @@ export async function routeShopMoney({req,url,store,user,readBody,now,id,databas
           const amountMinor=total(items.map(i=>i.netAmountMinor));
           if(amountMinor>0)recordPreparedSupplierTransfer(store,o,{...c,payoutKey:items[0].key,attemptId,amountMinor,receipt,reference:body.reference,paidAt:body.paidAt,fundsSentConfirmed:true,reason:body.reason});
           else for(const item of items) {
+            if (paymentDispute(store, o)) fail('payout_held');
             if(item.key.startsWith('bonus:')&&(refundSettlementFor(store,o)?.disposition==='fulfilled_with_refund'?settlementPayoutHeld(store,o):activePayoutHold(store,o)))fail('payout_held');
             if(item.key.startsWith('settlement:')&&(o.payoutHold||(store.claims||[]).some(cl=>cl.orderId===o.id&&['open','payout_held'].includes(cl.status))
               ||(store.issues||[]).some(issue=>issue.orderId===o.id&&!['resolved','dismissed'].includes(issue.status))

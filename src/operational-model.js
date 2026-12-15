@@ -1,3 +1,5 @@
+import { heldPayment, onlinePaymentClock, paymentDispute } from './held-payments.js';
+import { appendAudit } from './audit.js';
 import { availableDispatch } from './dispatch-policy.js';
 import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementAwaitingPayment, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
@@ -1069,7 +1071,7 @@ export function moneyReportingForOrder(order, store = null) {
 
 export function activePayoutHold(store, order) {
   return Boolean(
-    refundHold(store, order) || rescheduleHold(order) || (order.shopRecovery && order.shopRecovery.status !== "accepted") || order.payoutHold ||
+    paymentDispute(store, order) || refundHold(store, order) || rescheduleHold(order) || (order.shopRecovery && order.shopRecovery.status !== "accepted") || order.payoutHold ||
       (store?.claims || []).some(
         (claim) => claim.orderId === order.id && ["open", "payout_held"].includes(claim.status),
       ),
@@ -1361,6 +1363,15 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
   delete publicRecord.bigOrder;
+  delete publicRecord.heldPaymentVersion;
+  delete publicRecord.heldPaymentRelease;
+  delete publicRecord.shopFailureRefund;
+  if (['ops_admin', 'super_admin'].includes(user?.role)
+    || (user?.role === 'client' && user.id === order.clientId)
+    || (user?.role === 'supplier' && user.id === order.supplierId)) {
+    const payment = heldPayment(store, order);
+    if (payment) publicRecord.heldPayment = payment;
+  }
   const projectedBigOrder = publicBigOrderFor(order, user);
   if (projectedBigOrder) publicRecord.bigOrder = projectedBigOrder;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
@@ -2001,6 +2012,13 @@ function closeIssueWindow(store, order, at, { by, note }) {
   order.updatedAt = at;
   if (!Array.isArray(order.timeline)) order.timeline = [];
   order.timeline.push({ at, state: "completed", by, note });
+  if (onlinePaymentClock(order)) {
+    order.heldPaymentRelease = { at, by: by === 'system' ? 'timer' : 'client' };
+    appendAudit(store, { actor: by === 'system' ? null : { id: by, role: 'client' },
+      action: 'order.held_payment_released', entityType: 'order', entityId: order.id, orderId: order.id,
+      reason: note, detail: order.heldPaymentRelease, before: { state: 'issue_window_open' },
+      after: { state: order.state } }, { at });
+  }
   if (isReviewData(order) || payoutPlanVersionOf(order) !== LEGACY_PAYOUT_PLAN_VERSION || supplementTotals(store, order).totalMinor > 0) return;
   const retention = (order.payoutMilestones || []).find((item) => item.code === "retention");
   if (retention?.pofFileIds?.length && !supplierPayoutStatus(store,order.supplierId,at).held) {

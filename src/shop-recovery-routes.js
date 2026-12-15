@@ -113,6 +113,11 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
     if (!reason || reason.length > 2000) fail(400, 'shop_recovery_reason_required');
     if (!order.supplierId) fail(409, 'shop_recovery_not_available');
+    // A repeat confirmation returns the original recovery, even if the
+    // refund has since settled and production is no longer active.
+    if (body.cause === 'late' && order.shopFailureRefund?.kind === 'late' && order.shopRecovery?.kind === 'late') {
+      return { status: 200, body: { order: { id: order.id, state: order.state }, recovery: publicRecovery(order, user) } };
+    }
     if (body.cause === 'late' && !(LATE_STATES.has(order.state) && (order.productionReassignmentEligible === true || productionLatenessTier(order, at, false)))) {
       fail(409, 'shop_late_not_eligible');
     }

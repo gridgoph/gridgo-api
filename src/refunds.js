@@ -4,7 +4,7 @@ import {activeShopTransferForKey} from './shop-money-policy.js';
 import { staffPageBody } from './staff-list-pages.js';
 import { assertReviewMoneyAllowed } from './review-data.js';
 import { assertProhibitedItemIntake, assertProhibitedItemFileCheck, prohibitedItemHold } from './prohibited-items.js';
-import { recordFileCheckTransition, supplierArtworkReleased } from './artwork-gates.js';
+import { recordFileCheckTransition } from './artwork-gates.js';
 import { cancellationQuote, publicCancellationQuote, acceptedCancellationQuote } from './fault-policy.js';
 import { changePaymentPending } from './order-change-policy.js';
 import { adjustedDeliverySplit, deliveryPinPaymentPending } from './delivery-pin-policy.js';
@@ -16,7 +16,8 @@ import crypto from 'node:crypto';
 import { refundFail as fail, refundMinor, sumMinor, productionStarted, deliveryCompleted, handoverCompleted, refundHold, refundSettlementFor,
   supplierRefundPayouts, calculateRefundSettlement, collectedRefundComponents, ACTIVE_REFUND_STATUSES } from './refund-policy.js';
 import { deliverySplit, collectedDeliveryForOrder } from './operational-model.js';
-import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+import { notifyRefund } from './refund-notifications.js';
+import { requestShopFailureRefund } from './shop-failure-refund.js';
 import { resolvePayoutReceipt, bindPayoutReceipt, paymentReferenceValue } from './payout-receipt.js';
 import { opsPayoutAccountProjection } from './payout-account.js';
 import { appendAudit } from './audit.js';
@@ -94,33 +95,6 @@ export function publicRefund(store, request, user) {
   return result;
 }
 
-function notify(store, request, order, kind, createId, at) {
-  const recipients = [...(kind === 'supplier_paid' ? [] : [{ userId: request.clientId, role: 'client' }]),
-    ...(order.supplierId && supplierArtworkReleased(order) ? [{ userId: order.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
-  const copy = { requested: 'A refund was requested. Work and payouts are paused.', reviewed: 'Operations reviewed the refund request.',
-    settled: 'A refund settlement was approved. No client transfer has been recorded yet.', paid: 'The client refund transfer was recorded.',
-    rejected: 'The refund request was rejected. Open the request for the reason.', withdrawn: 'The refund request was withdrawn.',
-    destination: 'The receiving QR changed and requires review.', attempt: 'A manual refund payment is reserved.',
-    unknown: 'The refund payment needs reconciliation. Do not send another transfer.', failed: 'Operations confirmed that no refund transfer occurred.',
-    no_cash_settled: 'The funded order remedy was completed. No client cash transfer was needed.',
-    supplier_paid: 'The agreed shop settlement payout was recorded.' };
-  store.notifications ||= [];
-  const seen = new Set();
-  for (const { userId, role } of recipients) {
-    const key = `${userId}:${role}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    store.notifications.push({ id: createId('notif'), userId, appRole: role, orderId: order.id,
-      type: `refund_${kind}`, title: 'Client refund',
-      body: order.fileCheck?.refundRequestId === request.id && kind === 'requested'
-        ? `Your order is on hold for a prohibited item. ${request.reason} Operations has opened a full refund request. No refund transfer has been recorded yet.`
-        : request.kind === 'delivery_pin' ? 'The delivery-fee credit was updated. Fulfillment and shop entitlements continue unchanged.'
-        : request.kind === 'shop_move' ? 'The replacement-shop price difference refund was updated. Your order continues with the replacement shop.' : role === 'supplier' && kind === 'rejected'
-        ? 'The refund request was rejected. Open the order for its work and payout status.' : copy[kind], read: false, at });
-  }
-  queueOrderInvalidate(store, order, ['orders', 'payouts', 'claims']);
-}
-
 function earlierAmounts(store, order) {
   const rows = (store.refundSettlements || []).filter((row) => row.orderId === order.id);
   return Object.fromEntries(['principalMinor', 'feeMinor', 'deliveryMinor'].map((field) => [field, sumMinor(rows.map((row) => row[field]))]));
@@ -141,7 +115,7 @@ export function requestExpressReplacementRefund(store, order, refund, ctx) {
     kind: 'requested', reason, createdAt: at, data: { replacementId: refund.replacementId, amountMinor: amounts.totalMinor } });
   appendAudit(store, { actor, action: 'refund.requested', entityType: 'refund_request', entityId: request.id, orderId: order.id,
     reason, detail: { replacementId: refund.replacementId, amountMinor: amounts.totalMinor } }, ctx);
-  notify(store, request, order, 'requested', id, at);
+  notifyRefund(store, request, order, 'requested', id, at);
 }
 
 const isExpressReplacementRefund = (order, request) => Boolean(request && order.expressOrder?.fileReplacementRefund?.requestId === request.id);
@@ -171,11 +145,12 @@ function settlementCalculation(store, order, request, body) {
   if (body.riderEntitlementMinor < priorRiderEntitlementMinor) {
     fail(409, 'refund_requires_super_admin', 'Previously recorded rider earnings cannot be recovered. Refer this remedy to Super Admin.', { escalateTo: 'super_admin' });
   }
-  const input = { beforeProduction: request.beforeProduction,
+  const automatic = order.shopFailureRefund?.requestId === request.id;
+  const input = { beforeProduction: request.beforeProduction, fullCollection: automatic,
     shopEntitlementMinor: body.shopEntitlementMinor, riderEntitlementMinor: body.riderEntitlementMinor,
     earlier: earlierAmounts(store, order), settlementPaidMinor: sumMinor(store.refundSupplierPayouts
       .filter((row) => row.orderId === order.id && row.status === 'released').map((row) => row.amountMinor)) };
-  const recoveryRefund = order.shopRecovery?.refundRequestId === request.id;
+  const recoveryRefund = automatic || order.shopRecovery?.refundRequestId === request.id;
   if (recoveryRefund && (body.shopEntitlementMinor !== 0 || body.riderEntitlementMinor !== 0)) {
     fail(409, 'shop_recovery_full_refund_required', 'This client chose a full refund. Resolve released obligations with Operations first.');
   }
@@ -189,7 +164,8 @@ function settlementCalculation(store, order, request, body) {
       || amounts.totalMinor !== sumMinor(Object.values(amounts.collected)))) {
     fail(409, 'prohibited_item_full_refund_required', 'Refund every verified collected component before production.');
   }
-  if (recoveryRefund && amounts.totalMinor !== sumMinor(Object.values(amounts.collected))) {
+  if (recoveryRefund && sumMinor([amounts.totalMinor, ...(automatic ? Object.values(amounts.previous) : [])])
+    !== sumMinor(Object.values(amounts.collected))) {
     fail(409, 'shop_recovery_full_refund_required', 'Refund every verified collected component.');
   }
   const split = adjustedDeliverySplit(order, deliverySplit(order.deliveryFeeMinor ?? 0, order.riderCommissionBps ?? 10000));
@@ -266,6 +242,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
   let eventReason = action === 'destination' ? 'Client replaced receiving QR.' : text(body.reason, 'reason');
   let eventData = {};
   if (action === 'request') {
+    if (order.shopFailureRefund?.waiting) fail(409, 'refund_collection_reconciliation_required', 'Finish checking earlier payments before the automatic full refund.');
     if (replacementWorkHold(order)) fail(409, 'express_file_replacement_pending', 'Resolve the Express replacement before opening another refund.');
     const prohibited = body.reasonCode === 'prohibited_item' || prohibitedItemHold(order);
     if (prohibited) {
@@ -395,6 +372,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
       if (isExpressReplacementRefund(order, request)) openRefundedReplacementChoices(store, order, { at, id, actor: user });
     }
   } else if (action === 'reject' || action === 'withdraw') {
+    if (order.shopFailureRefund?.requestId === request.id) fail(409, 'shop_recovery_full_refund_required', 'This shop failure requires a full refund.');
     if (isExpressReplacementRefund(order, request)) fail(409, 'express_file_replacement_full_refund_required', 'The refused replacement must be reconciled before rerouting.');
     if (action === 'reject' && request.late && user.role !== 'super_admin') fail(403, 'refund_super_admin_required', 'Super Admin must decide a late case.');
     if (settlementFor(store, request) || !['requested', 'reviewed'].includes(request.status)) fail(409, 'refund_state_conflict', 'A settled refund cannot be withdrawn or rejected. Reconcile its payment.');
@@ -488,7 +466,9 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
     reason: eventReason, createdAt: at, data: eventData });
   audit(store, { actor: user, action: `refund.${eventKind}`, entityType: 'refund_request', entityId: request.id,
     orderId: order.id, reason: eventReason, detail: { version: request.version, ...eventData } });
-  notify(store, request, order, eventKind, id, at);
+  notifyRefund(store, request, order, eventKind, id, at);
+  // An earlier adjustment occupied the single active refund slot.
+  if (request.status === 'paid' && order.shopFailureRefund?.waiting) requestShopFailureRefund(store, order, { actor: user, id, at });
   const response = { status: action === 'request' ? 201 : 200, body: { refund: publicRefund(store, request, user) } };
   store.refundCommands.push({ id: id('rcmd'), actorId: user.id, requestKey: key, route, bodyHash,
     response: structuredClone(response), createdAt: at });

@@ -7,11 +7,10 @@
  * through `PATCH /ops/big-order-limits/:serviceId` (or the full service PUT),
  * audited and clearing `seededVersion` so later seeds preserve staff edits.
  *
- * Everything on the order flow and Admin queue sits behind the Super Admin
+ * The big-order notice and Admin queue sit behind the Super Admin
  * release switch `bigOrders.enabled` (defaults off). While off, orders are
- * never marked as big orders, order projections are unchanged, and client/queue
- * routes return 404. Nothing in this module touches payment collection, held
- * payment release, payout stages, or refunds.
+ * never marked as big orders and client/queue routes return 404. Fixed-price
+ * Express can use the limits independently of that switch.
  */
 import { bigOrdersEnabled } from "./big-orders-settings.js";
 import { liveCategoryCode, serviceProjection } from "./add-products.js";
@@ -123,6 +122,12 @@ export function effectiveLineQuantityForLimit(item, line) {
  */
 export function evaluateBigOrder(store, entries) {
   if (!bigOrdersEnabled(store?.settings)) return { isBigOrder: false, triggers: [] };
+  return compareProductLimits(store, entries);
+}
+
+// Pricing has its own rollout. Compare the same per-product quantities even
+// when the Admin queue and public big-order notice are still off.
+function compareProductLimits(store, entries) {
   const totals = new Map();
   for (const entry of entries || []) {
     const service = resolveBigOrderService(store, entry);
@@ -151,6 +156,12 @@ export function evaluateBigOrder(store, entries) {
   }
   triggers.sort((a, b) => a.serviceId.localeCompare(b.serviceId));
   return { isBigOrder: triggers.length > 0, triggers };
+}
+
+export function snapshotExpressPriceMode(store, order, entries) {
+  const express = order.expressOrder;
+  if (store.settings?.fixedPriceExpress?.enabled !== true || express?.acceptFlow !== 2 || express.askPrice) return;
+  express.priceMode = compareProductLimits(store, entries).isBigOrder ? "discussion" : "fixed";
 }
 
 function notifyAdmins(store, { type, title, body, orderId = null, at, id }) {

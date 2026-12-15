@@ -1,3 +1,4 @@
+import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceChanges, publicPriceDiscussion } from './express-price-discussion.js';
@@ -187,6 +188,7 @@ export function publicExpress(order,user) {
   const own=user?.role==='client'&&user.id===order.clientId, staff=['ops_admin','super_admin'].includes(user?.role), shop=user?.role==='supplier'&&user.id===order.supplierId;
   if(!own&&!staff&&!shop&&user?.id!==order.riderId)return null;
   const result = {status:expressStatus(order),paymentTiming:e.paymentTiming||'checkout',originalSupplierId:e.originalSupplierId,currentSupplierId:order.supplierId,declineCount:e.declines,
+    ...(e.priceMode && (own || staff || shop) ? { priceMode: e.priceMode } : {}),
     acceptBy:order.shopAcceptance?.status==='pending'?order.shopAcceptance.deadlineAt:null,
     events:structuredClone(e.events||[]),refundRequired:e.refundRequired===true,repickRequired:e.repickRequired===true,payBy:e.payBy||null,
     ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))?{pickupCode:e.pickupCode}:{}),
@@ -323,6 +325,13 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   order.shopAcceptance.status=kind;
   if(kind==='timed_out' && !e.askPrice && !e.knock)recordMissedOffer(store,order,{at,id});
   e.events.push({state:kind,at,supplierId:previous,reason:kind==='timed_out'?(e.acceptFlow===2?`No response within ${order.shopAcceptance.windowSeconds||60} seconds.`:'No response within five minutes.'):reason});
+  // A paid refusal ends this shop's work. Unpaid accept-first requests
+  // retain their existing reroute and price-choice timers.
+  if (shouldRefundShopFailure(store, order, kind)) {
+    e.refundRequired = true;
+    requestShopFailureRefund(store, order, { at, id, kind, actor: { id: actorId, role: 'supplier' } });
+    return;
+  }
   // Declines affect acceptance only; missed offers also drive availability.
   if(e.acceptFlow===2&&['declined','timed_out'].includes(kind)) {
     if(!acceptFirstRefusal)throw new Error('accept-first routing is not loaded');

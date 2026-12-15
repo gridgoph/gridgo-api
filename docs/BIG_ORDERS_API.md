@@ -2,9 +2,9 @@
 
 Implements the non-money-movement parts of [gridgo-api#562](https://github.com/gridgoph/gridgo-api/issues/562)
 (per-product big order limits, the big-order flagging rule, the Admin big order queue,
-and Shirts/Jackets catalog rows). Held payment, 24-hour automatic release, refunds,
-disputes, and turning off live Express price discussion are deliberately out of scope
-until their open product decisions are finalized.
+and Shirts/Jackets catalog rows). See
+[held payments and fixed-price Express](HELD_PAYMENTS_API.md) for the separate
+release switches and payment workflow.
 
 ## Release switch
 
