@@ -299,6 +299,8 @@ An authenticated client can prefetch `GET /express/shops/locations?productType=d
 
 Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now` (or `closed_hours` / `on_hold` when the Super Admin `closedShopPrice` release switch is on), `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
 
+With `closedShopPrice` on, the directory checks the requested paper against the same approved listings for open and after-hours shops. A shop that cannot supply the paper reads `product_not_offered` even outside its hours. A hold still reads `on_hold` regardless of paper support.
+
 Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
 
 ### Unavailable shops on the Express map
@@ -326,9 +328,10 @@ array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 | `on_hold` | Switch on (`closedShopPrice.enabled === true`): manual temporary close, owner pause, missed-jobs pause, overdue fees, any other standing gate, or a shop/home printer unavailable for delivery outside GRIDGO rider hours. Always returns the minimal unpriced shape (`catalogItemIds: []`, no `quote`, `price`, `closedPrice`, `nextOpeningAt`, or `hours`) and never reveals which hold applies. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 
-With the `knock` release switch on, `closed_now` (and priced `closed_hours`)
-cards on a client's read also carry `nextOpeningAt`, `weeklyHours` and `knock`;
-see [Knock a closed shop](#knock-a-closed-shop).
+With the `knock` release switch on, priced `closed_hours` cards on either
+file-aware read also carry `weeklyHours` and the reading client's `knock` state.
+When `closedShopPrice` is off, only POST adds Knock fields to `closed_now` cards.
+See [Knock a closed shop](#knock-a-closed-shop).
 
 Unpriced unavailable cards (`on_hold`, `express_off`, `product_not_offered`,
 `too_far_for_delivery`, and `closed_now` while the switch is off) carry no
@@ -1140,7 +1143,7 @@ unchanged) but never moves the end of the wait. Past 30 looks in 10 minutes
 from one client, per API process, a look is answered the same way and writes
 nothing.
 
-**How long a client waits** (CEO question Q10, built as the plan recommends):
+**How long a client waits** (decision 6):
 until the client sends any order, or 60 minutes after their first look
 (`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
 after they end.
@@ -1163,7 +1166,9 @@ Once the shop opens temporarily, only the remaining time through `openUntil` cou
 An exact fit counts. The check runs before recording a match, spending a push
 budget slot or counting the look toward the morning recap. Grouped alerts and
 the live list recheck current capacity while keeping the original distances.
-Delivery retries suppress a stale count if any included product no longer fits.
+Delivery and retries suppress a stale count when a client has ordered, a
+counted look has expired or changed, or an included product no longer fits.
+Services marked SOON also leave the live list and subsequent grouped alerts.
 A manual closure alone still allows demand alerts, as with legacy demand.
 
 A matched shop gets a push only when all of these hold: it is closed for Express
@@ -1187,9 +1192,8 @@ active Owners (`clientsWaitingRecipients`). The words are screen 5 of the report
 - One client: `A client needs plans now` (or `documents`) /
   `2 sheets A1 Whiteprint, 600 m from your shop. Open now and the job can be yours.`
 
-`now` stands in for the screen's `by 4 PM` because Express has no needed-by time
-(CEO question Q11); the per-job words and the three-job limit are interim
-wording awaiting the CEO. All of it is in `clientsWaitingCopy`.
+Express has no needed-by date yet. Both forms use `now` (decision 7).
+`clientsWaitingCopy` formats the jobs and names up to three (decision 10).
 
 For `printer_demand`, the inbox and stream return the stored numeric `demandVersion` when present.
 Version 3 pushes carry `notificationId`, `type`, `at` and `demandVersion: "3"`.
@@ -1200,8 +1204,9 @@ Android receives the Expo data envelope with `categoryId` and a JSON `body` cont
 Both native APNs and FCM for iOS set `aps.category`.
 The stored `demandCount` is internal. A missing count or a single client yields an ordinary alert with no buttons.
 
-Each counted push
-carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
+The outbox sends only the newest counted alert for each recipient and shop
+in its delivery snapshot, even when an older alert retries in another batch.
+Each counted push carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
 `apns-collapse-id`), so the newest replaces the last on the lock screen. It
 expires with the latest waiting client. Delivery rechecks mute, owner
 membership and expiry, and drops the push once the shop is open. Operations and
@@ -1384,8 +1389,10 @@ switch off `knock` is ignored and the route answers exactly as before.
 **Closed card facts on the map** (piece S7). With the switch on, a client's
 `POST /express/shops` with `includeUnavailable: true` adds three fields to each
 `closed_now` card, and to each priced `closed_hours` card when the
-`closedShopPrice` switch is on (that card already has `nextOpeningAt`), so the
-card needs no other read:
+`closedShopPrice` switch is on (that card already has `nextOpeningAt`).
+With both switches on, `GET /express/shops` with `files` and
+`includeUnavailable=true` returns the same closed cards. Both methods load
+shop app support in bulk and read the client's Knock history once per map.
 
 ```json
 {"supplierId":"shop_1","unavailableReason":"closed_now", "…":"the existing card fields",
@@ -1471,6 +1478,14 @@ phone, location, file, knock id or price). Before delivery or retry, the push
 outbox rechecks that the knock is still `waiting` and unexpired, the recipient
 is still an active member with `jobAlerts !== false`, and the shop can still
 work; otherwise the push is suppressed.
+
+For each recipient and shop, the outbox skips older Knock alerts when a newer
+one exists in the delivery snapshot. It removes answered, withdrawn, expired
+and SOON jobs from the grouped push and refreshes its wording and expiry.
+An empty group sends nothing. A group reduced to one job still opens the list
+without single-job actions because its inbox record has no individual `knockId`.
+Inbox history stays unchanged. Both Knock and counted Clients waiting also use
+[Web Push grouping](WEB_PUSH_API.md#delivery-and-privacy).
 
 **Shop knock routes (pieces S3 & S4)** — available to the shop owner and active
 staff/managers (allowed in `staffRouteAllowed`, `x-gridgo-role: supplier`,

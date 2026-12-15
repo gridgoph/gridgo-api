@@ -10,6 +10,7 @@ export const RELEASE_SWITCHES = Object.freeze({
   clientsWaiting: 'invalid_clients_waiting_settings',
   shopProfile: 'invalid_shop_profile_settings',
   inviteFriend: 'invalid_invite_friend_settings',
+  inviteFriendSignupOnly: 'invalid_invite_friend_signup_only_settings',
   closedShopPrice: 'invalid_closed_shop_price_settings',
 });
 

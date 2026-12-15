@@ -96,7 +96,6 @@ const TABLES = [
   { name: "organization_accounts", keys: ["user_id"], columns: ["user_id", "name_key", "school_key", "data"] },
   { name: "organization_email_challenges", keys: ["user_id"], columns: ["user_id", "data"] },
   { name: "user_role_memberships", keys: ["user_id", "role"], columns: ["user_id", "role", "created_at", "created_by"] },
-  { name: "client_profiles", keys: ["user_id"], columns: ["user_id", "client_kind", "business_name", "business_nature", "theme_preference", "updated_at"] },
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
@@ -169,6 +168,8 @@ const TABLES = [
   ...sharingTables,
   foundingTesterTable,
   ...testerProgramTables,
+  // A profile may reference a tester_invite_codes row created in this save.
+  { name: "client_profiles", keys: ["user_id"], columns: ["user_id", "client_kind", "business_name", "business_nature", "theme_preference", "signup_inviter_id", "updated_at"] },
   referralTable,
   ...checkoutExitTables,
   supplierInvoiceTable,
@@ -362,7 +363,7 @@ function rowsFromStore(store) {
     rows.user_role_memberships.push({ user_id: membership.userId, role: membership.role, created_at: membership.createdAt, created_by: membership.createdBy ?? null });
   }
   for (const profile of (store.clientProfiles || [])) {
-    rows.client_profiles.push({ user_id: profile.userId, client_kind: profile.clientKind, business_name: profile.businessName ?? null, business_nature: profile.businessNature ?? null, theme_preference: profile.themePreference ?? "system", updated_at: profile.updatedAt });
+    rows.client_profiles.push({ user_id: profile.userId, client_kind: profile.clientKind, business_name: profile.businessName ?? null, business_nature: profile.businessNature ?? null, theme_preference: profile.themePreference ?? "system", signup_inviter_id: profile.signupInviterId ?? null, updated_at: profile.updatedAt });
   }
   for (const selection of (store.matchSelections || [])) {
     rows.client_match_selections.push({ token_hash: selection.tokenHash, client_id: selection.clientId,
@@ -1414,7 +1415,6 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     }
     const knockNotes = loaded.notifications.filter(row => row.type === 'express_knock');
     const knockShopIds = [...new Set(knockNotes.map(row => row.data?.shopId || row.user_id).filter(Boolean))];
-    const knockIds = [...new Set(knockNotes.flatMap(row => [row.data?.knockId, ...(Array.isArray(row.data?.knockIds) ? row.data.knockIds : [])]).filter(Boolean))];
     if (knockShopIds.length) {
       await readIdentity(graph, [...new Set([...userIds, ...knockShopIds])]);
     }
@@ -1429,19 +1429,6 @@ export async function loadDeliveryStore(database, { userIds = [], notificationId
     const seasonIds = loaded.notifications.map(row => row.data?.seasonWindowId).filter(Boolean);
     if (seasonIds.length) await read('season_windows', 'WHERE id = ANY($1::text[])', [seasonIds]);
     const store = graph.finish();
-    if (knockShopIds.length) {
-      const { rows: knockRows } = await database.query(
-        `SELECT id, supplier_id, status, expires_at FROM express_knocks
-         WHERE id = ANY($1::text[]) OR (supplier_id = ANY($2::text[]) AND status = 'waiting')`,
-        [knockIds, knockShopIds],
-      );
-      store.expressKnocks = knockRows.map(row => ({
-        id: row.id,
-        supplierId: row.supplier_id,
-        status: row.status,
-        expiresAt: new Date(row.expires_at).toISOString(),
-      }));
-    }
     if (subjectId) await attachOrderRemovalContext(database, store, { subjectId });
     return store;
   });
@@ -1572,6 +1559,24 @@ export async function loadExpressGroupSweepStore(database, cursor = null) {
   });
 }
 
+// A provider collapse key alone cannot stop a late retry replacing a newer
+// alert. Check across lease batches, including notifications already sent.
+// The sequence breaks ties when two requests share a clock tick.
+async function currentShopAlerts(database, notifications) {
+  const ids = notifications.filter(n => n.type === 'express_knock'
+    || (n.type === 'printer_demand' && n.demandVersion === 3)).map(n => n.id);
+  if (!ids.length) return notifications;
+  const { rows } = await database.query(`SELECT n.id FROM notifications n
+    WHERE n.id = ANY($1::text[]) AND EXISTS (
+      SELECT 1 FROM notifications newer
+      WHERE newer.user_id = n.user_id AND newer.deleted_at IS NULL AND newer.sequence > n.sequence
+        AND newer.type = n.type AND newer.data->>'shopId' = n.data->>'shopId'
+        AND (n.type = 'express_knock' OR newer.data->>'demandVersion' = '3')
+    )`, [ids]);
+  const superseded = new Set(rows.map(row => row.id));
+  return notifications.filter(n => !superseded.has(n.id));
+}
+
 /** Bounded outbox batch; token ownership is rechecked after the lease claim. */
 export async function loadPushDeliveryStore(database, rows) {
   return database.snapshot(async () => {
@@ -1579,11 +1584,33 @@ export async function loadPushDeliveryStore(database, rows) {
       userIds: [...new Set(rows.map(row => row.user_id))],
       notificationIds: rows.map(row => row.notification_id), activeRiders: true,
     });
-    const waitingShops = [...new Set(store.notifications.filter(n => n.type === 'printer_demand'
-      && n.demandVersion === 3 && n.demandProducts?.length).map(n => n.shopId))];
-    if (waitingShops.length) {
+    store.notifications = await currentShopAlerts(database, store.notifications);
+    const waiting = store.notifications.filter(n => n.type === 'printer_demand'
+      && n.demandVersion === 3 && n.demandProducts?.length);
+    if (waiting.length) {
+      const waitingShops = [...new Set(waiting.map(n => n.shopId))];
       // Keep this queue separate from orders governing other pushes in the batch.
       store.waitingMarket = await readWaitingMarket(database, readGraph(database), waitingShops);
+      // Recheck the original look window, excluding orders sent since the
+      // match. No client identifiers, files or coordinates enter this graph.
+      const { rows: counts } = await database.query(`SELECT n.id, count(*)::int AS total, min(e.expires_at) AS first_expiry
+        FROM notifications n JOIN express_demand_events e ON e.expires_at > n.created_at
+          AND e.evaluated_at <= n.created_at AND (n.data->>'shopId') = ANY(e.matched_shop_ids)
+          AND (n.data->'demandProducts') ? e.product_type
+        WHERE n.id = ANY($1::text[])
+          AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.client_id=e.client_id AND o.created_at >= e.created_at)
+        GROUP BY n.id`, [waiting.map(n => n.id)]);
+      store.waitingCounts = new Map(counts.map(row => [row.id, row]));
+    }
+    const knocks = store.notifications.filter(n => n.type === 'express_knock');
+    if (knocks.length) {
+      const ids = [...new Set(knocks.flatMap(n => n.knockIds || [n.knockId]))];
+      store.expressKnocks = (await database.query(`SELECT id, supplier_id AS "supplierId", status,
+        expires_at AS "expiresAt", facts, distance_meters AS "distanceMeters"
+        FROM express_knocks WHERE id = ANY($1::text[]) AND status = 'waiting'`, [ids])).rows;
+      store.addProductsServices = store.waitingMarket?.addProductsServices ?? (await database.query(
+        `SELECT subcategory_code AS "subcategoryCode", data->>'express' AS express, data->>'status' AS status
+          FROM add_products_services WHERE active`)).rows;
     }
     const table = DEVICE_TOKENS_TABLE;
     store.deviceTokens = (await database.query(`SELECT ${table.columns.join(', ')} FROM device_tokens WHERE id = ANY($1::text[])`, [rows.map(row => row.device_id).filter(Boolean)])).rows.map(deviceTokenItem);
@@ -2725,6 +2752,7 @@ async function readExpressQueue(database, graph, suppliers, { includeLines = fal
 
 async function readWaitingMarket(database, graph, ids) {
   await graph.read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [ids]);
+  await graph.read('add_products_services', 'WHERE active');
   await readCatalogueGraph(graph, ids, { supplierIds: ids, ratings: false, includeShopMedia: false });
   await readExpressQueue(database, graph, ids);
   return graph.finish();
@@ -4358,6 +4386,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     const item = { userId: row.user_id, clientKind: row.client_kind, themePreference: row.theme_preference ?? "system", updatedAt: row.updated_at };
     present(item, "businessName", row.business_name);
     present(item, "businessNature", row.business_nature);
+    present(item, "signupInviterId", row.signup_inviter_id);
     return item;
   });
   store.matchSelections = orderedBy(loaded.client_match_selections, "token_hash").map((row) => ({

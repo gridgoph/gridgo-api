@@ -41,7 +41,7 @@ test('missions advance only on confirmed payment, actual handover, then survey; 
   for (const userId of ['client', 'ops', 'admin']) {
     const awards = store.notifications.filter(n => n.userId === userId && n.type === 'founding_tester_awarded');
     assert.equal(awards.length, 1);
-    assert.equal(awards[0].title, userId === 'client' ? 'You are a Founding User' : 'You are a Founding Tester');
+    assert.equal(awards[0].title, 'You are a Founding User');
   }
 });
 
@@ -124,11 +124,12 @@ test('reminders at days two and five are durable, capped, no catch-up burst, onl
   assert.equal(remind(time(2 - 1 / DAY)), false);
   assert.equal(remind(time(2)), true); assert.equal(remind(time(2)), false);
   assert.equal(remind(time(5)), true); assert.equal(remind(time(90)), false);
-  assert.equal(store.notifications.filter(n => n.userId === 'client').length, 2);
-  assert.equal(store.notifications.filter(n => n.userId === 'admin').length, 2);
-  for (const notice of store.notifications.filter(n => n.type === 'founding_tester_reminder')) {
-    const label = notice.appRole === 'client' ? 'Founding User' : 'Founding Tester';
-    assert.equal(notice.body, `Your ${label} missions are waiting. Place, receive and rate an order to complete them.`);
+  for (const userId of ['client', 'ops', 'admin']) {
+    const reminders = store.notifications.filter(n => n.userId === userId && n.type === 'founding_tester_reminder');
+    assert.equal(reminders.length, 2);
+    for (const notice of reminders) {
+      assert.equal(notice.body, 'Your Founding User missions are waiting. Place, receive and rate an order to complete them.');
+    }
   }
   const late = setup(); late.orders = []; late.users = late.users.filter(u => u.id === 'client');
   assert.equal(remindFoundingTesters(late, { id, at: time(5.5) }), true);

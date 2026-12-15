@@ -1,4 +1,5 @@
-import { waitingCapacity } from './clients-waiting.js';
+import { productShownSoon, waitingCapacity } from './clients-waiting.js';
+import { expressKnockCopy } from './express-knock-copy.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { releaseSwitch } from './release-switches.js';
 import { expressAvailability, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
@@ -19,6 +20,14 @@ export function outboxVerdict(row, results, at) {
   if (results.some((r) => r.prune)) return "suppressed";
   return row.attempts >= 8 ? "failed" : "pending";
 }
+function liveKnocks(store, notification, at) {
+  const shopId = notification.shopId || notification.userId;
+  const ids = new Set(notification.knockIds || [notification.knockId]);
+  return (store.expressKnocks || []).filter(k => k.supplierId === shopId && ids.has(k.id)
+    && k.status === 'waiting' && Date.parse(k.expiresAt) > Date.parse(at)
+    && (!k.facts || !productShownSoon(store, k.facts.productType)));
+}
+
 export function deviceAcceptsNotification(store, device, notification, at) {
   if (notification.type === 'clients_waiting_recap') {
     const profile = store.supplierProfiles?.find(p => p.userId === notification.shopId);
@@ -41,6 +50,9 @@ export function deviceAcceptsNotification(store, device, notification, at) {
     if (store.waitingMarket && notification.demandVersion === 3 && notification.demandProducts?.length) {
       const fits = waitingCapacity(store.waitingMarket, instant);
       if (!notification.demandProducts.every(product => fits(profile, product))) return false;
+      const count = store.waitingCounts?.get(notification.id);
+      if (store.waitingCounts && (!count || count.total !== notification.demandCount
+        || Date.parse(count.first_expiry) <= Date.parse(instant))) return false;
     }
   }
   if (notification.type === 'express_knock') {
@@ -50,13 +62,7 @@ export function deviceAcceptsNotification(store, device, notification, at) {
     const instantMs = Date.parse(instant);
     const shopId = notification.shopId || notification.userId;
     if (!Number.isFinite(Date.parse(notification.expiresAt)) || Date.parse(notification.expiresAt) <= instantMs) return false;
-    if (!Array.isArray(store.expressKnocks)) return false;
-    const waiting = store.expressKnocks.filter(k => k.supplierId === shopId && k.status === 'waiting' && Date.parse(k.expiresAt) > instantMs);
-    if (notification.knockId) {
-      if (!waiting.some(k => k.id === notification.knockId)) return false;
-    } else if (Array.isArray(notification.knockIds) && notification.knockIds.length) {
-      if (!waiting.some(k => notification.knockIds.includes(k.id))) return false;
-    } else if (!waiting.length) return false;
+    if (!liveKnocks(store, notification, instant).length) return false;
     const person = (store.users || []).find(u => u.id === notification.userId);
     if ((person?.accountStatus ?? 'active') !== 'active'
       || !supplierCanWork(store, shopId)
@@ -161,6 +167,14 @@ export async function enqueueNotificationPushes(
  * inbox row itself stays immutable.
  */
 export function pushedNotification(store, n, deliveryAt) {
+  if (n.type === 'express_knock' && n.knockCount > 1) {
+    const waiting = liveKnocks(store, n, deliveryAt);
+    // A group has no single knockId in the inbox. Keep its list routing
+    // and omit single-job actions even if just one client still waits.
+    if (waiting.length && waiting.length < n.knockCount) return {
+      ...n, ...expressKnockCopy(waiting), expiresAt: waiting.map(k => k.expiresAt).sort().at(-1),
+    };
+  }
   if (n.type === 'printer_demand'&&!(n.demandVersion>=2)) {
     const profile = store.supplierProfiles.find(p => p.userId === (n.shopId || n.userId));
     const { nightWindow } = expressAvailability(profile, store.settings, deliveryAt);
@@ -180,7 +194,7 @@ export function createOutboxWorker({
   database,
   loadStore,
   delivery,
-  webDelivery,
+  webDelivery = null,
   clock = () => Date.now(),
 }) {
   let busy = false;

@@ -21,7 +21,8 @@ const plans = (quantity = 2) => ({ productType: 'plans', paper: 'a1', quantity, 
 const look = (job, meters = 400, fulfillmentMode = 'pickup') => ({ location: near(meters), fulfillmentMode, job });
 const staff = { headers: { 'x-gridgo-role': 'supplier', 'x-gridgo-shop-id': 'supplier' } };
 
-async function setup(t, { enabled = true, open = false, alertsPerDay, soon = false, clients = 5, bootLook = false, clock, configure, env } = {}) {
+async function setup(t, { enabled = true, open = false, alertsPerDay = null, soon = false, clients = 5,
+  bootLook = false, clock = null, configure = null, env = {} } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -296,7 +297,7 @@ test('delivery drops a waiting push once the shop opens; each push replaces the 
   assert.ok(message.ttlSeconds <= CLIENT_WAITING_MINUTES * 60);
 });
 
-test('copy: both forms of screen 5, with the interim "now" and at most three jobs named', () => {
+test('copy: both forms of screen 5, with "now" and at most three jobs named', () => {
   const doc = (quantity, colour, distanceMeters) => ({ productType: 'documents', facts: { paper: 'a4', quantity, colour }, distanceMeters });
   const plan = (quantity, distanceMeters) => ({ productType: 'plans', facts: { paper: 'a1', quantity, colour: 'bw', planType: 'whiteprint' }, distanceMeters });
   assert.deepEqual(clientsWaitingCopy([doc(12, 'bw', 400), plan(2, 600), doc(1, 'colour', 1200)]), {
@@ -355,6 +356,66 @@ test('B1: a waiting alert is delivered by the outbox worker to the phone and to 
   await createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, delivery: sender(phone), webDelivery: sender(web) })();
   const retry = await db.query('SELECT status FROM notification_push_outbox WHERE notification_id=$1', [notice.id]);
   assert.deepEqual(retry.rows.map(row => row.status), ['suppressed', 'suppressed']);
+});
+
+async function setupDemandDelivery(t, clock = Date.now) {
+  const { createOutboxWorker } = await import('../src/push-outbox.js');
+  const { loadPushDeliveryStore } = await import('../src/postgres-store.js');
+  const { db, api } = await setup(t, { configure(store) {
+    store.deviceTokens.push({ id: 'phone_supplier', userId: 'supplier', platform: 'android', appRole: 'supplier',
+      token: 'token_supplier', createdAt: AT, updatedAt: AT });
+  } });
+  const sent = [];
+  const drain = createOutboxWorker({ database: db, loadStore: loadPushDeliveryStore, clock, delivery: {
+    configured: true, async send(message) {
+      if (message.data.type === 'printer_demand') sent.push(message);
+      return [{ ok: true }];
+    },
+  } });
+  return { db, api, drain, sent };
+}
+
+test('queued demand and the live list stop counting orders sent and services changed to SOON', { skip: !DATABASE_URL }, async t => {
+  const { db, api, drain, sent } = await setupDemandDelivery(t);
+  await api('client', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  assert.equal((await alerts(db)).filter(n => n.shopId === 'supplier').length, 1);
+  await db.query("UPDATE orders SET created_at = now() WHERE client_id = 'client'");
+  await drain();
+  assert.equal(sent.length, 0);
+
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  const store = await loadStore(db);
+  store.addProductsServices = [{ id: 'ap_docs', subcategoryCode: 'document_printing', status: 'soon',
+    active: true, sortOrder: 10, name: 'Documents', version: 1, updatedAt: AT }];
+  await db.transaction(() => saveStore(db, store));
+  assert.equal((await api('supplier', 'GET', '/me/clients-waiting')).body.count, 0);
+  await drain();
+  assert.equal(sent.length, 0);
+  await api('c2', 'POST', '/express/demand', look(plans()));
+  await settled(db);
+  await drain();
+  assert.deepEqual(sent.map(m => m.title), ['A client needs plans now']);
+});
+
+test('only the newest counted alert leaves the queue and a partial expiry suppresses its retry', { skip: !DATABASE_URL }, async t => {
+  let now = Date.now();
+  const { db, api, drain, sent } = await setupDemandDelivery(t, () => now);
+  await api('c1', 'POST', '/express/demand', look(docs()));
+  await settled(db);
+  await api('c2', 'POST', '/express/demand', look(plans()));
+  await settled(db);
+  const notices = (await alerts(db)).filter(n => n.shopId === 'supplier');
+  assert.equal(notices.length, 2);
+  now = Date.parse(notices[1].at);
+  await drain();
+  assert.deepEqual(sent.map(m => m.title), ['2 clients near you want to print now']);
+  await db.query("UPDATE express_demand_events SET expires_at=$1 WHERE client_id='c1'", [new Date(now + 1000)]);
+  await db.query("UPDATE notification_push_outbox SET status='pending', next_attempt_at=now() WHERE notification_id=$1", [notices[1].id]);
+  now += 1000;
+  await drain();
+  assert.equal(sent.length, 1);
 });
 
 test('B2: a shop that cannot work, or a person who is no longer a supplier, cannot read the waiting list', { skip: !DATABASE_URL }, async t => {

@@ -100,7 +100,7 @@ import { STAFF_LIST_PAGE, staffListPlan, staffPageRequested, staffPageBody } fro
 import { ORDER_REMOVAL_ROUTE, removeOrder, activeOrderSql } from './order-removal.js';
 import { routeTesterProgram } from './tester-program-routes.js';
 import { routeReferrals } from './referral-routes.js';
-import { reconcileReferrals } from './referrals.js';
+import { bindSignupInvite, reconcileReferrals } from './referrals.js';
 import { isQuoteListing } from "./quote-listings.js";
 import { routeQuoteRequests, expireQuoteRequests, quoteValidityDays, quoteSaveError } from "./quote-requests.js";
 import { matchTesterInvites, reconcileTesterInvite, publicTesterInvites } from './tester-invites.js';
@@ -3379,6 +3379,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         } catch (error) { req.gridgoBodyError = error; }
       } else {
         try { expressFiles = JSON.parse(url.searchParams.get('files')); } catch { /* route validates it */ }
+        includeUnavailable = Array.isArray(expressFiles) && url.searchParams.get('includeUnavailable') === 'true';
       }
     }
     // GET /orders/:id/calls answers lock-free from one snapshot unless a call
@@ -3606,6 +3607,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         preVerified: req.gridgoVerifiedClaims || null,
         preloadedClerkUser: req.gridgoClerkUser || null,
       });
+      if (result.created) bindSignupInvite(store, result.user.id, enrollmentBody?.inviteCode);
       if (result.mutated) await save(store);
       if (result.status !== 200) {
         return send(res, result.status, {

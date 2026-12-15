@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { voucherMoney } from './voucher-money.js';
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
 import { emptyVoucherStore } from './voucher-store.js';
-import { TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
+import { campaignDisplayName, TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
 
 export const voucherFail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 export function initVouchers(store) { for (const [key, value] of Object.entries(emptyVoucherStore())) store[key] ||= value; }
@@ -17,18 +17,19 @@ export function voucherEvent(store, voucher, kind, { id, at, actorId = null, rea
   store.auditLog.push({ id: id('aud'), at, actorId, actorRole: (store.users || []).find(user => user.id === actorId)?.role || null,
     action: `voucher.${kind}`, entityType: 'voucher', entityId: voucher.id, detail: { amountMinor, ...detail }, reason });
   store.notifications ||= [];
+  const name = campaignDisplayName(campaignFor(store, voucher)) || 'Voucher';
   for (const membership of privilegedAdminMemberships(store)) store.notifications.push({ id: id('not'), userId: membership.userId,
-    appRole: membership.role, type: `voucher_${kind}`, title: 'Voucher activity', body: `${campaignFor(store, voucher)?.name || 'Voucher'}: ${kind}.`, at, read: false });
+    appRole: membership.role, type: `voucher_${kind}`, title: 'Voucher activity', body: `${name}: ${kind}.`, at, read: false });
 }
 function notice(store, voucher, kind, { id, at }) {
-  const campaign = campaignFor(store, voucher);
+  const name = campaignDisplayName(campaignFor(store, voucher));
   const title = kind === 'issued' ? 'Your GRIDGO voucher is ready' : 'Your GRIDGO voucher expires soon';
-  const body = voucher.data?.expressDeliveryReward ? 'Your Friend Pass delivery reward is ready. Checkout shows its peso saving on your next delivery order.' : `${campaign.name}: PHP ${BigInt(voucher.valueMinor) / 100n}.${String(BigInt(voucher.valueMinor) % 100n).padStart(2, '0')}. Expires ${voucher.expiresAt}. Open your voucher wallet to use it.`;
+  const body = voucher.data?.expressDeliveryReward ? 'Your Friend Pass delivery reward is ready. Checkout shows its peso saving on your next delivery order.' : `${name}: PHP ${BigInt(voucher.valueMinor) / 100n}.${String(BigInt(voucher.valueMinor) % 100n).padStart(2, '0')}. Expires ${voucher.expiresAt}. Open your voucher wallet to use it.`;
   store.notifications ||= [];
   store.notifications.push({ id: id('not'), userId: voucher.clientId, appRole: 'client', type: `voucher_${kind}`, title, body, at, read: false,
     voucherId: voucher.id, ...(voucher.emailAllowed ? {} : { push: false }) });
   if (kind.startsWith('expiry_')) for (const membership of privilegedAdminMemberships(store)) store.notifications.push({ id: id('not'), userId: membership.userId,
-    appRole: membership.role, type: `voucher_${kind}`, title: 'Voucher reminder', body: `${campaign.name}: ${kind}.`, at, read: false });
+    appRole: membership.role, type: `voucher_${kind}`, title: 'Voucher reminder', body: `${name}: ${kind}.`, at, read: false });
   queueInvalidate(store, { resource: 'notifications', userIds: [voucher.clientId] });
   const user = store.users.find(u => u.id === voucher.clientId);
   if (voucher.emailAllowed && user?.email) store.voucherEmailOutbox.push({ id: id('vmail'), voucherId: voucher.id,
@@ -181,13 +182,14 @@ export function addVoucherCode(store, clientId, code, { id, at }) {
 export function publicVoucher(store, voucher, at) {
   const reservation = store.voucherReservations.find(r => r.voucherId === voucher.id && r.status === 'reserved' && !expired(r.expiresAt, at));
   const status = voucher.status === 'available' && expired(voucher.expiresAt, at) ? 'expired' : voucher.status;
-  return { id: voucher.id, campaignId: voucher.campaignId, name: campaignFor(store, voucher)?.name,
+  const campaign = campaignFor(store, voucher);
+  return { id: voucher.id, campaignId: voucher.campaignId, name: campaignDisplayName(campaign),
     ...(voucher.promotionKind ? { promotionKind: voucher.promotionKind, coversOrderTotal: true, upgradedAt: voucher.data.upgradedAt ?? null } : {}),
     ...(voucher.data?.expressDeliveryReward ? {kind:'delivery_reward'} : {valueMinor:voucher.valueMinor}), status, issuedAt: voucher.issuedAt, expiresAt: voucher.expiresAt,
     secondsRemaining: Math.max(0, Math.ceil((Date.parse(voucher.expiresAt) - Date.parse(at)) / 1000)),
-    redeemable: status === 'available' && !reservation && campaignFor(store, voucher)?.status === 'active',
+    redeemable: status === 'available' && !reservation && campaign?.status === 'active',
     reservation: reservation ? { id: reservation.id, cartId: reservation.cartId, expiresAt: reservation.expiresAt } : null,
-    ...(['survey', ...TESTER_CAMPAIGN_PURPOSES].includes(campaignFor(store, voucher)?.purpose) ? { code: campaignFor(store, voucher).code } : {}),
+    ...(['survey', ...TESTER_CAMPAIGN_PURPOSES].includes(campaign?.purpose) ? { code: campaign.code } : {}),
     fundedBy: 'GRIDGO', transferable: false, cashValue: false };
 }
 export const generatedVoucherCode = () => crypto.randomBytes(8).toString('hex').toUpperCase();

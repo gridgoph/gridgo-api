@@ -16,7 +16,7 @@ import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
 import { expressOrderProduct, expressPriceSettings, expressProductForOrder, listingExpress } from './express.js';
-import { publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
+import { catalogItemBlockers, itemTurnaroundHours, publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { publicShopRating, shopJobsAhead } from './shop-rating.js';
 import { distanceMetersBetween, distanceZoneForDistance, deliveryFeeForDistance } from './operational-model.js';
@@ -102,6 +102,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
+  const services = new Map((store.supplierServices || []).map(service => [service.id, service]));
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
     if(forMap && !shopVisibleTo(profile,user))continue;
@@ -115,15 +116,16 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     // Table first (option A): the shop's Add products table prices every box it filled.
+    // Use the public listing's eligibility and turnaround without rebuilding
+    // the complete catalogue card (photos, options, hours) for each map pass.
     const listings=tableFirstExpressListings(store.settings,(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item,store.settings)
-      && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true})));
+      && expressProductListing(item,productType) && !catalogItemBlockers(listingStore,item,{publicOnly:true,at,express:true}).length));
     if(!listings.length) continue;
     const jobsAhead=shopJobsAhead(store,supplierId,supplier);
     // The card's ready time is the table's Express ready time when the shop has one.
     const isTable=item=>expressTableListing(store.settings,item);
     const timed=listings.some(isTable)?listings.filter(isTable):listings;
-    const hoursOf=items=>Math.min(...items.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
-    const hours=hoursOf(timed);
+    const hoursOf=items=>Math.min(...items.map(item=>itemTurnaroundHours(item,services.get(item.supplierServiceId))||1));
     // Same day (until close) on a table: only while its two-hour finish fits
     // before the shop closes today; otherwise the shop's other listings decide.
     const byClose=item=>readyByCloseListing(store.settings,item);
@@ -134,7 +136,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       // own listing is checked by the draft (assertExpressNightJob).
       const night = duration => expressNightShopProjection(store, supplierId, productType, fulfillmentMode, duration, at,
         availability.nightWindow.temporary ? capacityBlocked : null);
-      projection = (timed.some(byClose) ? null : night(hours))
+      projection = (timed.some(byClose) ? null : night(hoursOf(timed)))
         ?? (timed === listings || !others.length ? null : night(hoursOf(others)));
       if (projection) capacityBlocked?.delete(supplierId);
       if (!projection) continue;

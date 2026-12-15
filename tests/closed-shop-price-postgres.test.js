@@ -4,6 +4,7 @@ import { createDatabase } from '../src/database.js';
 import { saveStore } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { defaultShopSchedule } from '../src/availability.js';
+import { startListingReview } from '../src/catalog-review-state.js';
 import { closedByHours, closedShopPriceEnabled } from '../src/express-unavailable-shops.js';
 import { fixture as schedFixture, addShop, caller } from './fixtures/scheduling.js';
 import { fixture as pgFixture, AT as PG_AT } from './fixtures/reschedule.js';
@@ -260,6 +261,28 @@ test('switch on splits closed_hours and on_hold, prices closed_hours identically
   }
 });
 
+test('open and closed cards use the approved listing and respect live turnaround and suspension', async () => {
+  const { store, call } = unitSetup({ switchOn: true });
+  const item = store.catalogItems.find(row => row.supplierId === 'shop_hours');
+  const card = async at => (await call(at)('POST', '/express/shops', REQUEST)).body.shops
+    .find(shop => shop.supplierId === item.supplierId);
+  const original = await card(OPEN_AT);
+  startListingReview(store, item);
+  item.basePriceMinor += 100;
+  item.printLayouts = [];
+  Object.assign(item, { turnaroundMode: 'override', turnaroundHours: 2 });
+  const open = await card(OPEN_AT);
+  assert.equal(Date.parse(open.readyAt) - Date.parse(original.readyAt), 3600000);
+  assert.deepEqual(open.price, original.price);
+  const closed = await card(EVENING_AT);
+  assert.deepEqual(closed.price, original.price);
+  assert.deepEqual(closed.catalogItemIds, [item.id]);
+  assert.equal(closed.readyAt, null);
+  item.suspendedAt = OPEN_AT;
+  assert.equal(await card(OPEN_AT), undefined);
+  assert.equal(await card(EVENING_AT), undefined);
+});
+
 test('open shops always sort first, decide cheapest/filterData/nearby, and closed_hours cannot be drafted directly', async () => {
   const { store, call } = unitSetup({ switchOn: true });
   // shop_hours is cheaper (200) than open shop_a (500) and shop_b (400), yet open shops must come first
@@ -331,6 +354,16 @@ test('closed_hours shop that cannot print the requested paper falls back to prod
   assert.equal(Object.hasOwn(unsupportedA3, 'price'), false);
   assert.equal(Object.hasOwn(unsupportedA3, 'hours'), false);
   assert.deepEqual(unsupportedA3.catalogItemIds, []);
+
+  const directory = await call(EVENING_AT)('GET', '/express/shops/locations?productType=documents&paper=a3');
+  const pins = new Map(directory.body.shops.map(shop => [shop.supplierId, shop.availability]));
+  assert.equal(pins.get('shop_hours'), 'closed_hours');
+  assert.equal(pins.get('shop_a4_only_closed'), 'product_not_offered');
+  assert.equal(pins.get('shop_manual_closed'), 'on_hold');
+  assert.equal(pins.get('shop_express_off'), 'express_off');
+  store.settings.closedShopPrice.enabled = false;
+  const legacy = await call(EVENING_AT)('GET', '/express/shops/locations?productType=documents&paper=a3');
+  assert.equal(legacy.body.shops.find(s => s.supplierId === 'shop_a4_only_closed').availability, 'closed_now');
 });
 
 test('closed_hours works for Plans and matches open pricing identically', async () => {

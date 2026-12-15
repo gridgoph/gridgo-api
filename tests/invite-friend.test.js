@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fixture, id, AT } from './fixtures/reschedule.js';
 import { createInviteCode, recordTesterInstallation, submitTesterInvite, matchTesterInvites, reconcileTesterInvite, testerInviteNeedsReconciliation } from '../src/tester-invites.js';
 import { createTesterReward, issueTesterReward, testerBudget } from '../src/tester-rewards.js';
-import { claimReferral, reconcileReferrals, cancelReferral, resumeReferral, publicInviteFriend, staffReferral, referralMappingPlan,
+import { bindSignupInvite, claimReferral, reconcileReferrals, cancelReferral, resumeReferral, publicInviteFriend, staffReferral, referralMappingPlan,
   applyReferralMapping, REFERRAL_PUSH, REFERRAL_CLAIM_WINDOW_MS } from '../src/referrals.js';
 import { routeReferrals } from '../src/referral-routes.js';
 import { routeVouchers } from '../src/voucher-routes.js';
@@ -76,6 +76,29 @@ test('rule 2: a person cannot use their own code', () => {
   fails(() => claimReferral(s, 'client', { code, installationId: INVITER_PHONE }, ctx), 'referral_own_code');
 });
 
+test('signup binding ignores missing codes, missing profiles and own codes', () => {
+  const { s, code } = setup();
+  bindSignupInvite(s, 'client', code);
+  assert.equal(s.clientProfiles.find(row => row.userId === 'client').signupInviterId, undefined);
+  s.clientProfiles = [];
+  bindSignupInvite(s, 'other', code);
+  assert.deepEqual(s.clientProfiles, []);
+  delete s.clientProfiles;
+  bindSignupInvite(s, 'other', code);
+  delete s.testerInviteCodes;
+  bindSignupInvite(s, 'other', code);
+});
+
+test('claims without a profile follow the signup-only switch', () => {
+  const { s, code } = setup();
+  delete s.clientProfiles;
+  const claim = () => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx);
+  s.settings.inviteFriendSignupOnly = { enabled: true };
+  fails(claim, 'referral_account_not_new');
+  s.settings.inviteFriendSignupOnly.enabled = false;
+  assert.equal(claim().referral.status, 'counted');
+});
+
 test('rule 3: an account that existed before the link does not count', () => {
   const { s, code } = setup();
   const late = new Date(Date.parse(AT) + REFERRAL_CLAIM_WINDOW_MS + 1000).toISOString();
@@ -88,6 +111,27 @@ test('rule 3: an account that existed before the link does not count', () => {
   s.refundSettlements.push({ id: 'rs_1', orderId: 'order', disposition: 'cancelled' });
   fails(() => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx), 'referral_account_not_new');
   assert.equal(s.clientReferrals.length, 0);
+});
+
+test('rule 3: signup-only claims require a matching inviter, including inside the retry window', () => {
+  const { s, code } = setup({ enabled: false });
+  const profile = s.clientProfiles.find(row => row.userId === 'other');
+  const claim = () => claimReferral(s, 'other', { code, installationId: FRIEND_PHONE }, ctx);
+  bindSignupInvite(s, 'other', code);
+  assert.equal(profile.signupInviterId, undefined);
+  s.settings.inviteFriend = { enabled: true };
+  assert.deepEqual(releaseSwitches({}).inviteFriendSignupOnly, { enabled: false });
+  assert.throws(() => validateReleaseSwitches({ inviteFriendSignupOnly: { enabled: 1 } }),
+    { code: 'invalid_invite_friend_signup_only_settings' });
+  s.settings.inviteFriendSignupOnly = { enabled: true };
+  fails(claim, 'referral_account_not_new');
+  assert.equal(s.testerInstallations.length, 1, 'no installation recorded for refused claim');
+  bindSignupInvite(s, 'other', code);
+  assert.equal(profile.signupInviterId, 'client');
+  assert.equal(s.clientReferrals.length, 0, 'the app must still submit its installation');
+  fails(() => claimReferral(structuredClone(s), 'other', { code, installationId: INVITER_PHONE }, ctx), 'referral_same_phone');
+  const { referral } = claim();
+  assert.equal(staffReferral(s, referral, LATER).downloadedAt, AT, 'sign-up time, even on a delayed claim');
 });
 
 test('rule 3: a loop is refused (A invites B, then A claims the code of B)', () => {
