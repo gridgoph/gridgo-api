@@ -76,13 +76,19 @@ test('client-caused and unattributed cancellations/refunds never complete missio
   }
 });
 
-test('shop and approved GRIDGO failures count first two missions and permit a survey without delivery', () => {
+test('shop failures retain mission progress but only GRIDGO fault permits a survey without delivery', () => {
   for (const kind of ['shop_event', 'shop', 'gridgo']) {
     const store = setup(), order = store.orders[0];
     Object.assign(order, { state: 'cancelled', cancelledBy: 'client' }); order.payments.initial.status = 'pending_confirmation';
     if (kind === 'shop_event') order.shopFailureEvents = [{ at: AT, kind: 'cancelled' }];
     else store.issues.push({ orderId: 'order', faultDecision: { status: 'approved', fault: kind, recordedAt: AT } });
-    assert.equal(view(store).completedCount, 4); assert.equal(publicSurvey(store, order, AT).status, 'open');
+    assert.equal(view(store).completedCount, 4);
+    if (kind !== 'gridgo') {
+      assert.equal(syncSurveys(store, { id, at: AT }), false);
+      assert.equal(publicSurvey(store, order, AT), null);
+      continue;
+    }
+    assert.equal(publicSurvey(store, order, AT).status, 'open');
     assert.equal(submit(store).reward.valueMinor, 1500); assert.equal(view(store).completedCount, 5);
   }
   const store = setup();

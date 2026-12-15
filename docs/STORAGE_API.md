@@ -329,7 +329,7 @@ Body: `{ "saved": true }` or `{ "saved": false }`. The caller must own a ready `
 
 ### DELETE /me/files/:fileId
 
-Deletes an own saved artwork/mockup (also available through `DELETE /files/:fileId`). An unattached saved upload can be deleted. Every related order must already be `completed` or `payout_released`, and no draft cart may still use it (`409 file_in_use`). An open case or unresolved relationship returns `409 file_retention_hold`; a refusal leaves the file saved. This deletes the original and any cached thumbnail, not merely the library choice. Use PATCH to unmark instead.
+Deletes an own saved artwork/mockup (also available through `DELETE /files/:fileId`). An unattached saved upload can be deleted. Every related order must already be `completed` or `payout_released`, and no draft cart, open Express group or live category request may still use it (`409 file_in_use`). An open case or unresolved relationship returns `409 file_retention_hold`; a refusal leaves the file saved. This deletes the original and any cached thumbnail, not merely the library choice. Use PATCH to unmark instead.
 
 Successful deletion returns `200 { file: File, usage: { usedBytes, limitBytes } }` and frees space when its state is `deleted`. It uses the same durable intent, audit and locked storage deletion as ordinary early deletion. A later case can defer a pending deletion, and storage errors leave a retryable intent. Bytes still pending deletion count toward quota. Repeat deletion is safe. Super Admin early-deletion requests cannot erase saved artwork; only the owning client's explicit deletion or account closure can end the saved retention choice.
 
@@ -613,6 +613,11 @@ After any roll-forward that follows a rollback to an older binary, re-run
 
 ## Retention and daily cleanup
 
+A live [category request](ORDER_FLOW_API.md) protects its artwork from early
+deletion, retries and cleanup until expiry, decline, replacement or checkout.
+A historical `order_flow_request` reference alone does not keep the bytes.
+The order created at checkout carries its own artwork references.
+
 An active member's file selection in an `open` or `checkout_open` Express group
 protects their artwork from owner deletion (`409 file_in_use`) and unused-file
 cleanup, including before the host prepares a group cart. Removing the selection
@@ -707,7 +712,7 @@ The retired states `supplier_proof_review`, `supplier_proof_changes_requested`, 
 | 409 | `file_already_attached` | File already has a parent reference; upload a new file for another record. |
 | 409 | `file_state_conflict` | Requested lifecycle operation is invalid for current state; refresh metadata. |
 | 409 | `file_metadata_invalid` | Purpose/media/key/size metadata is internally inconsistent; upload again. |
-| 409 | `file_in_use` | Client artwork is not exclusively tied to completed orders, or remains in an active cart. |
+| 409 | `file_in_use` | Client artwork is not exclusively tied to completed orders, or remains in an active cart, Express group or category request. |
 | 409 | `file_retention_hold` | An open case or unresolved reference prevents deletion, including for Super Admin. |
 | 409 | `proof_limit_reached` | The payout stage already lists 50 distinct proof pictures (`details.milestoneCode`, `details.maxProofs`); ask GRIDGO Team if more evidence is needed. A picture the stage already lists is never refused. |
 | 409 | `delivery_photo_upload_not_allowed` | Delivery is not in an allowed active/post-delivery state; refresh order state. |

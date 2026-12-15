@@ -17,7 +17,7 @@ const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 const higher = { printingMinor: 5001, reason: 'heavy_ink_or_photos', note: 'Full-page photos' };
 const lower = printingMinor => ({ printingMinor, reason: 'other', note: 'Listing was too high' });
 
-async function setup(t, { startAt = AT, basePriceMinor = 300, configure, lowering = true, fileCount = 1, voucherMinor = 0, replacement = false } = {}) {
+async function setup(t, { startAt = AT, basePriceMinor = 300, configure = null, lowering = true, fileCount = 1, voucherMinor = 0, replacement = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   // A test that calls setup twice resets while the first API's boot lifecycle pass may still be loading
@@ -116,7 +116,9 @@ function money(order, store) {
 }
 
 test('a lower price in the discussion applies at once and prices exactly like a listing at that price', { skip }, async t => {
-  const { db, api, path, post, orderId } = await setup(t);
+  const { db, api, path, post, orderId } = await setup(t, { configure(store) {
+    store.settings.shopMoney = { ...store.settings.shopMoney, launchedAt: AT };
+  } });
   ok(await post('supplier', 'price-discussion'));
   for (const printingMinor of [0, -100, 12.5, '2400']) {
     assert.equal((await post('supplier', 'price-offer', lower(printingMinor))).body.error, 'invalid_express_price_offer', String(printingMinor));
@@ -129,6 +131,7 @@ test('a lower price in the discussion applies at once and prices exactly like a 
   const body = ok(await post('supplier', 'price-offer', { printingMinor: 2400 }));
   assert.equal(body.state, 'awaiting_initial_payment');
   assert.equal(body.expressOrder.priceDiscussion.status, 'lowered');
+  assert.equal((await api('supplier', 'GET', path)).body.order.shopLaunchBonus.amountMinor, 480);
   assert.equal(body.expressOrder.priceDiscussion.offer, null);
   assert.equal(body.expressOrder.payBy, at(300));
   const [change] = body.expressOrder.priceChanges;

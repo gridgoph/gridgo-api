@@ -1,0 +1,735 @@
+import test from 'node:test';
+import { expressPrintRequest } from '../src/express-print.js';
+import { analysisKey } from '../src/colour-analysis.js';
+import { expressOfferOutcomes } from '../src/express-checkout-rules.js';
+import { selectActorRole } from '../src/authorization-context.js';
+import { seedLegalDocuments } from '../src/legal.js';
+import { DEFAULT_SERVICE_FEE_SCHEDULE } from '../src/service-fee.js';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { prepareFlowLinks, routeOrderFlow } from '../src/order-flow.js';
+import { addMember, addPartner } from './fixtures/organization-members.js';
+import { routeExpressOrders } from '../src/express-routes.js';
+import { onTimeRate } from '../src/order-match.js';
+import { publicOrderFor } from '../src/operational-model.js';
+import { fixture, AT, actors, id as createId, call as reschedule, audit } from './fixtures/reschedule.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+import { defaultAcceptedFileFormats } from '../src/reference-data.js';
+import { defaultProductTemplates } from '../src/product-template-data.js';
+import { defaultAddProductsServices, defaultCategoryAddProducts } from '../src/add-products.js';
+
+const skip = !process.env.DATABASE_URL;
+const base = '/me/order-flow';
+const job = { serviceId: 'ap_flyers', quantity: 200, specs: { box: 'a6.one_side' }, fileIds: ['art'], artworkLinks: [] };
+const submission = { ...job, target: 'shop', supplierId: 'supplier', addressId: null, date: '2026-10-14' };
+const readyAt = '2026-10-14T06:00:00.000Z';
+
+async function setup(t, configure = null) {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
+  const s = fixture();
+  Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [],
+    taxonomy: defaultTaxonomy(), acceptedFileFormats: defaultAcceptedFileFormats(), productTemplates: defaultProductTemplates(),
+    addProductsServices: defaultAddProductsServices() });
+  for (const c of s.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  s.supplierServices.push({ ...s.supplierServices[0], id: 'docs', categoryCode: 'document_publication' },
+    { ...s.supplierServices[0], id: 'plans', categoryCode: 'specialized_prototyping' });
+  s.supplierServiceFileFormats.push({ supplierServiceId: 'plans', formatCode: 'pdf' });
+  s.supplierServiceFileFormats.push({ supplierServiceId: 'docs', formatCode: 'pdf' });
+  s.files.push({ fileId: 'art', ownerId: 'client', purpose: 'artwork', state: 'ready', objectKey: 'private/art.pdf',
+    declaredContentType: 'application/pdf', detectedContentType: 'application/pdf', originalFilename: 'sample.pdf',
+    size: 100, createdAt: AT, detected: { pageCount: 4 }, artworkCheck: { status: 'passed' }, references: [] });
+  Object.assign(s.settings, { serviceFeeSchedule: DEFAULT_SERVICE_FEE_SCHEDULE, addProducts: { enabled: true, autoApprove: false }, hubPickupEnabled: true,
+    newOrderFlow: { enabled: true }, bigOrders: { enabled: true } });
+  configure?.(s);
+  await db.transaction(() => saveStore(db, s));
+  const api = await apiForTest(t, domainClockEnv(AT));
+  const call = async (user, method, path, body, status = 200, key) => {
+    const res = await api(user, method, path, body, { key });
+    assert.equal(res.status, status, [user, method, path, JSON.stringify(res.body).slice(0, 500)].join(' '));
+    return res.body;
+  };
+  const add = async body => {
+    const { item } = await call('supplier', 'POST', '/me/template-products', body, 201);
+    await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision', { expectedVersion: item.version, status: 'approved' });
+  };
+  await add({ addProductsServiceId: 'ap_flyers', readyTime: '2_3_days', unit: { code: 'pack', packQty: 100 },
+    minimumOrder: { pieces: 150 }, prices: [{ optionKey: 'a6.one_side', priceMinor: 30000 }] });
+  const client = (path, body, status, key) => call('client', body ? 'POST' : 'GET', base + path, body, status, key);
+  const reply = (user, id, body, status) => call(user, 'POST', '/' + (user === 'client' ? 'me' : user) + '/order-flow/requests/' + id + '/reply', body, status);
+  return { db, call, client, reply, add, api };
+}
+
+test('off is unavailable, then services and quotes use approved boxes, whole packs, owned artwork and server prices', { skip }, async t => {
+  const { call, client } = await setup(t, s => delete s.settings.newOrderFlow);
+  const path = '/services?categoryCode=marketing_collateral';
+  const { version, settings } = await call('client', 'GET', '/settings');
+  assert.deepEqual(settings.newOrderFlow, { enabled: false });
+  await client(path, null, 404);
+  await client('/requests', submission, 404);
+  await client('/requests', null, 404);
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Exercise category orders', newOrderFlow: { enabled: true } });
+  const { services } = await client(path);
+  const flyer = services.find(s => s.serviceId === job.serviceId);
+  assert.equal(flyer.status, 'open');
+  assert.deepEqual(flyer.rates, [{ clientBasePriceMinor: 43500, unit: 'per pack of 100' }]);
+  assert.equal(flyer.quantityStep, 100);
+  assert.equal(JSON.stringify(services).includes('supplier'), false);
+  assert.equal(services.find(s => s.serviceId === 'ap_brochures').status, 'soon');
+  await call('supplier', 'GET', base + path, null, 403);
+  const { shops } = await client('/shops', { ...job, origin: { lat: 7.06, lng: 125.6 }, totalMinor: 1 });
+  assert.equal(shops.length, 1);
+  assert.equal(shops[0].price.totalMinor, 87000);
+  assert.equal(shops[0].minimumOrderPieces, 200);
+  assert.equal(shops[0].pickup, 'office');
+  assert.deepEqual((await client('/shops', { ...job, quantity: 100 })).shops, []);
+  await client('/shops', { ...job, quantity: 150 }, 400);
+  await client('/shops', { ...job, specs: { box: 'unknown' } }, 400);
+  await client('/shops', { ...job, fileIds: [] }, 400);
+  await call('other', 'POST', base + '/shops', job, 404);
+  await client('/requests', { ...submission, addressId: 'unknown' }, 404);
+});
+
+test('only current parties can revise, negotiate and check out once at a confirmed shop cost', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t);
+  const first = (await client('/requests', submission, 201, 'first')).deal;
+  assert.deepEqual((await client('/requests', submission, 201, 'first')).deal, first);
+  await client('/requests', { ...submission, quantity: 300 }, 409, 'first');
+  await call('other', 'GET', base + '/requests/' + first.id, null, 404);
+  await call('replacement', 'GET', '/supplier/order-flow/requests/' + first.id, null, 404);
+  const next = (await client('/requests', { ...submission, replaces: first.id, expectedVersion: 1 }, 201)).deal;
+  const id = next.id;
+  await reply('supplier', first.id, { expectedVersion: 2, action: 'check' }, 409);
+  const path = '/requests/' + id;
+  const resumed = await client(path + '?include=request');
+  assert.equal(resumed.request.job.files[0].file.fileId, 'art');
+  assert.equal(resumed.request.selection.shop.supplierId, 'supplier');
+  assert.equal(JSON.stringify(resumed).includes('objectKey'), false);
+  const inbox = await call('supplier', 'GET', '/supplier/order-flow/requests');
+  assert.deepEqual(inbox.requests.map(r => r.id), [id]);
+  const detail = await call('supplier', 'GET', '/supplier/order-flow' + path);
+  assert.match(detail.request.job.files[0].file.downloadUrl, /^https?:.*X-Amz-Signature=/);
+  assert.equal(resumed.request.job.files[0].file.downloadUrl, undefined);
+  const msg = await reply('client', id, { action: 'message', text: 'Call 09123456789', expectedVersion: 1 });
+  assert.equal(msg.deal.events[0].text, 'Call [masked]');
+  await reply('supplier', id, { action: 'offer', expectedVersion: 2, readyAt }, 409);
+  await reply('supplier', id, { action: 'check', expectedVersion: 2 });
+  const offer = (await reply('supplier', id, { action: 'offer', expectedVersion: 3, readyAt, unitMinor: 20000 })).deal.events.at(-1);
+  assert.equal(offer.totalMinor, 58000);
+  const counter = { action: 'counter', expectedVersion: 4, totalMinor: 1, date: submission.date, offerId: offer.id };
+  await reply('client', id, counter);
+  assert.equal((await call('supplier', 'GET', '/supplier/order-flow' + path)).deal.currentCounterId, null);
+  await reply('client', id, counter, 409);
+  await reply('client', id, { action: 'accept', expectedVersion: 5, offerId: offer.id }, 409);
+  const schedule = (await reply('supplier', id, { action: 'schedule', expectedVersion: 5, readyAt })).deal.events.at(-1);
+  assert.equal(schedule.totalMinor, 58000);
+  const accepted = await reply('client', id, { action: 'accept', expectedVersion: 6, offerId: schedule.id });
+  assert.equal(accepted.deal.payment.totalMinor, 58000);
+  assert.equal(JSON.stringify(accepted).includes('unitMinor'), false);
+  const pay = { expectedVersion: 7, payment: { method: 'qr' } };
+  await client(path + '/checkout', { ...pay, payment: { method: 'cash' } }, 409);
+  const order = await client(path + '/checkout', pay, 200, 'pay');
+  assert.deepEqual(await client(path + '/checkout', pay, 200, 'pay'), order);
+  await client(path + '/checkout', pay, 409);
+  const store = await loadStore(db);
+  assert.equal(store.orders.length, 1);
+  const placed = store.orders[0];
+  assert.equal(placed.supplierSubtotalMinor, 40000);
+  assert.equal(placed.totalMinor, 58000);
+  assert.equal(placed.payments.initial.status, 'not_submitted');
+  assert.equal(placed.fileCheck.status, 'pending');
+  assert.equal(placed.payoutPlanVersion, 2);
+  assert.equal(placed.promiseBy, readyAt);
+  assert.equal(placed.readyBy, readyAt);
+  assert.equal(placed.scheduling.readyBy, readyAt);
+  assert.deepEqual(onTimeRate({ ...store, orders: [{ ...placed, readyAt }] }, 'supplier'), { count: 1, rate: 1 });
+  const pathForChange = '/orders/' + placed.id + '/reschedule-request';
+  placed.state = 'production';
+  placed.fileCheck.status = 'passed';
+  const nextReady = '2026-10-15T06:00:00.000Z';
+  await reschedule(store, 'supplier', '', { reason: 'Equipment repair', proposedReadyBy: nextReady }, { path: pathForChange });
+  assert.equal(placed.rescheduleRequest.originalReadyBy, readyAt);
+  await reschedule(store, 'client', 'answer', { requestId: placed.rescheduleRequest.id, answer: 'accept' }, { path: pathForChange + '/answer' });
+  assert.equal(publicOrderFor(placed, actors.supplier, store).promisedDate, nextReady);
+  assert.equal(publicOrderFor(placed, actors.client, store).promiseBy, nextReady);
+  assert.equal(publicOrderFor(placed, actors.client, store).scheduling.readyBy, nextReady);
+  assert.equal((await client('/shops', job)).shops[0].price.totalMinor, 87000);
+});
+
+test('inclusive Admin intake uses the existing queue and transfers assignment and private notes once', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t, s => {
+    for (const clientId of ['client', 'other']) s.clientAddresses.push({ id: clientId, clientId, label: 'Work',
+      addressLine: 'Example destination', point: { lat: 7.07, lng: 125.6 }, createdAt: AT, updatedAt: AT });
+  });
+  const big = { ...job, target: 'admin', need: 'Print for an event', date: submission.date, quantity: 1000 };
+  await client('/requests', { ...big, quantity: 900 }, 409);
+  await client('/requests', { ...submission, quantity: 1000 }, 409);
+  const { id } = (await client('/requests', big, 201)).deal;
+  const list = () => call('ops', 'GET', '/ops/big-orders');
+  const queue = await list();
+  assert.equal(queue.counts.total, 1);
+  assert.equal(queue.items[0].requestId, id);
+  assert.equal(queue.items[0].orderId, null);
+  assert.equal((await loadStore(db)).orders.length, 0);
+  await call('supplier', 'GET', '/supplier/order-flow/requests/' + id, null, 404);
+  const offer = { expectedVersion: 1, action: 'offer', readyAt, supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true };
+  await reply('ops', id, offer, 409);
+  await call('ops', 'POST', '/ops/big-orders/' + id + '/assign', { expectedVersion: 1 });
+  await call('ops', 'POST', '/ops/big-orders/' + id + '/notes', { expectedVersion: 2, note: 'staff only' });
+  const detail = '/ops/order-flow/requests/' + id;
+  assert.equal((await call('admin', 'GET', detail)).request.destinations, undefined);
+  assert.deepEqual((await call('ops', 'GET', detail)).request.destinations, [{ addressId: 'client', label: 'Work' }]);
+  await reply('ops', id, { ...offer, addressId: undefined }, 400);
+  await reply('ops', id, { ...offer, addressId: 'other' }, 403);
+  const card = await reply('ops', id, { ...offer, addressId: 'client' });
+  assert.equal(card.deal.events[0].deliveryAddress, 'Example destination');
+  const accepted = await reply('client', id, { expectedVersion: 2, action: 'accept', offerId: card.deal.events[0].id });
+  assert.equal(accepted.deal.supplierId, null);
+  assert.equal(JSON.stringify(accepted).includes('staff only'), false);
+  const order = await client('/requests/' + id + '/checkout', { expectedVersion: 3, payment: { method: 'qr' } });
+  const after = await list();
+  assert.equal(after.counts.total, 1);
+  assert.equal(after.items[0].orderId, order.orderId);
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].bigOrder.notes[0].note, 'staff only');
+  assert.equal(store.orders[0].promiseBy, readyAt);
+  assert.equal(store.orders[0].readyBy, readyAt);
+  assert.equal(store.orders[0].bigOrder.requestId, id);
+  assert.ok(store.notifications.some(n => n.type === 'ops_big_order_assigned' && n.orderFlowRequestId === id));
+  assert.ok(store.notifications.some(n => n.type === 'ops_big_order_note' && n.orderFlowRequestId === id));
+  const acceptedBy = store.notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Offer accepted');
+  assert.deepEqual(acceptedBy.map(n => n.userId), ['ops']);
+});
+
+test('normal Express is fixed, counts detected pages, and opens the existing accept-first payment window', { skip }, async t => {
+  const { add, client, reply, db } = await setup(t);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const body = { ...submission, serviceId: 'ap_document_printing', quantity: 2,
+    specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+  assert.equal((await client('/shops', body)).shops[0]?.price.printedPages, 8);
+  const { id, priceMode } = (await client('/requests', body, 201)).deal;
+  assert.equal(priceMode, 'fixed');
+  await reply('supplier', id, { expectedVersion: 1, action: 'offer', unitMinor: 500, readyAt }, 409);
+  const accepted = await reply('supplier', id, { expectedVersion: 1, action: 'accept', fileChecked: true });
+  assert.equal(accepted.deal.status, 'agreed');
+  assert.equal(accepted.deal.shopPayMinor, 2400);
+  const pay = { expectedVersion: 2, payment: { method: 'qr' } };
+  await client('/requests/' + id + '/checkout', pay, 409);
+  const { payment } = (await client('/requests/' + id)).deal;
+  const order = await client('/requests/' + id + '/checkout', { ...pay, looksRight: true, expressConfirmation: payment.expressConfirmation });
+  assert.equal(order.express, true);
+  const store = await loadStore(db);
+  const placed = store.orders[0];
+  assert.deepEqual(store.notifications.filter(n => n.orderFlowRequestId === id).map(n => n.title).sort(),
+    ['New Express request', 'Ready to pay']);
+  assert.ok(!store.notifications.some(n => n.type === 'express_order' && n.body.includes('accepted')));
+  assert.equal(placed.state, 'awaiting_initial_payment');
+  assert.equal(placed.expressOrder.priceMode, 'fixed');
+  assert.equal(placed.serviceFeeSchedule.version, 3);
+  assert.equal(placed.fileCheck.status, 'passed');
+});
+
+test('delivery uses the owning address and rechecks eligibility, price, file and limit before committing', { skip }, async t => {
+  const { client, reply, db } = await setup(t, s => {
+    s.settings.cash = { ...s.settings.cash, enabled: true };
+    for (const clientId of ['client', 'other']) s.clientAddresses.push({ id: clientId, clientId, label: 'Work',
+      addressLine: 'Example destination', point: { lat: 7.07, lng: 125.6 }, createdAt: AT, updatedAt: AT });
+  });
+  await client('/requests', { ...submission, addressId: 'other' }, 403);
+  const { id } = (await client('/requests', { ...submission, addressId: 'client' }, 201)).deal;
+  const offer = await reply('supplier', id, { action: 'offer', fileChecked: true, readyAt, expectedVersion: 1 });
+  const accepted = await reply('client', id, { action: 'accept', offerId: offer.deal.events[0].id, expectedVersion: 2 });
+  const { payment } = accepted.deal;
+  assert.equal(payment.deliveryAddress, 'Example destination');
+  assert.deepEqual(payment.methods.sort(), ['cash', 'qr']);
+  assert.equal(payment.items.reduce((sum, i) => sum + i.amountMinor, 0), payment.totalMinor);
+  const pay = { expectedVersion: 3, payment: { method: 'cash' } };
+  const path = '/requests/' + id + '/checkout';
+  const change = mutate => db.transaction(async () => {
+    const s = await loadStore(db);
+    mutate(s);
+    await saveStore(db, s);
+  });
+  const select = {
+    address: s => s.clientAddresses.find(a => a.clientId === 'client'),
+    file: s => s.files.find(f => f.fileId === 'art'),
+    listing: s => s.catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId),
+    service: s => s.addProductsServices.find(p => p.id === job.serviceId),
+  };
+  for (const { pick, key, next } of [
+    { pick: select.address, key: 'addressLine', next: 'Changed' },
+    { pick: select.file, key: 'artworkCheck', next: { status: 'failed' } },
+    { pick: select.listing, key: 'active', next: false },
+    { pick: select.listing, key: 'basePriceMinor', next: 31000 },
+    { pick: select.service, key: 'bigOrderLimit', next: { quantity: 200, unit: 'pcs' } },
+  ]) {
+    const old = pick(await loadStore(db))[key];
+    await change(s => { pick(s)[key] = next; });
+    await client(path, pay, 409);
+    await change(s => { pick(s)[key] = old; });
+  }
+  assert.equal((await loadStore(db)).orders.length, 0);
+  await client(path, pay);
+  const order = (await loadStore(db)).orders[0];
+  assert.equal(order.paymentPlan, 'cash_delivery');
+  assert.equal(order.payoutPlanVersion, 3);
+  assert.equal(order.totalMinor, payment.totalMinor);
+});
+
+test('big Express is negotiable only through Admin and normal requests expire on the configured window', { skip }, async t => {
+  const { client, reply, db, add, call } = await setup(t);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const body = { ...submission, serviceId: 'ap_document_printing', quantity: 249,
+    specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+  const pending = (await client('/requests', body, 201)).deal;
+  assert.equal(Date.parse(pending.expiresAt) - Date.parse(AT), 60000);
+  await db.query("UPDATE order_flow_requests SET data=jsonb_set(data,'{expiresAt}',to_jsonb($1::text)) WHERE id=$2", [AT, pending.id]);
+  assert.equal((await client('/requests/' + pending.id)).deal.status, 'expired');
+  await reply('supplier', pending.id, { action: 'accept', expectedVersion: 1, fileChecked: true }, 409);
+  await client('/requests', { ...body, quantity: 250 }, 409);
+  const big = await client('/requests', { ...body, target: 'admin', quantity: 250, need: 'A large print run' }, 201);
+  assert.equal(big.deal.supplierId, null);
+  assert.equal(big.deal.priceMode, 'negotiable');
+  assert.equal((await call('ops', 'GET', '/ops/big-orders')).items[0].bigOrder.triggers[0].orderedQuantity, 1000);
+  const { version } = await call('admin', 'GET', '/settings');
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'End trial', newOrderFlow: { enabled: false } });
+  assert.equal((await call('ops', 'GET', '/ops/big-orders')).counts.total, 0);
+  await client('/requests/' + big.deal.id, null, 404);
+  await call('supplier', 'GET', '/supplier/order-flow/requests', null, 404);
+});
+
+test('link probes bind the exact revision and checkout requires a fresh check', { skip }, async t => {
+  const { db } = await setup(t);
+  const store = await loadStore(db);
+  const link = { formatCode: 'canva_link', url: 'https://www.canva.com/design/fixture/view' };
+  const args = (actor, path, body) => ({ req: { method: 'POST', headers: { 'idempotency-key': createId('test') } },
+    url: new URL(path, 'http://test'), store, user: actor, readBody: async () => body, now: () => AT,
+    id: createId, audit: () => {}, presign: async () => 'signed' });
+  const body = { ...submission, artworkLinks: [link] };
+  const send = args(actors.client, base + '/requests', body);
+  const probe = (call, ok) => prepareFlowLinks(call.req, call.url.pathname, body, store, actors.client, async () => ({ ok }));
+  await assert.rejects(probe(send, false), { code: 'artwork_link_check_failed' });
+  await probe(send, true);
+  const { id } = (await routeOrderFlow(send)).body.deal;
+  const path = '/order-flow/requests/' + id;
+  const offer = await routeOrderFlow(args(actors.supplier, '/supplier' + path + '/reply',
+    { action: 'offer', fileChecked: true, readyAt, expectedVersion: 1 }));
+  await routeOrderFlow(args(actors.client, '/me' + path + '/reply',
+    { action: 'accept', offerId: offer.body.deal.events[0].id, expectedVersion: 2 }));
+  const pay = { expectedVersion: 3, payment: { method: 'qr' } };
+  const checkout = args(actors.client, '/me' + path + '/checkout', pay);
+  await assert.rejects(routeOrderFlow(checkout), { code: 'artwork_check_required' });
+  await prepareFlowLinks(checkout.req, checkout.url.pathname, pay, store, actors.client, async () => ({ ok: true }));
+  await routeOrderFlow(checkout);
+  assert.deepEqual(store.orderLineItems[0].artworkLinks, [link]);
+});
+
+test('Plans use the Express preview worker and Admin intake never creates a payable order without confirmation', { skip }, async t => {
+  const { add, client, db, call, reply } = await setup(t);
+  await add({ addProductsServiceId: 'ap_plans', readyTime: 60,
+    prices: [{ optionKey: 'whiteprint_bw.a2_20x30', priceMinor: 2000 }] });
+  const body = { ...job, serviceId: 'ap_plans', quantity: 1, specs: { box: 'whiteprint_bw.a2_20x30', layout: 'fit_to_paper' } };
+  const preview = await client('/shops', body, 202);
+  assert.equal(preview.previewPending, true);
+  assert.equal((await loadStore(db)).files.find(f => f.fileId === 'art').colourAnalyses[0].request.express.productType, 'plans');
+  const { id } = (await client('/requests', { ...body, quantity: 25, target: 'admin', need: 'Plan set', date: submission.date }, 201)).deal;
+  await call('ops', 'POST', '/ops/big-orders/' + id + '/assign', { expectedVersion: 1 });
+  await reply('ops', id, { action: 'offer', fileChecked: true, supplierId: 'supplier', addressId: null, readyAt, expectedVersion: 1 }, 409);
+  await call('ops', 'POST', '/ops/big-orders/' + id + '/status', { status: 'closed', reason: 'Withdrawn', expectedVersion: 2 });
+  const closed = await client('/requests/' + id);
+  assert.equal(closed.deal.status, 'declined');
+  assert.equal(closed.deal.version, 2);
+  assert.equal((await loadStore(db)).orders.length, 0);
+});
+
+test('delivery-only maps hide home pins, enforce delivery minimums and reject withdrawn artwork', { skip }, async t => {
+  const { db, add } = await setup(t);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const store = await loadStore(db);
+  const origin = { lat: 7.06, lng: 125.6 };
+  const quote = async body => (await routeOrderFlow({ store, user: actors.client, req: { method: 'POST' },
+    url: new URL(base + '/shops', 'http://test'), readBody: async () => ({ ...body, origin }),
+    now: () => AT, id: createId })).body.shops;
+  store.settings.hubPickupEnabled = false;
+  assert.equal((await quote(job))[0].pickup, null);
+  const shop = store.supplierProfiles.find(p => p.userId === 'supplier');
+  Object.assign(shop, { supplierType: 'home', homeVerificationTypes: ['tin', 'barangay_clearance'], pickupAvailable: false, barangay: 'Test area',
+    homePrinter: { startedAt: AT, starterApprovedAt: AT, online: true, location: { ...shop.shop },
+      pinConsent: { accepted: true }, privacyAgreement: { accepted: true } } });
+  await assert.rejects(quote(job), { code: 'service_unavailable' });
+  const docs = { ...job, serviceId: 'ap_document_printing', quantity: 5,
+    specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+  assert.deepEqual(await quote({ ...docs, quantity: 1 }), []);
+  const [home] = await quote(docs);
+  assert.equal(home.name, 'Test area');
+  assert.equal(home.location, null);
+  assert.equal(home.pickup, null);
+  assert.equal(home.deliveryAvailable, true);
+  assert.equal(home.distanceMeters % 500, 0);
+  delete shop.supplierType;
+  delete shop.barangay;
+  shop.homePrinter.barangay = 'Home area';
+  const [fallback] = await quote(docs);
+  assert.equal(fallback.name, 'Home area');
+  assert.equal(fallback.location, null);
+  delete shop.homePrinter.barangay;
+  assert.equal((await quote(docs))[0].name, 'Barangay unavailable');
+  shop.mapVisibility = { clients: false };
+  await assert.rejects(quote(docs), { code: 'service_unavailable' });
+  delete shop.mapVisibility;
+  store.files.find(f => f.fileId === 'art').savedFileDeletionRequestedAt = AT;
+  await assert.rejects(quote(docs), { code: 'artwork_file_check_failed' });
+});
+
+const documents = { ...submission, serviceId: 'ap_document_printing', quantity: 1,
+  specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+const documentTable = { addProductsServiceId: documents.serviceId, readyTime: 15,
+  prices: [{ optionKey: 'bw.a4', priceMinor: 300 }, { optionKey: 'light.a4', priceMinor: 500 },
+    { optionKey: 'full.a4', priceMinor: 1000 }] };
+
+test('measured A4 quotes and checkout use the prepared page tiers on that listing', { skip }, async t => {
+  const { add, client, reply, db } = await setup(t, store => {
+    const source = store.files.find(f => f.fileId === 'art');
+    const request = expressPrintRequest(store.settings, { paper: 'a4', colourMode: 'auto',
+      layout: 'fit_to_paper', sides: 'one' }, 'documents');
+    const key = analysisKey(request);
+    for (const [fileId, coverage] of Object.entries({ mono: [0, 0], mixed: [0, 6000] })) {
+      const outputFileId = 'out_' + fileId;
+      const file = { ...source, fileId, objectKey: 'private/' + fileId, detected: { pageCount: 2 }, references: [] };
+      const pages = coverage.map((strongColourBps, i) => ({ page: i + 1, strongColourBps, printColour: strongColourBps ? 'colour' : 'bw' }));
+      store.files.push({ ...file, colourAnalyses: [{ key, request, status: 'ready', requestedAt: AT, completedAt: AT, outputFileId, pages }] },
+        { ...file, fileId: outputFileId, objectKey: 'private/' + outputFileId, references: [], expressRendering: { key, sourceFileId: fileId } });
+    }
+  });
+  await add(documentTable);
+  for (const [fileId, subtotal] of [['mono', 600], ['mixed', 1300]]) {
+    const body = { ...documents, specs: { ...documents.specs, box: 'light.a4' }, fileIds: [fileId] };
+    const { shops } = await client('/shops', body);
+    assert.equal(shops.length, 1);
+    const { id } = (await client('/requests', body, 201)).deal;
+    const answer = await reply('supplier', id, { action: 'accept', expectedVersion: 1, fileChecked: true });
+    assert.equal(answer.deal.shopPayMinor, subtotal);
+    const { payment } = (await client('/requests/' + id)).deal;
+    assert.equal(payment.totalMinor, shops[0].price.totalMinor);
+    const order = await client('/requests/' + id + '/checkout', { expectedVersion: 2, looksRight: true,
+      expressConfirmation: payment.expressConfirmation, payment: { method: 'qr' } });
+    assert.equal((await loadStore(db)).orders.find(o => o.id === order.orderId).supplierSubtotalMinor, subtotal);
+  }
+});
+
+test('multi-role Admin and client complete a big Express quote with client artwork consent and no shop offer', { skip }, async t => {
+  const { db, add, call } = await setup(t, store => {
+    store.userRoleMemberships.push({ userId: 'other', role: 'ops_admin', createdAt: AT },
+      { userId: 'replacement', role: 'client', createdAt: AT });
+    store.clientProfiles.push({ userId: 'replacement', clientKind: 'personal', updatedAt: AT });
+    store.files.find(f => f.fileId === 'art').ownerId = 'replacement';
+  });
+  await db.transaction(() => seedLegalDocuments(db));
+  await add(documentTable);
+  const { id } = (await call('replacement', 'POST', base + '/requests', { ...documents, target: 'admin',
+    quantity: 250, need: 'Event copies' }, 201)).deal;
+  const path = '/order-flow/requests/' + id;
+  await call('other', 'POST', '/ops/big-orders/' + id + '/assign', { expectedVersion: 1 });
+  assert.equal((await call('other', 'GET', '/ops' + path)).deal.id, id);
+  await call('client', 'GET', '/ops' + path, null, 403);
+  const offer = await call('other', 'POST', '/ops' + path + '/reply', { action: 'offer', readyAt, unitMinor: 200,
+    expectedVersion: 1, supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true });
+  const { deal } = await call('replacement', 'POST', '/me' + path + '/reply', { action: 'accept',
+    expectedVersion: 2, offerId: offer.deal.events[0].id });
+  const { orderId } = await call('replacement', 'POST', '/me' + path + '/checkout', { expectedVersion: 3,
+    looksRight: true, expressConfirmation: deal.payment.expressConfirmation, payment: { method: 'qr' },
+    legalConsentVersion: 1, artworkRights: { accepted: true, versionIds: ['acceptable-use-1'], method: 'checkbox', app: 'client', device: 'test' } });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].supplierSubtotalMinor, 200000);
+  assert.equal(store.orders[0].totalMinor, deal.agreedMinor);
+  assert.equal(store.orders[0].expressOrder.priceMode, 'discussion');
+  assert.equal(store.orders[0].bigOrder.requestId, id);
+  assert.equal(store.auditLog.find(a => a.action === 'express.accepted').actorRole, 'ops_admin');
+  assert.deepEqual((await db.query("SELECT user_id FROM legal_acceptances WHERE purpose='artwork' AND order_id=$1", [orderId])).rows,
+    [{ user_id: 'replacement' }]);
+  assert.ok(!store.notifications.some(n => n.type === 'shop_express_offer'));
+  assert.deepEqual(expressOfferOutcomes(store, 'supplier', AT), []);
+  assert.deepEqual((await call('other', 'GET', '/ops/big-orders')).items.map(i => i.orderId), [orderId]);
+});
+
+test('counter cash replay preserves the real shop response and Pay window without sending another offer', { skip }, async t => {
+  const { db, add } = await setup(t);
+  await add(documentTable);
+  const store = await loadStore(db);
+  store.settings.cash = { ...store.settings.cash, enabled: true };
+  store.shopMoneyEvents = [{ id: 'policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  store.userRoleMemberships.push({ userId: 'supplier', role: 'client', createdAt: AT });
+  const supplier = selectActorRole(store, store.users.find(u => u.id === 'supplier'), 'client');
+  const later = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+  const post = async (user, path, body, seconds) => (await routeOrderFlow({ store, user,
+    req: { method: 'POST', headers: { 'idempotency-key': path } }, url: new URL(path, 'http://test'),
+    now: () => later(seconds), id: createId, audit: () => {}, readBody: async () => body })).body;
+  const { id } = (await post(actors.client, base + '/requests', documents, 0)).deal;
+  const path = '/order-flow/requests/' + id;
+  await post(supplier, '/supplier' + path + '/reply', { action: 'accept', fileChecked: true, expectedVersion: 1 }, 30);
+  const request = store.orderFlowRequests[0];
+  assert.equal(request.offeredRole, 'supplier');
+  assert.equal(request.expiresAt, later(330));
+  const pay = { expectedVersion: 2, payment: { method: 'cash' }, looksRight: true,
+    expressConfirmation: request.payment.expressConfirmation, fileReplacementAcknowledged: true };
+  const checkout = seconds => post(actors.client, '/me' + path + '/checkout', pay, seconds);
+  const result = await checkout(120);
+  assert.deepEqual(await checkout(121), result);
+  assert.equal(store.orders.length, 1);
+  const [order] = store.orders;
+  assert.equal(order.state, 'payment_authorized');
+  assert.equal(order.paymentMethod, 'counter_cash');
+  assert.equal(order.shopAcceptance.assignedAt, AT);
+  assert.equal(order.shopAcceptance.acceptedAt, later(30));
+  assert.equal(order.expressOrder.payBy, later(330));
+  assert.equal(store.auditLog.find(a => a.action === 'express.accepted').actorRole, 'supplier');
+  assert.ok(!store.notifications.some(n => n.type === 'shop_express_offer'));
+  assert.deepEqual(expressOfferOutcomes(store, 'supplier', later(121)), []);
+  assert.equal(order.expressOrder.handoverVersion, 2);
+  assert.equal(order.expressOrder.pickupCode, undefined);
+  assert.equal(order.promiseBy, request.readyAt);
+  order.state = 'ready_for_dispatch';
+  const express = (user, action, body) => routeExpressOrders({ req: { method: 'POST' },
+    url: new URL('/orders/' + order.id + '/express/' + action, 'http://test'), store, user, database: db,
+    now: () => later(600), id: createId, audit: () => {}, readBody: async () => body });
+  const { body } = await express(actors.client, 'on-my-way', {});
+  assert.ok('expressOrder' in body && 'pickupPin' in body.expressOrder);
+  const code = body.expressOrder.pickupPin;
+  assert.match(code, /^\d{6}$/);
+  await assert.rejects(express(actors.supplier, 'pickup', { code }), { code: 'express_cash_confirmation_required' });
+  assert.equal(order.state, 'ready_for_dispatch');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  await express(actors.supplier, 'pickup', { code, cashReceived: true });
+  assert.equal(order.payments.initial.confirmationSource, 'counter_cash');
+  assert.equal(order.expressOrder.pickupHandover.cashReceived, true);
+  assert.equal(store.shopMoneyEvents.filter(e => e.key === 'counter:' + order.id).length, 1);
+});
+
+test('Admin intake protects saved artwork until expiry and projects the same status on every read', { skip }, async t => {
+  const { db, call, client } = await setup(t, s => { s.files.find(f => f.fileId === 'art').savedAt = AT; });
+  const { id } = (await client('/requests', { ...job, target: 'admin', need: 'Event prints',
+    date: submission.date, quantity: 1000 }, 201)).deal;
+  assert.equal((await call('client', 'DELETE', '/me/files/art', null, 409)).error, 'file_in_use');
+  const detail = '/ops/order-flow/requests/' + id;
+  assert.match((await call('ops', 'GET', detail)).request.job.files[0].file.downloadUrl, /^https?:.*X-Amz-Signature=/);
+  await db.query("UPDATE order_flow_requests SET data=jsonb_set(data,'{expiresAt}',to_jsonb($1::text)) WHERE id=$2", [AT, id]);
+  assert.equal((await call('ops', 'GET', detail)).deal.status, 'expired');
+  assert.equal((await call('ops', 'GET', '/ops/big-orders')).items[0].orderState, 'expired');
+  assert.equal((await call('ops', 'GET', '/ops/big-orders/' + id)).bigOrder.orderState, 'expired');
+  assert.equal((await call('client', 'DELETE', '/me/files/art')).file.state, 'deleted');
+});
+
+test('client open list tracks the next actor across categories and hides closed and foreign requests', { skip }, async t => {
+  const { call, client, reply, add } = await setup(t);
+  await add(documentTable);
+  const { id, expiresAt } = (await client('/requests', submission, 201)).deal;
+  const list = async () => (await client('/requests')).requests;
+  const summary = { id, status: 'waiting', actionBy: 'supplier', summary: 'Flyers · 200',
+    version: 1, categoryCode: 'marketing_collateral', expiresAt };
+  assert.deepEqual(await list(), [summary]);
+  assert.deepEqual((await client('/services?categoryCode=marketing_collateral')).requests, [summary]);
+  assert.deepEqual((await call('other', 'GET', base + '/requests')).requests, []);
+  const fixed = (await client('/requests', documents, 201)).deal;
+  const big = (await client('/requests', { ...job, quantity: 1000, target: 'admin', need: 'Event', date: submission.date }, 201)).deal;
+  assert.equal((await list()).length, 3);
+  assert.equal((await list()).find(r => r.id === big.id).actionBy, 'admin');
+  await reply('supplier', fixed.id, { action: 'decline', expectedVersion: 1 });
+  const offer = (await reply('supplier', id, { action: 'offer', fileChecked: true, readyAt, expectedVersion: 1 })).deal.events[0];
+  await reply('client', id, { action: 'message', text: 'Thanks', expectedVersion: 2 });
+  assert.deepEqual((await list()).find(r => r.id === id), { ...summary, version: 3, status: 'discussing', actionBy: 'client' });
+  await reply('client', id, { action: 'accept', expectedVersion: 3, offerId: offer.id });
+  assert.deepEqual((await list()).find(r => r.id === id), { ...summary, version: 4, status: 'agreed', actionBy: 'client' });
+  await client('/requests/' + id + '/checkout', { expectedVersion: 4, payment: { method: 'qr' } });
+  assert.deepEqual((await list()).map(r => r.id), [big.id]);
+});
+
+test('a counter is quoted with the perk and whole packs, accepted once under concurrent writes and checked out unchanged', { skip }, async t => {
+  const { db, call, client, reply, api } = await setup(t, store => {
+    const partner = { at: AT, orgId: 'org' };
+    addPartner(store, { ...partner, perk: {} });
+    addMember(store, 'client', partner);
+  });
+  const { id } = (await client('/requests', submission, 201)).deal;
+  const path = '/supplier/order-flow/requests/' + id;
+  const read = async () => (await call('supplier', 'GET', path)).deal;
+  assert.equal((await read()).shopPayMinor, 60000);
+  const offer = (await reply('supplier', id, { action: 'offer', fileChecked: true, readyAt, unitMinor: 35000, expectedVersion: 1 })).deal.events[0];
+  assert.equal(offer.shopPayMinor, 70000);
+  assert.equal(offer.totalMinor, 100500);
+  const counter = (await reply('client', id, { action: 'counter', expectedVersion: 2, totalMinor: 57001,
+    offerId: offer.id, date: '2026-10-15' })).deal;
+  assert.doesNotMatch(JSON.stringify(counter), /shopPayMinor|currentCounterId|unitMinor|binding/);
+  const shop = await read();
+  assert.doesNotMatch(JSON.stringify(shop), /payment|discount|membership|memberPerk|serviceFee|Sample Guild|unitMinor|binding/i);
+  assert.equal(shop.events.at(-1).shopPayMinor, 40000);
+  assert.equal(shop.events.at(-1).readyAt, '2026-10-15T06:00:00.000Z');
+  assert.equal(shop.currentCounterId, counter.events.at(-1).id);
+  assert.equal((await client('/requests')).requests[0].actionBy, 'supplier');
+  const accept = { action: 'accept_counter', counterId: shop.currentCounterId, expectedVersion: 3 };
+  await reply('supplier', id, { ...accept, expectedVersion: 2 }, 409);
+  await reply('supplier', id, { ...accept, counterId: offer.id }, 409);
+  await reply('client', id, accept, 409);
+  await call('replacement', 'POST', path + '/reply', accept, 404);
+  const keys = ['tap-one', 'tap-two'];
+  const results = await Promise.all(keys.map(key => api('supplier', 'POST', path + '/reply', accept, { key })));
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const winner = results.findIndex(r => r.status === 200);
+  const agreed = results[winner].body.deal;
+  assert.deepEqual((await call('supplier', 'POST', path + '/reply', accept, 200, keys[winner])).deal, agreed);
+  assert.equal(agreed.status, 'agreed');
+  assert.equal(agreed.currentCounterId, null);
+  assert.equal(agreed.shopPayMinor, 40000);
+  assert.equal(agreed.agreedMinor, 57000);
+  assert.equal((await client('/requests/' + id)).deal.payment.totalMinor, 57000);
+  await client('/requests/' + id + '/checkout', { expectedVersion: 4, payment: { method: 'qr' } });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].totalMinor, 57000);
+  assert.equal(store.orders[0].supplierSubtotalMinor, 40000);
+  assert.equal(store.orders[0].promiseBy, shop.events.at(-1).readyAt);
+  assert.equal(store.notifications.filter(n => n.orderFlowRequestId === id && n.userId === 'client').length, 2);
+});
+
+test('request notices reach the other side with the request ID, amount and Express window', { skip }, async t => {
+  const { db, client, reply, call, add } = await setup(t);
+  await add(documentTable);
+  const inbox = async (user, id) => (await call(user, 'GET', '/notifications')).notifications.filter(n => n.orderFlowRequestId === id);
+  const { id } = (await client('/requests', submission, 201)).deal;
+  assert.deepEqual((await inbox('supplier', id)).map(n => n.title), ['New print request']);
+  const offer = (await reply('supplier', id, { action: 'offer', readyAt, expectedVersion: 1, fileChecked: true, unitMinor: 35000 })).deal.events[0];
+  const [notice] = await inbox('client', id);
+  assert.equal(notice.body, 'Fixture shop offers ₱1,015.00.');
+  await reply('client', id, { action: 'counter', expectedVersion: 2, date: submission.date, totalMinor: 58000, offerId: offer.id });
+  assert.ok((await inbox('supplier', id)).some(n => n.title === 'Client counter' && n.body.includes('₱580.00')));
+  const revised = (await reply('supplier', id, { action: 'schedule', readyAt, expectedVersion: 3 })).deal.events.at(-1);
+  await reply('client', id, { action: 'accept', expectedVersion: 4, offerId: revised.id });
+  assert.equal((await inbox('supplier', id)).filter(n => n.title === 'Offer accepted').length, 1);
+  assert.equal((await inbox('client', id)).filter(n => n.title === 'Ready to pay').length, 1);
+  const fixed = (await client('/requests', documents, 201)).deal;
+  const [urgent] = await inbox('supplier', fixed.id);
+  assert.equal(urgent.title, 'New Express request');
+  assert.equal(urgent.body, 'Answer in 60 seconds.');
+  await reply('supplier', fixed.id, { action: 'decline', expectedVersion: 1 });
+  assert.equal((await inbox('client', fixed.id))[0].title, 'Your request was declined');
+  const big = (await client('/requests', { ...job, target: 'admin', need: 'Event', quantity: 1000, date: submission.date }, 201)).deal;
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId);
+  assert.deepEqual(notices.filter(n => n.appRole.endsWith('admin')).map(n => n.orderFlowRequestId), [big.id, big.id]);
+  assert.deepEqual(notices.filter(n => n.orderFlowRequestId === big.id).map(n => n.type), ['ops_big_order_queued', 'ops_big_order_queued']);
+});
+
+test('expired requests send one durable notice per party even across multiple lifecycle passes', { skip }, async t => {
+  const { db, client } = await setup(t);
+  const { id, expiresAt } = (await client('/requests', submission, 201)).deal;
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
+  const store = await loadStore(db);
+  const sweep = at => expireOrderFlowRequests(store, { at, id: createId, audit });
+  assert.equal(await orderFlowExpiryDue(db, AT), false);
+  assert.equal(await orderFlowExpiryDue(db, expiresAt), true);
+  store.settings.newOrderFlow.enabled = false;
+  assert.equal(sweep(expiresAt), false);
+  store.settings.newOrderFlow.enabled = true;
+  assert.equal(sweep(AT), false);
+  assert.equal(sweep(expiresAt), true);
+  assert.equal(sweep(expiresAt), false);
+  await db.transaction(() => saveStore(db, store));
+  assert.equal(await orderFlowExpiryDue(db, expiresAt), false);
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Print request expired');
+  assert.deepEqual(notices.map(n => n.userId).sort(), ['client', 'supplier']);
+  assert.deepEqual((await client('/requests')).requests, []);
+});
+
+test('delivery counters use bracket fees and cannot survive a destination change or a new offer', { skip }, async t => {
+  const { db, client, reply, call } = await setup(t, s => {
+    s.clientAddresses.push({ id: 'dest', clientId: 'client', label: 'Work', addressLine: 'Address one',
+      point: { lat: 7.07, lng: 125.6 }, createdAt: AT, updatedAt: AT });
+  });
+  const { id } = (await client('/requests', { ...submission, addressId: 'dest' }, 201)).deal;
+  const offer = (await reply('supplier', id, { action: 'offer', expectedVersion: 1, readyAt, fileChecked: true })).deal.events[0];
+  const delivery = offer.totalMinor - 87000;
+  assert.ok(delivery > 0);
+  // 2 packs at 120,000, plus 90,000 + 10,000 in progressive fees and delivery.
+  const counter = (await reply('client', id, { action: 'counter', expectedVersion: 2, offerId: offer.id,
+    totalMinor: 340000 + delivery, date: submission.date })).deal.events.at(-1);
+  const path = '/supplier/order-flow/requests/' + id;
+  const read = async () => (await call('supplier', 'GET', path)).deal;
+  assert.equal((await read()).events.at(-1).shopPayMinor, 240000);
+  const accept = { action: 'accept_counter', counterId: counter.id, expectedVersion: 3 };
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.clientAddresses.find(a => a.id === 'dest').addressLine = 'Address two';
+    await saveStore(db, store);
+  });
+  assert.equal((await reply('supplier', id, accept, 409)).error, 'order_flow_changed');
+  await reply('supplier', id, { action: 'offer', expectedVersion: 3, readyAt });
+  assert.equal((await read()).currentCounterId, null);
+  assert.equal((await reply('supplier', id, { ...accept, expectedVersion: 4 }, 409)).error, 'counter_not_current');
+  assert.equal((await read()).status, 'discussing');
+});
+
+test('each option shows its lowest open shop minimum in typed units without naming a shop', { skip }, async t => {
+  const { add, call, client, db } = await setup(t, s => {
+    for (const supplierId of ['supplier', 'replacement']) {
+      const id = 'shirts_' + supplierId;
+      s.supplierServices.push({ ...s.supplierServices[0], id, supplierId, categoryCode: 'corporate_event_merch' });
+      s.supplierServiceFileFormats.push({ supplierServiceId: id, formatCode: 'pdf' });
+    }
+  });
+  const shirts = { addProductsServiceId: 'ap_shirts', readyTime: '4_7_days', unit: { code: 'shirt' },
+    minimumOrder: { pieces: 10 }, prices: [{ optionKey: 'plain_shirt.front_only', priceMinor: 25000 },
+      { optionKey: 'sport_shirt.front_back', priceMinor: 30000 }] };
+  await add(shirts);
+  const { item } = await call('replacement', 'POST', '/me/template-products',
+    { ...shirts, minimumOrder: { pieces: 5 }, prices: shirts.prices.slice(0, 1) }, 201);
+  await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision', { expectedVersion: item.version, status: 'approved' });
+  const options = async (category, service) => (await client('/services?categoryCode=' + category)).services
+    .find(s => s.serviceId === service).controls.find(c => c.key === 'box').options;
+  const shirtOptions = () => options('corporate_event_merch', 'ap_shirts');
+  const open = await shirtOptions();
+  assert.deepEqual(open.map(o => [o.id, o.minimumOrderPieces]), [['plain_shirt.front_only', 5], ['sport_shirt.front_back', 10]]);
+  assert.doesNotMatch(JSON.stringify(open), /supplier|replacement|Fixture shop/);
+  assert.equal((await options('marketing_collateral', 'ap_flyers'))[0].minimumOrderPieces, 200);
+  await add(documentTable);
+  assert.equal(Object.hasOwn((await options('document_publication', documents.serviceId))[0], 'minimumOrderPieces'), false);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.supplierProfiles.find(p => p.userId === 'replacement').isClosed = true;
+    await saveStore(db, store);
+  });
+  assert.equal((await shirtOptions())[0].minimumOrderPieces, 10);
+});
+
+test('Documents show the page rate behind the minimum and the same fee rule as live Express and checkout', { skip }, async t => {
+  const { add, client, reply, db, call } = await setup(t);
+  await add(documentTable);
+  const read = async () => (await client('/services?categoryCode=document_publication')).services
+    .find(s => s.serviceId === documents.serviceId).rates;
+  assert.deepEqual(await read(), [{ unit: 'per page', clientBasePriceMinor: 800, perPageMinor: 300,
+    gridgoFeeRule: { minimumMinor: 500, rateBasisPoints: 2000, roundTotalUpToMinor: 50 } }]);
+  const { version } = await call('admin', 'GET', '/settings');
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Test custom Documents price',
+    expressCheckout: { feeMinimumMinor: 375, feeRateBps: 1800, roundTotalUpTo50Centavos: false } });
+  const [rate] = await read();
+  assert.equal(rate.clientBasePriceMinor, 675);
+  const live = await call('client', 'POST', '/express/shops', { acceptFirst: true, fulfillmentMode: 'pickup',
+    location: { lat: 7.06, lng: 125.6 }, files: [{ fileId: 'art', copies: 3, colour: 'bw', paper: 'a4',
+      sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] });
+  const { price, quote } = live.shops.find(shop => shop.supplierId === 'supplier');
+  assert.equal(rate.perPageMinor, price.perPageMinor);
+  assert.deepEqual(rate.gridgoFeeRule, { rateBasisPoints: 1800, minimumMinor: 375, roundTotalUpToMinor: 1 });
+  for (const key of Object.keys(rate.gridgoFeeRule)) assert.equal(rate.gridgoFeeRule[key], quote.gridgoFeeRule[key]);
+  const { id } = (await client('/requests', { ...documents, quantity: 3 }, 201)).deal;
+  const shop = await call('supplier', 'GET', '/supplier/order-flow/requests/' + id);
+  assert.doesNotMatch(JSON.stringify(shop), /perPageMinor|gridgoFeeRule|rateBasisPoints/);
+  await reply('supplier', id, { expectedVersion: 1, action: 'accept', fileChecked: true });
+  const { payment } = (await client('/requests/' + id)).deal;
+  await client('/requests/' + id + '/checkout', { expectedVersion: 2, looksRight: true,
+    expressConfirmation: payment.expressConfirmation, payment: { method: 'qr' } });
+  const [order] = (await loadStore(db)).orders;
+  assert.equal(order.supplierSubtotalMinor, rate.perPageMinor * 12);
+  assert.equal(order.serviceFeeMinor, 648);
+  assert.equal(order.totalMinor, price.totalMinor);
+  assert.equal(order.totalMinor, 4248);
+});

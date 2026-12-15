@@ -11,10 +11,12 @@ import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const OFF = {
+  newOrderFlow: { enabled: false },
   fixedPriceExpress: { enabled: false }, heldPayments: { enabled: false },
   knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
 
 const SWITCH_ERRORS = {
+  newOrderFlow: 'invalid_new_order_flow_settings',
   fixedPriceExpress: 'invalid_fixed_price_express_settings',
   heldPayments: 'invalid_held_payments_settings',
   knock: 'invalid_knock_settings',
@@ -53,7 +55,7 @@ test('Knock settings: defaults, an explicit stored value wins, and bounds', () =
 test('Knock settings over HTTP: shops and clients read them, only Super Admin writes, stored values stay', { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE users, platform_settings, audit_log RESTART IDENTITY CASCADE');
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, audit_log RESTART IDENTITY CASCADE');
   const s = fixture();
   // As production can hold it: every shop money key written explicitly before
   // this release (seed and every PATCH store the whole object), no knock keys
@@ -140,7 +142,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
 test('Knock settings over HTTP: an unset value takes the new defaults, and the shop status offers them', { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE users, platform_settings, audit_log RESTART IDENTITY CASCADE');
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, audit_log RESTART IDENTITY CASCADE');
   const s = fixture();
   delete s.settings.shopMoney;
   await db.transaction(() => saveStore(db, s));

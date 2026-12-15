@@ -14,7 +14,7 @@ import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
 import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, directoryOffersPaper } from './express-ask-price.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
-import { expressCheckoutFeeSchedule, homePrinterLimitMinor } from './express-checkout-rules.js';
+import { expressCheckoutFeeSchedule, expressQrTiming, homePrinterLimitMinor, publicExpressFeeRule } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
@@ -518,7 +518,7 @@ function syncDocumentPages(store, item, line, body, { required = false, previous
  * Null when the listing has gone: a line whose listing was withdrawn has no
  * price, and showing the last one it had is showing a price nobody will honour.
  */
-function cartLineSubtotal(store, line) {
+export function cartLineSubtotal(store, line) {
   const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
   // A line on an option the listing no longer offers has no price, whatever
   // its snapshot says (an Express draft, a sample or a held batch included):
@@ -949,10 +949,13 @@ export function clientCartQuote(store, cart, lines, at) {
     const schedule = groupFeeSettings(store, cart, lines, at).serviceFeeSchedule;
     if (schedule.version === 3) {
       // Accept-first shows the shop's price and the GRIDGO fee separately.
+      // Accept-first checkout collects the whole discounted total, including delivery.
+      const qrOpensAt = totalMinor == null ? null : expressQrTiming(store.settings, totalMinor, at,
+        Boolean(homeProfile(store, lines[0].supplierId))).qrOpensAt;
       const printingMinor = addMinor(subtotals, "quote.printing");
       const fee = serviceFeeMoney(printingMinor, schedule);
-      Object.assign(projected, { printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,
-        gridgoFeeRule: { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, applied: fee.serviceFeeWorking[0].applied, roundTotalUpToMinor: schedule.roundTotalUpToMinor },
+      Object.assign(projected, { ...(qrOpensAt ? { qrOpensAt } : {}), printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,
+        gridgoFeeRule: { ...publicExpressFeeRule(schedule), applied: fee.serviceFeeWorking[0].applied },
         printingLines: lines.map((line, index) => ({ lineId: line.id, pages: line.documentPages?.printed ?? null, copies: line.quantity,
           unitPriceMinor: line.expressPrint?.rateMinor ?? null, amountMinor: subtotals[index] })) });
     }
@@ -1286,7 +1289,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null, agreement = null } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1538,13 +1541,15 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
   order.distanceZone = job.deliveryDistanceMeters == null ? null
     : distanceZoneForDistance(job.deliveryDistanceMeters, store.settings);
-  // The shop's own date, which it is held to. Never shown to the client.
-  order.readyBy = projection.readyBy;
-  // The client promise, which equals the shop finish on accept-first Express.
-  order.promiseBy = projection.promiseBy;
+  // A category agreement sets both clocks after the feasibility check.
+  // Reschedules and recovery still move the effective order dates normally.
+  order.readyBy = agreement?.readyAt ?? projection.readyBy;
+  order.promiseBy = agreement?.readyAt ?? projection.promiseBy;
   // Compatibility tag: new orders never use the retired Express override.
   order.express = projection.express === true;
-  order.scheduling = structuredClone(projection.scheduling);
+  const scheduling = structuredClone(projection.scheduling);
+  if (agreement) Object.assign(scheduling, { source: 'agreement', readyBy: agreement.readyAt });
+  order.scheduling = scheduling;
   order.reviewSchedule = structuredClone(projection.review);
   if (order.expressOrder && projection.nightWindow) order.expressOrder.nightWindow = structuredClone(projection.nightWindow);
   if (projection.scheduling.tightDeadline) {
@@ -1643,6 +1648,12 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     order.state = 'needs_qa';
     order.paymentStatus = 'cash_due';
     order.timeline = [{ at, state: 'needs_qa', by: user.id, note: 'Cash order placed; collection remains due at delivery' }];
+  } else if (agreement && !acceptFirst) {
+    // The agreement creates an unpaid order. The existing initial-payment
+    // route still requires the receipt and reference before review.
+    order.state = 'awaiting_initial_payment';
+    order.payments.initial.status = 'not_submitted';
+    order.timeline = [{ at, state: order.state, by: user.id, note: 'Agreement accepted; awaiting QR payment.' }];
   } else if (zeroCashBoundary) {
     if (!voucher || order.payments.initial.amountMinor !== 0) fail(409, 'voucher_zero_cash_boundary_required', 'Refresh the checkout payment amount.');
   } else if(paymentAfterAcceptance) {
@@ -1730,7 +1741,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
   const limitEntries = [...grouped.values()].flat();
-  applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
+  if (agreement?.bigOrder) {
+    Object.assign(order, { bigOrder: { ...structuredClone(agreement.bigOrder), requestId: agreement.id } });
+  } else applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
   snapshotExpressPriceMode(store, order, limitEntries);
   store.auditLog ||= [];
   store.auditLog.push({
@@ -1739,9 +1752,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     detail: { jobCount: jobs.length, itemSubtotalMinor, ...fee, deliveryFeeMinor: deliveryTotalMinor, totalMinor },
   });
   for (const { item } of [...grouped.values()].flat()) if (isQuoteListing(item)) markQuoteOrdered(store, item, order, { user, at, createId });
-  if (!zeroCashBoundary && !acceptFirst) notifyOpsJobNeedsQa(store, order, { createId, at });
+  if (!zeroCashBoundary && !acceptFirst && (!agreement || cash)) notifyOpsJobNeedsQa(store, order, { createId, at });
   if (!basketId) {
-    if (!zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
+    if (!agreement && !zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
     if (!askPrice) notifyClientReceiptReady(store, order, { createId, at });
   }
   queueOrderInvalidate(store, order, ["orders"]);
@@ -1865,7 +1878,7 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
   notifyAdmins(store, "sample_batch_ordered", "Batch ordered from an approved sample", order, `sample_batch_ordered:${draft.id}`, { createId, at });
 }
 
-export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null } = {}) {
+export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null } = {}) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
@@ -1925,7 +1938,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
   if (groups.length < 2) {
-    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock });
+    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock, agreement });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
     if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, [store.orders.find(o => o.id === result.order.id)], { id: createId, at });
     if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: [result.order.id], amountMinor: plan.voucherDiscountMinor });
@@ -1946,7 +1959,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
         placed.expressOrder.routing.shopsPerRound = 1;
       }
       assertAcceptFirstPayable(store, placed, user, at);
-      beginAcceptFirst(store, placed, { at, createId });
+      beginAcceptFirst(store, placed, { at, createId, agreement });
       result.order = publicMatchedOrder(store, placed);
     }
     return result;

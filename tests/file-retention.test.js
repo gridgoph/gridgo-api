@@ -165,3 +165,30 @@ test('verification documents remain protected by open cases on the owner’s ord
   store.issues = [{ orderId: 'order', status: 'open' }];
   assert.throws(() => assertEarlyFileDeletion(store, file, { id: 'admin', role: 'super_admin' }, 'Review completed'), { code: 'file_retention_hold' });
 });
+
+test('ended category requests release unused artwork while other references, orders and cases retain it', () => {
+  const { store, file } = fixture();
+  const order = store.orders.pop();
+  const request = { id: 'request', status: 'waiting', expiresAt: '2031-10-05T00:00:00Z', input: { fileIds: [file.fileId] } };
+  store.orderFlowRequests = [request];
+  file.references = [{ type: 'order_flow_request', id: request.id, field: 'artwork' }];
+  for (const status of ['waiting', 'discussing', 'agreed']) {
+    request.status = status;
+    assert.equal(retentionDecision(store, file, at).reason, 'active_order_flow_request');
+  }
+  for (const terminal of [{ expiresAt: at }, { status: 'declined' }, { bigOrder: { status: 'closed' } }, { replacedBy: 'next' }]) {
+    store.orderFlowRequests = [{ ...request, ...terminal }];
+    assert.equal(retentionDecision(store, file, at).eligible, true);
+  }
+  file.references.push({ type: 'quote_request', id: 'other', field: 'artwork' });
+  assert.equal(retentionDecision(store, file, at).reason, 'in_use');
+  file.references.pop();
+  store.orderFlowRequests = [{ ...request, status: 'ordered', orderId: order.id }];
+  file.references.push({ type: 'order', id: order.id, field: 'artwork' });
+  store.orders.push({ ...order, state: 'production' });
+  assert.equal(retentionDecision(store, file, at).reason, 'order_not_closed');
+  store.orders[0] = order;
+  assert.equal(retentionDecision(store, file, at).eligible, true);
+  store.issues = [{ orderId: order.id, status: 'open' }];
+  assert.equal(retentionDecision(store, file, at).reason, 'open_case');
+});

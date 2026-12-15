@@ -100,6 +100,12 @@ Rejection without other verified funds closes the unpaid job. A pending
 adjustment credit must finish before the full refund can occupy the order's
 single active request slot.
 
+The client's `refund_requested` notice uses the existing `orderId` to open the
+order's refund card. It asks for a receiving QR and states the verified cash
+still due after adjustment credits. A zero-cash remedy or unreconciled amount
+does not prompt for a QR. The stored cancellation reason stays unchanged
+because installed clients use it to identify the automatic refund.
+
 The client supplies the receiving QR. Operations verifies it, settles the
 entire outstanding verified collection with zero shop and rider obligation,
 reserves one payer, and records the actual transfer and evidence. The client

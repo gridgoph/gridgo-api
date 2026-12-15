@@ -43,6 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
+import { routeOrderFlow, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -4484,6 +4485,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
         return send(res, 404, { error: 'not_found' });
       }
       return send(res, 200, heldPaymentList(store, url.searchParams));
+    }
+    const flowResponse = await routeOrderFlow({ req, url, store, user, readBody, now, id, audit,
+      presign: key => objectStorage.presignGet(key) });
+    if (flowResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (flowResponse.mutated) await save(store);
+      if (flowResponse.order) await recordArtworkConsent(database, flowResponse.client, flowResponse.order, await readBody(req));
+      return send(res, flowResponse.status, flowResponse.body);
     }
     const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });
     if (bigOrdersResponse) {
@@ -9808,6 +9817,14 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
+      if (req.method === 'POST' && /^\/me\/order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+        const body = await readBody(req);
+        if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
+          const store = await loadReadOnlyStore(database);
+          const auth = await authenticateRequest(req, store, { recordSignIn: false });
+          if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
+        }
+      }
       if (isArtworkCheckout(req.method, pathname)) {
         const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
         const auth = await authenticateRequest(req, store);
@@ -9965,6 +9982,13 @@ async function runLifecycleWork() {
       },
       sweepRescheduleRequests,
       async () => {
+        if (!await orderFlowExpiryDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          if (expireOrderFlowRequests(store, { at: now(), id, audit })) await save(store);
+        });
+      },
+      async () => {
         const candidate=await database.query(`SELECT 1 FROM orders o JOIN order_payments p ON p.order_id=o.id AND p.code='initial' WHERE ${activeOrderSql('o.id')} AND o.state='awaiting_initial_payment'
           AND o.data#>>'{expressOrder,paymentTiming}'='after_acceptance'
           AND p.status='not_submitted'
@@ -10059,7 +10083,15 @@ async function runLifecycleWork() {
             AND c.completed_at >= l.launched_at - interval '336 hours'
             AND greatest(c.completed_at,l.launched_at) <= $1
             AND greatest(c.completed_at,l.launched_at) + interval '168 hours' > $1
-            AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=o.id) LIMIT 1`, [now()]);
+            AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=o.id)
+            AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id=o.id AND r.status NOT IN ('paid','rejected','withdrawn'))
+            AND o.data->>'shopFailureRefund' IS NULL
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.data->'shopFailureEvents')='array'
+              THEN o.data->'shopFailureEvents' ELSE '[]'::jsonb END) e
+              WHERE o.data#>>'{shopRecovery,status}' IS DISTINCT FROM 'accepted'
+                AND COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
+            AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.order_id=o.id AND i.data#>>'{faultDecision,status}'='approved'
+              AND i.data#>>'{faultDecision,fault}'='shop') LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;
         await enqueueMutation(async () => {
           const store = await load();

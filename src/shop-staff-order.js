@@ -41,6 +41,7 @@ export function staffOrderProjection(record) {
   // deliberately bounded actor history belong in the staff UI.
   result.timeline = (record.timeline || []).map(({ at, state, actor }) => ({ at, state, ...(actor ? { actor } : {}) }));
   if (record.expressOrder) result.expressOrder = staffExpressProjection(record.expressOrder);
+  if (record.heldPayment?.status === 'held') result.heldPayment = { status: 'held' };
   const method = record.payments?.initial?.method ?? record.paymentMethod;
   const classification = PAYMENT_CLASSIFICATIONS.get(method);
   if (classification) {
