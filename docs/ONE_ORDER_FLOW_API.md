@@ -345,6 +345,15 @@ and a negotiable request is `waiting` or `discussing` and unexpired.
 A stale version returns `409 request_version_conflict`. A closed request
 returns `409 request_closed`, and fixed Print now returns `409 express_fixed_price`.
 
+For a proposed time before the shortest production time, both preview and
+send return `409` with `{"error":"deadline_not_met","earliestReadyAt":"2026-12-18T06:30:00.000Z"}`.
+Offer the returned instant or a later one on the selected day. The shop
+can also send the exact `estimatedReadyAt` from the request (the map's
+`readyAt` at send). Until `acceptBy`, elapsed reply time alone will not
+invalidate that estimate. The server checks the current queue, hours and
+speed again. The same rule applies through checkout. Pay still ends at
+`expiresAt`, which can be as early as `acceptBy` for an exact estimate.
+
 No idempotency key is needed. Preview leaves file review, messages, version,
 deadline and agreement untouched. To send, use `/reply` with the same
 terms and `action:"offer"`. Confirm file review there if still required.
@@ -496,6 +505,20 @@ recreate an order on receipt timeout. Use the order's existing scoped
 pickup PIN, hub claim or delivery evidence and order status. Keep existing
 [fees](SERVICE_FEE_API.md), [holds](HELD_PAYMENTS_API.md), [refunds](REFUNDS_API.md)
 and payout plans. A pending receipt or cash choice never proves held funds.
+
+### One acceptance for a dated request
+
+The shop's agreement before checkout covers the original printer. After QR
+confirmation, the order waits in `needs_qa` for Operations to pass the files.
+Eligible cash delivery goes to that review with collection still due.
+When Operations passes the artwork for the agreed shop, the server records
+`shopAcceptance.status:"accepted"` and moves the order to `payment_authorized`
+in the same transaction. The shop sees it in `GET /jobs` with the agreed
+deadline and can start production directly. Show no second Accept or Decline.
+The client receives `order_supplier_accepted` and the shop receives
+`shop_job_may_start` once. A failed review, rejected receipt or prior
+cancellation cannot release the job. Existing Express, Admin intake and
+replacement shop decisions retain their own acceptance steps.
 
 ## Events and errors
 

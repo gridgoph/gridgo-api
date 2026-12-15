@@ -2516,10 +2516,10 @@ function deliveryBalanceSettled(order) {
   return paymentSettled(balance);
 }
 
-function syncJobsWithOrder(store, order, at) {
+function syncJobsWithOrder(store, order, at, state = order.state) {
   for (const job of store.orderJobs || []) {
     if (job.orderId !== order.id || job.state === "cancelled") continue;
-    job.state = order.state;
+    job.state = state;
     job.riderId = order.riderId ?? null;
     job.updatedAt = at;
   }
@@ -8180,7 +8180,15 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = await readBody(req);
       const order = store.orders.find((o) => o.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
-      const next = body.state;
+      // Only the printer that reviewed and agreed to this dated request
+      // can skip a second acceptance. Recovery and reassignment stay manual.
+      const agreement = order.oneOrderFlow && !order.expressOrder && !order.shopRecovery && !order.shopAcceptance
+        && ['needs_qa', 'approved_for_matching'].includes(order.state)
+        && ['supplier_assigned', 'approved_for_matching'].includes(body.state)
+        && (!body.supplierId || body.supplierId === order.supplierId)
+        && store.orderFlowRequests.find(r => r.oneOrderFlow && r.mode === 'dated' && r.status === 'ordered'
+          && r.orderId === order.id && r.clientId === order.clientId && r.supplierId === order.supplierId && r.fileChecked);
+      const next = agreement && order.state === 'needs_qa' ? 'supplier_assigned' : body.state;
       // Separate acceptance from readiness on the shared transition route.
       if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
         res.gridgoRequestLogFields = `transition=${next}`;
@@ -8257,6 +8265,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // check -- which reads the retired product catalogue -- has nothing to say.
       const handingToMatchedShop = next === "supplier_assigned" && !body.supplierId && Boolean(order.supplierId);
       if (next === "supplier_assigned") {
+        // Cash delivery has no online installment to confirm. Collection
+        // and rider handoff gates still apply.
+        if (agreement && !paymentSettled(order.payments?.initial) && !(order.cash && order.paymentStatus === 'cash_due')) {
+          return send(res, 409, { error: 'payment_required' });
+        }
         const supplier = store.users.find(
           (candidate) => candidate.id === (body.supplierId || order.supplierId) && hasRole(store, candidate.id, "supplier"),
         );
@@ -8755,6 +8768,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       order.timeline.push({ at: order.updatedAt, state: next, by: actorUserId(user), note: body.note || "",
         ...(next === "out_for_delivery" ? outsideHoursMark(order, store.settings, order.updatedAt) : {}) });
+      if (agreement && next === 'supplier_assigned' && order.fileCheck?.status === 'passed') {
+        Object.assign(order.shopAcceptance, { status: 'accepted', acceptedAt: order.updatedAt, acceptedBy: agreement.offeredBy });
+        order.state = 'payment_authorized';
+        order.timeline.push({ at: order.updatedAt, state: order.state, by: 'system', note: 'Shop agreed before checkout.' });
+        audit(store, { actor: { role: 'system' }, action: 'order.prior_shop_acceptance', entityType: 'order',
+          entityId: order.id, orderId: order.id, detail: { requestId: agreement.id, supplierId: order.supplierId } });
+        syncJobsWithOrder(store, order, order.updatedAt, 'approved_for_production');
+      }
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
       }

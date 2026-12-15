@@ -1025,6 +1025,125 @@ async function publishRush(call, db, tier) {
 }
 
 const rushJob = { ...datedJob, date: '2026-10-06' };
+test('one flow returns the earliest rush time and honors the map estimate through Pay', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const { shops: [card] } = await call('client', 'POST', flow + '/shops', rushJob);
+  const { id } = (await call('client', 'POST', requests, { ...rushJob, supplierId: card.supplierId,
+    selectionToken: card.selectionToken }, 201)).deal;
+  const supplier = shopRequests + '/' + id, client = requests + '/' + id;
+  const terms = { expectedVersion: 1, unitMinor: 25000, readyAt: card.readyAt };
+  for (const action of ['offer-preview', 'reply']) {
+    const early = await call('supplier', 'POST', supplier + '/' + action, { ...terms,
+      ...(action === 'reply' ? { action: 'offer', fileChecked: true } : {}),
+      readyAt: new Date(Date.parse(card.readyAt) - 60000).toISOString() }, 409);
+    assert.equal(early.error, 'deadline_not_met');
+    assert.equal(early.earliestReadyAt, card.readyAt);
+  }
+  const store = await loadStore(db);
+  const post = async (minute, actor, path, input) => (await routeOrderFlow({ store, user: actors[actor], id: createId, audit,
+    req: { method: 'POST', headers: { 'idempotency-key': createId('key') } }, url: new URL(path, 'http://test'),
+    now: () => new Date(Date.parse(AT) + minute * 60000).toISOString(), readBody: async () => input })).body;
+  store.orderJobs.push({ id: 'new-work', supplierId: card.supplierId, state: 'production', estimatedHours: 1 });
+  await assert.rejects(post(2, 'supplier', supplier + '/offer-preview', terms), e =>
+    e.code === 'deadline_not_met' && e.details.earliestReadyAt > card.readyAt);
+  store.orderJobs.pop();
+  const preview = await post(3, 'supplier', supplier + '/offer-preview', terms);
+  const { deal } = await post(4, 'supplier', supplier + '/reply', { ...terms, action: 'offer', fileChecked: true });
+  assert.equal(deal.shopPayMinor, preview.shopPayMinor);
+  const accepted = await post(5, 'client', client + '/reply', { expectedVersion: 2, action: 'accept', offerId: deal.events[0].id });
+  assert.equal(accepted.deal.readyAt, card.readyAt);
+  assert.equal(accepted.deal.expiresAt, deal.acceptBy);
+  const { quoteId } = await post(6, 'client', client + '/quote', { expectedVersion: 3, fulfillmentMode: 'pickup' });
+  await post(7, 'client', client + '/checkout', { expectedVersion: 3, quoteId, payment: { method: 'qr' } });
+  assert.equal(store.orders[0].readyBy, card.readyAt);
+});
+
+const qaPass = { state: 'supplier_assigned', qaChecklist: { artwork: true, spec: true, quantity: true, address: true } };
+async function datedReceipt(t) {
+  const ctx = await setup(t, enableFlow);
+  const { call, db } = ctx;
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const { path, quote, deal } = await agreedJob(call, { ...rushJob, specialInstructions: 'Keep the border' });
+  const { quoteId } = await quote('pickup');
+  const { orderId } = await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId, payment: { method: 'qr' } });
+  const orderPath = '/orders/' + orderId;
+  await call('client', 'POST', orderPath + '/payments/initial/submit', { method: 'qr_manual', reference: 'DATED-001' });
+  return { ...ctx, orderPath, orderId, deal };
+}
+
+test('one flow releases one accepted job after receipt and artwork pass, without a second shop decision', { skip }, async t => {
+  const { call, db, api, orderPath, orderId, deal } = await datedReceipt(t);
+  const transition = orderPath + '/transition';
+  await call('ops', 'POST', orderPath + '/payments/initial/confirm', {});
+  assert.equal((await call('supplier', 'GET', '/jobs')).jobs.length, 0);
+  await call('ops', 'POST', transition, { ...qaPass, qaChecklist: { ...qaPass.qaChecklist, artwork: false } }, 400);
+  assert.equal((await loadStore(db)).orders[0].shopAcceptance, undefined);
+  const results = await Promise.all([1, 2].map(() => api('ops', 'POST', transition, qaPass)));
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const [job] = (await call('supplier', 'GET', '/jobs')).jobs;
+  assert.equal(job.id, orderId);
+  assert.equal(job.state, 'payment_authorized');
+  assert.equal(job.shopAcceptance.status, 'accepted');
+  assert.equal(job.shopAcceptance.acceptedBy, 'supplier');
+  assert.equal(job.readyBy, deal.readyAt);
+  const store = await loadStore(db);
+  assert.equal(store.orderJobs[0].state, 'approved_for_production');
+  const notices = store.notifications.filter(n => n.orderId === orderId);
+  for (const type of ['shop_job_may_start', 'order_supplier_accepted']) assert.equal(notices.filter(n => n.type === type).length, 1, type);
+  assert.ok(!notices.some(n => n.type === 'shop_job_assigned'));
+  await call('supplier', 'POST', transition, { state: 'payment_authorized' }, 409);
+  await call('supplier', 'POST', orderPath + '/decline', { reason: 'No capacity' }, 409);
+  await call('supplier', 'POST', transition, { state: 'production' });
+});
+
+test('one flow negotiated cash delivery clears the agreed shop at QA and keeps collection due', { skip }, async t => {
+  const { call, db } = await setup(t, paymentSetup);
+  const { id } = (await call('client', 'POST', requests, await sendBody(call), 201)).deal;
+  const { deal } = await call('supplier', 'POST', shopRequests + '/' + id + '/reply',
+    { action: 'offer', expectedVersion: 1, fileChecked: true, readyAt, unitMinor: 25000 });
+  const path = requests + '/' + id;
+  await call('client', 'POST', path + '/reply', { action: 'accept', expectedVersion: 2, offerId: deal.events[0].id });
+  const { quoteId } = await call('client', 'POST', path + '/quote', { expectedVersion: 3, fulfillmentMode: 'delivery', addressId: 'dest' });
+  const { orderId } = await call('client', 'POST', path + '/checkout', { expectedVersion: 3, quoteId, payment: { method: 'cash' } });
+  await call('ops', 'POST', '/orders/' + orderId + '/transition', { ...qaPass, state: 'approved_for_matching' });
+  const [order] = (await loadStore(db)).orders;
+  assert.equal(order.shopAcceptance.status, 'accepted');
+  assert.equal(order.paymentStatus, 'cash_due');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  assert.equal(order.readyBy, readyAt);
+});
+
+test('one flow rejected payment or failed artwork never releases the shop', { skip }, async t => {
+  const { call, db, orderPath } = await datedReceipt(t);
+  await call('ops', 'POST', orderPath + '/payments/initial/reject', { reason: 'Transfer not found' });
+  await call('ops', 'POST', orderPath + '/transition', qaPass, 409);
+  assert.equal((await loadStore(db)).orders[0].shopAcceptance, undefined);
+  await call('client', 'POST', orderPath + '/payments/initial/submit', { method: 'qr_manual', reference: 'DATED-002' });
+  await call('ops', 'POST', orderPath + '/payments/initial/confirm', {});
+  await call('ops', 'POST', orderPath + '/transition', { state: 'client_correction', note: 'Replace the artwork' });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].fileCheck.status, 'failed');
+  assert.equal(store.orders[0].shopAcceptance, undefined);
+  assert.equal((await call('supplier', 'GET', '/jobs')).jobs.length, 0);
+});
+
+test('one flow cancellation racing receipt confirmation cannot release or resurrect a cancelled order', { skip }, async t => {
+  const { api, db, orderPath, call } = await datedReceipt(t);
+  const [cancel, confirm] = await Promise.all([
+    api('ops', 'POST', orderPath + '/transition', { state: 'cancelled', reason: 'Withdrawn' }),
+    api('ops', 'POST', orderPath + '/payments/initial/confirm', {}),
+  ]);
+  assert.equal(confirm.status, 200);
+  assert.ok(cancel.status === 200 || cancel.body.error === 'payment_decision_pending');
+  if (cancel.status === 409) await call('ops', 'POST', orderPath + '/transition', { state: 'cancelled', reason: 'Withdrawn' });
+  await call('ops', 'POST', orderPath + '/transition', qaPass, 409);
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].state, 'cancelled');
+  assert.equal(store.orders[0].shopAcceptance, undefined);
+  assert.ok(!store.notifications.some(n => n.type === 'shop_job_may_start'));
+});
+
 test('one flow uses only a published speed and exempts a rush refusal', { skip }, async t => {
   const { db, call } = await setup(t, enableFlow);
   const calendar = () => call('client', 'POST', flow + '/calendar', { ...job, days: 5 });

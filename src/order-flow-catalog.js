@@ -31,8 +31,8 @@ import { sumMinor } from './refund-policy.js';
 import { availableVouchers } from './vouchers.js';
 import { quoteRequestFulfillment, createExpressDraft, expressDraftLines, lockCartFeeSchedules, clientCartQuote, cartLineSubtotal, cartVoucherPlan } from './order-match-routes.js';
 
-export function fail(code, status = 409) {
-  throw Object.assign(new Error(code), { code, status });
+export function fail(code, status = 409, details) {
+  throw Object.assign(new Error(code), { code, status, details });
 }
 export const positive = n => Number.isSafeInteger(n) && n > 0;
 const unique = values => [...new Set(values)];
@@ -321,9 +321,17 @@ export function priceJob(store, ctx, selection, id) {
     }
   }
   if (readyAt) cart.deadline = readyAt;
-  const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt };
+  const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt, datedRequest: ctx.datedRequest };
   const pricingStore = Object.keys(privateRates).length ? { ...store, ...privateRates } : store;
   const { projection, projectAt } = projectListingGroup(pricingStore, lines, timing);
+  if (ctx.datedRequest && projection.scheduling?.reason === 'before_shortest_time') {
+    const { shop, createdAt, acceptBy } = ctx.datedRequest;
+    let earliestReadyAt = projection.scheduling.earliestReadyBy;
+    // The saved map time can still be earlier than a fresh estimate.
+    if (at < acceptBy && shop.readyAt < earliestReadyAt
+        && projectAt(createdAt).projection.scheduling.securedReadyBy <= shop.readyAt) earliestReadyAt = shop.readyAt;
+    fail('deadline_not_met', 409, { earliestReadyAt });
+  }
   if (projection.scheduling?.reason) fail('shop_ineligible');
   if (readyAt && !fitsDeadline(projection, readyAt)) fail('deadline_not_met');
   const quote = clientCartQuote(pricingStore, cart, lines, at);

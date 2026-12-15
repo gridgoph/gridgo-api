@@ -185,6 +185,7 @@ function expectVersion(row, body, at) {
 
 function recheck(ctx, row) {
   const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, ctx.one || row.customListing);
+  if (row.oneOrderFlow && row.mode === 'dated') job.datedRequest = row;
   if (row.oneOrderFlow && !job.listings.some(r => r.item.id === row.selection.itemId
     && r.item.version === row.listingVersion)) fail('order_flow_changed');
   if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== (row.oneOrderFlow ? row.job.service.express : row.express)) fail('order_flow_changed');
