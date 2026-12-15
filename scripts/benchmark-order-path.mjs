@@ -1,5 +1,7 @@
 /** Destructive. Use an isolated migrated test database. Rebuild the same
  * synthetic history for each revision and check every HTTP response. */
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { routeOrderMatch } from '../src/order-match-routes.js';
 import { domainClockEnv } from '../tests/fixtures/reschedule-http.js';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -69,6 +71,35 @@ const checkout = [
   ['POST', '/orders/:order/payments/initial/confirm', () => ({}), 200, i => 'clerk_perf_client_' + (i + 30), 'ops_admin'],
 ];
 
+const shop = [
+  checkout.find(([,path]) => path.endsWith('/express/accept')),
+  ['POST', '/orders/:delivery/transition', () => ({ state: 'out_for_delivery' }), 200,
+    i => 'clerk_perf_rider_' + (i - 40), 'rider'],
+  ['GET', '/dispatch/:delivery/location', undefined, 200, i => 'clerk_perf_client_' + (i - 40)],
+];
+
+async function prepareShop(states) {
+  await database.transaction(async () => {
+    const store = await loadStore(database);
+    let sequence = 0;
+    for (let i = 40; i <= 48; i++) {
+      const rider = 'perf_rider_' + (i - 40);
+      const delivery = store.orders.find(row => row.id === 'perf_order_' + (i - 40));
+      Object.assign(delivery, { state: 'picked_up', riderId: rider, pickupChecklist: { status: 'passed' } });
+      store.approvalCases.push({ id: 'approval_' + rider, userId: rider, kind: 'rider', status: 'approved',
+        version: 1, applicationRevision: 1, createdAt: at, updatedAt: at });
+      const post = (path, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(path, 'http://localhost'),
+        store, user: store.users.find(row => row.id === 'perf_client_' + i), readBody: async () => body,
+        id: prefix => prefix + '_prepared_' + ++sequence, now: () => at });
+      const { body: draft } = await post('/express/drafts', checkout[1][2](i));
+      const placed = await post('/me/carts/' + draft.cartId + '/checkout', { looksRight: true, expressConfirmation: draft.confirmation });
+      states[i] = { orderId: placed.body.order.id, delivery: delivery.id };
+    }
+    await saveStore(database, store);
+    await database.query("UPDATE location_pings SET at=$1::timestamptz - position * interval '1 second'", [at]);
+  });
+}
+
 function normalize(response) {
   // Random cart IDs enter the confirmation and approval digest. The fixed
   // domain clock also ties every action, with a random UUID as the tiebreak.
@@ -89,11 +120,12 @@ function normalize(response) {
 async function run(ref, routes) {
   if (ref) process.env.PERF_SERVER_REF = ref;
   else delete process.env.PERF_SERVER_REF;
-  const ordering = routes === checkout;
+  const ordering = routes !== firstVisit;
   await fixture(ordering ? configureOrders : undefined);
+  const states = Array.from({ length: 49 }, () => ({}));
+  if (routes === shop) await prepareShop(states);
   const api = await startApi({ cwd: process.cwd(), clerkHandler, storageHandler,
     env: { GRIDGO_LIFECYCLE_INTERVAL_MS: '3600000', ...(ordering ? domainClockEnv(at) : {}) } });
-  const states = Array.from({ length: 49 }, () => ({}));
   const answers = [];
   try {
     // The first write can queue behind startup maintenance. Prime both servers.
@@ -105,7 +137,7 @@ async function run(ref, routes) {
           const i = 40 + (count === 1 ? 0 : 1 + index), id = randomUUID();
           const start = performance.now();
           const state = states[i];
-          const url = path.replace(':cart', state.cartId).replace(':order', state.orderId);
+          const url = path.replace(':cart', state.cartId).replace(':order', state.orderId).replace(':delivery', state.delivery);
           const result = await api.request(subject(i), method, url, body?.(i, state),
             { 'x-gridgo-role': role, 'x-request-id': id });
           const ms = performance.now() - start;
@@ -120,7 +152,7 @@ async function run(ref, routes) {
         assert.ok(logs.every(Boolean), 'missing request timing for ' + path);
         // Shop acceptance is a prerequisite for payment. Its timings belong
         // to the separate shop benchmark.
-        if (path.endsWith('/express/accept')) continue;
+        if (routes === checkout && path.endsWith('/express/accept')) continue;
         const full = logs.filter(line => / full=[1-9]/.test(line)).length;
         console.log(ref || 'working', method, path, count, 'mean', Math.round(times.reduce((n,t) => n+t.ms,0)/count),
           'max', Math.round(Math.max(...times.map(t => t.ms))), 'full', full);
@@ -135,7 +167,7 @@ async function run(ref, routes) {
 }
 
 try {
-  const routes = { visit: firstVisit, checkout }[process.argv[2]];
+  const routes = { visit: firstVisit, checkout, shop }[process.argv[2]];
   assert.ok(routes);
   const before = await run(process.env.PERF_BASE || '18f1ffbb2e818c04c430b9687fb4980e468d919a', routes);
   const after = await run(null, routes);
