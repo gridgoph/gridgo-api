@@ -76,6 +76,7 @@ export const TEST_OPERATIONS_ROUTES = [
   route('GET', '/ops/rider-payouts'),
   route('GET', '/ops/express/price-changes'),
   route('GET', '/ops/express/file-replacements'),
+  route('GET', '/ops/held-payments'),
   route('GET', '/ops/big-order-limits'),
   route('GET', `/ops/big-orders(?:/${ID})?`),
   route('POST', `/ops/big-orders/${ID}/(?:assign|notes|status)`),

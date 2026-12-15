@@ -269,6 +269,7 @@ async function postMessage(database, store, order, user, { at }, event, text) {
 }
 
 export async function startPriceDiscussion(database, store, order, user, ctx) {
+  if (order.expressOrder?.priceMode === 'fixed') fail(409, 'express_fixed_price');
   if (order.expressOrder?.askPrice || priceDiscussion(order)) fail(409, 'express_price_discussion_used');
   if (!isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
     || order.shopAcceptance.supplierId !== order.supplierId || order.basketId || order.groupOrder || order.cash) {
@@ -286,6 +287,7 @@ export async function startPriceDiscussion(database, store, order, user, ctx) {
 }
 
 export function assertDiscussionOpen(order, at) {
+  if (order.expressOrder?.priceMode === 'fixed') fail(409, 'express_fixed_price');
   if (!discussionActive(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'discussing') {
     fail(409, 'express_price_discussion_closed');
   }

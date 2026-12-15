@@ -1,3 +1,5 @@
+import { requestShopFailureRefund } from './shop-failure-refund.js';
+import { heldPaymentList, paymentDispute } from './held-payments.js';
 import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
@@ -3873,7 +3875,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && isOps(user) && !testOperations && (
       ['/orders', '/jobs', '/baskets', '/claims', '/issues', '/escalations', '/refund-requests', '/admin/pricing',
         '/admin/survey-responses', '/admin/pricing-feedback', '/admin/checkout-exit-feedback', '/admin/voucher-redemptions',
-        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements', '/ops/big-orders'].includes(pathname)
+        '/ops/shop-failures', '/admin/shop-rankings', '/ops/riders/locations', '/ops/colour-price-checks', '/ops/express/price-changes', '/ops/express/file-replacements', '/ops/big-orders', '/ops/held-payments'].includes(pathname)
       || pathname.startsWith('/ops/hub/') || pathname.startsWith('/ops/finance/')
       || /^\/ops\/shops(?:\/[^/]+)?\/performance$/.test(pathname))) {
       store = reviewReportView(store, includeReviewData(user, url.searchParams));
@@ -4471,6 +4473,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (clientsWaitingResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       return send(res, clientsWaitingResponse.status, clientsWaitingResponse.body);
+    }
+    if (req.method === 'GET' && pathname === '/ops/held-payments') {
+      if (!isOps(user)) return send(res, 403, { error: 'forbidden' });
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (!store.settings.heldPayments?.enabled && !store.orders.some(order => !order.removedAt && order.heldPaymentVersion === 1)) {
+        return send(res, 404, { error: 'not_found' });
+      }
+      return send(res, 200, heldPaymentList(store, url.searchParams));
     }
     const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });
     if (bigOrdersResponse) {
@@ -6919,7 +6929,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const other = (store.claims || []).some(
           (c) => c.id !== claim.id && c.orderId === order.id && (c.status === "open" || c.status === "payout_held"),
         );
-        order.payoutHold = other;
+        order.payoutHold = other || Boolean(paymentDispute(store, order));
         order.updatedAt = ts;
         order.timeline.push({ at: ts, state: order.state, by: actorUserId(user), note: `Payout hold released: ${body.reason}` });
       }
@@ -7223,6 +7233,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
         order.updatedAt = ts;
       }
+      if (order?.heldPaymentVersion === 1 && !paymentDispute(store, order)) {
+        order.payoutHold = store.claims.some(c => c.orderId === order.id && ['open', 'payout_held'].includes(c.status));
+      }
       // Optionally release linked claim if requested
       if (body.releasePayout && issue.claimId) {
         const claim = (store.claims || []).find((c) => c.id === issue.claimId);
@@ -7237,7 +7250,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             const other = (store.claims || []).some(
               (c) => c.id !== claim.id && c.orderId === order.id && (c.status === "open" || c.status === "payout_held"),
             );
-            order.payoutHold = other;
+            order.payoutHold = other || Boolean(paymentDispute(store, order));
           }
         }
       }
@@ -7700,6 +7713,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       } else {
         order.paymentStatus = "initial_payment_confirmed";
       }
+      if (order.shopFailureRefund?.waiting) requestShopFailureRefund(store, order, { actor: user, id, at: rejectedAt });
       order.updatedAt = rejectedAt;
       order.timeline.push({
         at: rejectedAt,
@@ -7716,7 +7730,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
         detail: { amountMinor: installment.amountMinor, source: "manual_ops" },
         reason,
       });
-      notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason, retryBy });
+      // A failed shop cannot take a replacement receipt. The refund flow
+      // sends the cancellation or refund notice instead.
+      if (!order.shopFailureRefund) notifyClientPaymentRejected(store, order, { createId: id, at: rejectedAt, reason, retryBy });
       queueOrderInvalidate(store, order, ["orders"]);
       await save(store);
       return send(res, 200, { order: await publicOrder(order, user, store) });
@@ -7766,6 +7782,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       } else {
         order.paymentStatus = "paid";
       }
+      if (order.shopFailureRefund?.waiting) requestShopFailureRefund(store, order, { actor: user, id, at: confirmedAt });
       order.updatedAt = confirmedAt;
       if (order.state === "needs_qa") {
         notifyOpsJobNeedsQa(store, order, { createId: id, at: confirmedAt });
@@ -7898,6 +7915,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const address = body.address || "";
       const requestedDropoff = dropoffFor(address, zoneCode);
       const order = {
+        ...(store.settings.heldPayments?.enabled === true ? { heldPaymentVersion: 1 } : {}),
         reviewData: isReviewData(user),
         id: id("ord"),
         shopClockVersion: 1,

@@ -2415,6 +2415,11 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
     'delivery_pin_payments', 'refund_supplier_payouts', 'shop_reviews', 'delivery_reminders']) {
     await read(name, 'WHERE order_id = ANY($1::text[])', [orderIds]);
   }
+  // A claim can be released while its issue is still open. Only the held
+  // payment projection needs issue status, never report text or evidence.
+  const heldIds = loaded.orders.filter(row => row.data?.heldPaymentVersion === 1).map(row => row.id);
+  if (heldIds.length) await read('issues', 'WHERE order_id = ANY($1::text[])', [heldIds],
+    { select: ['id', 'order_id', 'client_id', 'status', 'position'] });
   if (selected === 'supplier') await read('shop_file_accesses', 'WHERE order_id = ANY($1::text[])', [orderIds]);
   if (selected === 'super_admin' && identityHasMembership(actor, 'super_admin')) {
     // The removal guard also sees shared payments and retained financial history.

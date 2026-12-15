@@ -1,3 +1,4 @@
+import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { recordVerificationRecovery, hasSupplierTransferExposure } from "./supplier-verification.js";
 import { startExpressAcceptance, declineExpress } from './express-orders.js';
 import { documentRequestSupported } from './document-capabilities.js';
@@ -165,7 +166,8 @@ export function recordShopFailure(store, order, { kind, reason, at, createId, ac
   const jobs = (store.orderJobs || []).filter((job) => job.orderId === order.id);
   // A second move after a priced one would re-price an already adjusted order.
   const pricedBefore = (order.shopMoves || []).some((move) => move.pricing?.differenceMinor);
-  const requiresOps = paidShopShare(store, order) || jobs.some((job) => job.supplierId !== order.supplierId) || pricedBefore;
+  const autoRefund = shouldRefundShopFailure(store, order, kind);
+  const requiresOps = autoRefund || paidShopShare(store, order) || jobs.some((job) => job.supplierId !== order.supplierId) || pricedBefore;
   order.shopRecovery = { id: event.id, kind, fault, status: requiresOps ? 'ops_review' : 'awaiting_client', originalSupplierId: order.supplierId,
     stage: order.state, createdAt: at, originalSnapshot: { pickup: structuredClone(order.pickup || null), readyBy: order.readyBy || null, promiseBy: order.promiseBy || null },
     proposal: requiresOps ? null : findReplacementShop(store, order, at, true, fault) };
@@ -174,7 +176,9 @@ export function recordShopFailure(store, order, { kind, reason, at, createId, ac
     action: `order.shop_${kind}`, entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { ...event, proposal: order.shopRecovery.proposal ? { supplierId: order.shopRecovery.proposal.supplierId, pricing: order.shopRecovery.proposal.pricing,
       alternatives: order.shopRecovery.proposal.alternatives.map((row) => ({ supplierId: row.supplierId, pricing: row.pricing })) } : null }, reason });
-  notifyRecovery(store, order, 'offered', at, createId);
+  if (autoRefund) requestShopFailureRefund(store, order, { id: createId, at, kind,
+    actor: actorId ? { id: actorId, role: actorRole || 'supplier' } : null });
+  else notifyRecovery(store, order, 'offered', at, createId);
   return event;
 }
 
