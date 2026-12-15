@@ -84,6 +84,8 @@ function deal(row, side, at) {
       ...(side === 'client' && agreed ? { fulfillmentModes: row.fulfillmentModes } : {}) } : {}),
     priceMode: row.fixed ? 'fixed' : 'negotiable', fileChecked: row.fileChecked,
     readyAt: agreed ? row.readyAt : null, agreedMinor: agreed ? row.offerMinor : null, expiresAt: row.expiresAt,
+    ...(side === 'supplier' && row.rush ? { regularShopPayMinor: row.regularShopPayMinor,
+      speedTierId: row.selection.speedTierId } : {}),
     ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null,
       currentCounterId: editable(status) ? row.counter?.id ?? null : null } : {}),
     events: row.events.map(({ shopPayMinor, ...event }) => {
@@ -154,6 +156,8 @@ function expectVersion(row, body, at) {
 
 function recheck(ctx, row) {
   const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at);
+  if (row.oneOrderFlow && !job.listings.some(r => r.item.id === row.selection.itemId
+    && r.item.version === row.listingVersion)) fail('order_flow_changed');
   if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== (row.oneOrderFlow ? row.job.service.express : row.express)) fail('order_flow_changed');
   return job;
 }
@@ -212,8 +216,9 @@ function submit(ctx) {
   if (ctx.one) {
     const acceptBy = body.mode === 'now' ? row.expiresAt : plus(at, 900000);
     Object.assign(row, { oneOrderFlow: true, mode: body.mode, excluded: [...excluded],
-      acceptBy, expiresAt: acceptBy, rush: selected.card.rush, shop: selected.card,
-      usualReadyAt: selected.choice.readyBy, express: body.mode === 'now' ? job.print.express : null, fixed: body.mode === 'now' });
+      acceptBy, expiresAt: acceptBy, rush: selected.card.rush, listingVersion: priced.itemVersion, shop: selected.card,
+      usualReadyAt: selected.choice.ordinary.readyBy, regularShopPayMinor: selected.choice.ordinary.shopPayMinor,
+      express: body.mode === 'now' ? job.print.express : null, fixed: body.mode === 'now' });
   }
   if (old) {
     old.replacedBy = row.id;

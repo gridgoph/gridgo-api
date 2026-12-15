@@ -968,3 +968,49 @@ test('one flow counter cash needs an enabled Express printer and preserves the o
   assert.equal(store.orders[0].paymentMethod, 'counter_cash');
   assert.equal(store.orders[0].expressOrder.payBy, deal.expiresAt);
 });
+
+async function publishRush(call, db, tier) {
+  const current = async () => (await loadStore(db)).catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId);
+  const item = await current();
+  await call('supplier', 'PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version,
+    speedTiers: [{ label: 'Faster', turnaroundMinutes: 60, ...tier }] });
+  await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+    { expectedVersion: (await current()).version, status: 'approved', photosUnbranded: true });
+}
+
+const rushJob = { ...datedJob, date: '2026-10-06' };
+test('one flow uses only a published speed and exempts a rush refusal', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  const calendar = () => call('client', 'POST', flow + '/calendar', { ...job, days: 5 });
+  assert.equal((await calendar()).days[1].priceMinor, null);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const days = await calendar();
+  assert.equal(days.days[1].status, 'rush');
+  assert.equal(days.days[1].priceMinor, 94250);
+  assert.equal(days.days.at(-1).priceMinor, 87000);
+  const { id } = (await call('client', 'POST', requests, await sendBody(call, rushJob), 201)).deal;
+  const detail = await call('supplier', 'GET', shopRequests + '/' + id);
+  assert.equal(detail.deal.rush, true);
+  assert.equal(detail.deal.regularShopPayMinor, 60000);
+  assert.equal(detail.deal.shopPayMinor, 65000);
+  assert.ok(detail.request.usualReadyAt.startsWith('2026-10-08'));
+  await call('supplier', 'POST', shopRequests + '/' + id + '/reply', { action: 'decline', reason: 'too_rush', expectedVersion: 1 });
+  const store = await loadStore(db);
+  assert.equal(store.orders.length, 0);
+  assert.equal(store.supplierPerformanceEvents.length, 0);
+  assert.equal(expressOfferOutcomes(store, 'supplier', AT).length, 0);
+});
+
+test('one flow locks a replacement rush rate, duration and current price into checkout', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  await publishRush(call, db, { priceMinor: 40000 });
+  const { path, quote, deal } = await agreedJob(call, rushJob);
+  assert.equal(deal.shopPayMinor, 80000);
+  const pickup = await quote('pickup');
+  assert.equal(pickup.payment.totalMinor, 116000);
+  await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId, payment: { method: 'qr' } });
+  const store = await loadStore(db);
+  assert.equal(store.orderLineItems[0].speedTierSnapshot.id, deal.speedTierId);
+  assert.equal(store.orderLineItems[0].turnaroundMinutesSnapshot, 60);
+  assert.equal(store.orders[0].supplierSubtotalMinor, 80000);
+});

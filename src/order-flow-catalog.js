@@ -1,5 +1,6 @@
 // Category ordering uses the approved Add products table, including its stable
 // box keys. Never accept a listing ID, price, page count or file type from a job.
+import { baseRateMinor } from './pricing.js';
 import { READY_TIME_CHIPS } from './product-template-data.js';
 import { ensureExpressPreview } from './express-print.js';
 import { derivedOptions, liveCategoryCode } from './add-products.js';
@@ -230,6 +231,15 @@ function draft(store, ctx, row, destination, id, dated) {
   return { cart, lines: [line] };
 }
 
+// A negotiated unit rate replaces the base actually used by pricing.
+// A listing's flat rush surcharge stays on the line exactly once.
+function listingBase(store, item, selection, quantity) {
+  if (!selection.dated) return item.basePriceMinor;
+  const speedTier = store.catalogSpeedTiers.find(t => t.catalogItemId === item.id && t.id === selection.speedTierId);
+  const volumeTiers = store.catalogPriceTiers.filter(t => t.catalogItemId === item.id);
+  return Number(baseRateMinor({ basePriceMinor: item.basePriceMinor, volumeTiers, speedTier, quantity }));
+}
+
 export function priceJob(store, ctx, selection, id) {
   const { client, print, at, units } = ctx;
   const { supplierId, addressId, unitMinor, readyAt } = selection;
@@ -268,7 +278,7 @@ export function priceJob(store, ctx, selection, id) {
       // Private price for this order only. Use the same listing engine for
       // minimums, package conversion, snapshots and the group fee.
       const optionId = lines[0].optionIds[0];
-      catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - item.basePriceMinor } : o);
+      catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - listingBase(store, item, selection, lines[0].quantity) } : o);
     }
   }
   if (readyAt) cart.deadline = readyAt;
@@ -325,12 +335,15 @@ export function counterPrice(store, job, selection, ceiling, id) {
     .reduce((max, v) => v.data?.coversOrderTotal ? Math.max(max, v.valueMinor) : max, 0);
   let low = 1n, high = BigInt(ceiling) + BigInt(funding), best = null;
   if (high > BigInt(Number.MAX_SAFE_INTEGER)) high = BigInt(Number.MAX_SAFE_INTEGER);
+  const base = listingBase(store, item, selection, lines[0].quantity);
   while (low <= high) {
     const mid = (low + high) / 2n;
-    option.priceModifierMinor = Number(mid) - item.basePriceMinor;
+    option.priceModifierMinor = Number(mid) - base;
     let total;
     try {
-      total = cartVoucherPlan(scratch, cart, lines, job.at)?.groups[0].totalMinor;
+      total = job.print.express && selection.dated
+        ? priceJob(store, job, { ...selection, unitMinor: Number(mid) }, id).payment.totalMinor
+        : cartVoucherPlan(scratch, cart, lines, job.at)?.groups[0].totalMinor;
     } catch (error) {
       // An oversized probe can overflow the group charge before discount.
       if (!['invalid_money', 'invalid_refund_amount'].includes(error.code)) throw error;

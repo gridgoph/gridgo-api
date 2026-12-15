@@ -15,9 +15,10 @@ export function flowChoices(store, job, id, origin = null, dated = true) {
   const choices = [];
   for (const { item, listing } of job.listings) {
     if (item.supplierId === job.client.id) continue;
+    let ordinary = null;
     const tiers = job.print.express || item.pricedByColour ? [] : listing.speedTiers.filter(t =>
       t.turnaroundHours < (listing.minimumTurnaroundHours ?? listing.turnaroundHours)
-      && (t.priceMinor != null || t.surchargeMinor != null));
+      && (Number.isSafeInteger(t.priceMinor) && t.priceMinor > 0 || Number.isSafeInteger(t.surchargeMinor) && t.surchargeMinor >= 0));
     for (const tier of [null, ...tiers]) {
       const selection = { supplierId: item.supplierId, itemId: item.id, origin,
         dated, deferFulfillment: true, speedTierId: tier?.id ?? null };
@@ -25,7 +26,10 @@ export function flowChoices(store, job, id, origin = null, dated = true) {
         const priced = priceJob(store, job, selection, id);
         const readyBy = priced.projection.scheduling.securedReadyBy;
         const priceMinor = priced.payment.totalMinor - priced.quote.deliveryFeeMinor;
-        if (readyBy && priceMinor > 0) choices.push({ selection, priced, readyBy, priceMinor, rush: !!tier });
+        if (!readyBy || priceMinor <= 0) continue;
+        if (!tier) ordinary = { readyBy, shopPayMinor: priced.shopPayMinor };
+        if (tier && (!ordinary || readyBy >= ordinary.readyBy)) continue;
+        choices.push({ selection, priced, readyBy, priceMinor, rush: !!tier, ordinary });
       } catch (error) {
         if (![400, 404, 409].includes(error.status)) throw error;
       }

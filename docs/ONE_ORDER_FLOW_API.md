@@ -145,6 +145,10 @@ Preserve colour-pricing exclusions. Without a listed price there is no rush
 quote or red day. A shop may propose a price in an open conversation,
 subject to availability and explicit agreement. A message cannot override
 capacity. Snapshot the selected tier, duration and accepted amounts once.
+On a rush request the supplier deal includes the selected `speedTierId`,
+`regularShopPayMinor` and current `shopPayMinor`. Compare `request.usualReadyAt`
+with the requested day. A flat surcharge applies once per line even when
+negotiating the unit rate. Only an actual order enters performance tracking.
 
 ## Printer map and priorities
 
