@@ -1159,14 +1159,14 @@ export async function loadOrderMutationStore(database, subject, pathname, body) 
   };
   const partial = new Set(['audit_log', 'notifications', 'location_pings', 'files', 'file_references']);
   const excluded = new Set(['device_tokens','approval_case_events','staff_invites','shop_invites',
-    'refund_commands','voucher_email_outbox','order_share_taps','shop_file_accesses',
-    'listing_starters','listing_starter_groups','listing_starter_options',
+    'refund_commands','voucher_email_outbox','order_share_taps',
+    'listing_starter_groups','listing_starter_options',
     'organization_email_challenges','client_match_selections','product_setup_requests','product_type_requests']);
   for (const { name } of TABLES) {
     if (partial.has(name) || excluded.has(name)) continue;
     if (['client_saved_addresses','client_match_preferences','client_carts'].includes(name)) {
       await read(name, 'WHERE client_id=ANY($1::text[])', [people]);
-    } else if (name === 'order_actions') {
+    } else if (name === 'order_actions' || name === 'shop_file_accesses') {
       await read(name, 'WHERE order_id=$1', [orderId]);
     } else if (['client_cart_lines','checkout_visits','checkout_exit_prompts'].includes(name)) {
       await read(name, 'WHERE cart_id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
@@ -1194,7 +1194,8 @@ export async function loadOrderMutationStore(database, subject, pathname, body) 
     supplierPerformanceLaunchedAt: (await database.query('SELECT launched_at FROM supplier_performance_launch WHERE singleton')).rows[0]?.launched_at || null,
     surveyLaunchedAt: (await database.query('SELECT launched_at FROM survey_launch WHERE singleton')).rows[0]?.launched_at || null });
   await attachOrderRemovalContext(database, store, { retention: true });
-  orderWriteScopes.set(store, { partial, allowOrderAppend: true, allowFileAppend: true, rawRows: loaded });
+  orderWriteScopes.set(store, { partial, allowOrderAppend: true, allowFileAppend: true, rawRows: loaded,
+    normalizationToken: database.writeTransactionToken() });
   return store;
 }
 
@@ -5297,7 +5298,10 @@ export async function saveStore(database, store, { tables: only, finalSave = fal
   // subset remains. A shop-hours mutation can leave its new duration view dirty
   // until the next full load/sweep; clearing must use the post-mutation facts.
   const completeTransaction = completeDomainTransactions.get(store);
-  if (!only && completeTransaction && completeTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
+  // The order writer includes every productionHoursSynchronized input (even
+  // listing starters), but must not claim the rest of the store is complete.
+  const normalizationTransaction = completeTransaction || orderWriteScopes.get(store)?.normalizationToken;
+  if (!only && normalizationTransaction && normalizationTransaction === database.writeTransactionToken() && productionHoursSynchronized(store)) {
     await database.query(`UPDATE store_production_normalization SET dirty=false WHERE singleton AND dirty`);
   }
   // A terminal HTTP save still runs the entire diff and all database checks.

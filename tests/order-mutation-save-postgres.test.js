@@ -14,6 +14,7 @@ test('Express draft through receipt confirmation matches complete HTTP and persi
     const run = async full => {
       await resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
       const store = fixture();
+      store.settings.shopMoney.launchedAt = AT;
       Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
       for (const service of store.supplierServices) service.categoryCode = 'document_publication';
       for (const item of store.catalogItems) Object.assign(item, { subcategoryCode: 'document_printing',
