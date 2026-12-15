@@ -44,11 +44,14 @@ export const monthlyTerms = Object.freeze({ rateBps: 1000, maxOrdersPerMonth: 4 
 export function monthlyPerkFor(partner) {
   return partner?.data?.monthlyPerk && { ...partner.data.monthlyPerk, ...monthlyTerms, budgetCapMinor: partner.monthlyBudgetCapMinor };
 }
+export function liveMonthlyPerk(partner, at) {
+  const perk = monthlyPerkFor(partner);
+  return perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at) ? perk : null;
+}
 export const monthAt = at => manilaDay(at).slice(0, 7);
 export function membershipPerk(store, row, at) {
   if (row.data?.monthlyPerkTerm !== row.term) return activePerk(store, row.organizationUserId, at);
-  const perk = monthlyPerkFor(partnerFor(store, row.organizationUserId));
-  return perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at) ? perk : null;
+  return liveMonthlyPerk(partnerFor(store, row.organizationUserId), at);
 }
 export function usedCount(store, row, at) {
   const uses = perkUses(store, row);
@@ -199,9 +202,7 @@ export function restoreMemberPerkForRefund(store, order, { id, at, actorId, clie
 
 export function perkOffer(store, organizationUserId, at) {
   const partner = partnerFor(store, organizationUserId);
-  const monthly = monthlyPerkFor(partner);
-  const perk = monthly ? (monthly.enabled && Date.parse(monthly.endsAt) > Date.parse(at) && monthly)
-    : partner && activePerk(store, organizationUserId, at);
+  const perk = liveMonthlyPerk(partner, at) ?? (partner && activePerk(store, organizationUserId, at));
   if (!perk) return null;
   const term = schoolYear(at);
   const left = perk.budgetCapMinor - perkSpentMinor(store, organizationUserId);

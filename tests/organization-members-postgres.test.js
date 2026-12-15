@@ -658,3 +658,24 @@ test('monthly perk settings, approval, Change, checkout and ledger guards agree 
   assert.equal((await ok(api, 'client', 'GET', '/orders/' + placed.order.id)).order.memberPerkMinor, 725);
   assert.equal((await rows(db, 'audit_log', "action='member_perk.monthly_set'")).length, 3);
 });
+
+test('disabled monthly settings preserve fixed offers and later activation leaves existing members on their terms', { skip }, async t => {
+  const { api, store } = await setup(t, s => {
+    setPerk(s, null, PERK, AT);
+    addMember(s, 'client', { at: NOW() });
+  });
+  const path = '/ops/organization-partners/org/monthly-perk';
+  const settings = { ...PERK, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, enabled: false, expectedVersion: 1, reason: 'Prepare rollout' };
+  await ok(api, 'admin', 'PUT', path, settings);
+  const token = await inviteToken(api);
+  assert.equal((await ok(api, 'member', 'POST', '/me/memberships/preview', { token })).invite.perk.amountMinor, 1000);
+  assert.equal((await ok(api, 'org', 'GET', '/me/organization/partnership')).partnership.perk.amountMinor, 1000);
+  const { membership } = await ok(api, 'member', 'POST', '/me/memberships', { token, source: 'link' }, 201);
+  await ok(api, 'org', 'POST', '/me/organization/members/' + membership.id + '/approve', { expectedVersion: 1, memberSince: '2024-02-01' });
+  await ok(api, 'admin', 'PUT', path, { ...settings, enabled: true, expectedVersion: 2 });
+  for (const actor of ['member', 'client']) {
+    const { perk } = (await ok(api, actor, 'GET', '/me/memberships')).memberships[0];
+    assert.deepEqual([perk.amountMinor, perk.maxOrdersPerTerm, perk.maxOrdersPerMonth], [1000, 5, undefined]);
+  }
+  assert.equal((await ok(api, 'client', 'GET', await cart(api, store))).cart.clientQuote.memberPerkMinor, 1000);
+});

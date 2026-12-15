@@ -10,7 +10,7 @@ import { activeOrderSql } from './order-removal.js';
 import { sumMinor } from './refund-policy.js';
 import {
   memberFail as fail, memberEvent, schoolYear, termFromCode, partnerFor, perkSettingFor, activePerk,
-  usablePerk, membershipPerk, monthlyTerms, monthlyPerkFor, usedCount, perkTerms, logoFor,
+  usablePerk, membershipPerk, monthlyTerms, monthlyPerkFor, liveMonthlyPerk, usedCount, perkTerms, logoFor,
   perkSpentMinor, perkLabel, perkOffer, membershipLive,
 } from './member-perks.js';
 import { checkMemberList, saveMemberList, listOpenEntries, removeEntry, closeOrganizationEntries, closeClientEntries, matchEntries, matchedEntries, parseMemberSince, sweepMemberList } from './member-list.js';
@@ -102,7 +102,7 @@ async function inviteFor(store, database, user, token, at) {
 function activate(store, row, { memberSince, term, by, at }) {
   // A partner setting alone cannot switch an existing fixed-perk membership.
   const firstMembership = !termsCount(row);
-  if ((firstMembership || row.data.monthlyPerkTerm) && monthlyPerkFor(partnerFor(store, row.organizationUserId))) {
+  if ((firstMembership || row.data.monthlyPerkTerm) && liveMonthlyPerk(partnerFor(store, row.organizationUserId), at)) {
     row.data.monthlyPerkTerm = term.code;
   }
   const terms = (row.data.terms || []).filter(entry => entry.term !== term.code);
@@ -266,7 +266,7 @@ async function routeOfficer({ req, url, path, store, user, input, database, at, 
     return result({ ...logoReview(partner), version: partner.version });
   }
   if (path === '/me/organization/partnership' && req.method === 'GET') {
-    const perk = monthlyPerkFor(partner) ?? perkSettingFor(store, user.id);
+    const perk = liveMonthlyPerk(partner, at) ?? perkSettingFor(store, user.id) ?? monthlyPerkFor(partner);
     const live = Boolean(perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at));
     return result({ partnership: { label: partner.label, partnerSince: partner.partnerSince, benefits: Object.fromEntries(BENEFITS.map(key => [key, partner.data.benefits?.[key] === true])),
       ...logoReview(partner), version: partner.version, printingDiscount: organizationDiscount(store.settings),
