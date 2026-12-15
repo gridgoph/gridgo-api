@@ -3293,7 +3293,7 @@ export async function loadClientSavePreflightStore(database, clerkSubject, pathn
   return database.snapshot(() => loadClientSaveStore(database, clerkSubject, pathname, body, { preflight: true }));
 }
 
-export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false, profileActor = null, colourWorker = false } = {}) {
+export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false, profileActor = null, colourWorker = false, activation = null } = {}) {
   if (preflight ? !database.inTransaction() : !database.inWriteTransaction()) throw new Error('Client save graph requires an active write transaction');
   if (!preflight && (await database.query('SELECT dirty FROM store_production_normalization WHERE singleton')).rows[0]?.dirty !== false) return null;
   const graph = readGraph(database), { loaded } = graph;
@@ -3330,15 +3330,28 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   };
   const { read } = graph;
   await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
-  const profileSave = isProfileSavePath('PATCH', pathname);
-  const identity = loaded.users[0];
+  const profileSave = isProfileSavePath('PATCH', pathname)
+    || ['/auth/clerk/activate', '/devices', '/me/preferences', '/me/express-guide'].includes(pathname);
+  // Reserve the new identity only as a query key. The activation handler still
+  // creates it after checking the subject, email conflicts and consent.
+  const signup = !loaded.users.length && activation;
+  const identity = loaded.users[0] || signup;
+  if (signup) {
+    if (!sqlReadText(signup.email)) return null;
+    await read('users', "WHERE lower(email)=$1 OR email ~ '[^!-~]'", [signup.email]);
+    const code = typeof body?.inviteCode === 'string' && sqlReadText(body.inviteCode.trim().toUpperCase());
+    if (code) {
+      await read('tester_invite_codes', 'WHERE code=$1', [code]);
+      await readIdentity(graph, loaded.tester_invite_codes.map(row => row.client_id));
+    }
+  }
   if (!identity) return profileSave ? graph.finish() : null;
   const supplierProfileSave = profileSave && pathname === '/me/supplier-profile';
   let clientId = identity.id;
   await readIdentity(graph, [identity.id]);
   // Shared-device authorization is needed for this write graph, not every public/read-only identity graph.
   await read('shop_worker_sessions','WHERE user_id=$1',[identity.id]);
-  if (['removed','suspended'].includes(identity.account_status)) return profileSave ? graph.finish() : null;
+  if (['removed','suspended'].includes(identity.account_status)) return profileSave && !activation ? graph.finish() : null;
   let profilePeople = [];
   if (profileSave) {
     await read('shop_memberships', 'WHERE user_id=$1', [identity.id]);
@@ -3354,7 +3367,12 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   }
   // Retain established nonclient/multirole policy on the legacy cart path.
   if (!profileSave && !loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
-  const actor = loaded.users.find(row => row.id === clientId);
+  const actor = signup || loaded.users.find(row => row.id === clientId);
+  if (pathname === '/me/preferences') await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
+  if (pathname === '/devices' && typeof body?.token === 'string') {
+    // Include a token even if another account (or no account) owns it.
+    await read('device_tokens', 'WHERE token=$1', [sqlReadText(body.token.trim())]);
+  }
   if (pathname === '/files' && (actor.role !== 'client' || loaded.user_role_memberships.some(row => row.user_id === clientId && row.role !== 'client'))) return null;
   await readClientHomeGraph(graph, [clientId]);
   const ownOrders = loaded.orders.map(row => row.id);
@@ -3481,7 +3499,8 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   if (pathname.endsWith('/lines') && foundingTesterEligible(store, clientId)
     && !store.foundingTesters.find(row => row.clientId === clientId)?.awardedAt
     && !progress.missions.added && progress.completedCount === 4) return null;
-  return bindClientSaveScope(store, { clientId, supplierProfileSave,
+  return bindClientSaveScope(store, { clientId, supplierProfileSave, signupId: signup?.id,
+    registeringDevice: pathname === '/devices',
     allowFileAppend: pathname === '/files', rawRows: structuredClone(loaded) });
 }
 
@@ -3758,7 +3777,7 @@ async function readTeamRoute(graph, ids, pathname) {
 // preflight ran before this snapshot, so all of these are rechecked inside it.
 const SHOP_HISTORY_READS = new Set(['/me/shop-money', '/me/shop-failures', '/me/reschedule-requests',
   '/me/performance', '/me/production-lapses']);
-const CLIENT_REWARD_READS = new Set(['/me/founding-tester', '/me/vouchers', '/me/invite-friend']);
+const CLIENT_REWARD_READS = new Set(['/me/promotions', '/me/founding-tester', '/me/vouchers', '/me/invite-friend']);
 const PLAIN_CALLER_READS = new Map([['/me/surveys', ['client']],
   ...Array.from(SHOP_HISTORY_READS, path => [path, ['supplier']]),
   ...Array.from(CLIENT_REWARD_READS, path => [path, ['client']]),
@@ -3774,6 +3793,18 @@ async function readClientRewards(graph, clientId, pathname) {
     await readClientHomeGraph(graph, [clientId]);
     await read('tester_invite_codes', 'WHERE client_id = $1', [clientId]);
     await read('tester_invites', 'WHERE inviter_id = $1', [clientId]);
+  } else if (pathname === '/me/promotions') {
+    // Slot and budget limits span all launch vouchers. Invitation matching
+    // needs every potential owner of an email, including ambiguous matches.
+    await read('promotion_settings', "WHERE id='launch'");
+    await read('promotion_invites', 'ORDER BY ctid');
+    const emails = loaded.promotion_invites.map(row => row.email);
+    await read('users', `WHERE id=$1 OR id=ANY($2::text[]) OR lower(btrim(email))=ANY($3::text[])
+      OR email ~ '[^!-~]'`, [clientId, loaded.promotion_invites.flatMap(row => [row.client_id, row.founder_id]).filter(Boolean), emails]);
+    await readIdentityPolicy(graph, loaded.users.map(row => row.id));
+    await read('vouchers', "WHERE promotion_kind IN ('founding','friend_pass') ORDER BY ctid");
+    await readVoucherContext(graph);
+    await read('voucher_redemptions', "WHERE voucher_id=ANY($1::text[]) AND status='consumed'", [loaded.vouchers.map(row => row.id)]);
   } else if (pathname === '/me/invite-friend') {
     await read('platform_settings', 'WHERE singleton');
     if (releaseSwitch(loaded.platform_settings[0]?.settings, 'inviteFriend').enabled) {
@@ -5097,6 +5128,11 @@ export async function saveStore(database, store, { tables: only, finalSave = fal
           // Hydration uses array indices; SQL must retain the original ordinal.
           row.position = original.position;
           if (before.has(key)) before.get(key).position = original.position;
+        } else if ((table.name === 'users' && row.id === scope.signupId)
+          || (table.name === 'device_tokens' && scope.registeringDevice)) {
+          // Registration holds the same domain lock as the complete writer.
+          nextPosition ??= Number((await database.query('SELECT count(*) FROM ' + table.name)).rows[0].count);
+          row.position = nextPosition++;
         } else if (['notifications', 'audit_log'].includes(table.name)
           || (table.name === 'files' && scope.allowFileAppend)
           || (table.name === 'orders' && scope.allowOrderAppend)) {
