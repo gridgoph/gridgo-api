@@ -2271,6 +2271,17 @@ async function readUserDirectory(database, graph, ids, pathname, params, role) {
   const users = loaded.users.map(row => row.id);
   await readIdentity(graph, users);
   if (!target) {
+    // Only the approval note needs an event read. Rejections and suspensions
+    // carry their own reasons, and primary roles have legacy verification fields.
+    if (directoryRole === 'supplier' || directoryRole === 'rider') {
+      const secondary = new Set(loaded.users.filter(u => u.role !== directoryRole).map(u => u.id));
+      const cases = loaded.approval_cases.filter(c => c.kind === directoryRole && secondary.has(c.user_id)
+        && c.status === 'approved' && c.decided_at).map(c => c.id);
+      if (cases.length) await read('approval_case_events', `WHERE approval_case_id = ANY($1::text[])
+        AND actor_kind = 'approver' AND to_status = 'approved' AND reason IS NOT NULL
+        AND EXISTS (SELECT 1 FROM approval_cases c WHERE c.id = approval_case_id
+          AND c.decided_at = approval_case_events.created_at AND c.decided_by = actor_user_id)`, [cases]);
+    }
     if (directoryRole === 'supplier') await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [users]);
     if (directoryRole === 'rider') {
       const riderIds = loaded.user_role_memberships.filter(row => row.role === 'rider').map(row => row.user_id);
