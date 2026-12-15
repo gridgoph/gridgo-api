@@ -1704,3 +1704,113 @@ test('one flow expired voucher requires a new quote and explicit consent to the 
   assert.equal(saved.voucherReservations.length, 0);
   assert.equal(saved.orderFlowRequests[0].acceptedPriceChange.acceptedTotalMinor, 87000);
 });
+
+test('dated QR reminds once, frees the job and returns the voucher at 24 hours without a receipt', { skip }, async t => {
+  const { datedPaymentDue, checkDatedPayment } = await import('../src/dated-payment-window.js');
+  const { call, db } = await setup(t, paymentSetup);
+  const voucherId = await addFlowVoucher(db, 'TIMEOUT', 500);
+  const { path, quote } = await agreedJob(call);
+  const { quoteId } = await quote('pickup');
+  const { orderId } = await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId, payment: { method: 'qr' } });
+  const before = await loadStore(db);
+  const order = before.orders[0];
+  const submitBy = '2026-10-06T00:00:00.000Z';
+  assert.equal(order.payments.initial.submitBy, submitBy);
+  assert.equal(publicOrderFor(order, actors.client, before).payments.initial.submitBy, submitBy);
+  assert.equal(before.voucherReservations[0].status, 'reserved');
+  const reminder = '2026-10-05T23:00:00.000Z';
+  assert.equal(await datedPaymentDue(db, '2026-10-05T22:59:59.999Z'), false);
+  assert.equal(await datedPaymentDue(db, reminder), true);
+  const tick = at => checkDatedPayment(before, order, { at, id: createId, audit }, { remind: true });
+  assert.equal(tick(reminder), true);
+  assert.equal(tick('2026-10-05T23:59:59.999Z'), false);
+  await db.transaction(() => saveStore(db, before));
+  assert.equal(await datedPaymentDue(db, reminder), false);
+  assert.equal(await datedPaymentDue(db, submitBy), true);
+  // The lifecycle pass at boot and two simultaneous late receipts share the same lock.
+  const late = await apiForTest(t, domainClockEnv(submitBy));
+  const submit = () => late('client', 'POST', '/orders/' + orderId + '/payments/initial/submit',
+    { method: 'qr_manual', reference: 'TOO-LATE' });
+  for (const result of await Promise.all([submit(), submit()])) {
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error, 'payment_order_cancelled');
+  }
+  const saved = await loadStore(db);
+  const cancelled = saved.orders[0];
+  assert.equal(cancelled.state, 'cancelled');
+  assert.equal(cancelled.cancelledBy, null);
+  assert.equal(cancelled.payments.initial.status, 'not_submitted');
+  assert.equal(cancelled.timeline.filter(e => e.state === 'cancelled').length, 1);
+  assert.ok(saved.orderJobs.length && saved.orderJobs.every(job => job.state === 'cancelled'));
+  assert.equal(saved.voucherReservations[0].status, 'released');
+  assert.equal(saved.vouchers.find(v => v.id === voucherId).status, 'available');
+  assert.equal(saved.voucherRedemptions.length, 0);
+  assert.equal(saved.notifications.filter(n => n.orderId === orderId && n.appRole === 'client' && n.type === 'order_flow_update').length, 1);
+  assert.equal(saved.notifications.filter(n => n.orderId === orderId && n.appRole === 'client' && n.type === 'order_cancelled').length, 1);
+  const printerNotices = saved.notifications.filter(n => n.appRole === 'supplier' && n.userId === order.supplierId
+    && n.at === submitBy && (n.orderId === orderId || n.orderFlowRequestId === before.orderFlowRequests[0].id));
+  assert.equal(printerNotices.length, 1);
+  assert.match(printerNotices[0].body, /cancelled/i);
+  assert.equal(saved.auditLog.filter(e => e.action === 'order_flow.payment_expired').length, 1);
+  assert.equal(await datedPaymentDue(db, submitBy), false);
+});
+
+test('dated QR uses the earlier shop cutoff and preserves a timely receipt through review and rejection', { skip }, async t => {
+  const { datedPaymentDue, checkDatedPayment } = await import('../src/dated-payment-window.js');
+  const { call, db, add } = await setup(t, enableFlow);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { path, quote, deal } = await agreedJob(call, { ...documentJob, date: '2026-10-05' });
+  const { quoteId } = await quote('pickup');
+  const { orderId } = await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId, payment: { method: 'qr' } });
+  const deadline = '2026-10-05T06:15:00.000Z';
+  assert.equal(deal.expiresAt, deadline);
+  const store = await loadStore(db);
+  const order = store.orders[0];
+  assert.equal(order.payments.initial.submitBy, deadline);
+  const ctx = { at: deadline, id: createId, audit };
+  for (const change of [{ oneOrderFlow: false }, { cash: {} }, { expressOrder: {} }, { bigOrder: {} }]) {
+    assert.equal(checkDatedPayment(store, { ...order, ...change }, ctx), false);
+  }
+  delete order.payments.initial.submitBy;
+  assert.equal(checkDatedPayment(store, order, ctx), true, 'existing dated order uses the original agreement cutoff');
+  const payments = '/orders/' + orderId + '/payments/initial/';
+  const early = await apiForTest(t, domainClockEnv('2026-10-05T06:14:59.999Z'));
+  const receipt = await early('client', 'POST', payments + 'submit', { method: 'qr_manual', reference: 'IN-TIME' });
+  assert.equal(receipt.status, 200);
+  for (const stage of ['review', 'rejected']) {
+    if (stage === 'rejected') await call('ops', 'POST', payments + 'reject', { reason: 'Transfer not found' });
+    assert.equal(await datedPaymentDue(db, deadline), false);
+    const saved = await loadStore(db);
+    assert.equal(checkDatedPayment(saved, saved.orders[0], ctx, { remind: true }), false);
+  }
+});
+
+test('dated QR timer alone reminds halfway through a short window and releases the review shop', { skip }, async t => {
+  const { datedPaymentDue } = await import('../src/dated-payment-window.js');
+  const { call, db, add } = await setup(t, s => {
+    enableFlow(s);
+    for (const user of s.users) if (['client', 'supplier'].includes(user.id)) user.reviewData = true;
+  });
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { path, quote } = await agreedJob(call, { ...documentJob, date: '2026-10-05' });
+  const { quoteId } = await quote('pickup');
+  const place = await apiForTest(t, domainClockEnv('2026-10-05T05:45:00.000Z'));
+  const result = await place('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId, payment: { method: 'qr' } });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const deadline = '2026-10-05T06:15:00.000Z', midpoint = '2026-10-05T06:00:00.000Z';
+  assert.equal(await datedPaymentDue(db, '2026-10-05T05:59:59.999Z'), false);
+  for (const at of [midpoint, deadline]) {
+    assert.equal(await datedPaymentDue(db, at), true);
+    await apiForTest(t, domainClockEnv(at));
+    // Boot starts a lifecycle pass independently of the first HTTP read.
+    for (let n = 0; n < 100 && await datedPaymentDue(db, at); n++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(await datedPaymentDue(db, at), false);
+  }
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].state, 'cancelled');
+  assert.equal(store.orderFlowRequests[0].paymentReminderAt, midpoint);
+  assert.equal(store.orders[0].cancelledAt, deadline);
+  const updates = store.notifications.filter(n => n.oneOrderFlow && [midpoint, deadline].includes(n.at));
+  assert.deepEqual(updates.map(n => n.userId), ['client', 'supplier']);
+  assert.ok(updates.every(n => n.reviewData));
+});

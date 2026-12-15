@@ -43,6 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
+import { checkDatedPayment, datedPaymentDue } from './dated-payment-window.js';
 import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
@@ -7693,6 +7694,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         if (proofFile.state !== "ready") return send(res, 409, { error: "file_not_ready", message: "Wait for the receipt upload to finish and try again." });
       }
       const submittedAt = now();
+      if (installmentCode === 'initial' && checkDatedPayment(store, order, { at: submittedAt, id, audit })) {
+        await save(store);
+        return sendPaymentOrderCancelled(res, order, installmentCode);
+      }
       if (proofFile) {
         const field = `payment:${installmentCode}:proof`;
         if (!(proofFile.references || []).some((ref) => ref.type === "order" && ref.id === order.id && ref.field === field)) {
@@ -10072,10 +10077,15 @@ async function runLifecycleWork() {
       },
       sweepRescheduleRequests,
       async () => {
-        if (!await orderFlowExpiryDue(database, now())) return;
+        if (!await orderFlowExpiryDue(database, now()) && !await datedPaymentDue(database, now())) return;
         await enqueueMutation(async () => {
           const store = await load();
-          if (expireOrderFlowRequests(store, { at: now(), id, audit })) await save(store);
+          const ctx = { at: now(), id, audit };
+          let changed = expireOrderFlowRequests(store, ctx);
+          for (const order of store.orders) {
+            if (checkDatedPayment(store, order, ctx, { remind: true })) changed = true;
+          }
+          if (changed) await save(store);
         });
       },
       async () => {

@@ -508,6 +508,27 @@ pickup PIN, hub claim or delivery evidence and order status. Keep existing
 [fees](SERVICE_FEE_API.md), [holds](HELD_PAYMENTS_API.md), [refunds](REFUNDS_API.md)
 and payout plans. A pending receipt or cash choice never proves held funds.
 
+### Receipt deadline for a dated QR order
+
+After checkout use `payments.initial.submitBy` on the order. The deadline is
+24 hours from placement or the first instant the agreed production window
+would be missed, whichever comes first. The shop schedule, queue and speed
+are evaluated at checkout. Earlier dated orders without this field use the
+agreement's `expiresAt` capped at 24 hours from placement.
+
+GRIDGO sends one reminder if the receipt is still missing. It goes out one
+hour before the deadline or halfway through a window shorter than two hours.
+At the deadline it
+cancels the order and jobs without charge, releases any reserved voucher
+under its existing validity rules and notifies the client and shop.
+The client receives an `order_flow_update` reminder and the usual
+`order_cancelled` event. The shop receives a cancellation on the original
+request when order access is still awaiting artwork review.
+A late initial submission returns `409 payment_order_cancelled` even before
+the next timer tick. A receipt already sent, including one under review
+or rejected for correction, stops this timer. Cash, Express, Admin intake
+and installed flows keep their existing rules.
+
 ### One acceptance for a dated request
 
 The shop's agreement before checkout covers the original printer. After QR
@@ -520,7 +541,8 @@ deadline and can start production directly. Show no second Accept or Decline.
 The client receives `order_supplier_accepted` and the shop receives
 `shop_job_may_start` once. A failed review, rejected receipt or prior
 cancellation cannot release the job. Existing Express, Admin intake and
-replacement shop decisions retain their own acceptance steps.
+replacement shop decisions retain their own acceptance steps. If QA passes
+at or after `readyBy`, the shop must accept or decline the late job itself.
 
 ## Events and errors
 
