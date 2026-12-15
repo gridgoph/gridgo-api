@@ -8183,6 +8183,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // Only the printer that reviewed and agreed to this dated request
       // can skip a second acceptance. Recovery and reassignment stay manual.
       const agreement = order.oneOrderFlow && !order.expressOrder && !order.shopRecovery && !order.shopAcceptance
+        && Date.parse(now()) < Date.parse(order.readyBy)
         && ['needs_qa', 'approved_for_matching'].includes(order.state)
         && ['supplier_assigned', 'approved_for_matching'].includes(body.state)
         && (!body.supplierId || body.supplierId === order.supplierId)
