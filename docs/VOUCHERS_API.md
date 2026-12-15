@@ -310,6 +310,11 @@ accepts `rewardStatus=founding_tester`.
 
 ### Reminders and persistence
 
+Clients, Operations and Super Admin see “Founding User” in award and reminder
+notices. Wallet, checkout and staff views also use that wording for older mission
+and referral campaigns. The API preserves stored campaign names, inbox records,
+voucher codes and the existing event types.
+
 The lifecycle sends at most two `founding_tester_reminder` notices per eligible,
 active account with **no orders at all**, at two and five elapsed days after sign-up.
 Draft carts do not count as orders; even an unpaid/cancelled submitted order stops

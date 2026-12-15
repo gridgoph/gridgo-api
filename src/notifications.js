@@ -2,6 +2,7 @@ import { STARTER_JOB_LIMIT, STARTER_MAX_TOTAL_MINOR, starterJobCount, starterMis
 import { effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { supplementTotals } from './order-change-policy.js';
 import { supplierCanWork } from "./supplier-verification.js";
+import { foundingUserCopy } from './tester-campaigns.js';
 import { sameReviewData } from './review-data.js';
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 import { supplierArtworkReleased } from "./artwork-gates.js";
@@ -95,6 +96,12 @@ export function publicNotification(notification, order) {
     at: notification.at,
   };
   if (notification.type) item.type = notification.type;
+  if (notification.type === 'founding_tester_awarded') item.title = foundingUserCopy(item.title);
+  if (notification.type === 'founding_tester_reminder') item.body = foundingUserCopy(item.body);
+  // Old voucher notices contain the campaign name but no campaign purpose.
+  if (notification.type?.startsWith('voucher_') && /^(Thank you, Founding Tester|Founding Tester invite reward):/i.test(item.body)) {
+    item.body = foundingUserCopy(item.body);
+  }
   if (notification.type === 'printer_demand') {
     item.shopId = notification.shopId;
     item.expiresAt = notification.expiresAt;
