@@ -6,6 +6,7 @@ import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
 import { groupTables, groupRows, loadGroupRows } from './express-group-store.js';
+import { reconcileVerificationHolds } from './supplier-verification.js';
 import { verificationLedgerTable, verificationLedgerRows, loadVerificationLedgerRows } from "./supplier-verification-store.js";
 import {shopMoneyTables,shopMoneyRows,loadShopMoneyRows} from './shop-money-store.js';
 import {clientPaymentSnapshot} from './shop-payment-method.js';
@@ -2951,10 +2952,13 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
   }
   await read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]);
   if (includeUnavailable && releaseSwitch(loaded.platform_settings[0]?.settings, 'knock').enabled) {
-    // Priced map only. Load team eligibility in bulk and never read token bytes.
+    // Map reads project capabilities only. The writable draft graph retains
+    // complete records for the selected team's knock-capable devices.
     await read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [suppliers]);
     await read('shop_team_member_settings', 'WHERE shop_id=ANY($1::text[]) AND NOT job_alerts', [suppliers]);
-    const people = [...new Set([...loaded.users.map(row => row.id), ...loaded.shop_memberships.map(row => row.user_id)])];
+    const people = selectedSupplier
+      ? [...new Set([selectedSupplier, ...loaded.shop_memberships.filter(row => row.shop_id === selectedSupplier).map(row => row.user_id)])]
+      : [...new Set([...loaded.users.map(row => row.id), ...loaded.shop_memberships.map(row => row.user_id)])];
     await read('users', 'WHERE id=ANY($1::text[])', [people]);
     await read('device_tokens', "WHERE user_id=ANY($1::text[]) AND 'express_knock'=ANY(capabilities)", [people],
       { select: ['user_id', 'capabilities', "jsonb_build_object('appRole', data->>'appRole') AS data"] });
@@ -3365,6 +3369,31 @@ export async function loadCheckoutPreflightStore(database, clerkSubject, pathnam
   });
 }
 
+// A verification hold can depend on paid jobs across multiple clients.
+// Probe current holds only. Use the real policy on a throwaway graph so an
+// unchanged hold cannot force every client write through the full store.
+async function needsCompleteSave(database) {
+  const marker = (await database.query(`SELECT dirty, ARRAY(
+    SELECT DISTINCT h.supplier_id FROM supplier_verification_ledger h WHERE h.kind='held'
+      AND NOT EXISTS (SELECT 1 FROM supplier_verification_ledger later
+        WHERE later.payout_key=h.payout_key AND later.position>h.position)
+      AND (h.data->>'reason'='verification_open_jobs' OR EXISTS (
+        SELECT 1 FROM approval_cases a WHERE a.user_id=h.supplier_id AND a.kind='supplier' AND a.status='approved'))
+    ) AS suppliers FROM store_production_normalization WHERE singleton`)).rows[0];
+  if (marker?.dirty !== false) return true;
+  const { suppliers } = marker;
+  if (!suppliers.length) return false;
+  const { read, loaded, finish } = readGraph(database);
+  for (const name of ['supplier_profiles', 'approval_cases']) await read(name, 'WHERE user_id=ANY($1::text[])', [suppliers]);
+  for (const name of ['supplier_verification_ledger', 'refund_supplier_payouts', 'order_change_payouts']) {
+    await read(name, 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
+  }
+  const referenced = [...loaded.supplier_verification_ledger, ...loaded.refund_supplier_payouts, ...loaded.order_change_payouts];
+  await read('orders', 'WHERE supplier_id=ANY($1::text[]) OR id=ANY($2::text[])', [suppliers, referenced.map(row => row.order_id)]);
+  await read('payout_milestones', 'WHERE order_id=ANY($1::text[])', [loaded.orders.map(row => row.id)]);
+  return reconcileVerificationHolds(finish(), { at: new Date().toISOString(), id: prefix => prefix + '_probe' });
+}
+
 /** A write graph for match tokens, draft lines and eligible upload/colour metadata. Checkout stays full.
  * All reads run after the same domain advisory lock as the legacy writer.
  */
@@ -3374,7 +3403,7 @@ export async function loadClientSavePreflightStore(database, clerkSubject, pathn
 
 export async function loadClientSaveStore(database, clerkSubject, pathname, body = {}, { preflight = false, profileActor = null, colourWorker = false, activation = null } = {}) {
   if (preflight ? !database.inTransaction() : !database.inWriteTransaction()) throw new Error('Client save graph requires an active write transaction');
-  if (!preflight && (await database.query('SELECT dirty FROM store_production_normalization WHERE singleton')).rows[0]?.dirty !== false) return null;
+  if (!preflight && await needsCompleteSave(database)) return null;
   const graph = readGraph(database), { loaded } = graph;
   // Helpers can revisit a table while adding catalogue/workload context. Keep
   // the union: a shop graph must not evict the client's own order facts.
@@ -3460,7 +3489,9 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
     // Automatic selection compares every printer. An explicit selection
     // checks just that printer with the same market and workload policies.
     const selectedSupplier = typeof body?.supplierId === 'string' && sqlReadText(body.supplierId);
-    await readPrinterMarket(database, graph, [clientId], true, { selectedSupplier });
+    await readPrinterMarket(database, graph, [clientId], true, {
+      selectedSupplier, includeUnavailable: Boolean(selectedSupplier && body.knock === true),
+    });
     await read('client_saved_addresses', 'WHERE client_id=$1', [clientId]);
     await read('client_match_preferences', 'WHERE client_id=$1', [clientId]);
   }
