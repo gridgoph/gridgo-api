@@ -432,7 +432,7 @@ function assertDeliveryDeadline(store, cart, lines, at) {
   }
 }
 
-function publicPreference(store, userId) {
+export function publicPreference(store, userId) {
   const stored = preferenceFor(store, userId);
   return {
     ranking: completeRanking(stored?.ranking),

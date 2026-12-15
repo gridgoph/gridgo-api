@@ -5,6 +5,7 @@ import { bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
+import { printerMap } from './one-order-map.js';
 import { flowCalendar } from './one-order-calendar.js';
 import { notifyRequest } from './order-flow-notices.js';
 import { catalogue, counterPrice, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
@@ -397,7 +398,7 @@ export async function routeOrderFlow(args) {
   if (!match) return null;
   const [, scope, flow, route, requestId, action] = match;
   const one = flow === 'one-order-flow';
-  if (one ? !store.settings.oneOrderFlow?.enabled || !['services', 'calendar'].includes(route)
+  if (one ? !store.settings.oneOrderFlow?.enabled || !['services', 'calendar', 'shops'].includes(route)
     : !enabled(store) || route === 'calendar') fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
@@ -458,12 +459,12 @@ export async function routeOrderFlow(args) {
       const requests = one ? [] : clientRequests(store, user.id, at, category);
       return { status: 200, body: { services, requests } };
     }
-    if (one && route === 'calendar' && !requestId && record(ctx.body)) {
+    if (one && ['calendar', 'shops'].includes(route) && !requestId && record(ctx.body)) {
       const job = prepareJob(store, ctx.client, ctx.body, at);
       if (job.limit.isBigOrder) return { status: 200, body: { target: 'admin', triggers: job.limit.triggers } };
       const preview = prepareFlowPreview(store, job);
       if (preview?.pending) return { status: 202, body: { previewPending: true }, mutated: preview.mutated };
-      return { status: 200, body: flowCalendar(store, job, ctx.body, id), mutated: !!preview?.mutated };
+      return { status: 200, body: route === 'calendar' ? flowCalendar(store, job, ctx.body, id) : printerMap(store, job, ctx.body, id).body, mutated: !!preview?.mutated };
     }
     if (route === 'shops' && !requestId && record(ctx.body)) {
       const job = prepareJob(store, ctx.client, ctx.body, at);

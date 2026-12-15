@@ -138,7 +138,7 @@ export function onTimeRate(store, supplierId) {
   return { count: finished.length, rate: onTime.length / finished.length };
 }
 
-function capabilityScore(store, supplierId, listings) {
+export function capabilityScore(store, supplierId, listings) {
   const rating = shopRating(store, supplierId);
   if (rating && rating.count >= minimumReviewsForRating(store.settings)) return Math.min(100, rating.average * 20);
   return Math.max(...listings.map(listingCompleteness));

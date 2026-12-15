@@ -53,8 +53,8 @@ async function setup(t, configure = null) {
     assert.equal(res.status, status, [user, method, path, JSON.stringify(res.body).slice(0, 500)].join(' '));
     return res.body;
   };
-  const add = async body => {
-    const { item } = await call('supplier', 'POST', '/me/template-products', body, 201);
+  const add = async (body, owner = 'supplier') => {
+    const { item } = await call(owner, 'POST', '/me/template-products', body, 201);
     await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision', { expectedVersion: item.version, status: 'approved' });
   };
   await add({ addProductsServiceId: 'ap_flyers', readyTime: '2_3_days', unit: { code: 'pack', packQty: 100 },
@@ -760,4 +760,48 @@ test('one flow calendar is independent, checks actual packs and separates closed
   assert.equal((await calendar({ ...job, quantity: 100 })).earliestDay, null);
   assert.equal((await calendar({ ...job, quantity: 1000 })).target, 'admin');
   assert.ok(!JSON.stringify(response).includes('supplier'));
+});
+
+const datedJob = { ...job, date: '2026-10-14', mode: 'dated', origin: { lat: 7.06, lng: 125.60 } };
+async function secondPrinter(add) {
+  await add({ addProductsServiceId: 'ap_flyers', readyTime: '2_3_days', unit: { code: 'pack', packQty: 100 },
+    prices: [{ optionKey: 'a6.one_side', priceMinor: 25000 }] }, 'replacement');
+}
+
+test('one flow map ranks whole jobs by saved priorities and only suggests eligible printers', { skip }, async t => {
+  const { call, add } = await setup(t, s => {
+    enableFlow(s);
+    s.supplierProfiles.find(p => p.userId === 'replacement').shop.lat += 0.01;
+  });
+  await secondPrinter(add);
+  const map = patch => call('client', 'POST', flow + '/shops', { ...datedJob, ...patch });
+  const first = await map();
+  assert.equal(first.pick.supplierId, 'supplier');
+  assert.equal(first.pick.factor, 'distance');
+  assert.equal(first.shops[0].price.totalMinor, 87000);
+  assert.equal(first.shops[0].readyAt, '2026-10-08T02:00:00.000Z');
+  assert.ok(!JSON.stringify(first).includes('shopPayMinor'));
+  await call('client', 'PUT', '/me/preferences', { ranking: ['cost', 'quality', 'speed', 'distance'] });
+  const updated = await map({ verifiedOnly: true });
+  assert.equal(updated.pick.supplierId, 'replacement');
+  assert.equal(updated.pick.factor, 'cost');
+  assert.equal(updated.shops[0].price.totalMinor, 72500);
+  const early = await map({ date: '2026-10-06' });
+  assert.equal(early.pick, null);
+  assert.ok(early.shops.every(s => !s.selectionToken && s.unavailabilityReason === 'deadline_not_met'));
+  const now = await map({ mode: 'now' });
+  assert.equal(now.pick, null);
+  assert.equal(now.earliestDay, '2026-10-08');
+});
+
+test('one flow keeps review printers out of live recommendations and calendar prices', { skip }, async t => {
+  const { call, add } = await setup(t, s => {
+    enableFlow(s);
+    s.users.find(u => u.id === 'replacement').reviewData = true;
+  });
+  await secondPrinter(add);
+  const result = await call('client', 'POST', flow + '/shops', datedJob);
+  assert.deepEqual(result.shops.map(c => c.supplierId), ['supplier']);
+  const calendar = await call('client', 'POST', flow + '/calendar', { ...job, days: 5 });
+  assert.equal(calendar.days.at(-1).priceMinor, 87000);
 });
