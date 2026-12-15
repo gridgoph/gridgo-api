@@ -366,8 +366,9 @@ test('closed_hours shop that cannot print the requested paper falls back to prod
   assert.equal(legacy.body.shops.find(s => s.supplierId === 'shop_a4_only_closed').availability, 'closed_now');
 });
 
-test('closed_hours works for Plans and matches open pricing identically', async () => {
+test('closed_hours keeps Plans pricing identical and distinguishes QR reopening from shop hours', async () => {
   const { store, call } = unitSetup({ switchOn: true });
+  Object.assign(store.settings, { expressCheckout: { manualQrReviewOpens: '08:30' } });
   for (const item of store.catalogItems) {
     if (!['shop_a', 'shop_hours', 'shop_manual_closed'].includes(item.supplierId)) continue;
     Object.assign(item, { subcategoryCode: 'blueprint_cad_plotting', pricingUnit: 'per_unit', basePriceMinor: item.supplierId === 'shop_hours' ? 6500 : 8000 });
@@ -383,7 +384,11 @@ test('closed_hours works for Plans and matches open pricing identically', async 
   const closedPlanShop = closedRes.body.shops.find(s => s.supplierId === 'shop_hours');
   assert.equal(closedPlanShop.unavailableReason, 'closed_hours');
   assert.equal(closedPlanShop.closedPrice, true);
-  assert.deepEqual(closedPlanShop.price, openPlanShop.price);
+  const qrOpensAt = '2026-09-24T00:30:00.000Z';
+  assert.equal(Object.hasOwn(openPlanShop.price, 'qrOpensAt'), false);
+  assert.equal(Object.hasOwn(openPlanShop.quote, 'qrOpensAt'), false);
+  assert.deepEqual(closedPlanShop.price, { ...openPlanShop.price, qrOpensAt });
+  assert.equal(closedPlanShop.quote.qrOpensAt, qrOpensAt);
   assert.equal(closedPlanShop.quote.totalMinor, openPlanShop.quote.totalMinor);
   assert.equal(closedPlanShop.nextOpeningAt, '2026-09-24T00:00:00.000Z');
 
