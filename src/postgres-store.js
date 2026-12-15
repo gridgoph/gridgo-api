@@ -2102,6 +2102,7 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   if (!fileLoaded) await read('files', 'WHERE file_id = $1', [fileId]);
   await read('file_references', 'WHERE file_id = $1', [fileId]);
   const files = loaded.files, references = loaded.file_references;
+  if (pathname.split('/').length === 3 && files.some(f => f.purpose === 'artwork')) await read('platform_settings', 'WHERE singleton');
   const referenceIds = references.map(row => row.reference_id);
   const catalogIds = references.filter(row => row.reference_type === 'supplier_catalog_item').map(row => row.reference_id);
   const shopIds = references.filter(row => row.reference_type === 'supplier_shop_media').map(row => row.reference_id);

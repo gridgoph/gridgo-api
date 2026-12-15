@@ -825,3 +825,12 @@ function pageEnvelope(pages) {
     mixed: distinct.size > 1,
   };
 }
+
+// Physical dimensions are advisory. A pixel count alone has no physical scale.
+export function printSize(detected) {
+  const { kind, widthMilli, heightMilli, dpi, pageEnvelope } = detected ?? {};
+  if (!(kind === 'pdf' || (kind === 'raster' && dpi > 0)) || pageEnvelope?.mixed
+    || ![widthMilli, heightMilli].every(n => Number.isSafeInteger(n) && n > 0)) return null;
+  return { widthInches: widthMilli / 25400, heightInches: heightMilli / 25400,
+    widthFeet: widthMilli / 304800, heightFeet: heightMilli / 304800 };
+}

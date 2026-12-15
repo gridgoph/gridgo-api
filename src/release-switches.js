@@ -7,6 +7,7 @@
  * load it without a cycle.
  */
 export const RELEASE_SWITCHES = Object.freeze({
+  oneOrderFlow: 'invalid_one_order_flow_settings',
   newOrderFlow: 'invalid_new_order_flow_settings',
   fixedPriceExpress: 'invalid_fixed_price_express_settings',
   heldPayments: 'invalid_held_payments_settings',

@@ -4849,7 +4849,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           }
           return work(latestStore, latestUser);
         }, uploadLock && { lockKey: uploadLock }));
-        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null, store.settings) });
 
         // Listing photos and shop images always get small copies (catalogue tiles,
         // galleries and logos read them); the backfill covers older uploads.
@@ -5022,7 +5022,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       authorizeFileRead(user, store, file);
       if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
           || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      return send(res, 200, { file: publicFile(file, user) });
+      return send(res, 200, { file: publicFile(file, user, store.settings) });
     }
 
     if (req.method === "GET" && /^\/files\/[^/]+\/(download-url|content)$/.test(pathname)) {
@@ -9874,7 +9874,7 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
-      if (req.method === 'POST' && /^\/me\/order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
         const body = await readBody(req);
         if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
           const store = await loadReadOnlyStore(database);

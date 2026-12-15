@@ -1282,8 +1282,12 @@ function productionItemsFor(store, order, user) {
         quantityMode: line.quantityMode ?? null,
         totalSheets: line.colourPricing?.totalSheets ?? (line.measurement?.pages ? line.measurement.pages * line.quantity : null),
         colourPricing: publicColourQuote(line.colourPricing,user?.role,line.colourPricing ? orderColourClientAmount(store,order,line) : null),
-        ...(['client','supplier','ops_admin','super_admin'].includes(user?.role) ? {
+        ...(production ? {
           specialInstructions: line.specialInstructions || '',
+          ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
+          ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
+            sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
+          } : {}),
           ...(() => { const change = changesFor(store, order).filter(r => r.status === 'applied' && r.lineItemId === line.id && r.data.proposedSpec).at(-1);
             return change ? { agreedChange: { id: change.id, proposedSpec: change.data.proposedSpec, appliedAt: change.data.appliedAt } } : {}; })(),
           ...(() => { const change = changesFor(store, order).filter(r => r.status === 'applied' && r.lineItemId === line.id && r.data.colourCorrection).at(-1);
@@ -1363,6 +1367,7 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.logo;
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
+  delete publicRecord.oneOrderFlow;
   delete publicRecord.bigOrder;
   delete publicRecord.heldPaymentVersion;
   delete publicRecord.heldPaymentRelease;
