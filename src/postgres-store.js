@@ -1161,10 +1161,11 @@ export async function loadOrderMutationStore(database, subject, pathname, body) 
   const excluded = new Set(['device_tokens','approval_case_events','staff_invites','shop_invites',
     'refund_commands','voucher_email_outbox','order_share_taps',
     'listing_starter_groups','listing_starter_options',
-    'organization_email_challenges','client_match_selections','product_setup_requests','product_type_requests']);
+    'organization_email_challenges','product_setup_requests','product_type_requests']);
   for (const { name } of TABLES) {
     if (partial.has(name) || excluded.has(name)) continue;
-    if (['client_saved_addresses','client_match_preferences','client_carts'].includes(name)) {
+    // Checkout honors the cart's held projection until the matching token expires.
+    if (['client_saved_addresses','client_match_preferences','client_carts','client_match_selections'].includes(name)) {
       await read(name, 'WHERE client_id=ANY($1::text[])', [people]);
     } else if (name === 'order_actions' || name === 'shop_file_accesses') {
       await read(name, 'WHERE order_id=$1', [orderId]);
