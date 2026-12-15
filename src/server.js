@@ -441,7 +441,7 @@ import {
   loadPushDeliveryStore,
   isHotReadPath, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
-  loadClientSaveStore,
+  loadClientSaveStore, loadOrderMutationStore, loadPaymentQrStore, orderPushStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
   loadStore, loadReadOnlyStore,
@@ -881,7 +881,8 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
     (notification) => !previousNotificationIds.has(notification.id),
   );
   await saveStore(database, store, { finalSave });
-  const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
+  const pushStore = await orderPushStore(database, store, createdNotifications);
+  const queuedPushes = await enqueueNotificationPushes(database, pushStore, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
 }
@@ -3348,6 +3349,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, result.status, result.body);
     }
 
+    if (['GET','HEAD'].includes(req.method) && [PAYMENT_QR_PUBLIC_PATH, PAYMENT_QR_PUBLIC_PATH + '.jpg'].includes(pathname)) {
+      return servePaymentQr(req, res, await timeRequestPhase('load', () => loadPaymentQrStore(database)));
+    }
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
       ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
@@ -3439,7 +3443,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, includeUnavailable, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
-      : scopedClientStore || await load());
+      : scopedClientStore || (database.inWriteTransaction() && req.method === 'POST'
+        && (isArtworkCheckout(req.method, pathname) || /^\/orders\/[^/]+\/(express\/pay(?:\/start)?|payments\/initial\/confirm)$/.test(pathname))
+        ? await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))
+        : await load()));
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
@@ -3467,13 +3474,6 @@ async function handleAuditedRequest(req, res, expectContinue) {
       && pathname.startsWith("/public/announcement-images/")
     ) {
       return serveAnnouncementImage(req, res, store, pathname);
-    }
-
-    if (
-      (req.method === "GET" || req.method === "HEAD")
-      && (pathname === PAYMENT_QR_PUBLIC_PATH || pathname === `${PAYMENT_QR_PUBLIC_PATH}.jpg`)
-    ) {
-      return servePaymentQr(req, res, store);
     }
 
     if (req.method === "GET" && pathname === "/season-windows") {
