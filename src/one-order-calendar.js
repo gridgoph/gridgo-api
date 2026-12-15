@@ -1,0 +1,77 @@
+import { schedulingDay, deadlineDayReason } from './operating-hours.js';
+import { fail, priceJob } from './order-flow-catalog.js';
+
+const DAY = 86400000;
+export function dayStart(day) {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) fail('invalid_request_date', 400);
+  const ms = Date.parse(day + 'T00:00:00+08:00');
+  if (!Number.isFinite(ms) || schedulingDay(new Date(ms).toISOString()) !== day) fail('invalid_request_date', 400);
+  return ms;
+}
+
+// Price each listing and speed once per job. Calendar length never multiplies
+// the cost of preparing a document or walking a shop's production queue.
+export function flowChoices(store, job, id, origin = null) {
+  const choices = [];
+  for (const { item, listing } of job.listings) {
+    if (item.supplierId === job.client.id) continue;
+    const tiers = job.print.express || item.pricedByColour ? [] : listing.speedTiers.filter(t =>
+      t.turnaroundHours < (listing.minimumTurnaroundHours ?? listing.turnaroundHours)
+      && (t.priceMinor != null || t.surchargeMinor != null));
+    for (const tier of [null, ...tiers]) {
+      const selection = { supplierId: item.supplierId, itemId: item.id, origin,
+        addressId: job.print.express ? null : undefined, speedTierId: tier?.id ?? null };
+      try {
+        const priced = priceJob(store, job, selection, id);
+        const readyBy = priced.projection.scheduling.securedReadyBy;
+        const priceMinor = priced.payment.totalMinor - priced.quote.deliveryFeeMinor;
+        if (readyBy && priceMinor > 0) choices.push({ selection, priced, readyBy, priceMinor, rush: !!tier });
+      } catch (error) {
+        if (![400, 404, 409].includes(error.status)) throw error;
+      }
+    }
+  }
+  return choices;
+}
+
+export const closedReason = (store, day, at) =>
+  new Date(day).getUTCDay() === 0 ? 'gridgo_closed_sunday' : deadlineDayReason(store.settings, day + 'T12:00:00+08:00', at);
+
+export function calendarFacts(store, job, choices) {
+  const today = schedulingDay(job.at);
+  const available = choices.filter(c => c.priced.card.selectable);
+  function first(rows) {
+    if (!rows.length) return null;
+    const start = Math.min(...rows.map(c => Date.parse(c.readyBy)));
+    for (let i = 0; i < 366; i++) {
+      const day = schedulingDay(new Date(start + i * DAY).toISOString());
+      if (!closedReason(store, day, job.at)) return day;
+    }
+    return null;
+  }
+  return { today, earliestDay: first(available), earliestSecuredDay: first(available.filter(c => !c.rush)),
+    expressAvailable: !!job.print.express && available.some(c => schedulingDay(c.readyBy) === today) };
+}
+
+export function flowCalendar(store, job, body, id) {
+  const today = schedulingDay(job.at);
+  const start = dayStart(body.from ?? today);
+  const count = body.days ?? 120;
+  if (!Number.isInteger(count) || count < 1 || count > 120) fail('invalid_request_date', 400);
+  const choices = flowChoices(store, job, id).filter(c => c.priced.card.selectable)
+    .sort((a, b) => Number(a.rush) - Number(b.rush) || a.priceMinor - b.priceMinor || a.readyBy.localeCompare(b.readyBy));
+  const days = Array.from({ length: count }, (_, i) => {
+    const day = schedulingDay(new Date(start + i * DAY).toISOString());
+    const disabled = (status, reason) => ({ day, status, reason, readyBy: null, priceMinor: null });
+    if (day < today) return disabled('past', 'past_date');
+    const closed = closedReason(store, day, job.at);
+    if (closed) return disabled('closed', closed);
+    const choice = choices.find(c => schedulingDay(c.readyBy) <= day);
+    if (!choice) {
+      const tight = choices.some(c => schedulingDay(c.priced.projection.scheduling.earliestReadyBy) <= day);
+      return disabled('not_possible', tight ? 'rush_price_required' : choices.length ? 'before_shortest_time' : 'no_eligible_listing');
+    }
+    return { day, status: choice.rush ? 'rush' : 'secured', reason: null, readyBy: choice.readyBy, priceMinor: choice.priceMinor };
+  });
+  return { ...calendarFacts(store, job, choices), days };
+}

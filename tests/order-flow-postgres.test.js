@@ -733,3 +733,31 @@ test('Documents show the page rate behind the minimum and the same fee rule as l
   assert.equal(order.totalMinor, price.totalMinor);
   assert.equal(order.totalMinor, 4248);
 });
+
+const flow = '/me/one-order-flow';
+const enableFlow = s => { s.settings.oneOrderFlow = { enabled: true }; };
+
+test('one flow calendar is independent, checks actual packs and separates closed, past and secured dates', { skip }, async t => {
+  const { call } = await setup(t, s => { s.settings.newOrderFlow.enabled = false; });
+  const { settings, version } = await call('client', 'GET', '/settings');
+  assert.deepEqual(settings.oneOrderFlow, { enabled: false });
+  const calendar = (input, status) => call('client', 'POST', flow + '/calendar', input, status);
+  await calendar(job, 404);
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Test preview', oneOrderFlow: { enabled: true } });
+  await call('supplier', 'POST', flow + '/calendar', job, 403);
+  await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
+  await calendar({ ...job, days: 121 }, 400);
+  await calendar({ ...job, from: '2026-02-29' }, 400);
+  const response = await calendar({ ...job, from: '2026-10-04', days: 10 });
+  assert.equal(response.today, '2026-10-05');
+  assert.equal(response.days[0].status, 'past');
+  assert.equal(response.days[7].reason, 'gridgo_closed_sunday');
+  assert.equal(response.expressAvailable, false);
+  assert.equal(response.earliestDay, response.earliestSecuredDay);
+  assert.ok(response.earliestDay);
+  assert.equal(response.days.find(d => d.day === response.earliestDay).priceMinor, 87000);
+  assert.equal((await calendar({ ...job, days: 1 })).earliestDay, response.earliestDay);
+  assert.equal((await calendar({ ...job, quantity: 100 })).earliestDay, null);
+  assert.equal((await calendar({ ...job, quantity: 1000 })).target, 'admin');
+  assert.ok(!JSON.stringify(response).includes('supplier'));
+});

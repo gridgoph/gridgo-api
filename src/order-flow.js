@@ -5,6 +5,7 @@ import { bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
+import { flowCalendar } from './one-order-calendar.js';
 import { notifyRequest } from './order-flow-notices.js';
 import { catalogue, counterPrice, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
 import { checkoutBasket, checkedArtworkRequest, expressConfirmation, withClientCatalog } from './order-match-routes.js';
@@ -392,10 +393,12 @@ function response(row, side, at, action) {
 
 export async function routeOrderFlow(args) {
   const { req, url, store, user, readBody, now, id, presign } = args;
-  const match = /^\/(me|supplier|ops)\/order-flow\/(services|shops|requests)(?:\/([^/]+)(?:\/(reply|checkout))?)?$/.exec(url.pathname);
+  const match = /^\/(me|supplier|ops)\/((?:one-)?order-flow)\/(services|calendar|shops|requests)(?:\/([^/]+)(?:\/(reply|checkout))?)?$/.exec(url.pathname);
   if (!match) return null;
-  if (!enabled(store)) fail('not_found', 404);
-  const [, scope, route, requestId, action] = match;
+  const [, scope, flow, route, requestId, action] = match;
+  const one = flow === 'one-order-flow';
+  if (one ? !store.settings.oneOrderFlow?.enabled || !['services', 'calendar'].includes(route)
+    : !enabled(store) || route === 'calendar') fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
   const role = side === 'ops' ? ['super_admin', 'ops_admin'].find(r => identityHasMembership(user, r)) : side;
@@ -452,8 +455,15 @@ export async function routeOrderFlow(args) {
       const category = url.searchParams.get('categoryCode');
       if (!category) fail('category_required', 400);
       const services = catalogue(store, ctx.client, at, category).map(r => r.print);
-      const requests = clientRequests(store, user.id, at, category);
+      const requests = one ? [] : clientRequests(store, user.id, at, category);
       return { status: 200, body: { services, requests } };
+    }
+    if (one && route === 'calendar' && !requestId && record(ctx.body)) {
+      const job = prepareJob(store, ctx.client, ctx.body, at);
+      if (job.limit.isBigOrder) return { status: 200, body: { target: 'admin', triggers: job.limit.triggers } };
+      const preview = prepareFlowPreview(store, job);
+      if (preview?.pending) return { status: 202, body: { previewPending: true }, mutated: preview.mutated };
+      return { status: 200, body: flowCalendar(store, job, ctx.body, id), mutated: !!preview?.mutated };
     }
     if (route === 'shops' && !requestId && record(ctx.body)) {
       const job = prepareJob(store, ctx.client, ctx.body, at);

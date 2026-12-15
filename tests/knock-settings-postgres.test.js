@@ -11,11 +11,13 @@ import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const OFF = {
+  oneOrderFlow: { enabled: false },
   newOrderFlow: { enabled: false },
   fixedPriceExpress: { enabled: false }, heldPayments: { enabled: false },
   knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
 
 const SWITCH_ERRORS = {
+  oneOrderFlow: 'invalid_one_order_flow_settings',
   newOrderFlow: 'invalid_new_order_flow_settings',
   fixedPriceExpress: 'invalid_fixed_price_express_settings',
   heldPayments: 'invalid_held_payments_settings',

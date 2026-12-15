@@ -88,7 +88,7 @@ export function catalogue(store, client, at, category, serviceId) {
       const acceptedCodes = listing.acceptedFormats.map(f => f.code);
       if (express) acceptedCodes.push(...EXPRESS_LINK_FORMATS.map(f => f.code));
       for (const code of acceptedCodes) codes.add(code);
-      listings.push({ item, profile, options, acceptedCodes: unique(acceptedCodes) });
+      listings.push({ item, listing, profile, options, acceptedCodes: unique(acceptedCodes) });
     }
     const options = derivedOptions(service.table).filter(o => offered.has(o.key)).map(o => ({
       id: o.key, label: o.label,
@@ -218,7 +218,7 @@ function draft(store, ctx, row, destination, id) {
 export function priceJob(store, ctx, selection, id) {
   const { client, print, at, units } = ctx;
   const { supplierId, addressId, unitMinor, readyAt } = selection;
-  const row = ctx.listings.find(r => r.item.supplierId === supplierId);
+  const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id));
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
@@ -226,6 +226,7 @@ export function priceJob(store, ctx, selection, id) {
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
   const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id);
+  if (selection.speedTierId) for (const line of lines) line.speedTierId = selection.speedTierId;
   if (selection.schedule) {
     for (const line of lines) {
       if (!line.serviceFeeSnapshot) fail('shop_ineligible');
@@ -291,7 +292,7 @@ export function priceJob(store, ctx, selection, id) {
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
-  return { cart, lines, catalogOptions, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  return { cart, lines, catalogOptions, projection, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
 }
 
 // A regular category request has one option and one line. Search whole
