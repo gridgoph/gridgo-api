@@ -1,3 +1,4 @@
+import { latestLaunchBonus } from './shop-money-policy.js';
 import { paymentDispute } from './held-payments.js';
 import {prepareVerificationPayout,completeVerificationPayout,verificationReservationsForOrder,assertVerificationReplay,reconcileVerificationRecovery} from './supplier-verification.js';
 import {bindPayoutReceipt} from './payout-receipt.js';
@@ -52,8 +53,8 @@ export function recordPreparedSupplierTransfer(store,order,ctx) {
       if(row.status!=='released')updates.push(()=>Object.assign(row,{status:'released',reference,receiptFileId:receipt.fileId,releasedAt:ctx.paidAt,releasedBy:actor.id}));
       updates.push(()=>bindPayoutReceipt(order,{code:'refund_settlement'},receipt));
     } else if(payout.key===`bonus:${order.id}:${order.supplierId}`) {
-      const award=(store.shopMoneyLedger||[]).find(e=>e.key===`bonus-award:${order.id}:${order.supplierId}`&&e.supplierId===order.supplierId);
-      if(!award||award.owedDeltaMinor!==payout.amountMinor)fail('verification_payout_changed');
+      const award=latestLaunchBonus(store,order.id,order.supplierId);
+      if(!award||award.data.amountMinor!==payout.amountMinor)fail('verification_payout_changed');
       updates.push(()=>bindPayoutReceipt(order,{code:'launch_bonus'},receipt));
     } else fail('verification_payout_identity_mismatch');
   }

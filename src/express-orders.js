@@ -38,7 +38,9 @@ export const EXPRESS_ACCEPT_MS = 5 * 60_000;
  * to keep this module free of an import cycle with checkout. */
 let acceptFirstRefusal = null;
 export function onAcceptFirstRefusal(handler) { acceptFirstRefusal = handler; }
-export function expressFail(status, code, message = code) { throw Object.assign(new Error(message), {status, code}); }
+export function expressFail(status, code, message = code, details = undefined) {
+  throw Object.assign(new Error(message), { status, code, details });
+}
 export function expressRates(settings) { return settings?.expressRates ?? {bwMinor:300,colourMinor:500}; }
 export function validateExpressRates(rates) {
   if (!rates || typeof rates !== 'object' || Array.isArray(rates) || Object.keys(rates).some(k=>!['bwMinor','colourMinor'].includes(k))
@@ -310,6 +312,11 @@ export function expressEvent(store,order,state,{at,id,actorId=null,actorRole=act
   order.updatedAt=at;
   (order.expressOrder.events||=[]).push({state,at,supplierId:order.supplierId});
   (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole,action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
+  // The parties already received the request agreement when Pay opened.
+  if (state === 'accepted' && order.expressOrder.agreementSource) {
+    queueOrderInvalidate(store,order,['orders','jobs']);
+    return;
+  }
   for(const recipient of [{userId:order.clientId,role:'client'},{userId:order.supplierId,role:'supplier'},...privilegedAdminMemberships(store)].filter(r=>!order.groupOrder||r.userId!==order.clientId)) {
     (store.notifications||=[]).push({id:id('ntf'),at,userId:recipient.userId,appRole:recipient.role,type:'express_order',orderId:order.id,title:'Express order update',body:`Your Express order is ${state.replaceAll('_',' ')}.`,read:false});
   }
