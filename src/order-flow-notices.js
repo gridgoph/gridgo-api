@@ -21,14 +21,15 @@ export function notifyRequest({ store, id, at, side }, row, action) {
   function send(to, title, body, type = 'order_flow_update') {
     for (const { userId, role, shopId } of to) {
       store.notifications.push({ id: id('ntf'), at, userId, appRole: role, read: false,
-        ...(shopId ? { shopId } : {}), orderFlowRequestId: row.id, type, title, body });
+        ...(shopId ? { shopId } : {}), orderFlowRequestId: row.id, ...(row.oneOrderFlow ? { oneOrderFlow: true } : {}), type, title, body });
       recipients.add(userId);
     }
   }
   const name = row.bigOrder ? 'GRIDGO' : row.shop?.name || 'Your shop';
   switch (action) {
     case 'request':
-      if (row.fixed) {
+      if (row.oneOrderFlow && !row.fixed) send(team, row.rush ? 'New rush request' : 'New print request', 'Review the files and answer in 15 minutes.');
+      else if (row.fixed) {
         const seconds = (Date.parse(row.expiresAt) - Date.parse(row.createdAt)) / 1000;
         send(team, 'New Express request', 'Answer in ' + seconds + ' seconds.');
       } else if (row.bigOrder) send(team, 'New big order request', 'Review the request in Big orders.', 'ops_big_order_queued');
@@ -55,6 +56,9 @@ export function notifyRequest({ store, id, at, side }, row, action) {
       break;
     case 'message':
       send(side === 'client' ? team : client, 'New request message', 'Open the print request to read it.');
+      break;
+    case 'cancel':
+      send(team, 'Request cancelled', 'The client cancelled this request. No work is needed.');
       break;
     case 'replaced':
       send(team, 'Print request replaced', 'The client replaced this request.');

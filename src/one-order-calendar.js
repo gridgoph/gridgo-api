@@ -20,7 +20,7 @@ export function flowChoices(store, job, id, origin = null) {
       && (t.priceMinor != null || t.surchargeMinor != null));
     for (const tier of [null, ...tiers]) {
       const selection = { supplierId: item.supplierId, itemId: item.id, origin,
-        addressId: job.print.express ? null : undefined, speedTierId: tier?.id ?? null };
+        deferFulfillment: true, speedTierId: tier?.id ?? null };
       try {
         const priced = priceJob(store, job, selection, id);
         const readyBy = priced.projection.scheduling.securedReadyBy;

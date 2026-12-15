@@ -16,7 +16,12 @@ import { isReviewData, sameReviewData } from './review-data.js';
 import { shopMoneySettings } from './shop-money-settings.js';
 import { specialInstructions } from './special-instructions.js';
 
-const enabled = store => store.settings.newOrderFlow?.enabled === true;
+const enabled = (store, one = false) => store.settings[one ? 'oneOrderFlow' : 'newOrderFlow']?.enabled === true;
+const inFlow = (row, one) => !!row.oneOrderFlow === one;
+function sameAudience(store, row) {
+  return !row.oneOrderFlow || [row.clientId, row.supplierId].every(key =>
+    store.users.some(user => user.id === key && sameReviewData(row, user)));
+}
 const plus = (at, ms) => new Date(Date.parse(at) + ms).toISOString();
 const day = at => plus(at, 8 * 3600000).slice(0, 10);
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
@@ -41,9 +46,10 @@ function message(value) {
 // Do network work outside the domain lock. The locked checkout compares the
 // immutable revision, owner and exact links before using the probe.
 export async function prepareFlowLinks(req, pathname, body, store, user, checker) {
-  if (!enabled(store) || !identityHasMembership(user, 'client')) return;
-  const submit = pathname === '/me/order-flow/requests';
-  const row = !submit && store.orderFlowRequests.find(r => r.id === pathname.split('/')[4] && r.clientId === user.id);
+  const one = pathname.startsWith('/me/one-order-flow/');
+  if (!enabled(store, one) || !identityHasMembership(user, 'client')) return;
+  const submit = pathname.endsWith('/requests');
+  const row = !submit && store.orderFlowRequests.find(r => inFlow(r, one) && r.id === pathname.split('/')[4] && r.clientId === user.id);
   if (!submit && (!row || row.orderId || !visible(store, row) || row.version !== body?.expectedVersion)) return;
   const raw = submit ? body?.artworkLinks : row.input.artworkLinks;
   if (!raw?.length) return;
@@ -60,11 +66,20 @@ function probedLinks(ctx, raw) {
   return proof.links;
 }
 
+function flowSummary(row) {
+  const actionBy = row.status === 'agreed' || row.events.some(e => e.status === 'open') ? 'client' : 'supplier';
+  return { mode: row.mode, date: row.date, rush: row.rush, acceptBy: row.acceptBy, actionBy };
+}
+
 function deal(row, side, at) {
   const status = statusOf(row, at);
   const agreed = status === 'agreed';
   return {
     id: row.id, version: row.version, supplierId: row.supplierId, status: status === 'ordered' ? 'agreed' : status,
+    ...(row.oneOrderFlow ? { ...flowSummary(row),
+      status: row.cancelled ? 'cancelled' : status,
+      ...(!active(row, at) ? { actionBy: null } : {}),
+      ...(side === 'client' && agreed ? { fulfillmentModes: row.fulfillmentModes } : {}) } : {}),
     priceMode: row.fixed ? 'fixed' : 'negotiable', fileChecked: row.fileChecked,
     readyAt: agreed ? row.readyAt : null, agreedMinor: agreed ? row.offerMinor : null, expiresAt: row.expiresAt,
     ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null,
@@ -75,15 +90,15 @@ function deal(row, side, at) {
       const { from, ...rest } = event;
       return { ...rest, mine: from === side };
     }),
-    ...(agreed && side === 'client' ? { payment: row.payment } : {}),
+    ...(!row.oneOrderFlow && agreed && side === 'client' ? { payment: row.payment } : {}),
     ...(row.orderId ? { orderId: row.orderId } : {}),
   };
 }
 
-function clientRequests(store, clientId, at, category = null) {
-  return store.orderFlowRequests.filter(r => r.clientId === clientId && (!category || r.category === category)
+function clientRequests(store, clientId, at, category = null, one = false) {
+  return store.orderFlowRequests.filter(r => inFlow(r, one) && sameAudience(store, r) && r.clientId === clientId && (!category || r.category === category)
     && visible(store, r) && active(r, at)).map(r => ({
-      id: r.id, version: r.version, categoryCode: r.category, summary: r.job.service.name + ' · ' + r.units,
+      ...(one ? flowSummary(r) : {}), id: r.id, version: r.version, categoryCode: r.category, summary: r.job.service.name + ' · ' + r.units,
       status: r.status, expiresAt: r.expiresAt,
       actionBy: r.status === 'agreed' || r.events.some(e => e.status === 'open') ? 'client' : r.bigOrder ? 'admin' : 'supplier',
     }));
@@ -91,7 +106,7 @@ function clientRequests(store, clientId, at, category = null) {
 
 function scoped(ctx, requestId) {
   const { store, user, side } = ctx;
-  const row = store.orderFlowRequests.find(r => r.id === requestId && visible(store, r));
+  const row = store.orderFlowRequests.find(r => r.id === requestId && inFlow(r, ctx.one) && sameAudience(store, r) && visible(store, r));
   if (!row || (side === 'client' ? row.clientId !== user.id : side === 'supplier'
     ? row.supplierId !== user.id : !row.bigOrder)) fail('request_not_found', 404);
   return row;
@@ -103,14 +118,15 @@ function changed(ctx, row, action) {
   row.version++;
   audit(store, { actor: user, action: 'order_flow.' + action, entityType: 'order_flow_request', entityId: row.id,
     orderId: row.orderId ?? null, detail: { version: row.version, status: row.status, offerMinor: row.offerMinor ?? null } });
-  notifyRequest(ctx, row, action);
+  if (sameAudience(store, row)) notifyRequest(ctx, row, action);
 }
 
 // Reads derive expiry immediately. The lifecycle worker persists the terminal
 // state with its notices under the same mutation lock as replies and checkout.
 export async function orderFlowExpiryDue(db, at) {
   const result = await db.query(`SELECT 1 FROM order_flow_requests r, platform_settings p
-    WHERE p.singleton AND p.settings#>>'{newOrderFlow,enabled}' = 'true'
+    WHERE p.singleton AND (CASE WHEN r.data->>'oneOrderFlow' = 'true'
+        THEN p.settings#>>'{oneOrderFlow,enabled}' ELSE p.settings#>>'{newOrderFlow,enabled}' END) = 'true'
       AND (r.supplier_id IS NOT NULL OR p.settings#>>'{bigOrders,enabled}' = 'true')
       AND r.status IN ('waiting', 'discussing', 'agreed')
       AND (r.data->>'expiresAt')::timestamptz <= $1 LIMIT 1`, [at]);
@@ -118,10 +134,9 @@ export async function orderFlowExpiryDue(db, at) {
 }
 
 export function expireOrderFlowRequests(store, { at, id, audit }) {
-  if (!enabled(store)) return false;
   let mutated = false;
   for (const row of store.orderFlowRequests) {
-    if (!visible(store, row) || row.status === 'expired' || statusOf(row, at) !== 'expired') continue;
+    if (!enabled(store, row.oneOrderFlow) || !visible(store, row) || row.status === 'expired' || statusOf(row, at) !== 'expired') continue;
     row.status = 'expired';
     supersede(row);
     changed({ at, store, user: null, audit, id }, row, 'expired');
@@ -147,8 +162,19 @@ function selectionFor(body) {
   return { supplierId: body.supplierId, addressId: body.addressId };
 }
 
+function previousShops(ctx) {
+  if (ctx.body.previousRequestId == null) return new Set();
+  const previous = scoped(ctx, ctx.body.previousRequestId);
+  if (previous.cancelled || !['expired', 'declined'].includes(statusOf(previous, ctx.at))) fail('request_active');
+  return new Set([...previous.excluded, previous.supplierId]);
+}
+
 function submit(ctx) {
   const { store, client, body, at, id } = ctx;
+  if (ctx.one) {
+    if (body.payment != null || body.addressId != null || body.replaces != null || body.target === 'admin') fail('invalid_request', 400);
+    if (store.orderFlowRequests.some(r => r.oneOrderFlow && r.clientId === client.id && active(r, at))) fail('request_active');
+  }
   const old = body.replaces != null ? scoped(ctx, body.replaces) : null;
   if (old) {
     expectVersion(old, body, at);
@@ -158,13 +184,17 @@ function submit(ctx) {
   const input = { serviceId, fileIds, specs, quantity, artworkLinks: probedLinks(ctx, body.artworkLinks ?? []) };
   const job = prepareJob(store, client, input, at);
   const admin = body.target === 'admin';
-  if (!admin && body.target !== 'shop') fail('invalid_target', 400);
+  if (!ctx.one && !admin && body.target !== 'shop') fail('invalid_target', 400);
   if (admin !== job.limit.isBigOrder) fail('order_flow_target_changed');
   if (admin) prepareFlowPreview(store, job);
-  const proposal = date(body.date, at);
-  const selection = admin ? null : selectionFor(body);
+  const excluded = ctx.one && previousShops(ctx);
+  const map = ctx.one && printerMap(store, job, body, id, excluded);
+  const selected = map && map.candidates.get(body.supplierId);
+  if (ctx.one && (!selected || selected.card.selectionToken !== body.selectionToken)) fail('order_flow_changed');
+  const proposal = ctx.one ? map.date : date(body.date, at);
+  const selection = admin ? null : ctx.one ? selected.choice.selection : selectionFor(body);
   if (admin && (!body.need || typeof body.need !== 'string')) fail('need_required', 400);
-  const priced = selection && priceJob(store, job, selection, id);
+  const priced = ctx.one ? selected.choice.priced : selection && priceJob(store, job, selection, id);
   if (priced && (day(priced.card.readyAt) > proposal || !priced.card.selectable)) fail('deadline_not_met');
   const fixed = !!job.print.express && !admin;
   const row = {
@@ -177,6 +207,12 @@ function submit(ctx) {
     ...(admin ? { bigOrder: newBigOrder(job.limit.triggers, at) } : {}),
     ...(priced ? { original: facts(priced), shopPayMinor: priced.shopPayMinor } : {}),
   };
+  if (ctx.one) {
+    const acceptBy = body.mode === 'now' ? row.expiresAt : plus(at, 900000);
+    Object.assign(row, { oneOrderFlow: true, mode: body.mode, excluded: [...excluded],
+      acceptBy, expiresAt: acceptBy, rush: selected.card.rush, shop: selected.card,
+      usualReadyAt: selected.choice.readyBy, fixed: body.mode === 'now' });
+  }
   if (old) {
     old.replacedBy = row.id;
     old.status = 'declined';
@@ -209,25 +245,28 @@ function offer(ctx, row) {
   if (row.bigOrder && (row.bigOrder.assignedAdminId !== ctx.user.id || body.shopConfirmed !== true)) fail('shop_confirmation_required');
   if (body.fileChecked !== true && (!row.fileChecked || body.fileChecked === false)) fail('file_review_required');
   const fixed = row.fixed;
+  const direct = row.oneOrderFlow && body.action === 'accept';
+  if (direct && (body.unitMinor != null || body.totalMinor != null || row.status !== 'waiting')) fail('offer_not_current');
   if (fixed && (body.action !== 'accept' || body.unitMinor != null || body.totalMinor != null)) fail('express_fixed_price');
   const unitMinor = body.action === 'schedule' ? row.unitMinor : body.unitMinor;
   if (unitMinor != null && !positive(unitMinor)) fail('invalid_shop_price', 400);
   if (body.totalMinor != null) fail('shop_cost_required', 400);
   const readyAt = body.readyAt;
-  if (!fixed && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
-  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: fixed ? null : new Date(readyAt).toISOString() }, id);
-  if (fixed && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
+  if (!fixed && !direct && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
+  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: fixed || direct ? null : new Date(readyAt).toISOString() }, id);
+  if (row.oneOrderFlow && (!priced.card.selectable || day(direct ? priced.projection.scheduling.securedReadyBy : readyAt) > row.date)) fail('deadline_not_met');
+  if ((fixed || direct) && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
   supersede(row);
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
-    readyAt: fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
+    readyAt: direct ? priced.projection.scheduling.securedReadyBy : fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
     schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
   if (row.express) {
     // Persist the exact IDs used in the preview hash, never an editable draft.
     row.preview = { cartId: priced.cart.id, lineIds: priced.lines.map(l => l.id) };
     row.payment.expressConfirmation = expressConfirmation(priced.cart, priced.lines);
   }
-  if (fixed) {
+  if (fixed || direct) {
     row.status = 'agreed';
     row.expiresAt = plus(at, EXPRESS_PAY_WINDOW_MS);
   } else {
@@ -261,6 +300,7 @@ function counter(ctx, row) {
   const { at, id, body, store } = ctx;
   if (!positive(body.totalMinor)) fail('invalid_counter', 400);
   const proposal = date(body.date, at);
+  if (row.oneOrderFlow && proposal !== row.date) fail('invalid_request_date', 400);
   supersede(row);
   const event = { id: id('msg'), kind: 'message', from: 'client', sentAt: at, counterMinor: body.totalMinor,
     date: proposal, text: 'Counter · PHP ' + String(BigInt(body.totalMinor) / 100n) + '.' + String(body.totalMinor % 100).padStart(2, '0') + ' · ' + proposal };
@@ -297,7 +337,11 @@ function acceptCounter(ctx, row) {
 function reply(ctx, row) {
   const { body, side, at, id } = ctx;
   const action = body.action;
-  if (action === 'message' && !row.fixed) {
+  if (row.oneOrderFlow && side === 'client' && action === 'cancel') {
+    row.status = 'declined';
+    row.cancelled = true;
+    supersede(row);
+  } else if (action === 'message' && (!row.fixed || row.oneOrderFlow)) {
     row.events.push({ id: id('msg'), kind: 'message', text: message(body.text), sentAt: at, from: side });
   } else if (!editable(row.status)) fail('request_closed');
   else if (side === 'client') {
@@ -319,8 +363,15 @@ function reply(ctx, row) {
   } else if (action === 'check') {
     recheck(ctx, row);
     row.fileChecked = true;
-  } else if (row.fixed ? action === 'accept' : ['offer', 'schedule'].includes(action)) offer(ctx, row);
+  } else if (action === 'accept' && (row.fixed || row.oneOrderFlow)) offer(ctx, row);
+  else if (!row.fixed && (action === 'offer' || (!row.oneOrderFlow && action === 'schedule'))) offer(ctx, row);
   else fail(row.fixed ? 'express_fixed_price' : 'invalid_reply', row.fixed ? 409 : 400);
+  if (row.oneOrderFlow && row.status === 'agreed' && action !== 'message') {
+    row.expiresAt = row.mode === 'now' ? plus(at, EXPRESS_PAY_WINDOW_MS)
+      : new Date(Math.min(Date.parse(row.readyAt), Date.parse(row.createdAt) + quoteValidityDays(ctx.store.settings) * 86400000)).toISOString();
+    row.fulfillmentModes = [...(row.shop.deliveryAvailable ? ['delivery'] : []),
+      ...(row.shop.pickup ? ['pickup'] : [])];
+  }
   changed(ctx, row, action);
 }
 
@@ -370,7 +421,7 @@ function write(ctx, row, action) {
   const { body, req, side, store, at, user, url } = ctx;
   const key = req.headers['idempotency-key'];
   if (!record(body) || typeof key !== 'string' || !key.trim() || key.length > 200) fail('invalid_request', 400);
-  const token = hash([user.id, side, key]), fingerprint = hash([url.pathname, body]);
+  const token = hash(ctx.one ? [user.id, side, 'one', key] : [user.id, side, key]), fingerprint = hash([url.pathname, body]);
   const previous = store.orderFlowRequests.find(r => r.writes.some(w => w.token === token));
   if (previous) {
     if (previous.writes.find(w => w.token === token).fingerprint !== fingerprint) fail('idempotency_key_conflict');
@@ -398,27 +449,27 @@ export async function routeOrderFlow(args) {
   if (!match) return null;
   const [, scope, flow, route, requestId, action] = match;
   const one = flow === 'one-order-flow';
-  if (one ? !store.settings.oneOrderFlow?.enabled || !['services', 'calendar', 'shops'].includes(route)
-    : !enabled(store) || route === 'calendar') fail('not_found', 404);
+  if (!enabled(store, one) || (!one && route === 'calendar') || (one && (scope === 'ops' || action === 'checkout'))
+      || (requestId && route !== 'requests')) fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
   const role = side === 'ops' ? ['super_admin', 'ops_admin'].find(r => identityHasMembership(user, r)) : side;
   if (!role || !identityHasMembership(user, role)) fail('forbidden', 403);
   if (side === 'ops' && !bigOrdersEnabled(store.settings)) fail('not_found', 404);
   const at = now();
-  const ctx = { ...args, at, side, user: selectActorRole(store, user, role, { restrictMemberships: true }) };
+  const ctx = { ...args, at, side, one, user: selectActorRole(store, user, role, { restrictMemberships: true }) };
   const read = req.method === 'GET';
   const row = requestId && scoped(ctx, requestId);
   if (read && route === 'requests' && !action) {
     if (!row) {
-      if (side === 'client') return { status: 200, body: { requests: clientRequests(store, user.id, at) } };
+      if (side === 'client') return { status: 200, body: { requests: clientRequests(store, user.id, at, null, one) } };
       if (side !== 'supplier') fail('not_found', 404);
-      const requests = store.orderFlowRequests.filter(r => r.supplierId === user.id && active(r, at))
-        .map(r => ({ id: r.id, version: r.version, summary: r.job.service.name, date: r.date, expiresAt: r.expiresAt }));
+      const requests = store.orderFlowRequests.filter(r => inFlow(r, one) && sameAudience(store, r) && r.supplierId === user.id && active(r, at))
+        .map(r => ({ ...(one ? { ...flowSummary(r), status: r.status } : {}), id: r.id, version: r.version, summary: r.job.service.name, date: r.date, expiresAt: r.expiresAt }));
       return { status: 200, body: { requests } };
     }
     const body = { deal: deal(row, side, at) };
-    if (side !== 'client' || url.searchParams.get('include') === 'request') {
+    if (one || side !== 'client' || url.searchParams.get('include') === 'request') {
       const job = structuredClone(row.job);
       if (side !== 'client' && active(row, at)) {
         for (const art of job.files) {
@@ -428,7 +479,10 @@ export async function routeOrderFlow(args) {
           art.file.downloadUrl = (await presign(file.objectKey)).url;
         }
       } else if (side !== 'client') { job.files = []; job.links = []; }
-      if (side === 'client') {
+      if (one) {
+        body.request = { job, date: row.date, usualReadyAt: row.usualReadyAt,
+          ...(side === 'client' ? { shop: row.shop } : {}) };
+      } else if (side === 'client') {
         body.request = { job, selection: row.supplierId ? { shop: row.shop, proposal: { date: row.date, addressId: row.selection.addressId } } : null };
       } else {
         body.request = { job, date: row.date, need: row.need, fulfillmentMode: row.selection ? row.selection.addressId ? 'delivery' : 'pickup' : null };
@@ -456,7 +510,7 @@ export async function routeOrderFlow(args) {
       const category = url.searchParams.get('categoryCode');
       if (!category) fail('category_required', 400);
       const services = catalogue(store, ctx.client, at, category).map(r => r.print);
-      const requests = one ? [] : clientRequests(store, user.id, at, category);
+      const requests = clientRequests(store, user.id, at, category, one);
       return { status: 200, body: { services, requests } };
     }
     if (one && ['calendar', 'shops'].includes(route) && !requestId && record(ctx.body)) {
@@ -464,7 +518,7 @@ export async function routeOrderFlow(args) {
       if (job.limit.isBigOrder) return { status: 200, body: { target: 'admin', triggers: job.limit.triggers } };
       const preview = prepareFlowPreview(store, job);
       if (preview?.pending) return { status: 202, body: { previewPending: true }, mutated: preview.mutated };
-      return { status: 200, body: route === 'calendar' ? flowCalendar(store, job, ctx.body, id) : printerMap(store, job, ctx.body, id).body, mutated: !!preview?.mutated };
+      return { status: 200, body: route === 'calendar' ? flowCalendar(store, job, ctx.body, id) : printerMap(store, job, ctx.body, id, previousShops(ctx)).body, mutated: !!preview?.mutated };
     }
     if (route === 'shops' && !requestId && record(ctx.body)) {
       const job = prepareJob(store, ctx.client, ctx.body, at);

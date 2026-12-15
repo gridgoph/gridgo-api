@@ -805,3 +805,74 @@ test('one flow keeps review printers out of live recommendations and calendar pr
   const calendar = await call('client', 'POST', flow + '/calendar', { ...job, days: 5 });
   assert.equal(calendar.days.at(-1).priceMinor, 87000);
 });
+
+const requests = flow + '/requests';
+const shopRequests = '/supplier/one-order-flow/requests';
+async function sendBody(call, input = datedJob) {
+  const map = await call('client', 'POST', flow + '/shops', input);
+  const { selectionToken, supplierId } = map.shops.find(s => s.selectable);
+  return { ...input, selectionToken, supplierId };
+}
+
+test('one flow accepts once, refuses racing sends and a cancelled agreement cannot be revived', { skip }, async t => {
+  const { call, api, db } = await setup(t, enableFlow);
+  const body = await sendBody(call);
+  await call('client', 'POST', requests, { ...body, quantity: 300 }, 409);
+  const results = await Promise.all(['first','second'].map(key => api('client', 'POST', requests, body, { key })));
+  assert.deepEqual(results.map(r => r.status).sort(), [201,409]);
+  const { id, acceptBy } = results.find(r => r.status === 201).body.deal;
+  assert.equal(acceptBy, '2026-10-05T00:15:00.000Z');
+  await call('client', 'GET', base + '/requests/' + id, null, 404);
+  await call('other', 'GET', requests + '/' + id, null, 404);
+  assert.deepEqual((await call('supplier', 'GET', '/supplier/order-flow/requests')).requests, []);
+  const path = shopRequests + '/' + id + '/reply';
+  const accepts = await Promise.all(['yes', 'also'].map(key => api('supplier', 'POST', path,
+    { action: 'accept', expectedVersion: 1, fileChecked: true }, { key })));
+  assert.deepEqual(accepts.map(r => r.status).sort(), [200,409]);
+  const deal = (await call('client', 'GET', requests + '/' + id)).deal;
+  assert.equal(deal.status, 'agreed');
+  assert.equal(deal.agreedMinor, 87000);
+  assert.equal(deal.shopPayMinor, undefined);
+  const cancel = () => call('client', 'POST', requests + '/' + id + '/reply', { action: 'cancel', expectedVersion: 2 }, 200, 'cancel');
+  assert.deepEqual(await cancel(), await cancel());
+  assert.equal((await cancel()).deal.status, 'cancelled');
+  assert.deepEqual((await call('supplier', 'GET', shopRequests + '/' + id)).request.job.files, []);
+  assert.equal((await loadStore(db)).orders.length, 0);
+});
+
+test('one flow price cards require explicit agreement and actionable counters', { skip }, async t => {
+  const { call, db } = await setup(t, enableFlow);
+  const { id } = (await call('client', 'POST', requests, await sendBody(call), 201)).deal;
+  const shop = input => call('supplier', 'POST', shopRequests + '/' + id + '/reply', input);
+  const offer = (await shop({ action: 'offer', expectedVersion: 1, fileChecked: true, readyAt, unitMinor: 35000 })).deal;
+  assert.equal(offer.status, 'discussing');
+  assert.equal(offer.expiresAt, offer.acceptBy);
+  const counter = await call('client', 'POST', requests + '/' + id + '/reply',
+    { action: 'counter', expectedVersion: 2, offerId: offer.events[0].id, totalMinor: 80000, date: datedJob.date });
+  assert.equal(counter.deal.events[0].status, 'superseded');
+  const accepted = await shop({ action: 'accept_counter', expectedVersion: 3, counterId: counter.deal.events[1].id });
+  assert.ok(accepted.deal.agreedMinor > 0 && accepted.deal.agreedMinor <= 80000);
+  assert.equal((await loadStore(db)).orders.length, 0);
+});
+
+test('one flow expires exactly at the deadline and suggests without auto-sending', { skip }, async t => {
+  const { call, add, db } = await setup(t, enableFlow);
+  await secondPrinter(add);
+  const { id, acceptBy } = (await call('client', 'POST', requests, await sendBody(call), 201)).deal;
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
+  const store = await loadStore(db);
+  const before = new Date(Date.parse(acceptBy) - 1).toISOString();
+  assert.equal(await orderFlowExpiryDue(db, before), false);
+  assert.equal(await orderFlowExpiryDue(db, acceptBy), true);
+  const args = { store, req: { method: 'POST', headers: { 'idempotency-key': 'late' } }, id: createId, audit,
+    now: () => acceptBy, url: new URL(shopRequests + '/' + id + '/reply', 'http://test'), user: actors.supplier,
+    readBody: async () => ({ action: 'accept', fileChecked: true, expectedVersion: 1 }) };
+  const row = store.orderFlowRequests[0];
+  args.user = actors[row.supplierId];
+  await assert.rejects(routeOrderFlow(args), { code: 'request_closed' });
+  assert.equal(expireOrderFlowRequests(store, { at: acceptBy, id: createId, audit }), true);
+  await db.transaction(() => saveStore(db, store));
+  const next = await call('client', 'POST', flow + '/shops', { ...datedJob, previousRequestId: id });
+  assert.ok(next.pick && next.pick.supplierId !== row.supplierId);
+  assert.equal((await loadStore(db)).orderFlowRequests.length, 1);
+});

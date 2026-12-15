@@ -222,10 +222,11 @@ export function priceJob(store, ctx, selection, id) {
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
-  const destination = addressId === null && print.express ? { fulfillmentMode: 'pickup', dropoff: null }
+  const destination = selection.deferFulfillment || (addressId === null && print.express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
   const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id);
+  if (selection.deferFulfillment) delete cart.requestFulfillment;
   if (selection.speedTierId) for (const line of lines) line.speedTierId = selection.speedTierId;
   if (selection.schedule) {
     for (const line of lines) {
