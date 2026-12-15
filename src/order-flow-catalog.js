@@ -328,8 +328,14 @@ export function priceJob(store, ctx, selection, id) {
     const { shop, createdAt, acceptBy } = ctx.datedRequest;
     let earliestReadyAt = projection.scheduling.earliestReadyBy;
     // The saved map time can still be earlier than a fresh estimate.
-    if (at < acceptBy && shop.readyAt < earliestReadyAt
-        && projectAt(createdAt).projection.scheduling.securedReadyBy <= shop.readyAt) earliestReadyAt = shop.readyAt;
+    if (at < acceptBy && shop.readyAt <= earliestReadyAt
+        && projectAt(createdAt).projection.scheduling.securedReadyBy <= shop.readyAt) {
+      earliestReadyAt = shop.readyAt;
+    } else {
+      // Give the printer time to resubmit a moving queue estimate.
+      const step = 5 * 60000;
+      earliestReadyAt = new Date(Math.ceil((Date.parse(earliestReadyAt) + step) / step) * step).toISOString();
+    }
     fail('deadline_not_met', 409, { earliestReadyAt });
   }
   if (projection.scheduling?.reason) fail('shop_ineligible');

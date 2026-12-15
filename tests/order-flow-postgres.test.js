@@ -1045,8 +1045,15 @@ test('one flow returns the earliest rush time and honors the map estimate throug
     req: { method: 'POST', headers: { 'idempotency-key': createId('key') } }, url: new URL(path, 'http://test'),
     now: () => new Date(Date.parse(AT) + minute * 60000).toISOString(), readBody: async () => input })).body;
   store.orderJobs.push({ id: 'new-work', supplierId: card.supplierId, state: 'production', estimatedHours: 1 });
-  await assert.rejects(post(2, 'supplier', supplier + '/offer-preview', terms), e =>
-    e.code === 'deadline_not_met' && e.details.earliestReadyAt > card.readyAt);
+  let suggestion;
+  await assert.rejects(post(2, 'supplier', supplier + '/offer-preview', terms), e => {
+    suggestion = e.details.earliestReadyAt;
+    return e.code === 'deadline_not_met' && suggestion > card.readyAt;
+  });
+  assert.equal(Date.parse(suggestion) % 300000, 0);
+  // The queue is still longer when the printer taps Use this time four minutes later.
+  const revised = await post(6, 'supplier', supplier + '/offer-preview', { ...terms, readyAt: suggestion });
+  assert.ok(revised.shopPayMinor > 0);
   store.orderJobs.pop();
   const preview = await post(3, 'supplier', supplier + '/offer-preview', terms);
   const { deal } = await post(4, 'supplier', supplier + '/reply', { ...terms, action: 'offer', fileChecked: true });

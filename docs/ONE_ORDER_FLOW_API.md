@@ -347,8 +347,10 @@ returns `409 request_closed`, and fixed Print now returns `409 express_fixed_pri
 
 For a proposed time before the shortest production time, both preview and
 send return `409` with `{"error":"deadline_not_met","earliestReadyAt":"2026-12-18T06:30:00.000Z"}`.
-Offer the returned instant or a later one on the selected day. The shop
-can also send the exact `estimatedReadyAt` from the request (the map's
+Offer the returned instant or a later one on the selected day. When the
+queue makes the original estimate impossible, the server adds five minutes
+to the new earliest finish and rounds up to a five-minute mark to allow
+time to resubmit. The shop can also send the exact `estimatedReadyAt` from the request (the map's
 `readyAt` at send). Until `acceptBy`, elapsed reply time alone will not
 invalidate that estimate. The server checks the current queue, hours and
 speed again. The same rule applies through checkout. Pay still ends at
