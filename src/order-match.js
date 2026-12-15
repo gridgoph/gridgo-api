@@ -410,10 +410,11 @@ export function projectKnockFinish(store, supplierId, lines, now) {
 export function projectListingGroup(store, lines, { now, deadline = null } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
-  const byClose = lines.every(line => line.expressPrint) && items.some(item => readyByCloseListing(store.settings, item));
+  const expressLines = lines.every(line => line.expressPrint && !line.expressPrint.dated);
+  const byClose = expressLines && items.some(item => readyByCloseListing(store.settings, item));
   // An accept-first Express line carries its routing; its files are never reviewed by hand.
   const acceptFirst = lines.every(line => line.expressPrint?.routing);
-  if (lines.every(line => line.expressPrint) && !byClose) {
+  if (expressLines && !byClose) {
     const night = projectExpressNightFinish(store, items[0].supplierId, Math.max(...timing.map(t => t.maximum)), now,
       lines.reduce((sum, line) => sum + line.quantity, 0));
     if (night) return night;

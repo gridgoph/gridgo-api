@@ -255,6 +255,8 @@ date before agreement. A changed price requires a fresh client decision.
   the existing five-minute Express Pay window from acceptance. Dated
   requests expire at the earlier of send plus `quoteValidityDays`
   (default seven days) and the agreed promise. Recheck feasibility at Pay.
+  A direct dated acceptance projects the finish with five minutes to
+  confirm at Pay. A later checkout must still meet that promise.
   Checkout and payment never restart an Express clock.
 - At or after `expiresAt` the request is `expired` even before the sweep.
   Other terminal outcomes are `declined`, `cancelled` and `ordered`
@@ -287,7 +289,7 @@ Example delivery response:
 }
 ```
 
-The server binds the quote to the request version, agreement, destination,
+Only the most recently returned quote can be checked out. The server binds it to the request version, agreement, destination,
 fees, discounts and methods. Show its total, never a sum of display prices.
 `dueMinor` is the initial QR installment. Cash follows its own collection
 point. For pickup return `pickup:{kind,name,address,distanceMeters,readyAt}`

@@ -27,7 +27,7 @@ import { expressCheckoutFeeSchedule, expressPaymentOptions, publicExpressFeeRule
 import { serviceFeeMoney } from './service-fee.js';
 import { sumMinor } from './refund-policy.js';
 import { availableVouchers } from './vouchers.js';
-import { quoteRequestFulfillment, createExpressDraft, lockCartFeeSchedules, clientCartQuote, cartLineSubtotal, cartVoucherPlan } from './order-match-routes.js';
+import { quoteRequestFulfillment, createExpressDraft, expressDraftLines, lockCartFeeSchedules, clientCartQuote, cartLineSubtotal, cartVoucherPlan } from './order-match-routes.js';
 
 export function fail(code, status = 409) {
   throw Object.assign(new Error(code), { code, status });
@@ -177,7 +177,13 @@ export function prepareFlowPreview(store, ctx) {
   return { pending, mutated };
 }
 
-function draft(store, ctx, row, destination, id) {
+function regularCart(client, { fulfillmentMode, dropoff }, id, at) {
+  return { id: id('cart'), clientId: client.id, state: 'draft', version: 1, serviceLevel: 'standard', scheduledFor: null,
+    fulfillmentMode, defaultDropoff: fulfillmentMode === 'delivery' ? dropoff : null, requestFulfillment: { fulfillmentMode, dropoff },
+    createdAt: at, updatedAt: at };
+}
+
+function draft(store, ctx, row, destination, id, dated) {
   const { client, job, print, at } = ctx;
   const { item, options } = row;
   const { fulfillmentMode, dropoff } = destination;
@@ -195,6 +201,17 @@ function draft(store, ctx, row, destination, id) {
       files: expressFiles(job, box).map(input => ({ ...input, catalogItemId: item.id })),
     };
     const scratch = { ...store, carts: [], cartLines: [], foundingTesters: [] };
+    // Dated files use the same measured page prices. No Express routing,
+    // allowance, fee schedule, automatic review or counter settlement.
+    if (dated) {
+      if (row.profile.homePrinter || row.profile.supplierType === 'home') fail('shop_ineligible');
+      const cart = regularCart(client, destination, id, at);
+      const lines = expressDraftLines(store, client, { supplierId: item.supplierId, catalogItemIds: [item.id] },
+        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft' });
+      for (const line of lines) line.expressPrint.dated = true;
+      lockCartFeeSchedules({ ...store, cartLines: lines }, cart, at);
+      return { cart, lines };
+    }
     const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft' });
     // A measured document's line uses its dearest printed tier. The Express
     // engine has checked every measured tier on this exact approved listing.
@@ -202,9 +219,7 @@ function draft(store, ctx, row, destination, id) {
         (!line.expressPrint.pagePricing && !line.optionIds.includes(optionId)))) fail('express_listing_unavailable');
     return { cart: scratch.carts[0], lines: scratch.cartLines, shop: result.body.shop };
   }
-  const cart = { id: id('cart'), clientId: client.id, state: 'draft', version: 1, serviceLevel: 'standard', scheduledFor: null,
-    fulfillmentMode, defaultDropoff: fulfillmentMode === 'delivery' ? dropoff : null, requestFulfillment: { fulfillmentMode, dropoff },
-    createdAt: at, updatedAt: at };
+  const cart = regularCart(client, destination, id, at);
   const line = { id: id('cline'), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
     optionIds: [optionId], quantity: quantity / pack(item), sortOrder: 0, structuredSpec: { ...specs },
     printLayout: layouts.length ? specs.layout : null, createdAt: at, updatedAt: at };
@@ -222,10 +237,11 @@ export function priceJob(store, ctx, selection, id) {
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
-  const destination = selection.deferFulfillment || (addressId === null && print.express) ? { fulfillmentMode: 'pickup', dropoff: null }
+  const express = print.express && !selection.dated;
+  const destination = selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
-  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id);
+  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated);
   if (selection.deferFulfillment) delete cart.requestFulfillment;
   if (selection.speedTierId) for (const line of lines) line.speedTierId = selection.speedTierId;
   if (selection.schedule) {
@@ -266,7 +282,7 @@ export function priceJob(store, ctx, selection, id) {
   const { totalMinor, clientItemSubtotalMinor, deliveryFeeMinor } = quote;
   const home = !!profile.homePrinter || profile.supplierType === 'home';
   const distance = distanceMetersBetween(origin, profile.shop);
-  const pickup = print.express ? (destination.fulfillmentMode === 'pickup' ? 'shop' : null) : store.settings.hubPickupEnabled ? 'office' : null;
+  const pickup = express ? (destination.fulfillmentMode === 'pickup' ? 'shop' : null) : store.settings.hubPickupEnabled ? 'office' : null;
   const open = shop?.isOpenNow ?? shopHoursStatus(profile, store.settings, at).isOpenNow;
   const card = {
     serviceId: print.serviceId, supplierId, name: home ? (profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable') : profile.shopName, printerType: home ? 'home' : 'shop',
@@ -275,21 +291,21 @@ export function priceJob(store, ctx, selection, id) {
     catalogItemIds: [], rating: publicShopRating(store, supplierId), jobsAhead: shop?.jobsAhead ?? 0, busy: !!shop?.busy,
     isNew: !!shop?.isNew, selectable: open, isOpenNow: open, openStatus: open ? 'open' : 'closed', readyAt: projection.promiseBy,
     minimumOrderPieces: minimumOrderPieces(item) ?? pack(item), acceptedCodes: row.acceptedCodes, pickup,
-    deliveryAvailable: !print.express || (shop.deliveryAvailable &&
+    deliveryAvailable: !express || (shop.deliveryAvailable &&
       lines.reduce((sum, line) => sum + BigInt(expressLinePrice(line).lineSubtotalMinor), 0n) >= BigInt(lines[0].expressPrint.deliveryMinimumMinor ?? 0)),
     price: { totalMinor, printedPages: print.perPage ? units : 0, perPageMinor: 0, perPageMixed: false },
   };
   const { fulfillmentMode, dropoff } = destination;
-  const methods = print.express ? expressPaymentOptions(store, { supplierId, fulfillmentMode, totalMinor,
+  const methods = express ? expressPaymentOptions(store, { supplierId, fulfillmentMode, totalMinor,
     reviewData: client.reviewData, homePrinter: home ? { supplierId } : null }, client, at).methods
     .filter(m => m.available).map(m => m.method === 'qr_ph' ? 'qr' : 'cash')
     : expressPaymentMethods(store, client, { home, verified: supplierVerified(store, supplierId), fulfillmentMode,
-      printAndFeeMinor: totalMinor - deliveryFeeMinor }).map(m => m === 'qr_ph' ? 'qr' : m);
+      printAndFeeMinor: selection.dated ? clientItemSubtotalMinor - quote.organizationDiscountMinor : totalMinor - deliveryFeeMinor }).map(m => m === 'qr_ph' ? 'qr' : m);
   const items = [{ label: print.name, amountMinor: clientItemSubtotalMinor }];
   const reduction = clientItemSubtotalMinor - (totalMinor - deliveryFeeMinor);
   if (reduction) items.push({ label: 'Discount', amountMinor: -reduction });
   if (deliveryFeeMinor) items.push({ label: fulfillmentMode === 'pickup' ? 'Pickup' : 'Delivery', amountMinor: deliveryFeeMinor });
-  const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: print.express ? totalMinor : quote.downpaymentMinor,
+  const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: express ? totalMinor : quote.downpaymentMinor,
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));

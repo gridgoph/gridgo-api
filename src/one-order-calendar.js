@@ -11,7 +11,7 @@ export function dayStart(day) {
 
 // Price each listing and speed once per job. Calendar length never multiplies
 // the cost of preparing a document or walking a shop's production queue.
-export function flowChoices(store, job, id, origin = null) {
+export function flowChoices(store, job, id, origin = null, dated = true) {
   const choices = [];
   for (const { item, listing } of job.listings) {
     if (item.supplierId === job.client.id) continue;
@@ -20,7 +20,7 @@ export function flowChoices(store, job, id, origin = null) {
       && (t.priceMinor != null || t.surchargeMinor != null));
     for (const tier of [null, ...tiers]) {
       const selection = { supplierId: item.supplierId, itemId: item.id, origin,
-        deferFulfillment: true, speedTierId: tier?.id ?? null };
+        dated, deferFulfillment: true, speedTierId: tier?.id ?? null };
       try {
         const priced = priceJob(store, job, selection, id);
         const readyBy = priced.projection.scheduling.securedReadyBy;
@@ -37,7 +37,7 @@ export function flowChoices(store, job, id, origin = null) {
 export const closedReason = (store, day, at) =>
   new Date(day).getUTCDay() === 0 ? 'gridgo_closed_sunday' : deadlineDayReason(store.settings, day + 'T12:00:00+08:00', at);
 
-export function calendarFacts(store, job, choices) {
+export function calendarFacts(store, job, choices, immediate = []) {
   const today = schedulingDay(job.at);
   const available = choices.filter(c => c.priced.card.selectable);
   function first(rows) {
@@ -50,7 +50,7 @@ export function calendarFacts(store, job, choices) {
     return null;
   }
   return { today, earliestDay: first(available), earliestSecuredDay: first(available.filter(c => !c.rush)),
-    expressAvailable: !!job.print.express && available.some(c => schedulingDay(c.readyBy) === today) };
+    expressAvailable: immediate.some(c => c.priced.card.selectable && schedulingDay(c.readyBy) === today) };
 }
 
 export function flowCalendar(store, job, body, id) {
@@ -73,5 +73,6 @@ export function flowCalendar(store, job, body, id) {
     }
     return { day, status: choice.rush ? 'rush' : 'secured', reason: null, readyBy: choice.readyBy, priceMinor: choice.priceMinor };
   });
-  return { ...calendarFacts(store, job, choices), days };
+  const immediate = job.print.express ? flowChoices(store, job, id, null, false) : [];
+  return { ...calendarFacts(store, job, choices, immediate), days };
 }

@@ -876,3 +876,95 @@ test('one flow expires exactly at the deadline and suggests without auto-sending
   assert.ok(next.pick && next.pick.supplierId !== row.supplierId);
   assert.equal((await loadStore(db)).orderFlowRequests.length, 1);
 });
+
+function paymentSetup(s) {
+  enableFlow(s);
+  s.settings.cash = { ...s.settings.cash, enabled: true };
+  s.clientAddresses.push({ id: 'dest', clientId: 'client', label: 'Work', addressLine: 'Test street',
+    point: { lat: 7.07, lng: 125.6 }, createdAt: AT, updatedAt: AT });
+}
+async function agreedJob(call, input = datedJob) {
+  const body = await sendBody(call, input);
+  const { id } = (await call('client', 'POST', requests, body, 201)).deal;
+  const path = requests + '/' + id;
+  const quote = (mode, status) => call('client', 'POST', path + '/quote',
+    { expectedVersion: 2, fulfillmentMode: mode, ...(mode === 'delivery' ? { addressId: 'dest' } : {}) }, status);
+  const { deal } = await call('supplier', 'POST', shopRequests + '/' + id + '/reply',
+    { expectedVersion: 1, action: 'accept', fileChecked: true });
+  return { path, deal, quote };
+}
+
+test('one flow Pay reprices only fulfillment, rejects stale quotes, and concurrent checkout creates one order', { skip }, async t => {
+  const { call, api, db } = await setup(t, paymentSetup);
+  const { path, quote } = await agreedJob(call);
+  const delivery = await quote('delivery');
+  assert.deepEqual(delivery.payment.methods, ['cash', 'qr']);
+  assert.equal(delivery.payment.totalMinor, 87000 + delivery.payment.deliveryFeeMinor);
+  const pickup = await quote('pickup');
+  assert.equal(pickup.pickup.kind, 'office');
+  assert.deepEqual(pickup.payment.methods, ['qr']);
+  const pay = { quoteId: pickup.quoteId, expectedVersion: 2, payment: { method: 'qr' } };
+  await call('client', 'POST', path + '/checkout', { ...pay, quoteId: delivery.quoteId }, 409);
+  await call('client', 'POST', path + '/checkout', { ...pay, payment: { method: 'cash' } }, 409);
+  const results = await Promise.all(['one', 'two'].map(key => api('client', 'POST', path + '/checkout', pay, { key })));
+  assert.deepEqual(results.map(r => r.status).sort(), [200,409], JSON.stringify(results));
+  const replay = await call('client', 'POST', path + '/checkout', pay, 200, results[0].status === 200 ? 'one' : 'two');
+  const orders = (await loadStore(db)).orders;
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].id, replay.orderId);
+  assert.equal(orders[0].payoutPlanVersion, 2);
+  assert.equal(orders[0].totalMinor, pickup.payment.totalMinor);
+  assert.equal(orders[0].fileCheck.status, 'pending');
+});
+
+test('one flow delivery cash is strictly below the configured limit and expiry wins during Pay', { skip }, async t => {
+  const { call, db } = await setup(t, s => { paymentSetup(s); s.settings.cash.limitMinor = 87000; });
+  const { path, quote, deal } = await agreedJob(call);
+  const delivery = await quote('delivery');
+  assert.deepEqual(delivery.payment.methods, ['qr']);
+  const store = await loadStore(db);
+  await assert.rejects(routeOrderFlow({ store, req: { method: 'POST', headers: { 'idempotency-key': 'late' } },
+    url: new URL(path + '/checkout', 'http://test'), now: () => deal.expiresAt, user: actors.client, id: createId, audit,
+    readBody: async () => ({ expectedVersion: 2, quoteId: delivery.quoteId, payment: { method: 'qr' } }) }), { code: 'request_closed' });
+  assert.deepEqual(store.orders, []);
+});
+
+const documentJob = { ...datedJob, serviceId: 'ap_document_printing', quantity: 2,
+  specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+for (const mode of ['now','dated']) test('one flow document pickup uses the correct clock, fee and payout for ' + mode, { skip }, async t => {
+  const { call, db, add } = await setup(t, paymentSetup);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { path, quote, deal } = await agreedJob(call, { ...documentJob, mode });
+  const express = mode === 'now';
+  assert.equal(Date.parse(deal.acceptBy) - Date.parse(AT), express ? 60000 : 900000);
+  if (express) assert.equal(Date.parse(deal.expiresAt) - Date.parse(AT), 300000);
+  const pickup = await quote('pickup');
+  assert.equal(pickup.pickup.kind, express ? 'shop' : 'office');
+  if (!express) assert.deepEqual(pickup.payment.methods, ['qr']);
+  const placed = await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId,
+    payment: { method: 'qr' }, looksRight: true, expressConfirmation: pickup.payment.expressConfirmation });
+  assert.equal(placed.express, express);
+  const [order] = (await loadStore(db)).orders;
+  assert.equal(order.supplierSubtotalMinor, 2400);
+  assert.equal(order.serviceFeeSchedule.version, express ? 3 : 2);
+  assert.equal(order.payoutPlanVersion, express ? 4 : 2);
+  assert.equal(order.fileCheck.status, express ? 'passed' : 'pending');
+});
+
+test('one flow counter cash needs an enabled Express printer and preserves the original Pay deadline', { skip }, async t => {
+  const { call, db, add } = await setup(t, paymentSetup);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { path, quote, deal } = await agreedJob(call, { ...documentJob, mode: 'now' });
+  assert.deepEqual((await quote('pickup')).payment.methods, ['qr']);
+  const store = await loadStore(db);
+  store.shopMoneyEvents = [{ id: 'policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  const post = (action, body) => routeOrderFlow({ store, req: { method: 'POST', headers: { 'idempotency-key': action } },
+    url: new URL(path + '/' + action, 'http://test'), now: () => AT, user: actors.client, id: createId, audit,
+    readBody: async () => ({ expectedVersion: 2, ...body }) });
+  const { body } = await post('quote', { fulfillmentMode: 'pickup' });
+  assert.deepEqual(body.payment.methods, ['cash', 'qr']);
+  await post('checkout', { quoteId: body.quoteId, payment: { method: 'cash' },
+    looksRight: true, expressConfirmation: body.payment.expressConfirmation });
+  assert.equal(store.orders[0].paymentMethod, 'counter_cash');
+  assert.equal(store.orders[0].expressOrder.payBy, deal.expiresAt);
+});

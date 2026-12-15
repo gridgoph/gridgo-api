@@ -5,6 +5,8 @@ import { bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
+import { projectListingGroup } from './order-match.js';
+import { distanceMetersBetween } from './operational-model.js';
 import { printerMap } from './one-order-map.js';
 import { flowCalendar } from './one-order-calendar.js';
 import { notifyRequest } from './order-flow-notices.js';
@@ -152,7 +154,7 @@ function expectVersion(row, body, at) {
 
 function recheck(ctx, row) {
   const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at);
-  if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== row.express) fail('order_flow_changed');
+  if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== (row.oneOrderFlow ? row.job.service.express : row.express)) fail('order_flow_changed');
   return job;
 }
 
@@ -211,7 +213,7 @@ function submit(ctx) {
     const acceptBy = body.mode === 'now' ? row.expiresAt : plus(at, 900000);
     Object.assign(row, { oneOrderFlow: true, mode: body.mode, excluded: [...excluded],
       acceptBy, expiresAt: acceptBy, rush: selected.card.rush, shop: selected.card,
-      usualReadyAt: selected.choice.readyBy, fixed: body.mode === 'now' });
+      usualReadyAt: selected.choice.readyBy, express: body.mode === 'now' ? job.print.express : null, fixed: body.mode === 'now' });
   }
   if (old) {
     old.replacedBy = row.id;
@@ -254,12 +256,17 @@ function offer(ctx, row) {
   const readyAt = body.readyAt;
   if (!fixed && !direct && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
   const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: fixed || direct ? null : new Date(readyAt).toISOString() }, id);
-  if (row.oneOrderFlow && (!priced.card.selectable || day(direct ? priced.projection.scheduling.securedReadyBy : readyAt) > row.date)) fail('deadline_not_met');
+  // Dated checkout reprojects from its own clock. Allow the client time
+  // to confirm before promising the earliest finish, even for minute jobs.
+  const directReady = direct && !fixed
+    ? projectListingGroup(store, priced.lines, { now: plus(at, EXPRESS_PAY_WINDOW_MS) }).projection.scheduling.securedReadyBy
+    : priced.projection.scheduling.securedReadyBy;
+  if (row.oneOrderFlow && (!priced.card.selectable || day(direct ? directReady : readyAt) > row.date)) fail('deadline_not_met');
   if ((fixed || direct) && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
   supersede(row);
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
-    readyAt: direct ? priced.projection.scheduling.securedReadyBy : fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
+    readyAt: direct ? directReady : fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
     schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
   if (row.express) {
     // Persist the exact IDs used in the preview hash, never an editable draft.
@@ -375,12 +382,47 @@ function reply(ctx, row) {
   changed(ctx, row, action);
 }
 
+// Rebuild from the current address and accepted print facts. Only the last
+// destination is retained, so an old quote cannot win after an address edit.
+function paymentQuote(ctx, row, input) {
+  if (row.status !== 'agreed') fail('agreement_required');
+  const { fulfillmentMode, addressId = null } = input;
+  if (!row.fulfillmentModes.includes(fulfillmentMode)) fail('fulfillment_unavailable');
+  if (fulfillmentMode === 'delivery' ? typeof addressId !== 'string' || !addressId.trim() : addressId !== null)
+    fail('fulfillment_required', 400);
+  binding(ctx, row);
+  const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, deferFulfillment: false,
+    addressId, schedule: row.schedule, unitMinor: row.unitMinor, readyAt: row.fixed ? null : row.readyAt }, ctx.id);
+  const { cart, lines, payment, quote: totals, card, destination } = priced;
+  if (payment.totalMinor - totals.deliveryFeeMinor !== row.offerMinor || priced.shopPayMinor !== row.shopPayMinor
+    || destination.fulfillmentMode !== fulfillmentMode || (fulfillmentMode === 'delivery' && !card.deliveryAvailable)) fail('order_flow_changed');
+  if (row.express) {
+    cart.id = row.preview.cartId;
+    lines.forEach((line, i) => { line.cartId = cart.id; line.id = row.preview.lineIds[i]; });
+    payment.expressConfirmation = expressConfirmation(cart, lines);
+  }
+  if (totals.qrOpensAt) payment.qrOpensAt = totals.qrOpensAt;
+  payment.deliveryFeeMinor = totals.deliveryFeeMinor;
+  if (!payment.methods.length && !payment.qrOpensAt) fail('payment_unavailable');
+  const office = destination.dropoff;
+  const pickup = fulfillmentMode === 'delivery' ? null : row.express
+    ? { kind: 'shop', name: card.name, address: card.address, distanceMeters: card.distanceMeters, readyAt: row.readyAt }
+    : { kind: 'office', name: office.label, address: office.label,
+      distanceMeters: distanceMetersBetween(row.selection.origin, office), readyAt: row.readyAt };
+  const quoteId = hash([row.id, row.version, addressId, facts(priced), payment, pickup]);
+  const quote = { quoteId, expiresAt: row.expiresAt, fulfillmentMode, pickup, deliveryAddress: payment.deliveryAddress, payment };
+  return { quote, addressId, priced };
+}
+
 function checkout(ctx, row) {
   const { store, client, body, req, at, id } = ctx;
   if (row.status !== 'agreed') fail('agreement_required');
-  const { cart, lines, payment, catalogOptions } = binding(ctx, row);
+  if (row.oneOrderFlow && (!row.lastQuote || row.lastQuote.quoteId !== body.quoteId)) fail('order_flow_changed');
+  const resultQuote = row.oneOrderFlow && paymentQuote(ctx, row, row.lastQuote);
+  if (resultQuote && resultQuote.quote.quoteId !== body.quoteId) fail('order_flow_changed');
+  const { cart, lines, payment, catalogOptions } = resultQuote ? resultQuote.priced : binding(ctx, row);
   const method = body.payment?.method;
-  if (!payment.methods.includes(method) || !row.payment.methods.includes(method)) fail('payment_method_not_allowed');
+  if (!payment.methods.includes(method) || (!row.oneOrderFlow && !row.payment.methods.includes(method))) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
   store.carts.push(cart);
   store.cartLines.push(...lines);
@@ -401,7 +443,7 @@ function checkout(ctx, row) {
     store.catalogOptions = original;
   }
   const order = store.orders.find(o => o.id === result.order.id);
-  if (order.totalMinor !== row.offerMinor || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
+  if (order.totalMinor !== (row.oneOrderFlow ? payment.totalMinor : row.offerMinor) || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
       || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');
   if (row.express) {
@@ -445,11 +487,11 @@ function response(row, side, at, action) {
 
 export async function routeOrderFlow(args) {
   const { req, url, store, user, readBody, now, id, presign } = args;
-  const match = /^\/(me|supplier|ops)\/((?:one-)?order-flow)\/(services|calendar|shops|requests)(?:\/([^/]+)(?:\/(reply|checkout))?)?$/.exec(url.pathname);
+  const match = /^\/(me|supplier|ops)\/((?:one-)?order-flow)\/(services|calendar|shops|requests)(?:\/([^/]+)(?:\/(reply|quote|checkout))?)?$/.exec(url.pathname);
   if (!match) return null;
   const [, scope, flow, route, requestId, action] = match;
   const one = flow === 'one-order-flow';
-  if (!enabled(store, one) || (!one && route === 'calendar') || (one && (scope === 'ops' || action === 'checkout'))
+  if (!enabled(store, one) || (!one && route === 'calendar') || (one && scope === 'ops') || (!one && action === 'quote')
       || (requestId && route !== 'requests')) fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
@@ -527,6 +569,15 @@ export async function routeOrderFlow(args) {
       return { status: 200, body: { shops: shopQuotes(store, job, ctx.body.origin, id) }, mutated: !!preview?.mutated };
     }
     if (route !== 'requests' || (!!row !== !!action)) fail('not_found', 404);
+    if (action === 'quote') {
+      if (!record(ctx.body)) fail('invalid_request', 400);
+      expectVersion(row, ctx.body, at);
+      const { quote, addressId } = paymentQuote(ctx, row, ctx.body);
+      row.lastQuote = { quoteId: quote.quoteId, fulfillmentMode: quote.fulfillmentMode, addressId };
+      ctx.audit(store, { actor: ctx.user, action: 'order_flow.quote', entityType: 'order_flow_request', entityId: row.id,
+        detail: { version: row.version, fulfillmentMode: quote.fulfillmentMode, totalMinor: quote.payment.totalMinor } });
+      return { status: 200, body: quote, mutated: true };
+    }
     return write(ctx, row, action || 'request');
   });
   if (result.order) result.client = ctx.client;

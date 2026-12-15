@@ -43,7 +43,9 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
   const ranking = saved.version ? saved.ranking : defaults;
   const visible = job.listings.filter(({ item: { supplierId } }) => supplierId !== job.client.id
     && !excluded.has(supplierId) && (!verifiedOnly || supplierVerified(store, supplierId)));
-  const choices = flowChoices(store, { ...job, listings: visible }, id, origin);
+  const filteredJob = { ...job, listings: visible };
+  const dated = flowChoices(store, filteredJob, id, origin);
+  const choices = mode === 'now' && job.print.express ? flowChoices(store, filteredJob, id, origin, false) : dated;
   const candidates = new Map(), disabled = new Map();
   function difference(a, b) {
     return ranking.find(key => a[key] !== b[key]);
@@ -88,6 +90,6 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
   const factor = next && next.hidden === winner.hidden ? difference(winner, next) ?? null : null;
   const pick = winner ? { supplierId: winner.card.supplierId, factor, reason: reasons[factor] ?? 'Can meet your date' } : null;
   const shops = sorted.map(c => c.card).concat([...disabled.values()].filter(c => !candidates.has(c.supplierId)));
-  const { earliestDay, earliestSecuredDay } = calendarFacts(store, job, choices);
+  const { earliestDay, earliestSecuredDay } = calendarFacts(store, job, dated);
   return { candidates, date, body: { shops, pick, ranking, earliestDay, earliestSecuredDay } };
 }
