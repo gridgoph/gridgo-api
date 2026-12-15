@@ -669,6 +669,10 @@ for (const kind of ["supplier", "rider"]) {
     const projection = await request(api, `/auth/me/${kind}`, { subject: "clerk_client" });
     assert.equal(projection.status, 200);
     assert.equal(projection.body.approvalCase.status, "approved");
+    const approvedRow = await verificationDirectoryRow(api, kind, "user_client");
+    assert.equal(approvedRow.verifiedAt, approved.body.approvalCase.decidedAt);
+    assert.equal(approvedRow.verifiedBy, "user_super");
+    assert.equal(approvedRow.verificationNote, null);
     if (kind === "supplier") {
       assert.deepEqual(approved.body.verificationDocuments, []);
       assert.equal(projection.body.verification.verified, true);
@@ -684,6 +688,9 @@ for (const kind of ["supplier", "rider"]) {
     const refused = await decide({ status: "rejected", reason, note: reason });
     assert.equal(refused.status, 200, JSON.stringify(refused.body));
     assert.equal(refused.body.approvalCase.rejectionReason, reason);
+    const refusedRow = await verificationDirectoryRow(api, kind, "user_client");
+    assert.equal(refusedRow.verificationNote, reason);
+    assert.equal(refusedRow.verifiedAt, refused.body.approvalCase.decidedAt);
     const queued = await decide({ status: "pending", note: "Review corrections", expectedVersion: application.version + 2 });
     assert.equal(queued.status, 200, JSON.stringify(queued.body));
     assert.equal(queued.body.approvalCase.status, "pending");
@@ -749,13 +756,118 @@ test("dashboard verification requires a choice between open applications", { ski
   assert.deepEqual(saved.approvalCases.find(c => c.id === rider.id), before.approvalCases.find(c => c.id === rider.id));
 });
 
-test("dashboard verification selects the pending shop without changing an approved rider", { skip: !DATABASE_URL }, async t => {
+for (const [primary, status, pending] of [
+  ["rider", "rejected", "supplier"],
+  ["rider", "suspended", "supplier"],
+  ["rider", "unverified", "supplier"],
+  ["supplier", "rejected", "rider"],
+]) {
+  test(`dashboard verification requires kind for ${status} ${primary} and pending ${pending}`, { skip: !DATABASE_URL }, async t => {
+    const { database, api, enroll, decide } = await verificationFixture(t);
+    const account = status === "unverified" ? "promote" : primary;
+    const userId = `user_${account}`;
+    if (status === "unverified") {
+      const assigned = await request(api, `/users/${userId}/role`, {
+        method: "PATCH", subject: "clerk_super", body: { role: primary },
+      });
+      assert.equal(assigned.status, 200, JSON.stringify(assigned.body));
+      assert.equal(assigned.body.user.verificationStatus, "unverified");
+    } else {
+      const initial = await decide({ status, reason: "Check details" }, "clerk_super", userId);
+      assert.equal(initial.status, 200, JSON.stringify(initial.body));
+    }
+    const application = await enroll(pending, `clerk_${account}`);
+    assert.equal(application.status, "pending");
+    const before = await loadStore(database);
+    if (status === "unverified") assert.ok(!before.approvalCases.some(c => c.userId === userId && c.kind === primary));
+    for (const action of ["approved", "rejected"]) {
+      const ambiguous = await decide({ status: action, reason: "Review decision" }, "clerk_super", userId);
+      assert.equal(ambiguous.status, 409, JSON.stringify(ambiguous.body));
+      assert.equal(ambiguous.body.error, "verification_kind_required");
+      assert.deepEqual(ambiguous.body.kinds, ["supplier", "rider"]);
+    }
+    const after = await loadStore(database);
+    assert.deepEqual(applicantRecord(after, userId), applicantRecord(before, userId));
+    assert.deepEqual(after.approvalCases, before.approvalCases);
+    assert.deepEqual(after.approvalCaseEvents, before.approvalCaseEvents);
+    assert.deepEqual(after.notifications, before.notifications);
+    assert.deepEqual(after.auditLog.filter(a => a.action === "user.verification"), before.auditLog.filter(a => a.action === "user.verification"));
+  });
+}
+
+test("dashboard verification notifies riders only when the persisted case status changes", { skip: !DATABASE_URL }, async t => {
   const { database, enroll, decide } = await verificationFixture(t);
+  const rider = await enroll("rider");
+  const notices = store => store.notifications.filter(n => n.approvalCaseId === rider.id && n.type.startsWith("rider_"));
+  const before = await loadStore(database);
+  for (const status of ["unverified", "unverified", "pending"]) {
+    const unchanged = await decide({ status });
+    assert.equal(unchanged.status, 200);
+    assert.equal(unchanged.body.approvalCase.version, rider.version);
+  }
+  const unchanged = await loadStore(database);
+  assert.deepEqual(unchanged.approvalCaseEvents, before.approvalCaseEvents);
+  assert.deepEqual(notices(unchanged), notices(before));
+  for (const status of ["rejected", "unverified", "unverified"]) {
+    assert.equal((await decide({ status, reason: "Check documents" })).status, 200);
+  }
+  const saved = await loadStore(database);
+  const types = notices(saved).filter(n => n.userId === "user_client").map(n => n.type).sort();
+  assert.deepEqual(types, ["rider_pending", "rider_rejected"]);
+});
+
+async function verificationDirectoryRow(api, role, userId) {
+  const directory = await request(api, `/users?role=${role}`, { subject: "clerk_super" });
+  assert.equal(directory.status, 200, JSON.stringify(directory.body));
+  return directory.body.users.find(u => u.id === userId);
+}
+
+test("dashboard verification reloads shop decisions without exposing the business client profile", { skip: !DATABASE_URL }, async t => {
+  const { database, api, enroll, decide } = await verificationFixture(t);
+  await database.query("UPDATE users SET account_type = 'business', org_name = 'Acme Buyers' WHERE id = 'user_client'");
+  await database.query(`UPDATE client_profiles SET client_kind = 'business', business_name = 'Acme Buyers',
+    business_nature = 'Retail' WHERE user_id = 'user_client'`);
+  await enroll("supplier");
+  for (const [status, note] of [["approved", "Shop checked"], ["approved", "Reviewed again"],
+    ["suspended", "New address"], ["rejected", "Confirm shop address"]]) {
+    const result = await decide({ status, note });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const reloaded = await verificationDirectoryRow(api, "supplier", "user_client");
+    for (const row of [result.body.user, reloaded]) {
+      assert.equal(row.orgName, undefined);
+      assert.equal(row.accountType, undefined);
+      assert.equal(row.verificationStatus, status);
+      assert.equal(row.verifiedAt, result.body.approvalCase.decidedAt);
+      assert.equal(row.verifiedBy, "user_super");
+      assert.equal(row.verificationNote, note);
+    }
+  }
+  const client = await verificationDirectoryRow(api, "client", "user_client");
+  assert.equal(client.orgName, "Acme Buyers");
+  assert.equal(client.verificationNote, undefined);
+});
+
+test("dashboard verification selects the pending shop without changing an approved rider", { skip: !DATABASE_URL }, async t => {
+  const { database, api, enroll, decide } = await verificationFixture(t);
+  await database.query(`UPDATE users SET data = data || $1::jsonb WHERE id = 'user_rider'`,
+    [JSON.stringify({ verifiedAt: AT, verifiedBy: "user_ops", verificationNote: "Rider checked" })]);
   const supplier = await enroll("supplier", "clerk_rider");
+  const pending = await verificationDirectoryRow(api, "supplier", "user_rider");
+  assert.equal(pending.verificationNote, undefined);
+  assert.equal(pending.verifiedAt, undefined);
+  assert.equal(pending.verifiedBy, undefined);
   const before = await loadStore(database);
   const refused = await decide({ status: "rejected", reason: "Check shop details" }, "clerk_super", "user_rider");
   assert.equal(refused.status, 200, JSON.stringify(refused.body));
   assert.equal(refused.body.approvalCase.id, supplier.id);
+  const shop = await verificationDirectoryRow(api, "supplier", "user_rider");
+  assert.equal(shop.verifiedAt, refused.body.approvalCase.decidedAt);
+  assert.equal(shop.verifiedBy, "user_super");
+  assert.equal(shop.verificationNote, "Check shop details");
+  const rider = await verificationDirectoryRow(api, "rider", "user_rider");
+  assert.equal(rider.verifiedAt, AT);
+  assert.equal(rider.verifiedBy, "user_ops");
+  assert.equal(rider.verificationNote, "Rider checked");
   const saved = await loadStore(database);
   assert.deepEqual(applicantRecord(saved, "user_rider"), applicantRecord(before, "user_rider"));
   assert.deepEqual(saved.approvalCases.find(c => c.id === "case_rider"), before.approvalCases.find(c => c.id === "case_rider"));

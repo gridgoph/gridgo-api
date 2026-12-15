@@ -1761,16 +1761,31 @@ function otherActiveSuperAdmin(store, targetId) {
 }
 
 /** Directory filters select authoritative memberships, retaining their role profile. */
-function roleDirectoryUser(store, user, role, { includeContactName = false } = {}) {
+function roleDirectoryUser(store, user, role, { staffDirectory = false } = {}) {
   const projected = { ...user, role };
+  if (role !== "client") delete projected.orgName;
+  if (user.role !== role) {
+    delete projected.verifiedAt;
+    delete projected.verifiedBy;
+    delete projected.verificationNote;
+    delete projected.verificationStatus;
+  }
   if (["supplier", "rider"].includes(role)) {
     const approval = (store.approvalCases || []).find((c) => c.userId === user.id && c.kind === role);
     projected.verificationStatus = approval?.status || (user.role === role ? user.verificationStatus : "unverified");
+    if (staffDirectory && user.role !== role && approval?.decidedAt) {
+      projected.verifiedAt = approval.decidedAt;
+      projected.verifiedBy = approval.decidedBy ?? null;
+      projected.verificationNote = approval.rejectionReason ?? approval.suspensionReason
+        ?? store.approvalCaseEvents.find(e => e.approvalCaseId === approval.id && e.actorKind === "approver"
+          && e.actorUserId === approval.decidedBy && e.createdAt === approval.decidedAt && e.toStatus === approval.status)?.reason
+        ?? null;
+    }
   }
   if (role === "supplier") {
     const profile = supplierProfileProjection(store, user.id);
     if (profile) { projected.supplierName = profile.shopName; projected.shop = profile.shop; }
-    if (includeContactName) projected.contactName = profile?.contactName ?? null;
+    if (staffDirectory) projected.contactName = profile?.contactName ?? null;
   } else if (role === "rider") {
     const profile = riderProfileProjection(store, user.id);
     if (profile) projected.riderProfile = profile;
@@ -2224,8 +2239,11 @@ function syncApprovalCaseWithVerification(store, target, status, actor, reason, 
       approvalCase.suspensionReason = decisionReason || "Verification suspended";
     }
   }
-  if (fromStatus !== caseStatus) {
-    if (fromStatus !== null) approvalCase.version += 1;
+  const changed = fromStatus !== caseStatus;
+  if (changed && fromStatus !== null) approvalCase.version += 1;
+  // Approval notes live on the decision event. Editing a note on an
+  // already-approved case does not advance its status version.
+  if (changed || (caseStatus === "approved" && decisionReason)) {
     store.approvalCaseEvents.push({
       id: id("ace"),
       approvalCaseId: approvalCase.id,
@@ -5921,7 +5939,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const testerFilter = url.searchParams.get('foundingTester');
       if (testerFilter != null && !['true', 'false'].includes(testerFilter)) return send(res, 400, { error: 'invalid_founding_tester_filter' });
       let list = role
-        ? store.users.filter((u) => hasRole(store, u.id, role)).map((u) => directoryUser(roleDirectoryUser(store, u, role, { includeContactName: true })))
+        ? store.users.filter((u) => hasRole(store, u.id, role)).map((u) => directoryUser(roleDirectoryUser(store, u, role, { staffDirectory: true })))
         : store.users.map(directoryUser);
       list = list.map(u => u.role === 'client' ? { ...u, foundingTester: publicFoundingTester(store, u.id, now()).label !== null } : u);
       if (testerFilter != null) list = list.filter(u => u.role === 'client' && u.foundingTester === (testerFilter === 'true'));
@@ -6232,9 +6250,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         candidates = choices.filter(c => c.kind === body.kind);
         if (!candidates.length) return send(res, 400, { error: "not_verifiable_role", role: body.kind });
       } else if (body.status === "approved" || body.status === "rejected") {
-        // The deployed sign-up dashboard sends just the user ID and decision.
-        const pending = choices.filter(c => c.approvalCase?.status === "pending");
-        if (pending.length) candidates = pending;
+        // The dashboard also offers approval on rejected, suspended and
+        // unverified cards. Only an already approved role can be ruled out.
+        const open = choices.filter(c => (c.approvalCase?.status ?? person.verificationStatus) !== "approved");
+        if (open.length === 1 && open[0].approvalCase?.status === "pending") candidates = open;
       }
       if (candidates.length > 1) {
         return send(res, 409, {
@@ -6256,25 +6275,22 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // Only mutate legacy user fields for the primary role. A secondary
       // decision uses a detached response projection and persists on its case.
       const target = person.role === kind ? person : roleDirectoryUser(store, person, kind);
-      if (target !== person) {
-        delete target.verifiedAt;
-        delete target.verifiedBy;
-      }
       const prev = target.verificationStatus || "unverified";
       if (target.role === "rider" && body.status === "approved") {
         assertRiderLegacyVerificationReady(store, target.id, now());
       }
+      const previousCaseStatus = current?.status;
       const approvalCase = syncApprovalCaseWithVerification(
         store, target, body.status, user, body.reason || body.note || null,
       );
-      if (target.role === 'rider' && prev !== body.status) {
-        notifyRiderReview(store, approvalCase, body.status, { createId: id, at: now() });
+      if (kind === "rider" && previousCaseStatus !== approvalCase.status) {
+        notifyRiderReview(store, approvalCase, approvalCase.status, { createId: id, at: now() });
       }
       target.verificationStatus = body.status;
       target.verificationNote = body.reason || body.note || null;
-      if (body.status === "approved") {
-        target.verifiedAt = now();
-        target.verifiedBy = user.id;
+      if (body.status === "approved" || (target !== person && approvalCase.decidedAt)) {
+        target.verifiedAt = approvalCase.decidedAt;
+        target.verifiedBy = approvalCase.decidedBy;
       }
       if (body.status === "suspended" || body.status === "rejected") {
         // suspend all live services for suppliers (new matching only; in-flight orders kept)
