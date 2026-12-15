@@ -2168,14 +2168,20 @@ function verificationUserResponse(store, target) {
   };
 }
 
-/**
- * The legacy verification and role routes stay the only decision surfaces for
- * one release, so their transactions must also keep the membership-era approval
- * case truthful: fixed projections and existing work gates read different
- * owners. The legacy `unverified` status has no case equivalent and maps to
- * `pending`; a demoted then re-promoted supplier or rider re-earns approval,
- * and approval never transfers between the supplier and rider kinds.
- */
+// Only an audited primary-role assignment can predate its case. A secondary
+// membership must have its own application, and demotion leaves old cases behind.
+function verificationChoices(store, person) {
+  const choices = [];
+  for (const kind of ["supplier", "rider"]) {
+    if (!hasRole(store, person.id, kind)) continue;
+    const approvalCase = store.approvalCases.find(c => c.userId === person.id && c.kind === kind);
+    if (approvalCase || person.role === kind) choices.push({ kind, approvalCase });
+  }
+  return choices;
+}
+
+// Legacy unverified maps to pending. A re-promoted supplier or rider re-earns
+// approval, and approval never transfers between the supplier and rider kinds.
 function syncApprovalCaseWithVerification(store, target, status, actor, reason, { createMissing = true } = {}) {
   const caseStatus = status === "unverified" ? "pending" : status;
   const decisionReason = typeof reason === "string" && reason.trim() ? reason.trim() : null;
@@ -6210,15 +6216,49 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === "POST" && /^\/users\/[^/]+\/verification$/.test(pathname)) {
       if (!isSuper(user)) return send(res, 403, { error: "forbidden" });
       const uid = pathname.split("/")[2];
-      const target = store.users.find((u) => u.id === uid);
-      if (!target) return send(res, 404, { error: "user_not_found" });
-      if (target.role !== "supplier" && target.role !== "rider") {
-        return send(res, 400, { error: "not_verifiable_role", role: target.role });
+      const person = store.users.find((u) => u.id === uid);
+      if (!person) return send(res, 404, { error: "user_not_found" });
+      const choices = verificationChoices(store, person);
+      if (!choices.length) {
+        return send(res, 400, { error: "not_verifiable_role", role: person.role });
       }
       const body = await readBody(req);
       const allowed = ["unverified", "pending", "approved", "suspended", "rejected"];
-      if (!allowed.includes(body.status)) {
+      if (!allowed.includes(body?.status)) {
         return send(res, 400, { error: "invalid_verification_status", allowed });
+      }
+      let candidates = choices;
+      if (body.kind !== undefined) {
+        candidates = choices.filter(c => c.kind === body.kind);
+        if (!candidates.length) return send(res, 400, { error: "not_verifiable_role", role: body.kind });
+      } else if (body.status === "approved" || body.status === "rejected") {
+        // The deployed sign-up dashboard sends just the user ID and decision.
+        const pending = choices.filter(c => c.approvalCase?.status === "pending");
+        if (pending.length) candidates = pending;
+      }
+      if (candidates.length > 1) {
+        return send(res, 409, {
+          error: "verification_kind_required",
+          message: "Choose the application to verify by setting kind to supplier or rider.",
+          kinds: candidates.map(c => c.kind),
+        });
+      }
+      const { kind, approvalCase: current } = candidates[0];
+      if (body.expectedVersion !== undefined) {
+        if (!Number.isSafeInteger(body.expectedVersion) || body.expectedVersion < 1) {
+          return send(res, 400, { error: "expected_version_required" });
+        }
+        if (current?.version !== body.expectedVersion) {
+          return send(res, 409, { error: "approval_case_stale", approvalCase: approvalCaseSummary(current) });
+        }
+      }
+
+      // Only mutate legacy user fields for the primary role. A secondary
+      // decision uses a detached response projection and persists on its case.
+      const target = person.role === kind ? person : roleDirectoryUser(store, person, kind);
+      if (target !== person) {
+        delete target.verifiedAt;
+        delete target.verifiedBy;
       }
       const prev = target.verificationStatus || "unverified";
       if (target.role === "rider" && body.status === "approved") {
@@ -6259,11 +6299,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         action: "user.verification",
         entityType: "user",
         entityId: target.id,
-        detail: { from: prev, to: body.status },
+        detail: { from: prev, to: body.status, kind, approvalCaseId: approvalCase.id },
         reason: body.reason || body.note || null,
       });
       await save(store);
-      return send(res, 200, verificationUserResponse(store, target));
+      return send(res, 200, { ...verificationUserResponse(store, target), approvalCase: approvalCaseSummary(approvalCase) });
     }
 
     // ---- zones ----

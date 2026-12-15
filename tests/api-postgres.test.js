@@ -150,13 +150,14 @@ function rawRequest(api, rawPath, { method = "POST", subject, body } = {}) {
 }
 
 function completeRiderDocuments(store, riderId) {
-  for (const kind of ['drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume']) {
+  for (const kind of ['drivers_license', 'drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume']) {
     if (store.riderDocuments.some(d => d.riderId === riderId && d.kind === kind && d.isCurrent !== false)) continue;
     const fileId = `${riderId}_${kind}`;
     store.files.push({ fileId, ownerId: riderId, purpose: 'rider_verification_document', originalFilename: `${kind}.png`,
       declaredContentType: 'image/png', detectedContentType: 'image/png', size: 128, state: 'ready', objectKey: `riders/${fileId}`, references: [], createdAt: AT });
     attachRiderDocument(store, store.files.at(-1), {type: 'rider_document', record: store.users.find(u => u.id === riderId),
-      kind, ...(kind === 'motorcycle_photo' ? {description: 'Blue motorcycle, side view'} : {}), replacedDocuments: []}, { documentId: `document_${fileId}`, at: AT });
+      kind, ...(kind === 'drivers_license' ? {expiresOn: LICENSE_EXPIRY} : {}),
+      ...(kind === 'motorcycle_photo' ? {description: 'Blue motorcycle, side view'} : {}), replacedDocuments: []}, { documentId: `document_${fileId}`, at: AT });
   }
   const c = store.approvalCases.find(c => c.userId === riderId && c.kind === 'rider');
   recordRiderConsent(c, {accepted: true, version: 1}, AT);
@@ -595,6 +596,171 @@ test("client account profile routes persist versioned edits and an idempotent bu
   }
 });
 
+// Sign-in timestamps are recorded independently of the verification transaction.
+function applicantRecord(store, id) {
+  const { lastAuthenticatedAt, ...record } = store.users.find(u => u.id === id);
+  return record;
+}
+
+async function verificationFixture(t) {
+  const database = createDatabase({ DATABASE_URL });
+  t.after(() => database.close());
+  await clearAndFixture(database);
+  const clerk = await startMockClerkApi({});
+  t.after(() => new Promise(resolve => clerk.server.close(resolve)));
+  const { api, child } = await startApi({ CLERK_API_URL: clerk.url });
+  t.after(() => { child.kill("SIGTERM"); return new Promise(resolve => child.once("exit", resolve)); });
+  const enroll = async (kind, subject = "clerk_client") => {
+    const body = kind === "supplier" ? {
+      profile: {
+        shopName: "Davao Prints", contactName: "Client", phone: "+639171234567",
+        location: { lat: 7.0731, lng: 125.6128, label: "Bajada, Davao City" },
+      },
+      serviceCategories: ["marketing_collateral"],
+    } : { profile: { phone: "+639171234567", vehicleType: "motorcycle", plateNumber: "NEW 1234" } };
+    const result = await request(api, `/auth/clerk/enroll/${kind}`, {
+      method: "POST", subject, body, headers: { "Idempotency-Key": crypto.randomUUID() },
+    });
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    return result.body.approvalCase;
+  };
+  const decide = (body, subject = "clerk_super", userId = "user_client") =>
+    request(api, `/users/${userId}/verification`, { method: "POST", subject, body });
+  return { database, api, enroll, decide };
+}
+
+for (const kind of ["supplier", "rider"]) {
+  test(`dashboard verification decides an existing client's ${kind} application`, { skip: !DATABASE_URL }, async t => {
+    const { database, api, enroll, decide } = await verificationFixture(t);
+    const application = await enroll(kind);
+    if (kind === "rider") {
+      const premature = await decide({ status: "approved" });
+      assert.equal(premature.status, 409);
+      assert.equal(premature.body.error, "rider_documents_incomplete");
+      await database.transaction(async () => {
+        const store = await loadStore(database);
+        completeRiderDocuments(store, "user_client");
+        await saveStore(database, store);
+      });
+      const submitted = await request(api, "/me/approval-cases/rider/submit", {
+        method: "POST", subject: "clerk_client", headers: { "Idempotency-Key": crypto.randomUUID() },
+        body: { expectedVersion: application.version, consent: { accepted: true, version: 1 } },
+      });
+      assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    }
+    const client = () => request(api, "/auth/me/client", { subject: "clerk_client" });
+    const before = await client();
+    assert.equal(before.status, 200);
+    const original = await loadStore(database);
+    assert.equal(applicantRecord(original, "user_client").role, "client");
+    assert.equal((await decide({ status: "approved" }, "clerk_ops")).status, 403);
+    assert.equal((await decide({ status: "approved" }, "clerk_client")).status, 403);
+    const other = kind === "supplier" ? "rider" : "supplier";
+    const absent = await decide({ kind: other, status: "approved" });
+    assert.equal(absent.status, 400);
+    assert.equal(absent.body.error, "not_verifiable_role");
+
+    const approved = await decide({ status: "approved" });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(approved.body.user.role, kind);
+    assert.equal(approved.body.user.verificationStatus, "approved");
+    assert.equal(approved.body.approvalCase.id, application.id);
+    assert.equal(approved.body.approvalCase.version, application.version + 1);
+    const projection = await request(api, `/auth/me/${kind}`, { subject: "clerk_client" });
+    assert.equal(projection.status, 200);
+    assert.equal(projection.body.approvalCase.status, "approved");
+    if (kind === "supplier") {
+      assert.deepEqual(approved.body.verificationDocuments, []);
+      assert.equal(projection.body.verification.verified, true);
+    } else {
+      assert.equal(projection.body.capabilities.acceptAssignments, true);
+    }
+    assert.deepEqual(await client(), before);
+
+    const reason = "Please correct the application";
+    const stale = await decide({ status: "rejected", reason, expectedVersion: application.version });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, "approval_case_stale");
+    const refused = await decide({ status: "rejected", reason, note: reason });
+    assert.equal(refused.status, 200, JSON.stringify(refused.body));
+    assert.equal(refused.body.approvalCase.rejectionReason, reason);
+    const queued = await decide({ status: "pending", note: "Review corrections", expectedVersion: application.version + 2 });
+    assert.equal(queued.status, 200, JSON.stringify(queued.body));
+    assert.equal(queued.body.approvalCase.status, "pending");
+    assert.equal(queued.body.approvalCase.decidedAt, null);
+    assert.equal(queued.body.approvalCase.version, application.version + 3);
+    if (kind === "rider") {
+      const changes = await request(api, `/approval-cases/${application.id}/needs-reupload`, {
+        method: "POST", subject: "clerk_super", body: {
+          expectedVersion: queued.body.approvalCase.version, requestId: "request-clear-copy",
+          documents: [{ kind: "drivers_license", reason: "Upload a clearer copy" }],
+        },
+      });
+      assert.equal(changes.status, 200, JSON.stringify(changes.body));
+      assert.equal((await decide({ status: "approved" })).body.error, "rider_documents_incomplete");
+    }
+    assert.deepEqual(await client(), before);
+    const saved = await loadStore(database);
+    assert.deepEqual(applicantRecord(saved, "user_client"), applicantRecord(original, "user_client"));
+    assert.deepEqual(saved.clientProfiles, original.clientProfiles);
+    assert.deepEqual(saved.userRoleMemberships, original.userRoleMemberships);
+    assert.equal(saved.approvalCases.some(c => c.userId === "user_client" && c.kind === other), false);
+    const decisions = saved.auditLog.filter(a => a.action === "user.verification" && a.entityId === "user_client");
+    assert.equal(decisions.length, 3);
+    assert.ok(decisions.every(a => a.actorId === "user_super" && a.detail.approvalCaseId === application.id));
+    assert.equal(decisions.find(a => a.detail.to === "approved").detail.from, "pending");
+    assert.equal(decisions.find(a => a.detail.to === "rejected").reason, reason);
+    const events = saved.approvalCaseEvents.filter(e => e.approvalCaseId === application.id && e.actorKind === "approver");
+    assert.ok(events.some(e => e.toStatus === "rejected" && e.reason === reason && e.actorUserId === "user_super"));
+    const notices = saved.notifications.filter(n => n.type === "rider_approved" && n.approvalCaseId === application.id);
+    assert.deepEqual(notices.map(n => n.appRole).sort(), kind === "rider" ? ["ops_admin", "rider", "super_admin"] : []);
+  });
+}
+
+test("dashboard verification requires a choice between open applications", { skip: !DATABASE_URL }, async t => {
+  const { database, enroll, decide } = await verificationFixture(t);
+  const noApplication = await decide({ status: "approved", kind: "supplier" });
+  assert.deepEqual(noApplication, { status: 400, body: { error: "not_verifiable_role", role: "client" } });
+  // A secondary membership alone cannot be used to manufacture an application.
+  await database.query("INSERT INTO user_role_memberships (user_id, role, created_at) VALUES ('user_promote', 'supplier', now())");
+  const missingCase = await decide({ status: "approved", kind: "supplier" }, "clerk_super", "user_promote");
+  assert.equal(missingCase.status, 400);
+  assert.equal(missingCase.body.error, "not_verifiable_role");
+  const supplier = await enroll("supplier");
+  const rider = await enroll("rider");
+  const before = await loadStore(database);
+  const ambiguous = await decide({ status: "approved" });
+  assert.equal(ambiguous.status, 409);
+  assert.equal(ambiguous.body.error, "verification_kind_required");
+  assert.deepEqual(ambiguous.body.kinds, ["supplier", "rider"]);
+  assert.equal((await decide({ kind: "business_client", status: "approved" })).status, 400);
+  assert.equal((await decide({ kind: "supplier", status: "approved", expectedVersion: 0 })).body.error, "expected_version_required");
+  assert.equal((await decide({ kind: "rider", status: "approved" })).body.error, "rider_documents_incomplete");
+  const unchanged = await loadStore(database);
+  assert.deepEqual(unchanged.approvalCases, before.approvalCases);
+  assert.deepEqual(unchanged.approvalCaseEvents, before.approvalCaseEvents);
+  assert.deepEqual(unchanged.notifications, before.notifications);
+  assert.equal(unchanged.auditLog.some(a => a.action === "user.verification"), false);
+
+  const approved = await decide({ kind: "supplier", status: "approved", expectedVersion: supplier.version });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.approvalCase.id, supplier.id);
+  const saved = await loadStore(database);
+  assert.deepEqual(saved.approvalCases.find(c => c.id === rider.id), before.approvalCases.find(c => c.id === rider.id));
+});
+
+test("dashboard verification selects the pending shop without changing an approved rider", { skip: !DATABASE_URL }, async t => {
+  const { database, enroll, decide } = await verificationFixture(t);
+  const supplier = await enroll("supplier", "clerk_rider");
+  const before = await loadStore(database);
+  const refused = await decide({ status: "rejected", reason: "Check shop details" }, "clerk_super", "user_rider");
+  assert.equal(refused.status, 200, JSON.stringify(refused.body));
+  assert.equal(refused.body.approvalCase.id, supplier.id);
+  const saved = await loadStore(database);
+  assert.deepEqual(applicantRecord(saved, "user_rider"), applicantRecord(before, "user_rider"));
+  assert.deepEqual(saved.approvalCases.find(c => c.id === "case_rider"), before.approvalCases.find(c => c.id === "case_rider"));
+});
+
 test("legacy verification decisions keep approval cases and fixed projections consistent", { skip: !DATABASE_URL }, async () => {
   const database = createDatabase({ DATABASE_URL });
   await clearAndFixture(database);
@@ -810,6 +976,12 @@ test("legacy sync bumps case versions and demoted applicants get an explicit 409
       method: "PATCH", subject: "clerk_super", body: { role: "client" },
     });
     assert.equal(demoted.status, 200, JSON.stringify(demoted.body));
+
+    const staleMembership = await request(instance.api, "/users/user_supplier/verification", {
+      method: "POST", subject: "clerk_super", body: { kind: "supplier", status: "approved" },
+    });
+    assert.equal(staleMembership.status, 400);
+    assert.equal(staleMembership.body.error, "not_verifiable_role");
 
     const suspendDemoted = await request(instance.api, "/approval-cases/case_supplier/suspend", {
       method: "POST", subject: "clerk_super",
