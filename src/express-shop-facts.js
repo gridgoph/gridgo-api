@@ -65,6 +65,7 @@ export function expressCardPrice(quote, lines) {
   const rates = new Set(priced.flatMap(row => row.line.expressPrint?.pagePricing?.pages.map(p=>p.priceMinor) || [row.unitRateMinor]));
   return {
     totalMinor: quote.totalMinor,
+    ...(quote.qrOpensAt ? { qrOpensAt: quote.qrOpensAt } : {}),
     printedPages,
     perPageMinor: rates.size === 1 ? [...rates][0] : Math.ceil(printingMinor / printedPages),
     perPageMixed: rates.size > 1,

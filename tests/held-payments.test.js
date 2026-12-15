@@ -13,6 +13,7 @@ import { heldPayment } from '../src/held-payments.js';
 import { recordShopFailure } from '../src/shop-recovery.js';
 import { publicBasket } from '../src/baskets.js';
 import { requestShopFailureRefund, shouldRefundShopFailure } from '../src/shop-failure-refund.js';
+import { notifyRefund } from '../src/refund-notifications.js';
 import { routeRefunds } from '../src/refunds.js';
 
 function setup() {
@@ -220,6 +221,19 @@ for (const [state, action] of [['supplier_assigned', 'decline'], ['production', 
     assert.equal(res.status, 200, JSON.stringify(res.body));
     const s = await loadStore(db), order = s.orders[0], refund = s.refundRequests[0];
     assert.equal(refund.status, 'requested');
+    const notices = s.notifications.filter(n => n.type === 'refund_requested' && n.orderId === order.id);
+    assert.deepEqual(notices.filter(n => n.appRole === 'client').map(n => n.body),
+      ['Your shop could not do this order. Add your QR to get ₱120.00 back.']);
+    assert.ok(notices.filter(n => n.appRole !== 'client').every(n => !n.body.includes('Add your QR')));
+    assert.equal(s.notifications.some(n => n.type === 'order_survey_available'), false);
+    // Both installed notification handlers open this order. The QR card
+    // recognizes the held snapshot, cancellation kind and exact stored reason.
+    const view = (await api('client', 'GET', '/orders/order')).body.order;
+    assert.equal(view.refundHold, true);
+    assert.equal(view.heldPayment.status, 'refund_pending');
+    assert.equal(refund.kind, 'cancellation');
+    assert.equal(refund.reason, 'The shop could not fulfil this order. Return the full verified collection.');
+    assert.equal(refund.destination, null);
     assert.equal(order.shopRecovery.refundRequestId, refund.id);
     requestShopFailureRefund(s, order, { id, at: AT, actor: actors.supplier });
     assert.equal(s.refundRequests.length, 1);
@@ -339,6 +353,8 @@ test('a 75% installment returns every collected centavo, including independent r
     url: new URL(`http://localhost/refund-requests/${order.shopFailureRefund.requestId}/settlement-preview`),
     readBody: async () => ({ expectedVersion: 1, shopEntitlementMinor: 0, riderEntitlementMinor: 0, ...body }) });
   assert.equal((await preview({})).body.amounts.totalMinor, 11622);
+  assert.equal(store.notifications.find(n => n.type === 'refund_requested' && n.appRole === 'client').body,
+    'Your shop could not do this order. Add your QR to get ₱116.22 back.');
   await assert.rejects(preview({ principalMinor: 7498 }), { code: 'shop_recovery_full_refund_required' });
   order.payoutMilestones[0].status = 'released';
   await assert.rejects(preview({}), { code: 'refund_requires_super_admin' });
@@ -389,4 +405,25 @@ test('a removed order cannot keep the disabled held-payments list visible', { sk
     order.removedAt = AT;
   });
   assert.equal((await api('admin', 'GET', '/ops/held-payments?includeReviewData=1')).status, 404);
+});
+
+test('only held shop failures ask for the remaining verified cash, never a zero-cash QR', () => {
+  const { store, order } = setup();
+  const request = { id: 'request', clientId: order.clientId, kind: 'cancellation' };
+  const notice = () => {
+    notifyRefund(store, request, order, 'requested', id, AT);
+    return store.notifications.findLast(n => n.appRole === 'client').body;
+  };
+  const ordinary = 'A refund was requested. Work and payouts are paused.';
+  assert.equal(notice(), ordinary);
+  order.shopFailureRefund = { requestId: request.id };
+  delete order.heldPaymentVersion;
+  assert.equal(notice(), ordinary);
+  order.heldPaymentVersion = 1;
+  store.refundSettlements.push({ orderId: order.id, disposition: 'delivery_adjustment', totalMinor: 123 });
+  assert.equal(notice(), 'Your shop could not do this order. Add your QR to get ₱118.77 back.');
+  store.refundSettlements = [];
+  order.payments.initial.amountMinor = 0;
+  order.paymentAllocations = [];
+  assert.doesNotMatch(notice(), /QR|₱/);
 });

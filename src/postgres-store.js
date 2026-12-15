@@ -3477,12 +3477,12 @@ export async function loadSaveUpkeepProbe(database) {
     const graph = readGraph(database), { loaded, read } = graph;
     await read('orders', `WHERE id IN (
       SELECT order_id FROM order_change_requests WHERE status IN ('pending','pending_payment')
-      UNION SELECT id FROM orders WHERE jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array' THEN data->'shopFailureEvents' ELSE '[]'::jsonb END)>0
+      UNION SELECT id FROM orders WHERE data->'shopFailureEvents' @> '[{"fault":"gridgo"}]'::jsonb
         AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=orders.id)
-      UNION SELECT order_id FROM issues WHERE data#>>'{faultDecision,status}'='approved'
+      UNION SELECT order_id FROM issues WHERE data#>>'{faultDecision,status}'='approved' AND data#>>'{faultDecision,fault}'='gridgo'
         AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=issues.order_id))`);
     const ids = loaded.orders.map(row => row.id);
-    for (const name of ['order_change_requests','issues','refund_settlements','order_surveys']) await read(name, 'WHERE order_id=ANY($1::text[])', [ids]);
+    for (const name of ['order_change_requests','issues','refund_requests','refund_settlements','order_surveys']) await read(name, 'WHERE order_id=ANY($1::text[])', [ids]);
     const clients = [...new Set(loaded.orders.map(row => row.client_id))];
     await readIdentity(graph, clients);
     await read('founding_testers', 'WHERE client_id=ANY($1::text[])', [clients]);
@@ -4157,6 +4157,7 @@ async function readClientHomeGraph(graph, ids, { surveys = false } = {}) {
   await read('orders', 'WHERE client_id = ANY($1::text[])', [ids]);
   const orders = loaded.orders.map(row => row.id);
   for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
+  if (surveys) await read('refund_requests', 'WHERE order_id = ANY($1::text[])', [orders]);
   if (surveys) await read('order_surveys', 'WHERE order_id = ANY($1::text[]) OR client_id = ANY($2::text[])', [orders, ids]);
   else await read('order_surveys', 'WHERE order_id = ANY($1::text[])', [orders]);
   await read('client_carts', 'WHERE client_id = ANY($1::text[])', [ids]);
@@ -4940,6 +4941,15 @@ async function upsertChanged(database, table, before, current) {
     const prior = before.get(key);
     if (prior && (isDeepStrictEqual(prior, row) || stable(prior) === stable(row))) continue;
     if (table.appendOnly && before.has(key)) throw new Error(`${table.name} rows are append-only`);
+    // The Express price guard requires unrelated JSON fields to stay identical
+    // during repricing. Persist only the derived bonus first in this same
+    // transaction. The guarded upsert and journal must still succeed together.
+    if (table.name === 'orders' && prior?.data.expressOrder?.acceptFlow === 2
+        && prior.supplier_subtotal_minor !== row.supplier_subtotal_minor
+        && row.data.shopLaunchBonus && !isDeepStrictEqual(prior.data.shopLaunchBonus, row.data.shopLaunchBonus)) {
+      await database.query("UPDATE orders SET data=jsonb_set(data, '{shopLaunchBonus}', $2::jsonb) WHERE id=$1",
+        [row.id, row.data.shopLaunchBonus]);
+    }
     const placeholders = table.columns.map((_, index) => `$${index + 1}`).join(", ");
     if (table.appendOnly) {
       await database.query(

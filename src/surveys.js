@@ -1,3 +1,4 @@
+import { ACTIVE_REFUND_STATUSES } from './refund-policy.js';
 import { promotionSettings } from './promotion-settings.js';
 import { foundingTesterEligible, testerOrderFacts, reconcileFoundingTester, publicFoundingTester } from './founding-testers.js';
 import { carriedToOffice } from './operational-model.js';
@@ -22,6 +23,15 @@ export const SURVEY_OPTIONS = Object.freeze({
 });
 const ANSWER_KEYS = ['fulfillmentStars', 'fulfillmentTags', 'easeStars', 'easeTags', 'priceFeeling', 'expectedPriceMinor',
   'directShopComparison', 'priceWorthTags', 'orderAgainAtPrice', 'qualityStars', 'recommendScore', 'improvementNote'];
+// Founding Tester mission credit is independent of whether we should ask
+// for feedback. A refund may also have opened after an invitation was saved.
+function surveyBlocked(store, order) {
+  return Boolean(order.shopFailureRefund)
+    || order.shopFailureEvents?.some(event => !['gridgo', 'client'].includes(event.fault ?? event.kind))
+    || store.issues?.some(issue => issue.orderId === order.id && issue.faultDecision?.status === 'approved'
+      && issue.faultDecision.fault === 'shop')
+    || store.refundRequests?.some(request => request.orderId === order.id && ACTIVE_REFUND_STATUSES.includes(request.status));
+}
 function invitation(store, order) {
   const launch = Date.parse(store.surveyLaunchedAt);
   const failureAt = foundingTesterEligible(store, order.clientId) ? testerOrderFacts(store, order).failureAt : null;
@@ -38,7 +48,7 @@ export function syncSurveys(store, { id, at }) {
   let changed = false;
   const existing = new Set(store.orderSurveys.map(s => s.orderId));
   for (const order of store.orders) {
-    if (existing.has(order.id)) continue;
+    if (existing.has(order.id) || surveyBlocked(store, order)) continue;
     const record = invitation(store, order);
     if (!record || Date.parse(at) < Date.parse(record.openedAt) || Date.parse(at) >= Date.parse(record.expiresAt)) continue;
     store.orderSurveys.push({ ...record, notifiedAt: at, fulfillmentTags: [], easeTags: [], priceWorthTags: [], needsFollowUp: false });
@@ -58,7 +68,9 @@ function rewardNextAt(store, clientId) {
 }
 export function publicSurvey(store, order, at) {
   // Pure reads can show a card before the backfill sweep has queued its notice.
-  const s = store.orderSurveys?.find(s => s.orderId === order.id) || invitation(store, order);
+  const saved = store.orderSurveys?.find(s => s.orderId === order.id);
+  if (!saved?.submittedAt && surveyBlocked(store, order)) return null;
+  const s = saved || invitation(store, order);
   if (!s || Date.parse(at) < Date.parse(s.openedAt)) return null;
   const status = s.submittedAt ? 'submitted' : Date.parse(at) >= Date.parse(s.expiresAt) ? 'expired' : 'open';
   const rewardsAllowed = !isReviewData(order) && !isReviewData(store.users.find(u => u.id === order.clientId));

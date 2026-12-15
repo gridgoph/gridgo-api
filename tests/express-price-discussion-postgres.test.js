@@ -432,3 +432,26 @@ test('fixed price rollout preserves an open discussion and its accepted offer', 
   assert.equal(agreed.body.state, 'awaiting_initial_payment');
   assert.equal((await api('supplier', 'GET', path)).body.order.expressOrder.priceMode, undefined);
 });
+
+test('concurrent acceptance adjusts a persisted listed-price bonus exactly once', { skip }, async t => {
+  const { db, post, orderId, api } = await setup(t, { basePriceMinor: 75, configure(store) {
+    store.settings.shopMoney = { ...store.settings.shopMoney, launchedAt: AT };
+    store.settings.cash = { enabled: true };
+    (store.shopMoneyEvents ||= []).push({ id: 'policy', key: 'policy:supplier:1', kind: 'policy', supplierId: 'supplier',
+      at: AT, data: { counterCashEnabled: true, version: 1 } });
+  } });
+  const offerId = await send(post, { ...offer, printingMinor: 2000 });
+  const read = async () => (await loadStore(db)).shopMoneyLedger.filter(row => row.orderId === orderId && row.kind.startsWith('bonus_'));
+  assert.deepEqual((await read()).map(row => row.owedDeltaMinor), [180]);
+  const agree = () => post('client', 'price-offer/respond', { offerId, decision: 'agree' });
+  const responses = await Promise.all([agree(), agree()]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+  const cash = await post('client', 'pay', { method: 'cash_at_pickup' });
+  assert.equal(cash.status, 200, JSON.stringify(cash.body));
+  assert.deepEqual((await read()).map(row => row.owedDeltaMinor), [180, 220]);
+  const { body } = await api('supplier', 'GET', '/me/shop-money');
+  assert.equal(body.jobs[0].shopPayMinor, 2000);
+  assert.equal(body.jobs[0].bonus.amountMinor, 400);
+  assert.equal(body.balances.owedMinor, 400);
+  assert.deepEqual(Object.values(body.earningsByDay), [400]);
+});

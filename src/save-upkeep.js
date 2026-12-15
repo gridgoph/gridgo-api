@@ -43,9 +43,9 @@ export async function saveUpkeepNeeded(database, at) {
   }
   const domain = await database.query(`SELECT 1 FROM order_change_requests WHERE status IN ('pending','pending_payment')
     UNION ALL SELECT 1 FROM orders WHERE ${activeOrderSql('orders.id')}
-      AND jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array' THEN data->'shopFailureEvents' ELSE '[]'::jsonb END)>0
+      AND data->'shopFailureEvents' @> '[{"fault":"gridgo"}]'::jsonb
       AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=orders.id)
-    UNION ALL SELECT 1 FROM issues WHERE ${activeOrderSql('issues.order_id')} AND data#>>'{faultDecision,status}'='approved'
+    UNION ALL SELECT 1 FROM issues WHERE ${activeOrderSql('issues.order_id')} AND data#>>'{faultDecision,status}'='approved' AND data#>>'{faultDecision,fault}'='gridgo'
       AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=issues.order_id) LIMIT 1`);
   if (!domain.rowCount) return false;
   const probe = await loadSaveUpkeepProbe(database);
