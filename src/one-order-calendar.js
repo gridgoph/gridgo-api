@@ -54,7 +54,9 @@ export function flowChoices(store, job, id, origin = null, dated = true) {
         const readyBy = priced.projection.scheduling.securedReadyBy;
         const priceMinor = priced.payment.totalMinor - priced.quote.deliveryFeeMinor;
         if (!readyBy || priceMinor <= 0) continue;
-        if (!tier) ordinary = { readyBy, shopPayMinor: priced.shopPayMinor };
+        if (!tier) ordinary = { readyBy, shopPayMinor: priced.shopPayMinor,
+          usualProductionDays: listing.turnaroundDays ?? null,
+          usualProductionHours: listing.turnaroundDays == null ? listing.turnaroundHours : null };
         if (tier && (!ordinary || readyBy >= ordinary.readyBy)) continue;
         choices.push({ selection, priced, readyBy, priceMinor, rush: !!tier, ordinary });
       } catch (error) {

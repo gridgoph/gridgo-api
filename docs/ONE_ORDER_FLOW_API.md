@@ -189,10 +189,30 @@ Preserve colour-pricing exclusions. Without a listed price there is no rush
 quote or red day. A shop may propose a price in an open conversation,
 subject to availability and explicit agreement. A message cannot override
 capacity. Snapshot the selected tier, duration and accepted amounts once.
-On a rush request the supplier deal includes the selected `speedTierId`,
-`regularShopPayMinor` and current `shopPayMinor`. Compare `request.usualReadyAt`
-with the requested day. A flat surcharge applies once per line even when
-negotiating the unit rate. Only an actual order enters performance tracking.
+A flat surcharge applies once per line even when negotiating the unit rate.
+Only an actual order enters performance tracking.
+
+### Supplier request card
+
+For `mode:"dated"`, including rush, the supplier's `GET /requests` rows and
+`deal` on detail and reply include the following fields. Keep them off client
+responses. These amounts describe the current shop offer. Payout timing,
+collection and fees stay unchanged.
+
+| Field | Meaning |
+| --- | --- |
+| `regularShopPayMinor` | For rush, the ordinary shop earnings for the same job at send. For standard work, the current shop earnings. |
+| `rushShopPayMinor` | Signed difference from regular earnings, zero for standard work. A negative difference after negotiation is a reduction. |
+| `shopPayMinor` | Current shop earnings in centavos, exactly `regularShopPayMinor + rushShopPayMinor`. |
+| `speedTierId` | Published tier selected for rush. Omitted for standard work. |
+| `usualProductionDays`, `usualProductionHours` | Ordinary listing maximum at send, before queues and closures. Use working days when published, otherwise hours (0.25 means 15 minutes). The unused field is null. Older requests can lack both durations. |
+| `estimatedReadyAt` | The selected printer's estimate shown to the client at send, including the selected speed. |
+| `neededBy` | Agreed client `deal.readyAt` instant, otherwise null. Before agreement the client chooses only the Manila `date`. |
+
+For example, a 60,000 centavo ordinary quote and a 5,000 centavo rush
+difference give 65,000 centavos in shop earnings. For a replacement rate
+compare the two full job amounts. Never add a second surcharge. Detail
+also includes `request.usualReadyAt`, the ordinary completion estimate.
 
 ## Printer map and priorities
 

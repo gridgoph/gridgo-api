@@ -74,6 +74,19 @@ function flowSummary(row) {
     acceptStartsAt: row.acceptStartsAt ?? row.createdAt, acceptBy: row.acceptBy, actionBy };
 }
 
+// Compare the current offer with this listing's ordinary quote at send.
+// Negotiation can take the total below that quote. Keep the signed difference.
+function supplierCard(row, status) {
+  if (!row.oneOrderFlow || row.mode !== 'dated') return {};
+  const regularShopPayMinor = row.rush ? row.regularShopPayMinor : row.shopPayMinor;
+  return {
+    regularShopPayMinor, rushShopPayMinor: row.shopPayMinor - regularShopPayMinor, shopPayMinor: row.shopPayMinor,
+    usualProductionDays: row.usualProductionDays ?? null, usualProductionHours: row.usualProductionHours ?? null,
+    estimatedReadyAt: row.shop?.readyAt ?? null, neededBy: status === 'agreed' ? row.readyAt : null,
+    ...(row.rush ? { speedTierId: row.selection.speedTierId } : {}),
+  };
+}
+
 function deal(row, side, at) {
   const status = statusOf(row, at);
   const agreed = status === 'agreed';
@@ -85,9 +98,7 @@ function deal(row, side, at) {
       ...(side === 'client' && agreed ? { fulfillmentModes: row.fulfillmentModes } : {}) } : {}),
     priceMode: row.fixed ? 'fixed' : 'negotiable', fileChecked: row.fileChecked,
     readyAt: agreed ? row.readyAt : null, agreedMinor: agreed ? row.offerMinor : null, expiresAt: row.expiresAt,
-    ...(side === 'supplier' && row.rush ? { regularShopPayMinor: row.regularShopPayMinor,
-      speedTierId: row.selection.speedTierId } : {}),
-    ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null,
+    ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null, ...supplierCard(row, status),
       currentCounterId: editable(status) ? row.counter?.id ?? null : null } : {}),
     events: row.events.map(({ shopPayMinor, ...event }) => {
       if (side === 'supplier' && shopPayMinor != null) event.shopPayMinor = shopPayMinor;
@@ -240,9 +251,11 @@ function submit(ctx) {
     // closing and do not move with later schedule changes or replies.
     const acceptStartsAt = body.mode === 'now' ? at : selected.card.acceptStartsAt;
     const acceptBy = body.mode === 'now' ? row.expiresAt : plus(acceptStartsAt, 900000);
+    const { ordinary } = selected.choice;
     Object.assign(row, { oneOrderFlow: true, mode: body.mode, excluded: [...excluded],
       acceptStartsAt, acceptBy, expiresAt: acceptBy, rush: selected.card.rush, listingVersion: priced.itemVersion, shop: selected.card,
-      usualReadyAt: selected.choice.ordinary.readyBy, regularShopPayMinor: selected.choice.ordinary.shopPayMinor,
+      usualReadyAt: ordinary.readyBy, regularShopPayMinor: ordinary.shopPayMinor,
+      usualProductionDays: ordinary.usualProductionDays, usualProductionHours: ordinary.usualProductionHours,
       express: body.mode === 'now' ? job.print.express : null, fixed: body.mode === 'now' });
   }
   if (old) {
@@ -567,7 +580,8 @@ export async function routeOrderFlow(args) {
       if (side === 'client') return { status: 200, body: { requests: clientRequests(store, user.id, at, null, one) } };
       if (side !== 'supplier') fail('not_found', 404);
       const requests = store.orderFlowRequests.filter(r => inFlow(r, one) && sameAudience(store, r) && r.supplierId === user.id && active(r, at))
-        .map(r => ({ ...(one ? { ...flowSummary(r), status: r.status } : {}), id: r.id, version: r.version, summary: r.job.service.name, date: r.date, expiresAt: r.expiresAt }));
+        .map(r => ({ ...(one ? { ...flowSummary(r), ...supplierCard(r, r.status), status: r.status } : {}),
+          id: r.id, version: r.version, summary: r.job.service.name, date: r.date, expiresAt: r.expiresAt }));
       return { status: 200, body: { requests } };
     }
     const body = { deal: deal(row, side, at) };

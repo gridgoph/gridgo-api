@@ -873,12 +873,18 @@ test('one flow price cards require explicit agreement and actionable counters', 
   const shop = input => call('supplier', 'POST', shopRequests + '/' + id + '/reply', input);
   const offer = (await shop({ action: 'offer', expectedVersion: 1, fileChecked: true, readyAt, unitMinor: 35000 })).deal;
   assert.equal(offer.status, 'discussing');
+  assert.equal(offer.regularShopPayMinor, 70000);
+  assert.equal(offer.rushShopPayMinor, 0);
+  assert.equal(offer.neededBy, null);
   assert.equal(offer.expiresAt, offer.acceptBy);
   const counter = await call('client', 'POST', requests + '/' + id + '/reply',
     { action: 'counter', expectedVersion: 2, offerId: offer.events[0].id, totalMinor: 80000, date: datedJob.date });
   assert.equal(counter.deal.events[0].status, 'superseded');
   const accepted = await shop({ action: 'accept_counter', expectedVersion: 3, counterId: counter.deal.events[1].id });
   assert.ok(accepted.deal.agreedMinor > 0 && accepted.deal.agreedMinor <= 80000);
+  assert.equal(accepted.deal.regularShopPayMinor, accepted.deal.shopPayMinor);
+  assert.equal(accepted.deal.rushShopPayMinor, 0);
+  assert.equal(accepted.deal.neededBy, readyAt);
   assert.equal((await loadStore(db)).orders.length, 0);
 });
 
@@ -965,6 +971,14 @@ for (const mode of ['now','dated']) test('one flow document pickup uses the corr
   assert.deepEqual(map.pick.reasons, [mode === 'now' ? 'Can print today' : 'Can meet your date']);
   const { path, quote, deal } = await agreedJob(call, { ...documentJob, mode });
   const express = mode === 'now';
+  if (express) assert.equal(deal.usualProductionHours, undefined);
+  else {
+    assert.equal(deal.usualProductionHours, 0.25);
+    assert.equal(deal.usualProductionDays, null);
+    assert.equal(deal.rushShopPayMinor, 0);
+    assert.equal(deal.regularShopPayMinor, deal.shopPayMinor);
+    assert.equal(deal.neededBy, (await call('client', 'GET', path)).deal.readyAt);
+  }
   assert.equal(Date.parse(deal.acceptBy) - Date.parse(AT), express ? 60000 : 900000);
   if (express) assert.equal(Date.parse(deal.expiresAt) - Date.parse(AT), 300000);
   const pickup = await quote('pickup');
@@ -1020,8 +1034,20 @@ test('one flow uses only a published speed and exempts a rush refusal', { skip }
   const { id } = (await call('client', 'POST', requests, await sendBody(call, rushJob), 201)).deal;
   const detail = await call('supplier', 'GET', shopRequests + '/' + id);
   assert.equal(detail.deal.rush, true);
-  assert.equal(detail.deal.regularShopPayMinor, 60000);
-  assert.equal(detail.deal.shopPayMinor, 65000);
+  const client = await call('client', 'GET', requests + '/' + id);
+  const list = (await call('supplier', 'GET', shopRequests)).requests;
+  for (const card of [list.find(r => r.id === id), detail.deal]) {
+    assert.equal(card.regularShopPayMinor, 60000);
+    assert.equal(card.rushShopPayMinor, 5000);
+    assert.equal(card.shopPayMinor, 65000);
+    assert.equal(card.usualProductionDays, 3);
+    assert.equal(card.usualProductionHours, null);
+    assert.equal(card.estimatedReadyAt, client.request.shop.readyAt);
+    assert.equal(card.neededBy, null);
+  }
+  for (const response of [client, await call('client', 'GET', requests)]) {
+    assert.doesNotMatch(JSON.stringify(response), /shopPayMinor|usualProduction/i);
+  }
   assert.ok(detail.request.usualReadyAt.startsWith('2026-10-08'));
   await call('supplier', 'POST', shopRequests + '/' + id + '/reply', { action: 'decline', reason: 'too_rush', expectedVersion: 1 });
   const store = await loadStore(db);
@@ -1030,11 +1056,34 @@ test('one flow uses only a published speed and exempts a rush refusal', { skip }
   assert.equal(expressOfferOutcomes(store, 'supplier', AT).length, 0);
 });
 
+test('one flow supplier card keeps a negotiated rush reduction signed and private', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const { id } = (await call('client', 'POST', requests, await sendBody(call, rushJob), 201)).deal;
+  const { deal } = await call('supplier', 'POST', shopRequests + '/' + id + '/reply', {
+    action: 'offer', unitMinor: 25000, fileChecked: true, readyAt: '2026-10-06T04:00:00.000Z', expectedVersion: 1,
+  });
+  assert.equal(deal.regularShopPayMinor, 60000);
+  assert.equal(deal.rushShopPayMinor, -5000);
+  assert.equal(deal.shopPayMinor, 55000);
+  assert.equal(deal.neededBy, null);
+  const { deal: agreed } = await call('client', 'POST', requests + '/' + id + '/reply',
+    { action: 'accept', offerId: deal.events[0].id, expectedVersion: 2 });
+  assert.doesNotMatch(JSON.stringify(agreed), /shopPayMinor|usualProduction/i);
+  const card = (await call('supplier', 'GET', shopRequests)).requests.find(row => row.id === id);
+  assert.equal(card.neededBy, agreed.readyAt);
+  assert.equal(card.regularShopPayMinor + card.rushShopPayMinor, card.shopPayMinor);
+  assert.equal(card.shopPayMinor, deal.shopPayMinor);
+});
+
 test('one flow locks a replacement rush rate, duration and current price into checkout', { skip }, async t => {
   const { db, call } = await setup(t, enableFlow);
   await publishRush(call, db, { priceMinor: 40000 });
   const { path, quote, deal } = await agreedJob(call, rushJob);
   assert.equal(deal.shopPayMinor, 80000);
+  assert.equal(deal.regularShopPayMinor, 60000);
+  assert.equal(deal.rushShopPayMinor, 20000);
+  assert.equal(deal.neededBy, (await call('client', 'GET', path)).deal.readyAt);
   const pickup = await quote('pickup');
   assert.equal(pickup.payment.totalMinor, 116000);
   await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId, payment: { method: 'qr' } });
