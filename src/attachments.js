@@ -726,7 +726,7 @@ export function markFileReady(file, at) {
 }
 
 export function markFileDeletePending(file, user, at, { store = {}, reason } = {}) {
-  try { assertEarlyFileDeletion(store, file, user, reason); }
+  try { assertEarlyFileDeletion(store, file, user, reason, at); }
   catch (error) { throw new AttachmentError(error.status, error.code, error.message); }
   if (file.state === "deleted" || file.state === "delete_pending") return file;
   if (file.state !== "ready") {

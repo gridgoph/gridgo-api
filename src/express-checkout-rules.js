@@ -158,7 +158,9 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
   for (const order of store.orders || []) {
     const offer = order.shopAcceptance;
     if (!isAcceptFirst(order) || order.reviewData === true || order.removedAt || offer?.supplierId !== supplierId) continue;
-    if (['agreed', 'lowered'].includes(order.expressOrder.priceDiscussion?.status)) continue;
+    // A pre-agreed checkout sent no order offer. Counting only requests
+    // that reached checkout would add successes without the refusals.
+    if (order.expressOrder.agreementSource || ['agreed', 'lowered'].includes(order.expressOrder.priceDiscussion?.status)) continue;
     const assigned = Date.parse(offer.assignedAt);
     if (!(assigned >= since && assigned < until && assigned <= cutoff)) continue;
     let status = offer.status;

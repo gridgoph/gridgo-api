@@ -1286,7 +1286,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null, agreement = null } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1643,6 +1643,12 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     order.state = 'needs_qa';
     order.paymentStatus = 'cash_due';
     order.timeline = [{ at, state: 'needs_qa', by: user.id, note: 'Cash order placed; collection remains due at delivery' }];
+  } else if (agreement && !acceptFirst) {
+    // The agreement creates an unpaid order. The existing initial-payment
+    // route still requires the receipt and reference before review.
+    order.state = 'awaiting_initial_payment';
+    order.payments.initial.status = 'not_submitted';
+    order.timeline = [{ at, state: order.state, by: user.id, note: 'Agreement accepted; awaiting QR payment.' }];
   } else if (zeroCashBoundary) {
     if (!voucher || order.payments.initial.amountMinor !== 0) fail(409, 'voucher_zero_cash_boundary_required', 'Refresh the checkout payment amount.');
   } else if(paymentAfterAcceptance) {
@@ -1730,7 +1736,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
   const limitEntries = [...grouped.values()].flat();
-  applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
+  if (agreement?.bigOrder) {
+    Object.assign(order, { bigOrder: { ...structuredClone(agreement.bigOrder), requestId: agreement.id } });
+  } else applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
   snapshotExpressPriceMode(store, order, limitEntries);
   store.auditLog ||= [];
   store.auditLog.push({
@@ -1739,9 +1747,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     detail: { jobCount: jobs.length, itemSubtotalMinor, ...fee, deliveryFeeMinor: deliveryTotalMinor, totalMinor },
   });
   for (const { item } of [...grouped.values()].flat()) if (isQuoteListing(item)) markQuoteOrdered(store, item, order, { user, at, createId });
-  if (!zeroCashBoundary && !acceptFirst) notifyOpsJobNeedsQa(store, order, { createId, at });
+  if (!zeroCashBoundary && !acceptFirst && (!agreement || cash)) notifyOpsJobNeedsQa(store, order, { createId, at });
   if (!basketId) {
-    if (!zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
+    if (!agreement && !zeroCashBoundary && !cash && !paymentAfterAcceptance) notifyOpsPaymentSubmitted(store, order, { createId, at });
     if (!askPrice) notifyClientReceiptReady(store, order, { createId, at });
   }
   queueOrderInvalidate(store, order, ["orders"]);
@@ -1865,7 +1873,7 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
   notifyAdmins(store, "sample_batch_ordered", "Batch ordered from an approved sample", order, `sample_batch_ordered:${draft.id}`, { createId, at });
 }
 
-export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null } = {}) {
+export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null } = {}) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
@@ -1925,7 +1933,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
   if (groups.length < 2) {
-    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock });
+    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock, agreement });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
     if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, [store.orders.find(o => o.id === result.order.id)], { id: createId, at });
     if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: [result.order.id], amountMinor: plan.voucherDiscountMinor });
@@ -1946,7 +1954,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
         placed.expressOrder.routing.shopsPerRound = 1;
       }
       assertAcceptFirstPayable(store, placed, user, at);
-      beginAcceptFirst(store, placed, { at, createId });
+      beginAcceptFirst(store, placed, { at, createId, agreement });
       result.order = publicMatchedOrder(store, placed);
     }
     return result;

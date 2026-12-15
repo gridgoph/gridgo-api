@@ -153,6 +153,7 @@ export function testOperationsView(store, viewer) {
   const originals = new Map();
   const keep = (key, row) => {
     if (key === 'users') return visible.users.has(row.id);
+    if (key === 'orderFlowRequests') return isReviewData(row);
     if (key === 'orders') return visible.orders.has(row.id);
     if (key === 'refundCommands' && row.response?.body?.changeRequest) {
       return row.actorId === viewer.id && visible.orders.has(row.response.body.changeRequest.orderId);

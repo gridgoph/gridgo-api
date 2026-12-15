@@ -59,7 +59,8 @@ export function reviewReportView(store, include = false) {
   for (const [key, rows] of Object.entries(store)) {
     if (!Array.isArray(rows) || key === 'notifications') continue;
     view[key] = rows.filter(row => !(
-      (['checkoutVisits', 'checkoutExitPrompts'].includes(key) && markedClients.has(row.clientId))
+      (key === 'orderFlowRequests' && isReviewData(row))
+      || (['checkoutVisits', 'checkoutExitPrompts'].includes(key) && markedClients.has(row.clientId))
       || (key === 'orders' ? hidden.has(row.id)
       : hidden.has(row.orderId) || requests.has(row.requestId) || (row.orderIds || row.data?.orderIds)?.some(id => hidden.has(id)))));
   }

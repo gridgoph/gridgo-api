@@ -126,6 +126,7 @@ const TABLES = [
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
+  { name: 'order_flow_requests', keys: ['id'], columns: ['id', 'client_id', 'supplier_id', 'version', 'status', 'offer_minor', 'unit_minor', 'order_id', 'created_at', 'updated_at', 'data'] },
   { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name", "ready_by_close"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
@@ -208,6 +209,7 @@ export function emptyStore() {
     orderSurveys: [],
     ...emptySharingStore(),
     ...emptyQuoteRequestStore(),
+    orderFlowRequests: [],
     checkoutVisits: [],
     checkoutExitPrompts: [],
     supplierInvoices: [],
@@ -316,6 +318,11 @@ function rowsFromStore(store) {
   referralRows(store, rows);
   checkoutExitRows(store, rows);
   quoteRequestRows(store, rows);
+  rows.order_flow_requests = (store.orderFlowRequests || []).map(({ id, clientId, supplierId, version, status,
+    offerMinor, unitMinor, orderId, createdAt, updatedAt, ...data }) => ({
+    id, client_id: clientId, supplier_id: supplierId, version, status, offer_minor: money(offerMinor, 'orderFlow.offerMinor'),
+    unit_minor: money(unitMinor, 'orderFlow.unitMinor'), order_id: orderId ?? null, created_at: createdAt, updated_at: updatedAt, data,
+  }));
   supplierInvoiceRows(store, rows);
   sampleBatchRows(store, rows);
   for (const item of store.seasonWindows || []) rows.season_windows.push({
@@ -4360,6 +4367,11 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   loadReferralRows(store, loaded);
   loadCheckoutExitRows(store, loaded);
   loadQuoteRequestRows(store, loaded);
+  store.orderFlowRequests = (loaded.order_flow_requests || []).map(row => ({
+    ...row.data, id: row.id, clientId: row.client_id, supplierId: row.supplier_id, version: row.version,
+    status: row.status, offerMinor: row.offer_minor, unitMinor: row.unit_minor, orderId: row.order_id,
+    createdAt: row.created_at, updatedAt: row.updated_at,
+  }));
   loadSupplierInvoiceRows(store, loaded);
   loadSampleBatchRows(store, loaded);
   store.surveyLaunchedAt = surveyLaunchedAt;

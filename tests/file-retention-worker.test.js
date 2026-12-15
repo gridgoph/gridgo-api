@@ -177,3 +177,24 @@ for (const type of ['application/pdf', DOCX_CONTENT_TYPE]) test(`derived preview
   assert.ok(!f.objects.has(derived));
   assert.equal(f.store.files[0].state, 'deleted');
 });
+
+test('live category requests block saved-file deletion and retries until the last request ends', async () => {
+  const f = fixture({ enabled: true });
+  const art = f.store.files[0];
+  f.store.orders = [];
+  const client = { id: 'client', role: 'client' };
+  const requests = f.store.orderFlowRequests = ['waiting', 'discussing', 'agreed'].map(status =>
+    ({ id: status, status, expiresAt: '2026-10-05T00:00:00.000Z', input: { fileIds: [art.fileId] } }));
+  art.references = requests.map(r => ({ type: 'order_flow_request', id: r.id, field: 'artwork' }));
+  Object.assign(art, { savedAt: art.createdAt });
+  await assert.rejects(f.worker.deleteEarly(art.fileId, client), { code: 'file_in_use' });
+  Object.assign(f.store.files[0], { state: 'delete_pending', deletionSource: 'saved_file' });
+  assert.equal(await f.worker.finishPending(art.fileId), false);
+  assert.ok(f.objects.has('private/artwork'));
+  f.store.orderFlowRequests[0].status = 'declined';
+  f.store.orderFlowRequests[1].bigOrder = { status: 'closed' };
+  assert.equal(await f.worker.finishPending(art.fileId), false);
+  f.store.orderFlowRequests[2].expiresAt = '2026-10-04T00:00:00.000Z';
+  assert.equal(await f.worker.finishPending(art.fileId), true);
+  assert.ok(!f.objects.has('private/artwork'));
+});

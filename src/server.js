@@ -43,6 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
+import { routeOrderFlow, prepareFlowLinks } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -4484,6 +4485,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
         return send(res, 404, { error: 'not_found' });
       }
       return send(res, 200, heldPaymentList(store, url.searchParams));
+    }
+    const flowResponse = await routeOrderFlow({ req, url, store, user, readBody, now, id, audit,
+      presign: key => objectStorage.presignGet(key) });
+    if (flowResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (flowResponse.mutated) await save(store);
+      if (flowResponse.order) await recordArtworkConsent(database, flowResponse.client, flowResponse.order, await readBody(req));
+      return send(res, flowResponse.status, flowResponse.body);
     }
     const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });
     if (bigOrdersResponse) {
@@ -9806,6 +9815,14 @@ function dispatchDomainMutation(req, res, pathname) {
           }
           // The knock route answers every refusal of its own; this checks links only.
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
+        }
+      }
+      if (req.method === 'POST' && /^\/me\/order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+        const body = await readBody(req);
+        if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
+          const store = await loadReadOnlyStore(database);
+          const auth = await authenticateRequest(req, store, { recordSignIn: false });
+          if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
         }
       }
       if (isArtworkCheckout(req.method, pathname)) {
