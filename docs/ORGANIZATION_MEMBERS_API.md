@@ -70,10 +70,13 @@ expectedVersion, reason }` and the current partner version. The dashboard
 reads `monthlyPerk`, `monthlyBudgetLeftMinor` and cumulative `budgetUsedMinor`.
 The member and officer see the percentage, limit and validity. Only staff
 receive the budget. The existing fixed standard and overrides remain available.
-Saving disabled settings leaves enrollment and fixed perks unchanged. Only
-first-time approvals or list confirmations while the monthly program is live
-start a monthly membership. Existing fixed memberships keep their term limit
-and voucher rules, including on renewal. This release has no automatic cutover.
+Saving disabled settings leaves enrollment and fixed perks unchanged. Enabling
+the monthly program preserves each existing fixed membership's term limit and
+voucher stacking until renewal. While the program is live, new joins by officer
+approval or list confirmation and both individual and bulk renewals start
+monthly terms. Leaving and rejoining in the same school year preserves that
+term's rules and uses. Invite and list previews show the applicable terms.
+Renewal leaves recorded order, invoice, voucher and perk amounts unchanged.
 
 The monthly program takes 10% of the printing subtotal plus gross service fee,
 rounded half up once across the checkout. Fulfillment is excluded. Savings

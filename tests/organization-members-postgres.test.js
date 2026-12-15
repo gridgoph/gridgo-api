@@ -5,7 +5,7 @@ import http from 'node:http';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
-import { apiForTest } from './fixtures/reschedule-http.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { checkoutFixture, liveCheckoutDeadline } from './helpers/promotion-checkout.mjs';
 import { addPartner, addMember, setPerk } from './fixtures/organization-members.js';
 import { AT, id } from './fixtures/reschedule.js';
@@ -61,10 +61,10 @@ async function refused(api, user, method, path, body, status, error) {
   return result.body;
 }
 const inviteToken = async api => (await ok(api, 'org', 'POST', '/me/organization/members/invite', {})).invite.token;
-async function cart(api, store, user = 'client', quantity = 5) {
+async function cart(api, store, user = 'client', quantity = 5, at = Date.now()) {
   const made = await ok(api, user, 'POST', '/me/carts', { fulfillmentMode: 'delivery', defaultDropoff: store.orders[0].dropoff }, 201);
   const path = `/me/carts/${made.cart.id}`;
-  await ok(api, user, 'POST', `${path}/lines`, { catalogItemId: 'item_supplier', quantity, optionIds: [], artworkFileId: user === 'client' ? 'artwork' : `artwork_${user}`, deadline: liveCheckoutDeadline() }, 201);
+  await ok(api, user, 'POST', `${path}/lines`, { catalogItemId: 'item_supplier', quantity, optionIds: [], artworkFileId: user === 'client' ? 'artwork' : `artwork_${user}`, deadline: liveCheckoutDeadline(at) }, 201);
   return path;
 }
 const pay = (reference, extra = {}, proof = 'receipt') => ({ payment: { method: 'qr_manual', reference, proofFileId: proof }, ...extra });
@@ -694,6 +694,73 @@ test('disabled monthly settings preserve fixed offers and later activation leave
     assert.deepEqual([perk.amountMinor, perk.maxOrdersPerTerm, perk.maxOrdersPerMonth], [1000, 5, undefined]);
   }
   assert.equal((await ok(api, 'client', 'GET', await cart(api, store))).cart.clientQuote.memberPerkMinor, 1000);
+  // Rejoining the same school year is not a renewal and cannot reset the allowance.
+  await ok(api, 'member', 'DELETE', '/me/memberships/' + membership.id);
+  assert.equal((await ok(api, 'member', 'POST', '/me/memberships/preview', { token })).invite.perk.amountMinor, 1000);
+  await ok(api, 'org', 'POST', '/me/organization/members/list', { csv: LIST, consent: true }, 201);
+  const [match] = (await ok(api, 'member', 'POST', '/me/memberships/matches', {})).matches;
+  assert.equal(match.perk.amountMinor, 1000);
+  assert.equal((await ok(api, 'member', 'GET', '/me/memberships')).matches[0].perk.amountMinor, 1000);
+  await ok(api, 'member', 'POST', '/me/memberships/matches/' + match.id + '/confirm', {});
+  const [restored] = (await ok(api, 'member', 'GET', '/me/memberships')).memberships;
+  assert.deepEqual([restored.termsCount, restored.perk.maxOrdersPerTerm], [1, 5]);
+});
+
+test('a fixed term keeps voucher stacking until renewal, then only the monthly perk applies and past amounts stay intact', { skip }, async t => {
+  const before = '2027-05-17T01:00:00Z', after = '2027-06-01T01:00:00Z', endsAt = '2027-12-01T00:00:00Z';
+  const { api, db, store } = await setup(t, s => {
+    setPerk(s, null, { endsAt }, AT);
+    addMember(s, 'client', { at: before });
+    for (const key of ['first', 'second']) {
+      s.voucherCampaigns.push({ id: key, name: key, code: key.toUpperCase(), purpose: 'manual', mode: 'assigned',
+        status: 'active', valueMinor: 300, totalLimit: 1, perAccountLimit: 1, endsAt, createdAt: AT, updatedAt: AT });
+      s.vouchers.push({ id: key, campaignId: key, clientId: 'client', status: 'available', valueMinor: 300,
+        issuedAt: before, expiresAt: endsAt, emailAllowed: false, data: {} });
+    }
+  }, { env: domainClockEnv(before) });
+  await ok(api, 'admin', 'PUT', '/ops/organization-partners/org/monthly-perk', {
+    endsAt, enabled: true, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, expectedVersion: 1, reason: 'Start',
+  });
+  const path = await cart(api, store, 'client', 5, before);
+  const { order } = await ok(api, 'client', 'POST', path + '/checkout', pay('fixed'), 201);
+  assert.deepEqual([order.memberPerk.maxOrdersPerTerm, order.memberPerkMinor, order.voucherDiscountMinor], [5, 1000, 300]);
+  const uses = await rows(db, 'member_perk_uses');
+  const invoice = async () => (await db.query('SELECT snapshot FROM order_invoices WHERE order_id = $1', [order.id])).rows[0].snapshot;
+  const originalInvoice = await invoice();
+  const next = await apiForTest(t, domainClockEnv(after));
+  const base = '/me/organization/members';
+  const [expired] = (await ok(next, 'org', 'GET', base + '?status=expired')).members;
+  const { member } = await ok(next, 'org', 'POST', base + '/' + expired.id + '/renew', { expectedVersion: expired.version });
+  assert.deepEqual([member.termsCount, member.perksPerTerm, member.perksPerMonth, member.perksUsed], [2, null, 4, 0]);
+  const draft = await cart(next, store, 'client', 5, after);
+  const quote = async () => (await ok(next, 'client', 'GET', draft)).cart.clientQuote;
+  const monthly = await quote();
+  assert.deepEqual([monthly.memberPerk.rateBps, monthly.memberPerkMinor, monthly.voucherDiscountMinor], [1000, 725, 0]);
+  await ok(next, 'client', 'POST', draft + '/voucher', { voucherId: 'second' });
+  const voucher = await quote();
+  assert.deepEqual([voucher.memberPerkMinor, voucher.voucherDiscountMinor], [0, 300]);
+  const kept = (await ok(next, 'client', 'GET', '/orders/' + order.id)).order;
+  assert.deepEqual([kept.totalMinor, kept.memberPerkMinor, kept.voucherDiscountMinor], [order.totalMinor, 1000, 300]);
+  assert.deepEqual(await rows(db, 'member_perk_uses'), uses);
+  assert.deepEqual(await invoice(), originalInvoice);
+});
+
+test('bulk renewal and a new join both receive live monthly terms', { skip }, async t => {
+  const { api } = await setup(t, s => {
+    setPerk(s, null, PERK, AT);
+    addMember(s, 'member', { at: '2024-08-01T00:00:00Z' });
+  });
+  await ok(api, 'admin', 'PUT', '/ops/organization-partners/org/monthly-perk', {
+    ...PERK, enabled: true, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, expectedVersion: 1, reason: 'Start',
+  });
+  const base = '/me/organization/members';
+  const { membership } = await ok(api, 'client', 'POST', '/me/memberships', { token: await inviteToken(api), source: 'qr' }, 201);
+  await ok(api, 'org', 'POST', base + '/' + membership.id + '/approve', { expectedVersion: 1, memberSince: '2024-08-01' });
+  await ok(api, 'org', 'POST', base + '/renew', { memberIds: ['mem_org_member'] });
+  for (const actor of ['client', 'member']) {
+    const { perk } = (await ok(api, actor, 'GET', '/me/memberships')).memberships[0];
+    assert.deepEqual([perk.rateBps, perk.maxOrdersPerMonth, perk.left, perk.maxOrdersPerTerm], [1000, 4, 4, undefined], actor);
+  }
 });
 
 test('partner migration adds nullable rollout fields and card codes without rewriting historical orders', async () => {
