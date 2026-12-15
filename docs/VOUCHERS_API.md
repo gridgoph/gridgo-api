@@ -221,7 +221,8 @@ A recorded `shopFailureEvents` event, or an **approved** issue decision assignin
 `fault:"shop"|"gridgo"`, counts `placed` and `received` even if the client never
 received the goods. A pending decision does not. Only a GRIDGO failure can open a survey
 without handover, for seven days from the failure (or survey go-live for a
-failure in the preceding 14 days). A shop failure blocks the survey. Any open
+failure in the preceding 14 days). A shop failure blocks the survey unless an
+accepted replacement shop completes the handover. Any open
 refund hides unsubmitted surveys without extending their window. Existing
 submissions and rewards remain intact. The shop-failure refund
 choice does not become client fault merely because the client chose it.

@@ -77,7 +77,8 @@ export function assertAcceptFirstPayable(store, order, client, at) {
   if (order.payments?.initial && paymentSettled(order.payments.initial)) return;
   const options = expressPaymentOptions(store, order, client, at);
   if (!options.methods.some(row => row.available)) {
-    const { qrOpensAt } = expressQrTiming(store.settings, options.amountMinor, at);
+    const qrOpensAt = options.methods.some(m => m.method === 'qr_ph' && m.reason === 'manual_review_closed')
+      ? expressQrTiming(store.settings, options.amountMinor, at).qrOpensAt : null;
     fail(409, 'express_payment_unavailable', undefined, qrOpensAt ? { qrOpensAt } : undefined);
   }
 }

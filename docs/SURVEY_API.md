@@ -32,6 +32,8 @@ Eligible orders have state `delivered`, `issue_window_open`, `completed`, or
 An open refund suppresses new invitations, unsubmitted cards and submissions,
 including Founding Tester surveys. The original window continues to run. A shop
 failure or approved shop fault keeps the survey closed even after the refund.
+When a client accepts a replacement shop and the order is handed over,
+the earlier decline no longer blocks a survey. Its window starts at handover.
 Existing answers, rewards and historical notifications remain intact.
 
 The normal `save()` boundary creates one invitation and durable

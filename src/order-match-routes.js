@@ -950,7 +950,8 @@ export function clientCartQuote(store, cart, lines, at) {
     if (schedule.version === 3) {
       // Accept-first shows the shop's price and the GRIDGO fee separately.
       // Accept-first checkout collects the whole discounted total, including delivery.
-      const qrOpensAt = totalMinor == null ? null : expressQrTiming(store.settings, totalMinor, at).qrOpensAt;
+      const qrOpensAt = totalMinor == null ? null : expressQrTiming(store.settings, totalMinor, at,
+        Boolean(homeProfile(store, lines[0].supplierId))).qrOpensAt;
       const printingMinor = addMinor(subtotals, "quote.printing");
       const fee = serviceFeeMoney(printingMinor, schedule);
       Object.assign(projected, { ...(qrOpensAt ? { qrOpensAt } : {}), printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,

@@ -154,3 +154,26 @@ test('open refunds suppress new and existing invitations and submissions until r
     assert.equal(sync(store), false);
   }
 });
+
+test('accepted replacement opens one survey on delivery, never on the earlier decline', () => {
+  for (const founding of [false, true]) {
+    const store = setup(), order = store.orders[0];
+    if (founding) delete store.settings.foundingTesterLaunchAt;
+    order.shopFailureEvents = [{ fault: 'shop', kind: 'declined', supplierId: 'supplier', at: time(-10) }];
+    order.shopRecovery = { status: 'accepted', originalSupplierId: 'supplier' };
+    order.supplierId = 'replacement';
+    order.state = 'production';
+    delete order.issueWindowOpenedAt;
+    assert.equal(sync(store), false);
+    assert.equal(publicSurvey(store, order, AT), null);
+    order.state = 'issue_window_open';
+    order.issueWindowOpenedAt = AT;
+    assert.equal(sync(store), true);
+    assert.equal(sync(store), false);
+    assert.equal(store.orderSurveys[0].completedAt, AT);
+    assert.equal(publicSurvey(store, order, AT).status, 'open');
+    assert.equal(store.notifications.filter(n => n.type === 'order_survey_available' && n.userId === 'client').length, 1);
+    store.refundRequests.push({ orderId: order.id, status: 'requested' });
+    assert.equal(publicSurvey(store, order, AT), null);
+  }
+});

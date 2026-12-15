@@ -10088,7 +10088,8 @@ async function runLifecycleWork() {
             AND o.data->>'shopFailureRefund' IS NULL
             AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.data->'shopFailureEvents')='array'
               THEN o.data->'shopFailureEvents' ELSE '[]'::jsonb END) e
-              WHERE COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
+              WHERE o.data#>>'{shopRecovery,status}' IS DISTINCT FROM 'accepted'
+                AND COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
             AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.order_id=o.id AND i.data#>>'{faultDecision,status}'='approved'
               AND i.data#>>'{faultDecision,fault}'='shop') LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;

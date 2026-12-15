@@ -23,22 +23,25 @@ export const SURVEY_OPTIONS = Object.freeze({
 });
 const ANSWER_KEYS = ['fulfillmentStars', 'fulfillmentTags', 'easeStars', 'easeTags', 'priceFeeling', 'expectedPriceMinor',
   'directShopComparison', 'priceWorthTags', 'orderAgainAtPrice', 'qualityStars', 'recommendScore', 'improvementNote'];
+const handedOver = order => ['delivered', 'issue_window_open', 'completed', 'payout_released'].includes(order.state);
+const recovered = order => order.shopRecovery?.status === 'accepted' && handedOver(order);
 // Founding Tester mission credit is independent of whether we should ask
 // for feedback. A refund may also have opened after an invitation was saved.
 function surveyBlocked(store, order) {
   return Boolean(order.shopFailureRefund)
-    || order.shopFailureEvents?.some(event => !['gridgo', 'client'].includes(event.fault ?? event.kind))
+    || (!recovered(order) && order.shopFailureEvents?.some(event => !['gridgo', 'client'].includes(event.fault ?? event.kind)))
     || store.issues?.some(issue => issue.orderId === order.id && issue.faultDecision?.status === 'approved'
       && issue.faultDecision.fault === 'shop')
     || store.refundRequests?.some(request => request.orderId === order.id && ACTIVE_REFUND_STATUSES.includes(request.status));
 }
 function invitation(store, order) {
   const launch = Date.parse(store.surveyLaunchedAt);
-  const failureAt = foundingTesterEligible(store, order.clientId) ? testerOrderFacts(store, order).failureAt : null;
+  // A successful replacement starts its survey window at the actual handover.
+  const failureAt = !recovered(order) && foundingTesterEligible(store, order.clientId) ? testerOrderFacts(store, order).failureAt : null;
   const completedAt = failureAt || order.issueWindowOpenedAt || order.timeline?.find(e => e.state === 'delivered')?.at;
   const completed = Date.parse(completedAt);
   if (!Number.isFinite(launch) || !Number.isFinite(completed) || completed < launch - 14 * DAY
-    || (!failureAt && !['delivered', 'issue_window_open', 'completed', 'payout_released'].includes(order.state))) return null;
+    || (!failureAt && !handedOver(order))) return null;
   const opened = Math.max(launch, completed);
   return { orderId: order.id, clientId: order.clientId, completedAt, openedAt: iso(opened), expiresAt: iso(opened + 7 * DAY),
     fulfillmentKind: carriedToOffice(order) || order.fulfillmentMode !== 'delivery' ? 'pickup' : 'delivery' };
