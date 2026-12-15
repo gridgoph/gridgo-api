@@ -25,7 +25,9 @@ import { expressLinePrice, expressPoint } from './express-orders.js';
 import { expressPaymentMethods } from './express-shop-facts.js';
 import { expressCheckoutFeeSchedule, expressPaymentOptions } from './express-checkout-rules.js';
 import { serviceFeeMoney } from './service-fee.js';
-import { quoteRequestFulfillment, createExpressDraft, lockCartFeeSchedules, clientCartQuote } from './order-match-routes.js';
+import { sumMinor } from './refund-policy.js';
+import { availableVouchers } from './vouchers.js';
+import { quoteRequestFulfillment, createExpressDraft, lockCartFeeSchedules, clientCartQuote, cartLineSubtotal, cartVoucherPlan } from './order-match-routes.js';
 
 export function fail(code, status = 409) {
   throw Object.assign(new Error(code), { code, status });
@@ -268,7 +270,42 @@ export function priceJob(store, ctx, selection, id) {
   const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: print.express ? totalMinor : quote.downpaymentMinor,
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
-  return { cart, lines, catalogOptions, card, payment, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
+  return { cart, lines, catalogOptions, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+}
+
+// A regular category request has one option and one line. Search whole
+// centavos per unit against checkout's group total, including delivery and
+// client discounts. Only the private option copy changes between probes.
+export function counterPrice(store, job, selection, ceiling, id) {
+  const { cart, lines, itemId } = priceJob(store, job, selection, id);
+  const item = job.listings.find(r => r.item.id === itemId).item;
+  const option = { ...store.catalogOptions.find(o => o.id === lines[0].optionIds[0]) };
+  const scratch = { ...store, catalogOptions: store.catalogOptions.map(o => o.id === option.id ? option : o) };
+  // Only a voucher covering the full order can discount shop principal.
+  const funding = availableVouchers(store, cart.clientId, job.at, cart.id)
+    .reduce((max, v) => v.data?.coversOrderTotal ? Math.max(max, v.valueMinor) : max, 0);
+  let low = 1n, high = BigInt(ceiling) + BigInt(funding), best = null;
+  if (high > BigInt(Number.MAX_SAFE_INTEGER)) high = BigInt(Number.MAX_SAFE_INTEGER);
+  while (low <= high) {
+    const mid = (low + high) / 2n;
+    option.priceModifierMinor = Number(mid) - item.basePriceMinor;
+    let total;
+    try {
+      total = cartVoucherPlan(scratch, cart, lines, job.at)?.groups[0].totalMinor;
+    } catch (error) {
+      // An oversized probe can overflow the group charge before discount.
+      if (!['invalid_money', 'invalid_refund_amount'].includes(error.code)) throw error;
+    }
+    if (total != null && total <= ceiling) {
+      if (total > 0) best = Number(mid);
+      low = mid + 1n;
+    } else high = mid - 1n;
+  }
+  if (best == null) return null;
+  const priced = priceJob(store, job, { ...selection, unitMinor: best }, id);
+  if (priced.payment.totalMinor > ceiling || !priced.payment.methods.length) return null;
+  return { unitMinor: best, priced };
 }
 
 export function shopQuotes(store, ctx, origin, id) {

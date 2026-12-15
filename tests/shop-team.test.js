@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { staffRouteAllowed, supplierShopActor, assertStaffFile, claimShopInvite, inviteHash, routeShopTeam } from '../src/shop-team.js';
 import { fixture, AT, id, audit } from './fixtures/reschedule.js';
+import { publicOrderFor } from '../src/operational-model.js';
+import { notifyRequest } from '../src/order-flow-notices.js';
+import { notificationVisible } from '../src/notifications.js';
 import { staffOrderProjection } from '../src/shop-staff-order.js';
 import { identityHasMembership } from '../src/authorization-context.js';
 
@@ -151,4 +154,32 @@ test('role QR rejects requested owner grants and claim-side roles or PINs withou
     assert.equal(store.shopInvites.find(i=>i.id===issued.body.invite.id).claimedAt,undefined);
   }
   assert.equal(qrClaim(store,issued.body.token).member.role,'staff');
+});
+
+test('staff and managers see only the held flag for a held payment', () => {
+  const store = fixture();
+  const placed = store.orders[0];
+  placed.heldPaymentVersion = 1;
+  for (const shopRole of ['staff', 'manager']) {
+    const view = publicOrderFor(placed, { id: 'supplier', role: 'supplier', shopRole }, store);
+    assert.deepEqual(view.heldPayment, { status: 'held' });
+    assert.equal(view.payments, undefined);
+  }
+  const order = { heldPayment: { status: 'held', amountMinor: 4000, releasedBy: null } };
+  assert.deepEqual(staffOrderProjection(order).heldPayment, { status: 'held' });
+  assert.equal(staffOrderProjection({ heldPayment: { status: 'released' } }).heldPayment, undefined);
+  assert.equal(staffOrderProjection({}).heldPayment, undefined);
+});
+
+test('request alerts follow active shop owners, excluding work-only and removed members', () => {
+  const store = fixture();
+  store.shopMemberships = ['other', 'supplier', 'replacement'].map(userId =>
+    ({ shopId: 'supplier', userId, role: userId === 'supplier' ? 'staff' : 'owner', status: userId === 'replacement' ? 'removed' : 'active' }));
+  notifyRequest({ store, at: AT, id, side: 'client' }, { id: 'request', supplierId: 'supplier', clientId: 'client' }, 'request');
+  const notices = store.notifications.filter(n => n.orderFlowRequestId === 'request');
+  assert.deepEqual(notices.map(n => n.userId), ['other']);
+  assert.equal(notificationVisible(store, notices[0], 'other', 'supplier', { shopId: 'supplier' }), true);
+  assert.equal(notificationVisible(store, notices[0], 'other', 'supplier', { shopId: 'replacement' }), false);
+  store.shopMemberships[0].status = 'removed';
+  assert.equal(notificationVisible(store, notices[0], 'other', 'supplier'), false);
 });

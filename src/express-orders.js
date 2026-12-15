@@ -310,6 +310,11 @@ export function expressEvent(store,order,state,{at,id,actorId=null,actorRole=act
   order.updatedAt=at;
   (order.expressOrder.events||=[]).push({state,at,supplierId:order.supplierId});
   (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole,action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
+  // The parties already received the request agreement when Pay opened.
+  if (state === 'accepted' && order.expressOrder.agreementSource) {
+    queueOrderInvalidate(store,order,['orders','jobs']);
+    return;
+  }
   for(const recipient of [{userId:order.clientId,role:'client'},{userId:order.supplierId,role:'supplier'},...privilegedAdminMemberships(store)].filter(r=>!order.groupOrder||r.userId!==order.clientId)) {
     (store.notifications||=[]).push({id:id('ntf'),at,userId:recipient.userId,appRole:recipient.role,type:'express_order',orderId:order.id,title:'Express order update',body:`Your Express order is ${state.replaceAll('_',' ')}.`,read:false});
   }

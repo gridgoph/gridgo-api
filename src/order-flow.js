@@ -5,8 +5,8 @@ import { bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
-import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
-import { catalogue, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
+import { notifyRequest } from './order-flow-notices.js';
+import { catalogue, counterPrice, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
 import { checkoutBasket, checkedArtworkRequest, expressConfirmation, withClientCatalog } from './order-match-routes.js';
 import { orderFlowStatus as statusOf, activeOrderFlowRequest as active } from './order-flow-status.js';
 import { quoteValidityDays } from './quote-requests.js';
@@ -65,7 +65,10 @@ function deal(row, side, at) {
     id: row.id, version: row.version, supplierId: row.supplierId, status: status === 'ordered' ? 'agreed' : status,
     priceMode: row.fixed ? 'fixed' : 'negotiable', fileChecked: row.fileChecked,
     readyAt: agreed ? row.readyAt : null, agreedMinor: agreed ? row.offerMinor : null, expiresAt: row.expiresAt,
-    events: row.events.map(event => {
+    ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null,
+      currentCounterId: editable(status) ? row.counter?.id ?? null : null } : {}),
+    events: row.events.map(({ shopPayMinor, ...event }) => {
+      if (side === 'supplier' && shopPayMinor != null) event.shopPayMinor = shopPayMinor;
       if (event.kind !== 'message') return { ...event, ...(!editable(status) && event.status === 'open' ? { status: 'superseded' } : {}) };
       const { from, ...rest } = event;
       return { ...rest, mine: from === side };
@@ -73,6 +76,15 @@ function deal(row, side, at) {
     ...(agreed && side === 'client' ? { payment: row.payment } : {}),
     ...(row.orderId ? { orderId: row.orderId } : {}),
   };
+}
+
+function clientRequests(store, clientId, at, category = null) {
+  return store.orderFlowRequests.filter(r => r.clientId === clientId && (!category || r.category === category)
+    && visible(store, r) && active(r, at)).map(r => ({
+      id: r.id, version: r.version, categoryCode: r.category, summary: r.job.service.name + ' · ' + r.units,
+      status: r.status, expiresAt: r.expiresAt,
+      actionBy: r.status === 'agreed' || r.events.some(e => e.status === 'open') ? 'client' : r.bigOrder ? 'admin' : 'supplier',
+    }));
 }
 
 function scoped(ctx, requestId) {
@@ -84,20 +96,36 @@ function scoped(ctx, requestId) {
 }
 
 function changed(ctx, row, action) {
-  const { at, store, user, audit, id, side } = ctx;
+  const { at, store, user, audit } = ctx;
   row.updatedAt = at;
   row.version++;
   audit(store, { actor: user, action: 'order_flow.' + action, entityType: 'order_flow_request', entityId: row.id,
     orderId: row.orderId ?? null, detail: { version: row.version, status: row.status, offerMinor: row.offerMinor ?? null } });
-  const recipients = [...privilegedAdminMemberships(store)];
-  if (side !== 'client') recipients.push({ userId: row.clientId, role: 'client' });
-  if (side !== 'supplier' && row.supplierId) recipients.push({ userId: row.supplierId, role: 'supplier' });
-  for (const { userId, role } of recipients) {
-    store.notifications.push({ id: id('ntf'), at, userId, appRole: role, read: false, orderFlowRequestId: row.id,
-      type: row.bigOrder && action === 'request' ? 'ops_big_order_queued' : 'order_flow_update',
-      title: 'Print request updated', body: 'Open the request to see the latest details.' });
+  notifyRequest(ctx, row, action);
+}
+
+// Reads derive expiry immediately. The lifecycle worker persists the terminal
+// state with its notices under the same mutation lock as replies and checkout.
+export async function orderFlowExpiryDue(db, at) {
+  const result = await db.query(`SELECT 1 FROM order_flow_requests r, platform_settings p
+    WHERE p.singleton AND p.settings#>>'{newOrderFlow,enabled}' = 'true'
+      AND (r.supplier_id IS NOT NULL OR p.settings#>>'{bigOrders,enabled}' = 'true')
+      AND r.status IN ('waiting', 'discussing', 'agreed')
+      AND (r.data->>'expiresAt')::timestamptz <= $1 LIMIT 1`, [at]);
+  return result.rowCount > 0;
+}
+
+export function expireOrderFlowRequests(store, { at, id, audit }) {
+  if (!enabled(store)) return false;
+  let mutated = false;
+  for (const row of store.orderFlowRequests) {
+    if (!visible(store, row) || row.status === 'expired' || statusOf(row, at) !== 'expired') continue;
+    row.status = 'expired';
+    supersede(row);
+    changed({ at, store, user: null, audit, id }, row, 'expired');
+    mutated = true;
   }
-  queueInvalidate(store, { resource: 'notifications', userIds: recipients.map(r => r.userId) });
+  return mutated;
 }
 
 function expectVersion(row, body, at) {
@@ -145,7 +173,7 @@ function submit(ctx) {
     expiresAt: plus(at, fixed ? shopMoneySettings(store.settings).acceptanceSeconds * 1000 : quoteValidityDays(store.settings) * 86400000),
     ...(old ? { replaces: old.id } : {}),
     ...(admin ? { bigOrder: newBigOrder(job.limit.triggers, at) } : {}),
-    ...(priced ? { original: facts(priced) } : {}),
+    ...(priced ? { original: facts(priced), shopPayMinor: priced.shopPayMinor } : {}),
   };
   if (old) {
     old.replacedBy = row.id;
@@ -168,6 +196,7 @@ function facts(priced) {
 }
 
 function supersede(row) {
+  delete row.counter;
   for (const event of row.events) if (event.status === 'open') event.status = 'superseded';
 }
 
@@ -188,7 +217,7 @@ function offer(ctx, row) {
   if (fixed && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
   supersede(row);
-  Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor,
+  Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
     readyAt: fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
     schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
   if (row.express) {
@@ -202,7 +231,7 @@ function offer(ctx, row) {
   } else {
     row.status = 'discussing';
     row.events.push({ id: id('offer'), kind: body.action === 'schedule' ? 'schedule' : 'price',
-      totalMinor: row.offerMinor, readyAt: row.readyAt, status: 'open', note: specialInstructions(body.note),
+      totalMinor: row.offerMinor, shopPayMinor: row.shopPayMinor, readyAt: row.readyAt, status: 'open', note: specialInstructions(body.note),
       ...(row.bigOrder ? { deliveryAddress: row.payment.deliveryAddress, pickup: row.payment.pickup } : {}) });
   }
 }
@@ -211,6 +240,7 @@ function binding(ctx, row) {
   const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, schedule: row.schedule, unitMinor: row.unitMinor,
     readyAt: row.fixed ? null : row.readyAt }, ctx.id);
   if (!row.fileChecked || facts(priced) !== row.binding || !priced.payment.methods.length ||
+      (row.shopPayMinor != null && row.shopPayMinor !== priced.shopPayMinor) ||
       (row.fixed && day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (row.express) {
     priced.cart.id = row.preview.cartId;
@@ -223,6 +253,43 @@ function binding(ctx, row) {
     priced.payment.expressConfirmation = confirmation;
   }
   return priced;
+}
+
+function counter(ctx, row) {
+  const { at, id, body, store } = ctx;
+  if (!positive(body.totalMinor)) fail('invalid_counter', 400);
+  const proposal = date(body.date, at);
+  supersede(row);
+  const event = { id: id('msg'), kind: 'message', from: 'client', sentAt: at, counterMinor: body.totalMinor,
+    date: proposal, text: 'Counter · PHP ' + String(BigInt(body.totalMinor) / 100n) + '.' + String(body.totalMinor % 100).padStart(2, '0') + ' · ' + proposal };
+  row.events.push(event);
+  if (row.bigOrder) return;
+  // The client chooses a Manila day, keeping the offered local time.
+  const clock = plus(row.readyAt, 8 * 3600000).slice(11, -1);
+  const readyAt = new Date(proposal + 'T' + clock + '+08:00').toISOString();
+  if (Date.parse(readyAt) <= Date.parse(at)) return;
+  try {
+    const selection = { ...row.selection, schedule: row.schedule, readyAt };
+    const result = counterPrice(store, recheck(ctx, row), selection, body.totalMinor, id);
+    if (!result) return;
+    const { priced, unitMinor } = result;
+    Object.assign(event, { readyAt, shopPayMinor: priced.shopPayMinor });
+    row.counter = { id: event.id, terms: { readyAt, unitMinor, shopPayMinor: priced.shopPayMinor,
+      offerMinor: priced.payment.totalMinor, binding: facts(priced) } };
+  } catch (error) {
+    // An unfillable budget or date can still be discussed, as before.
+    if (![400, 409].includes(error.status)) throw error;
+  }
+}
+
+function acceptCounter(ctx, row) {
+  const { counter, fileChecked } = row;
+  if (!counter || counter.id !== ctx.body.counterId) fail('counter_not_current');
+  if (!fileChecked) fail('file_review_required');
+  const { terms } = counter;
+  const { payment } = binding(ctx, { ...row, ...terms });
+  supersede(row);
+  Object.assign(row, terms, { status: 'agreed', payment });
 }
 
 function reply(ctx, row) {
@@ -240,15 +307,10 @@ function reply(ctx, row) {
       event.status = 'accepted';
       row.status = 'agreed';
       if (row.express) row.expiresAt = plus(at, EXPRESS_PAY_WINDOW_MS);
-    } else if (action === 'counter') {
-      if (!positive(body.totalMinor)) fail('invalid_counter', 400);
-      const proposal = date(body.date, at);
-      supersede(row);
-      // A client counter is never an actionable offer, including on resume.
-      row.events.push({ id: id('msg'), kind: 'message', from: side, sentAt: at, counterMinor: body.totalMinor,
-        date: proposal, text: 'Counter · PHP ' + String(BigInt(body.totalMinor) / 100n) + '.' + String(body.totalMinor % 100).padStart(2, '0') + ' · ' + proposal });
-    } else fail('invalid_reply', 400);
-  } else if (action === 'decline') {
+    } else if (action === 'counter') counter(ctx, row);
+    else fail('invalid_reply', 400);
+  } else if (side === 'supplier' && action === 'accept_counter') acceptCounter(ctx, row);
+  else if (action === 'decline') {
     row.status = 'declined';
     supersede(row);
     if (row.bigOrder) Object.assign(row.bigOrder, { status: 'closed', updatedAt: at, version: row.bigOrder.version + 1 });
@@ -273,6 +335,7 @@ function checkout(ctx, row) {
   checked.headers = req.headers;
   const input = row.express ? { looksRight: body.looksRight, expressConfirmation: body.expressConfirmation }
     : method === 'cash' ? { payment: { method } } : {};
+  if (row.express && method === 'cash') input.expressPickupPin = 'on_my_way';
   if (body.approval) Object.assign(input, { approval: { ...body.approval, expectedCartVersion: cart.version } });
   // Checkout writes to the real store. Limit the negotiated option to this
   // call even if the surrounding catalogue already is the approved view.
@@ -285,7 +348,8 @@ function checkout(ctx, row) {
     store.catalogOptions = original;
   }
   const order = store.orders.find(o => o.id === result.order.id);
-  if (order.totalMinor !== row.offerMinor || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
+  if (order.totalMinor !== row.offerMinor || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
+      || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');
   if (row.express) {
     order.expressOrder.priceMode = row.fixed ? 'fixed' : 'discussion';
@@ -343,6 +407,7 @@ export async function routeOrderFlow(args) {
   const row = requestId && scoped(ctx, requestId);
   if (read && route === 'requests' && !action) {
     if (!row) {
+      if (side === 'client') return { status: 200, body: { requests: clientRequests(store, user.id, at) } };
       if (side !== 'supplier') fail('not_found', 404);
       const requests = store.orderFlowRequests.filter(r => r.supplierId === user.id && active(r, at))
         .map(r => ({ id: r.id, version: r.version, summary: r.job.service.name, date: r.date, expiresAt: r.expiresAt }));
@@ -356,7 +421,7 @@ export async function routeOrderFlow(args) {
           const file = store.files.find(f => f.fileId === art.file.fileId && f.ownerId === row.clientId && f.purpose === 'artwork'
             && f.state === 'ready' && !f.deletedAt && !f.deleteRequestedAt && !f.savedFileDeletionRequestedAt && f.artworkCheck?.status === 'passed');
           if (!file) fail('file_not_ready');
-          art.file.downloadUrl = await presign(file.objectKey);
+          art.file.downloadUrl = (await presign(file.objectKey)).url;
         }
       } else if (side !== 'client') { job.files = []; job.links = []; }
       if (side === 'client') {
@@ -387,8 +452,7 @@ export async function routeOrderFlow(args) {
       const category = url.searchParams.get('categoryCode');
       if (!category) fail('category_required', 400);
       const services = catalogue(store, ctx.client, at, category).map(r => r.print);
-      const requests = store.orderFlowRequests.filter(r => r.clientId === user.id && r.category === category && visible(store, r) && active(r, at))
-        .map(r => ({ id: r.id, summary: r.job.service.name + ' · ' + r.units }));
+      const requests = clientRequests(store, user.id, at, category);
       return { status: 200, body: { services, requests } };
     }
     if (route === 'shops' && !requestId && record(ctx.body)) {

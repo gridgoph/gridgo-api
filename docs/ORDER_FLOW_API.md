@@ -19,11 +19,22 @@ Reread before proceeding. Versions are per request, separate from queue versions
 
 All paths in this section start with `/me/order-flow`.
 
+- `GET /requests` returns all this client's open requests in one call.
+  Declined, expired, replaced and checked-out requests are excluded. Admin
+  intake also requires the big orders switch.
+
+  ```json
+  {"requests":[{"id":"ofr_a","version":2,"categoryCode":"marketing_collateral","summary":"Flyers · 200","status":"discussing","actionBy":"client","expiresAt":"2026-12-22T04:00:00.000Z"}]}
+  ```
+
+  Status is `waiting`, `discussing` or `agreed`. The `client` answers an open
+  offer or pays an agreement. Otherwise `supplier` or `admin` acts next.
+  A message leaves the turn unchanged. Use `expiresAt` for the countdown.
 - `GET /services?categoryCode=…` returns `{ services, requests }`. Rates are
   anonymous fee-inclusive minima per full pricing unit. A service without a
   public table is Soon. Use the control keys and option IDs as returned.
-  The `box` control represents a complete filled table combination. Each
-  request summary contains an ID and a description.
+  The `box` control represents a complete filled table combination. Request
+  summaries have the same fields as above, filtered by category.
 - `POST /shops` accepts `{ serviceId, fileIds, artworkLinks, specs, quantity, origin }`.
   Use pieces for packs, copies for Documents and Plans. An uploaded file is
   required. Origin is a coordinate pair or null. The distance fallback is
@@ -48,7 +59,8 @@ All paths in this section start with `/me/order-flow`.
 - `POST /requests/:id/reply` takes `expectedVersion` with `action: "message"`
   and `text`, `action: "accept"` and `offerId`, or `action: "counter"` with
   `offerId`, `totalMinor` and `date`. A counter supersedes the current offer.
-  It is a proposal in the conversation and cannot authorize a payment.
+  The shop can accept it directly. The client must still check out the
+  agreement. Read the final total from `deal.payment`.
 - `POST /requests/:id/checkout` takes `expectedVersion` and
   `payment: { method: "qr" | "cash" }` and returns `{ orderId, express }`.
   Only the owning client can check out a current, checked agreement once.
@@ -65,7 +77,9 @@ use the existing `GET /ops/big-orders` list, filters and pagination. An intake
 row has `requestId`, `requestVersion` and null `orderId`. Pass the request ID
 to the existing queue detail, assign, notes and status routes. Read the deal
 at `GET /ops/order-flow/requests/:id`. Authorized recipients can read signed
-files and links while the request is live. Customer contact information and
+files and links while the request is live. Each
+`request.job.files[].file.downloadUrl` is a signed URL string. Fetch a fresh
+detail before opening it. Client resume omits the link. Customer contact information and
 internal coordination notes stay in the Admin queue. List and detail return
 `orderState: "expired"` when the deal expires. The queue's coordination
 status remains independent.
@@ -93,10 +107,53 @@ Normal Express takes only the listed price. The shop sends `action: "accept"`
 with file review during the configured acceptance window. The existing Express
 Pay window starts then. Big Express uses the Admin conversation and starts Pay
 on the client's acceptance. Other requests use the platform quote validity.
-Checkout of an agreed Express request sends the acceptance update once.
+The acceptance update goes out when Pay opens.
 It creates no second offer and contributes no new offer to shop rankings.
 
+### Shop pay and counters
+
+Only the supplier deal includes `shopPayMinor`, the shop subtotal in centavos
+at the listed price, then at the last offer or agreement. Price, schedule and
+priced counter events each carry their own `shopPayMinor`. A missing amount
+means unavailable. The supplier does not receive the client's fee breakdown,
+perks or memberships. Existing request permissions still apply.
+
+On a regular shop request the client counter is a maximum total. The server
+keeps the previous offer's Manila time on the proposed date. It finds the
+highest whole-centavo unit rate within the budget using checkout quantities,
+fees, fulfillment and discounts. Rounding across packs can leave a few
+centavos unused. The counter stays a message with `counterMinor` and `date`.
+An actionable counter also shows `readyAt` and its ID matches
+`deal.currentCounterId`. Unfillable proposals and Admin discussions remain
+messages only. An intervening offer or schedule supersedes a counter.
+
+Send the current ID to `POST /supplier/order-flow/requests/:id/reply`.
+
+```json
+{"action":"accept_counter","expectedVersion":3,"counterId":"msg_b"}
+```
+
+The server rechecks the file review, availability, destination and price
+before returning an agreed deal. Retry the same body with the same key.
+Another writer, an old version, a superseded counter or changed terms returns
+409. Refresh before trying again.
+
+### Alerts
+
+Inbox entries use `order_flow_update` and `orderFlowRequestId`. Big order
+intake keeps `ops_big_order_queued`. The push points to the inbox by
+`notificationId`. Shop owners get new requests (including the Express answer
+window), counters and client acceptance. GRIDGO handles Admin requests
+instead, with replies going to the assigned operator. Clients get offers
+with the total, declines and a ready-to-pay notice. Messages go to the other
+side. Both sides learn about expiry once, on the next lifecycle pass.
+Checking files and checking out do not repeat the request alert.
+
 ## Payment handoff and client integration
+
+Checkout records the agreed `readyAt` as both the shop deadline `readyBy`
+and client promise `promiseBy`, including Admin orders. Subsequent approved
+schedule changes and recovery still update the effective dates.
 
 Regular QR checkout creates an unpaid order. Submit payment through the
 existing initial installment route. Operations artwork review remains required.
@@ -110,3 +167,12 @@ Express Pay route for QR receipts. Express cash is counter cash only and
 requires any configured file replacement acknowledgment. The client must
 support those fields, approval evidence when required and pending-preview
 retries before rollout. The server never supplies consent on the client's behalf.
+
+Express cash pickup automatically uses [the pickup PIN](EXPRESS_API.md#on-my-way-and-pickup-pin).
+Once ready the client posts to `/orders/:id/express/on-my-way`. The shop
+posts the six-digit `code` and `cashReceived: true` together to
+`/orders/:id/express/pickup`. QR and existing order handovers are unchanged.
+
+Independently of category ordering, staff and manager order views include
+`heldPayment: { "status": "held" }` only while GRIDGO holds payment. This
+adds no amounts or release details. The owner view is unchanged.

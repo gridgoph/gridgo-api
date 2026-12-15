@@ -165,7 +165,7 @@ export function snapshotExpressPriceMode(store, order, entries) {
   express.priceMode = compareProductLimits(store, entries).isBigOrder ? "discussion" : "fixed";
 }
 
-function notifyAdmins(store, { type, title, body, orderId = null, at, id }) {
+function notifyAdmins(store, { type, title, body, orderId = null, orderFlowRequestId = null, at, id }) {
   const admins = privilegedAdminMemberships(store);
   store.notifications ||= [];
   for (const admin of admins) {
@@ -178,6 +178,7 @@ function notifyAdmins(store, { type, title, body, orderId = null, at, id }) {
       title,
       body,
       ...(orderId ? { orderId } : {}),
+      ...(orderFlowRequestId ? { orderFlowRequestId } : {}),
       read: false,
     });
   }
@@ -614,6 +615,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
           ? `Order ${order.invoiceNumber || order.id} was assigned for Admin handling.`
           : `Order ${order.invoiceNumber || order.id} was returned to the unassigned big order queue.`,
         orderId: order.request ? null : order.id,
+        orderFlowRequestId: order.request?.id,
         at,
         id,
       });
@@ -655,6 +657,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
         title: "Big order note added",
         body: `Admin updated coordination notes on big order ${order.invoiceNumber || order.id}.`,
         orderId: order.request ? null : order.id,
+        orderFlowRequestId: order.request?.id,
         at,
         id,
       });
@@ -719,6 +722,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
         title: "Big order status updated",
         body: `Big order ${order.invoiceNumber || order.id} moved from ${previousStatus} to ${nextStatus}.`,
         orderId: order.request ? null : order.id,
+        orderFlowRequestId: order.request?.id,
         at,
         id,
       });

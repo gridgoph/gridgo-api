@@ -136,6 +136,7 @@ export function publicNotification(notification, order) {
   }
   if (notification.approvalCaseId) item.approvalCaseId = notification.approvalCaseId;
   if (notification.quoteRequestId) item.quoteRequestId = notification.quoteRequestId;
+  if (notification.orderFlowRequestId) Object.assign(item, { orderFlowRequestId: notification.orderFlowRequestId });
   if (notification.catalogItemId) item.catalogItemId = notification.catalogItemId;
   if (order?.title) item.orderTitle = order.title;
   if (order?.state) {
@@ -551,7 +552,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
     if (!legacySuperSeesOps) return false;
   }
   if (requiredRole && !(requiredRole === 'supplier' ? hasSupplierAppAccess(store, userId) : hasRole(store,userId,requiredRole)) && !(requiredRole==='ops_admin'&&hasRole(store,userId,'super_admin'))) return false;
-  if (notification.type === 'shop_invite_claimed' && requiredRole === 'supplier'
+  if ((notification.type === 'shop_invite_claimed' || (notification.type === 'order_flow_update' && notification.shopId)) && requiredRole === 'supplier'
     && ((shopId && shopId !== notification.shopId) || !(store.shopMemberships || []).some(member =>
       member.userId === userId && member.shopId === notification.shopId && member.role === 'owner' && member.status === 'active'))) return false;
   if (notification.audienceRoles && !(role ? notification.audienceRoles.includes(role) && hasRole(store,userId,role) : notification.audienceRoles.some(r=>hasRole(store,userId,r)))) return false;

@@ -10,7 +10,11 @@ import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { prepareFlowLinks, routeOrderFlow } from '../src/order-flow.js';
-import { fixture, AT, actors, id as createId } from './fixtures/reschedule.js';
+import { addMember, addPartner } from './fixtures/organization-members.js';
+import { routeExpressOrders } from '../src/express-routes.js';
+import { onTimeRate } from '../src/order-match.js';
+import { publicOrderFor } from '../src/operational-model.js';
+import { fixture, AT, actors, id as createId, call as reschedule, audit } from './fixtures/reschedule.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { defaultAcceptedFileFormats } from '../src/reference-data.js';
@@ -57,7 +61,7 @@ async function setup(t, configure = null) {
     minimumOrder: { pieces: 150 }, prices: [{ optionKey: 'a6.one_side', priceMinor: 30000 }] });
   const client = (path, body, status, key) => call('client', body ? 'POST' : 'GET', base + path, body, status, key);
   const reply = (user, id, body, status) => call(user, 'POST', '/' + (user === 'client' ? 'me' : user) + '/order-flow/requests/' + id + '/reply', body, status);
-  return { db, call, client, reply, add };
+  return { db, call, client, reply, add, api };
 }
 
 test('off is unavailable, then services and quotes use approved boxes, whole packs, owned artwork and server prices', { skip }, async t => {
@@ -67,6 +71,7 @@ test('off is unavailable, then services and quotes use approved boxes, whole pac
   assert.deepEqual(settings.newOrderFlow, { enabled: false });
   await client(path, null, 404);
   await client('/requests', submission, 404);
+  await client('/requests', null, 404);
   await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Exercise category orders', newOrderFlow: { enabled: true } });
   const { services } = await client(path);
   const flyer = services.find(s => s.serviceId === job.serviceId);
@@ -107,7 +112,8 @@ test('only current parties can revise, negotiate and check out once at a confirm
   const inbox = await call('supplier', 'GET', '/supplier/order-flow/requests');
   assert.deepEqual(inbox.requests.map(r => r.id), [id]);
   const detail = await call('supplier', 'GET', '/supplier/order-flow' + path);
-  assert.ok(detail.request.job.files[0].file.downloadUrl);
+  assert.match(detail.request.job.files[0].file.downloadUrl, /^https?:.*X-Amz-Signature=/);
+  assert.equal(resumed.request.job.files[0].file.downloadUrl, undefined);
   const msg = await reply('client', id, { action: 'message', text: 'Call 09123456789', expectedVersion: 1 });
   assert.equal(msg.deal.events[0].text, 'Call [masked]');
   await reply('supplier', id, { action: 'offer', expectedVersion: 2, readyAt }, 409);
@@ -116,6 +122,7 @@ test('only current parties can revise, negotiate and check out once at a confirm
   assert.equal(offer.totalMinor, 58000);
   const counter = { action: 'counter', expectedVersion: 4, totalMinor: 1, date: submission.date, offerId: offer.id };
   await reply('client', id, counter);
+  assert.equal((await call('supplier', 'GET', '/supplier/order-flow' + path)).deal.currentCounterId, null);
   await reply('client', id, counter, 409);
   await reply('client', id, { action: 'accept', expectedVersion: 5, offerId: offer.id }, 409);
   const schedule = (await reply('supplier', id, { action: 'schedule', expectedVersion: 5, readyAt })).deal.events.at(-1);
@@ -136,6 +143,20 @@ test('only current parties can revise, negotiate and check out once at a confirm
   assert.equal(placed.payments.initial.status, 'not_submitted');
   assert.equal(placed.fileCheck.status, 'pending');
   assert.equal(placed.payoutPlanVersion, 2);
+  assert.equal(placed.promiseBy, readyAt);
+  assert.equal(placed.readyBy, readyAt);
+  assert.equal(placed.scheduling.readyBy, readyAt);
+  assert.deepEqual(onTimeRate({ ...store, orders: [{ ...placed, readyAt }] }, 'supplier'), { count: 1, rate: 1 });
+  const pathForChange = '/orders/' + placed.id + '/reschedule-request';
+  placed.state = 'production';
+  placed.fileCheck.status = 'passed';
+  const nextReady = '2026-10-15T06:00:00.000Z';
+  await reschedule(store, 'supplier', '', { reason: 'Equipment repair', proposedReadyBy: nextReady }, { path: pathForChange });
+  assert.equal(placed.rescheduleRequest.originalReadyBy, readyAt);
+  await reschedule(store, 'client', 'answer', { requestId: placed.rescheduleRequest.id, answer: 'accept' }, { path: pathForChange + '/answer' });
+  assert.equal(publicOrderFor(placed, actors.supplier, store).promisedDate, nextReady);
+  assert.equal(publicOrderFor(placed, actors.client, store).promiseBy, nextReady);
+  assert.equal(publicOrderFor(placed, actors.client, store).scheduling.readyBy, nextReady);
   assert.equal((await client('/shops', job)).shops[0].price.totalMinor, 87000);
 });
 
@@ -175,7 +196,13 @@ test('inclusive Admin intake uses the existing queue and transfers assignment an
   assert.equal(after.items[0].orderId, order.orderId);
   const store = await loadStore(db);
   assert.equal(store.orders[0].bigOrder.notes[0].note, 'staff only');
+  assert.equal(store.orders[0].promiseBy, readyAt);
+  assert.equal(store.orders[0].readyBy, readyAt);
   assert.equal(store.orders[0].bigOrder.requestId, id);
+  assert.ok(store.notifications.some(n => n.type === 'ops_big_order_assigned' && n.orderFlowRequestId === id));
+  assert.ok(store.notifications.some(n => n.type === 'ops_big_order_note' && n.orderFlowRequestId === id));
+  const acceptedBy = store.notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Offer accepted');
+  assert.deepEqual(acceptedBy.map(n => n.userId), ['ops']);
 });
 
 test('normal Express is fixed, counts detected pages, and opens the existing accept-first payment window', { skip }, async t => {
@@ -189,12 +216,17 @@ test('normal Express is fixed, counts detected pages, and opens the existing acc
   await reply('supplier', id, { expectedVersion: 1, action: 'offer', unitMinor: 500, readyAt }, 409);
   const accepted = await reply('supplier', id, { expectedVersion: 1, action: 'accept', fileChecked: true });
   assert.equal(accepted.deal.status, 'agreed');
+  assert.equal(accepted.deal.shopPayMinor, 2400);
   const pay = { expectedVersion: 2, payment: { method: 'qr' } };
   await client('/requests/' + id + '/checkout', pay, 409);
   const { payment } = (await client('/requests/' + id)).deal;
   const order = await client('/requests/' + id + '/checkout', { ...pay, looksRight: true, expressConfirmation: payment.expressConfirmation });
   assert.equal(order.express, true);
-  const placed = (await loadStore(db)).orders[0];
+  const store = await loadStore(db);
+  const placed = store.orders[0];
+  assert.deepEqual(store.notifications.filter(n => n.orderFlowRequestId === id).map(n => n.title).sort(),
+    ['New Express request', 'Ready to pay']);
+  assert.ok(!store.notifications.some(n => n.type === 'express_order' && n.body.includes('accepted')));
   assert.equal(placed.state, 'awaiting_initial_payment');
   assert.equal(placed.expressOrder.priceMode, 'fixed');
   assert.equal(placed.serviceFeeSchedule.version, 3);
@@ -379,7 +411,8 @@ test('measured A4 quotes and checkout use the prepared page tiers on that listin
     const { shops } = await client('/shops', body);
     assert.equal(shops.length, 1);
     const { id } = (await client('/requests', body, 201)).deal;
-    await reply('supplier', id, { action: 'accept', expectedVersion: 1, fileChecked: true });
+    const answer = await reply('supplier', id, { action: 'accept', expectedVersion: 1, fileChecked: true });
+    assert.equal(answer.deal.shopPayMinor, subtotal);
     const { payment } = (await client('/requests/' + id)).deal;
     assert.equal(payment.totalMinor, shops[0].price.totalMinor);
     const order = await client('/requests/' + id + '/checkout', { expectedVersion: 2, looksRight: true,
@@ -456,6 +489,24 @@ test('counter cash replay preserves the real shop response and Pay window withou
   assert.equal(store.auditLog.find(a => a.action === 'express.accepted').actorRole, 'supplier');
   assert.ok(!store.notifications.some(n => n.type === 'shop_express_offer'));
   assert.deepEqual(expressOfferOutcomes(store, 'supplier', later(121)), []);
+  assert.equal(order.expressOrder.handoverVersion, 2);
+  assert.equal(order.expressOrder.pickupCode, undefined);
+  assert.equal(order.promiseBy, request.readyAt);
+  order.state = 'ready_for_dispatch';
+  const express = (user, action, body) => routeExpressOrders({ req: { method: 'POST' },
+    url: new URL('/orders/' + order.id + '/express/' + action, 'http://test'), store, user, database: db,
+    now: () => later(600), id: createId, audit: () => {}, readBody: async () => body });
+  const { body } = await express(actors.client, 'on-my-way', {});
+  assert.ok('expressOrder' in body && 'pickupPin' in body.expressOrder);
+  const code = body.expressOrder.pickupPin;
+  assert.match(code, /^\d{6}$/);
+  await assert.rejects(express(actors.supplier, 'pickup', { code }), { code: 'express_cash_confirmation_required' });
+  assert.equal(order.state, 'ready_for_dispatch');
+  assert.equal(order.payments.initial.status, 'not_submitted');
+  await express(actors.supplier, 'pickup', { code, cashReceived: true });
+  assert.equal(order.payments.initial.confirmationSource, 'counter_cash');
+  assert.equal(order.expressOrder.pickupHandover.cashReceived, true);
+  assert.equal(store.shopMoneyEvents.filter(e => e.key === 'counter:' + order.id).length, 1);
 });
 
 test('Admin intake protects saved artwork until expiry and projects the same status on every read', { skip }, async t => {
@@ -464,10 +515,156 @@ test('Admin intake protects saved artwork until expiry and projects the same sta
     date: submission.date, quantity: 1000 }, 201)).deal;
   assert.equal((await call('client', 'DELETE', '/me/files/art', null, 409)).error, 'file_in_use');
   const detail = '/ops/order-flow/requests/' + id;
-  assert.ok((await call('ops', 'GET', detail)).request.job.files[0].file.downloadUrl);
+  assert.match((await call('ops', 'GET', detail)).request.job.files[0].file.downloadUrl, /^https?:.*X-Amz-Signature=/);
   await db.query("UPDATE order_flow_requests SET data=jsonb_set(data,'{expiresAt}',to_jsonb($1::text)) WHERE id=$2", [AT, id]);
   assert.equal((await call('ops', 'GET', detail)).deal.status, 'expired');
   assert.equal((await call('ops', 'GET', '/ops/big-orders')).items[0].orderState, 'expired');
   assert.equal((await call('ops', 'GET', '/ops/big-orders/' + id)).bigOrder.orderState, 'expired');
   assert.equal((await call('client', 'DELETE', '/me/files/art')).file.state, 'deleted');
+});
+
+test('client open list tracks the next actor across categories and hides closed and foreign requests', { skip }, async t => {
+  const { call, client, reply, add } = await setup(t);
+  await add(documentTable);
+  const { id, expiresAt } = (await client('/requests', submission, 201)).deal;
+  const list = async () => (await client('/requests')).requests;
+  const summary = { id, status: 'waiting', actionBy: 'supplier', summary: 'Flyers · 200',
+    version: 1, categoryCode: 'marketing_collateral', expiresAt };
+  assert.deepEqual(await list(), [summary]);
+  assert.deepEqual((await client('/services?categoryCode=marketing_collateral')).requests, [summary]);
+  assert.deepEqual((await call('other', 'GET', base + '/requests')).requests, []);
+  const fixed = (await client('/requests', documents, 201)).deal;
+  const big = (await client('/requests', { ...job, quantity: 1000, target: 'admin', need: 'Event', date: submission.date }, 201)).deal;
+  assert.equal((await list()).length, 3);
+  assert.equal((await list()).find(r => r.id === big.id).actionBy, 'admin');
+  await reply('supplier', fixed.id, { action: 'decline', expectedVersion: 1 });
+  const offer = (await reply('supplier', id, { action: 'offer', fileChecked: true, readyAt, expectedVersion: 1 })).deal.events[0];
+  await reply('client', id, { action: 'message', text: 'Thanks', expectedVersion: 2 });
+  assert.deepEqual((await list()).find(r => r.id === id), { ...summary, version: 3, status: 'discussing', actionBy: 'client' });
+  await reply('client', id, { action: 'accept', expectedVersion: 3, offerId: offer.id });
+  assert.deepEqual((await list()).find(r => r.id === id), { ...summary, version: 4, status: 'agreed', actionBy: 'client' });
+  await client('/requests/' + id + '/checkout', { expectedVersion: 4, payment: { method: 'qr' } });
+  assert.deepEqual((await list()).map(r => r.id), [big.id]);
+});
+
+test('a counter is quoted with the perk and whole packs, accepted once under concurrent writes and checked out unchanged', { skip }, async t => {
+  const { db, call, client, reply, api } = await setup(t, store => {
+    const partner = { at: AT, orgId: 'org' };
+    addPartner(store, { ...partner, perk: {} });
+    addMember(store, 'client', partner);
+  });
+  const { id } = (await client('/requests', submission, 201)).deal;
+  const path = '/supplier/order-flow/requests/' + id;
+  const read = async () => (await call('supplier', 'GET', path)).deal;
+  assert.equal((await read()).shopPayMinor, 60000);
+  const offer = (await reply('supplier', id, { action: 'offer', fileChecked: true, readyAt, unitMinor: 35000, expectedVersion: 1 })).deal.events[0];
+  assert.equal(offer.shopPayMinor, 70000);
+  assert.equal(offer.totalMinor, 100500);
+  const counter = (await reply('client', id, { action: 'counter', expectedVersion: 2, totalMinor: 57001,
+    offerId: offer.id, date: '2026-10-15' })).deal;
+  assert.doesNotMatch(JSON.stringify(counter), /shopPayMinor|currentCounterId|unitMinor|binding/);
+  const shop = await read();
+  assert.doesNotMatch(JSON.stringify(shop), /payment|discount|membership|memberPerk|serviceFee|Sample Guild|unitMinor|binding/i);
+  assert.equal(shop.events.at(-1).shopPayMinor, 40000);
+  assert.equal(shop.events.at(-1).readyAt, '2026-10-15T06:00:00.000Z');
+  assert.equal(shop.currentCounterId, counter.events.at(-1).id);
+  assert.equal((await client('/requests')).requests[0].actionBy, 'supplier');
+  const accept = { action: 'accept_counter', counterId: shop.currentCounterId, expectedVersion: 3 };
+  await reply('supplier', id, { ...accept, expectedVersion: 2 }, 409);
+  await reply('supplier', id, { ...accept, counterId: offer.id }, 409);
+  await reply('client', id, accept, 409);
+  await call('replacement', 'POST', path + '/reply', accept, 404);
+  const keys = ['tap-one', 'tap-two'];
+  const results = await Promise.all(keys.map(key => api('supplier', 'POST', path + '/reply', accept, { key })));
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const winner = results.findIndex(r => r.status === 200);
+  const agreed = results[winner].body.deal;
+  assert.deepEqual((await call('supplier', 'POST', path + '/reply', accept, 200, keys[winner])).deal, agreed);
+  assert.equal(agreed.status, 'agreed');
+  assert.equal(agreed.currentCounterId, null);
+  assert.equal(agreed.shopPayMinor, 40000);
+  assert.equal(agreed.agreedMinor, 57000);
+  assert.equal((await client('/requests/' + id)).deal.payment.totalMinor, 57000);
+  await client('/requests/' + id + '/checkout', { expectedVersion: 4, payment: { method: 'qr' } });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].totalMinor, 57000);
+  assert.equal(store.orders[0].supplierSubtotalMinor, 40000);
+  assert.equal(store.orders[0].promiseBy, shop.events.at(-1).readyAt);
+  assert.equal(store.notifications.filter(n => n.orderFlowRequestId === id && n.userId === 'client').length, 2);
+});
+
+test('request notices reach the other side with the request ID, amount and Express window', { skip }, async t => {
+  const { db, client, reply, call, add } = await setup(t);
+  await add(documentTable);
+  const inbox = async (user, id) => (await call(user, 'GET', '/notifications')).notifications.filter(n => n.orderFlowRequestId === id);
+  const { id } = (await client('/requests', submission, 201)).deal;
+  assert.deepEqual((await inbox('supplier', id)).map(n => n.title), ['New print request']);
+  const offer = (await reply('supplier', id, { action: 'offer', readyAt, expectedVersion: 1, fileChecked: true, unitMinor: 35000 })).deal.events[0];
+  const [notice] = await inbox('client', id);
+  assert.equal(notice.body, 'Fixture shop offers ₱1,015.00.');
+  await reply('client', id, { action: 'counter', expectedVersion: 2, date: submission.date, totalMinor: 58000, offerId: offer.id });
+  assert.ok((await inbox('supplier', id)).some(n => n.title === 'Client counter' && n.body.includes('₱580.00')));
+  const revised = (await reply('supplier', id, { action: 'schedule', readyAt, expectedVersion: 3 })).deal.events.at(-1);
+  await reply('client', id, { action: 'accept', expectedVersion: 4, offerId: revised.id });
+  assert.equal((await inbox('supplier', id)).filter(n => n.title === 'Offer accepted').length, 1);
+  assert.equal((await inbox('client', id)).filter(n => n.title === 'Ready to pay').length, 1);
+  const fixed = (await client('/requests', documents, 201)).deal;
+  const [urgent] = await inbox('supplier', fixed.id);
+  assert.equal(urgent.title, 'New Express request');
+  assert.equal(urgent.body, 'Answer in 60 seconds.');
+  await reply('supplier', fixed.id, { action: 'decline', expectedVersion: 1 });
+  assert.equal((await inbox('client', fixed.id))[0].title, 'Your request was declined');
+  const big = (await client('/requests', { ...job, target: 'admin', need: 'Event', quantity: 1000, date: submission.date }, 201)).deal;
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId);
+  assert.deepEqual(notices.filter(n => n.appRole.endsWith('admin')).map(n => n.orderFlowRequestId), [big.id, big.id]);
+  assert.deepEqual(notices.filter(n => n.orderFlowRequestId === big.id).map(n => n.type), ['ops_big_order_queued', 'ops_big_order_queued']);
+});
+
+test('expired requests send one durable notice per party even across multiple lifecycle passes', { skip }, async t => {
+  const { db, client } = await setup(t);
+  const { id, expiresAt } = (await client('/requests', submission, 201)).deal;
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
+  const store = await loadStore(db);
+  const sweep = at => expireOrderFlowRequests(store, { at, id: createId, audit });
+  assert.equal(await orderFlowExpiryDue(db, AT), false);
+  assert.equal(await orderFlowExpiryDue(db, expiresAt), true);
+  store.settings.newOrderFlow.enabled = false;
+  assert.equal(sweep(expiresAt), false);
+  store.settings.newOrderFlow.enabled = true;
+  assert.equal(sweep(AT), false);
+  assert.equal(sweep(expiresAt), true);
+  assert.equal(sweep(expiresAt), false);
+  await db.transaction(() => saveStore(db, store));
+  assert.equal(await orderFlowExpiryDue(db, expiresAt), false);
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Print request expired');
+  assert.deepEqual(notices.map(n => n.userId).sort(), ['client', 'supplier']);
+  assert.deepEqual((await client('/requests')).requests, []);
+});
+
+test('delivery counters use bracket fees and cannot survive a destination change or a new offer', { skip }, async t => {
+  const { db, client, reply, call } = await setup(t, s => {
+    s.clientAddresses.push({ id: 'dest', clientId: 'client', label: 'Work', addressLine: 'Address one',
+      point: { lat: 7.07, lng: 125.6 }, createdAt: AT, updatedAt: AT });
+  });
+  const { id } = (await client('/requests', { ...submission, addressId: 'dest' }, 201)).deal;
+  const offer = (await reply('supplier', id, { action: 'offer', expectedVersion: 1, readyAt, fileChecked: true })).deal.events[0];
+  const delivery = offer.totalMinor - 87000;
+  assert.ok(delivery > 0);
+  // 2 packs at 120,000, plus 90,000 + 10,000 in progressive fees and delivery.
+  const counter = (await reply('client', id, { action: 'counter', expectedVersion: 2, offerId: offer.id,
+    totalMinor: 340000 + delivery, date: submission.date })).deal.events.at(-1);
+  const path = '/supplier/order-flow/requests/' + id;
+  const read = async () => (await call('supplier', 'GET', path)).deal;
+  assert.equal((await read()).events.at(-1).shopPayMinor, 240000);
+  const accept = { action: 'accept_counter', counterId: counter.id, expectedVersion: 3 };
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.clientAddresses.find(a => a.id === 'dest').addressLine = 'Address two';
+    await saveStore(db, store);
+  });
+  assert.equal((await reply('supplier', id, accept, 409)).error, 'order_flow_changed');
+  await reply('supplier', id, { action: 'offer', expectedVersion: 3, readyAt });
+  assert.equal((await read()).currentCounterId, null);
+  assert.equal((await reply('supplier', id, { ...accept, expectedVersion: 4 }, 409)).error, 'counter_not_current');
+  assert.equal((await read()).status, 'discussing');
 });

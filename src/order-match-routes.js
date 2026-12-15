@@ -518,7 +518,7 @@ function syncDocumentPages(store, item, line, body, { required = false, previous
  * Null when the listing has gone: a line whose listing was withdrawn has no
  * price, and showing the last one it had is showing a price nobody will honour.
  */
-function cartLineSubtotal(store, line) {
+export function cartLineSubtotal(store, line) {
   const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
   // A line on an option the listing no longer offers has no price, whatever
   // its snapshot says (an Express draft, a sample or a held batch included):
@@ -1538,13 +1538,15 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
   order.distanceZone = job.deliveryDistanceMeters == null ? null
     : distanceZoneForDistance(job.deliveryDistanceMeters, store.settings);
-  // The shop's own date, which it is held to. Never shown to the client.
-  order.readyBy = projection.readyBy;
-  // The client promise, which equals the shop finish on accept-first Express.
-  order.promiseBy = projection.promiseBy;
+  // A category agreement sets both clocks after the feasibility check.
+  // Reschedules and recovery still move the effective order dates normally.
+  order.readyBy = agreement?.readyAt ?? projection.readyBy;
+  order.promiseBy = agreement?.readyAt ?? projection.promiseBy;
   // Compatibility tag: new orders never use the retired Express override.
   order.express = projection.express === true;
-  order.scheduling = structuredClone(projection.scheduling);
+  const scheduling = structuredClone(projection.scheduling);
+  if (agreement) Object.assign(scheduling, { source: 'agreement', readyBy: agreement.readyAt });
+  order.scheduling = scheduling;
   order.reviewSchedule = structuredClone(projection.review);
   if (order.expressOrder && projection.nightWindow) order.expressOrder.nightWindow = structuredClone(projection.nightWindow);
   if (projection.scheduling.tightDeadline) {
