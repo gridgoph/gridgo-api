@@ -165,7 +165,7 @@ test('delivery and cheaper-shop adjustment refunds preserve unpaid principal in 
  }
 });
 test('fulfilled refund pays the retained launch bonus after the agreed shop remainder',async()=>{
- const s=setup({amount:100000,bonus:true});syncShopMoney(s,ctx);const o=s.orders[0];
+ const s=setup({amount:90000,bonus:true});syncShopMoney(s,ctx);reprice(s,100000);const o=s.orders[0];
  o.state='completed';o.payoutMilestones.forEach(m=>m.status='superseded');
  s.refundSettlements.push({id:'terminal',orderId:'order',sequence:1,disposition:'fulfilled_with_refund',shopEntitlementMinor:50000});
  s.refundSupplierPayouts.push({id:'remainder',orderId:'order',settlementId:'terminal',supplierId:'supplier',status:'released',amountMinor:50000,releasedAt:AT,reference:'REMAINDER'});
@@ -271,4 +271,85 @@ test('a report prevents a reserved debt offset and permits evidence of an earlie
       assert.equal(order.payoutMilestones[0].releasedAt, AT);
     }
   }
+});
+
+function reprice(store, amount) {
+ const order=store.orders[0];
+ order.supplierSubtotalMinor=order.supplierPlatformPayoutMinor=amount;
+ order.payments.initial.amountMinor=order.paymentAllocations[0].amountMinor=amount;
+ order.payoutMilestones[0].amountMinor=amount;
+ syncShopMoney(store,ctx);
+}
+
+test('accepted shop pay before or after the award gives the same bonus, including counter cash',async()=>{
+ for(const early of [false,true]) {
+  const s=setup({amount:900,bonus:true}),o=s.orders[0];
+  if(early)syncShopMoney(s,ctx);
+  const original=structuredClone(s.shopMoneyLedger?.[0]);
+  reprice(s,2000);
+  o.clientPayment={methods:['counter_cash']};
+  o.supplierPlatformPayoutMinor=0;
+  recordCounterCash(s,o,{amountMinor:2500,reason:'Collected'},ctx);
+  assert.equal(o.shopLaunchBonus.amountMinor,400);
+  assert.equal(shopMoneyBalances(s,'supplier',AT).owedMinor,400);
+  assert.equal(syncShopMoney(s,ctx),false);
+  if(early)assert.deepEqual(s.shopMoneyLedger[0],original);
+  const {body}=await call(s,'/me/shop-money',{},actors.supplier,AT,'GET');
+  assert.equal(body.jobs[0].bonus.amountMinor,400);
+  assert.deepEqual(Object.values(body.earningsByDay),[400]);
+  assert.deepEqual(s.shopMoneyLedger.filter(e=>e.kind==='bonus_adjustment').map(e=>e.owedDeltaMinor),early?[220]:[]);
+  assert.deepEqual(body.history.filter(e=>e.kind==='bonus_award').map(e=>e.owedDeltaMinor),early?[180,220]:[400]);
+  assert.equal(rowFor(runShopSettlement(s,ctx)).availableMinor,400);
+ }
+});
+
+test('price decreases use the original rate and cap, and cancellation or rematch voids the net award once',()=>{
+ for(const cancel of [true,false]) {
+  const s=setup({amount:2000,bonus:true}),o=s.orders[0];
+  syncShopMoney(s,ctx);
+  Object.assign(s.settings.shopMoney,{bonusRateBps:5000,bonusDays:0,bonusCapMinor:10});
+  reprice(s,903);
+  assert.equal(o.shopLaunchBonus.amountMinor,181);
+  assert.equal(shopMoneyBalances(s,'supplier',AT).owedMinor,1084);
+  if(cancel)o.state='cancelled';else o.supplierId='replacement';
+  syncShopMoney(s,ctx);
+  assert.equal(syncShopMoney(s,ctx),false);
+  assert.equal(s.shopMoneyLedger.find(e=>e.kind==='bonus_void').owedDeltaMinor,-181);
+  if(cancel)assert.equal(o.shopLaunchBonus.amountMinor,0);
+  assert.equal(shopMoneyBalances(s,'supplier',AT).owedMinor,0);
+ }
+});
+
+test('adjustments share the lifetime cap without repricing siblings, legacy awards or late orders',()=>{
+ const s=setup({amount:100000,bonus:true});
+ const second=structuredClone(s.orders[0]);second.id='second';s.orders.push(second);
+ syncShopMoney(s,ctx);
+ reprice(s,200000);
+ assert.deepEqual(s.orders.map(o=>o.shopLaunchBonus.amountMinor),[30000,20000]);
+ const third=structuredClone(second);third.id='third';s.orders.push(third);
+ syncShopMoney(s,ctx);assert.equal(third.shopLaunchBonus.amountMinor,0);
+ const legacy=setup({amount:900,bonus:true});syncShopMoney(legacy,ctx);
+ delete legacy.shopMoneyLedger.find(e=>e.kind==='bonus_award').data.shopPayMinor;
+ reprice(legacy,2000);assert.equal(legacy.orders[0].shopLaunchBonus.amountMinor,180);
+ const late=setup({bonus:true});late.shopMoneyEvents=[{supplierId:'supplier',kind:'first_order',data:{startedAt:'2026-11-16T00:00:00.000Z'}}];
+ syncShopMoney(late,ctx);reprice(late,40000);
+ assert.equal(late.orders[0].shopLaunchBonus.amountMinor,0);
+});
+
+test('an adjusted bonus is reserved, confirmed and frozen at the same centavo amount',async()=>{
+ const s=setup({amount:20000,bonus:true}),o=s.orders[0];
+ syncShopMoney(s,ctx);reprice(s,30003);receipt(s);
+ const run=runShopSettlement(s,ctx);
+ o.supplierPlatformPayoutMinor=25000;syncShopMoney(s,ctx);
+ assert.equal(o.shopLaunchBonus.amountMinor,6001);
+ const transfer=(await call(s,`/ops/shop-money/runs/${run.id}/shops/supplier/prepare`)).body.transfer;
+ assert.equal(transfer.data.netAmountMinor,36004);
+ o.supplierPlatformPayoutMinor=40000;syncShopMoney(s,ctx);
+ assert.equal(o.shopLaunchBonus.amountMinor,6001);
+ await call(s,`/ops/shop-money/transfers/${transfer.id}/confirm`,{amountMinor:36004,reference:'BONUS-ADJUSTED',
+  receiptFileId:'receipt',fundsSentConfirmed:true,paidAt:AT,reason:'Bank verified'});
+ o.supplierPlatformPayoutMinor=10000;syncShopMoney(s,ctx);
+ assert.equal(o.shopLaunchBonus.amountMinor,6001);
+ assert.equal(shopMoneyBalances(s,'supplier',AT).owedMinor,0);
+ assert.equal(shopMoneyBalances(s,'supplier',AT).paidMinor,36004);
 });

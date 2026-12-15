@@ -24,7 +24,7 @@ import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
-  expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
 import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
@@ -77,7 +77,8 @@ export function assertAcceptFirstPayable(store, order, client, at) {
   if (order.payments?.initial && paymentSettled(order.payments.initial)) return;
   const options = expressPaymentOptions(store, order, client, at);
   if (!options.methods.some(row => row.available)) {
-    fail(409, 'express_payment_unavailable');
+    const { qrOpensAt } = expressQrTiming(store.settings, options.amountMinor, at);
+    fail(409, 'express_payment_unavailable', undefined, qrOpensAt ? { qrOpensAt } : undefined);
   }
 }
 

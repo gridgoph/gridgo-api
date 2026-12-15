@@ -90,12 +90,28 @@ export function expressCheckoutFeeSchedule(settings) {
   return expressFeeSchedule({ minimumMinor: rules.feeMinimumMinor, rateBps: rules.feeRateBps, roundTotalUpToMinor: rules.roundTotalUpTo50Centavos ? 50 : 1 });
 }
 
-/** Asia/Manila has no daylight saving: UTC+8 all year. */
-export function manualReviewOpen(settings, at) {
-  const rules = expressCheckoutSettings(settings);
-  const local = new Date(Date.parse(at) + 8 * 3600000);
+// Manual QR review has its own daily Manila window, independent of
+// shop and artwork-review calendars. Manila is UTC+8 year round.
+function nextManualReview(rules, at) {
+  const offset = 8 * 3600000;
+  const local = new Date(Date.parse(at) + offset);
   const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
-  return minute >= minutesOf(rules.manualQrReviewOpens) && minute < minutesOf(rules.manualQrReviewCloses);
+  const opens = minutesOf(rules.manualQrReviewOpens);
+  const closes = minutesOf(rules.manualQrReviewCloses);
+  if (minute >= opens && minute < closes) return null;
+  if (minute >= closes) local.setUTCDate(local.getUTCDate() + 1);
+  local.setUTCHours(0, opens, 0, 0);
+  return new Date(local.getTime() - offset).toISOString();
+}
+
+export function manualReviewOpen(settings, at) {
+  return nextManualReview(expressCheckoutSettings(settings), at) === null;
+}
+
+export function expressQrTiming(settings, amountMinor, at) {
+  const rules = expressCheckoutSettings(settings);
+  const instant = rules.paymentConfirmation === 'gateway' || amountMinor <= rules.manualQrInstantMaxMinor;
+  return { instant, qrOpensAt: instant ? null : nextManualReview(rules, at) };
 }
 
 export const isAcceptFirst = order => order?.orderType === 'express' && order.expressOrder?.acceptFlow === 2;
@@ -133,10 +149,9 @@ export function expressPaymentOptions(store, order, client, at) {
           : client?.accountType !== 'individual' ? 'cash_individual_only'
             : !(amountMinor < cash.limitMinor) ? 'cash_limit_exceeded'
               : amountMinor <= 0 ? 'cash_payment_not_required' : null;
-  const instant = rules.paymentConfirmation === 'gateway' || amountMinor <= rules.manualQrInstantMaxMinor;
-  const reviewOpen = manualReviewOpen(store.settings, at);
+  const { instant, qrOpensAt } = expressQrTiming(store.settings, amountMinor, at);
   const qrReason = amountMinor <= 0 ? 'payment_not_required'
-    : !instant && !reviewOpen ? 'manual_review_closed'
+    : qrOpensAt ? 'manual_review_closed'
       : home && rules.paymentConfirmation === 'manual' && amountMinor > rules.manualQrInstantMaxMinor ? 'home_printer_order_limit' : null;
   const methods = [
     { method: 'cash_at_pickup', available: cashReason === null, reason: cashReason },

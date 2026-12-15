@@ -304,3 +304,32 @@ test('ordinary HTTP cart retains custom page pricing after PostgreSQL round trip
   assert.equal(Object.hasOwn(loaded.carts.find(row => row.id === cartId), 'expressLocation'), false);
   assert.equal(Object.hasOwn(loaded.cartLines.find(row => row.cartId === cartId), 'expressPrint'), false);
 });
+
+test('Express QR opening is identical on each priced map, draft, cart and checkout refusal', { skip }, async t => {
+  const { api, database } = await setup(t);
+  const settings = (await api('admin', 'GET', '/settings')).body;
+  const changed = await api('admin', 'PATCH', '/settings', { expectedVersion: settings.version,
+    reason: 'Test later opening', expressCheckout: { manualQrReviewOpens: '09:15' } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  const input = { acceptFirst: true, fulfillmentMode: 'pickup', location: { lat: 7.06, lng: 125.6 },
+    files: [{ fileId: 'express_art', copies: 7, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] };
+  const map = await api('client', 'POST', '/express/shops', input);
+  const card = map.body.shops.find(s => s.supplierId === 'supplier');
+  const draft = await api('client', 'POST', '/express/drafts', { ...input, supplierId: 'supplier' });
+  assert.equal(draft.status, 201, JSON.stringify(draft.body));
+  const path = `/me/carts/${draft.body.cartId}`;
+  const cart = await api('client', 'GET', path);
+  const refresh = await api('client', 'GET', path + '/quote');
+  const refused = await api('client', 'POST', path + '/checkout', { looksRight: true, expressConfirmation: draft.body.confirmation });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.error, 'express_payment_unavailable');
+  for (const view of [card.quote, card.price, draft.body.quote, cart.body.cart.clientQuote, refresh.body.quote, refused.body]) {
+    assert.equal(view.qrOpensAt, '2026-10-05T01:15:00.000Z');
+    assert.doesNotMatch(JSON.stringify(view), /instantMaxMinor|manualQr|reviewHours|expressCheckout/i);
+  }
+  assert.equal((await loadStore(database)).orders.length, 0);
+  const small = await api('client', 'POST', '/express/shops', { ...input, files: [{ ...input.files[0], copies: 1 }] });
+  const repriced = small.body.shops.find(s => s.supplierId === 'supplier');
+  assert.ok(repriced.quote.totalMinor < card.quote.totalMinor);
+  for (const view of [repriced.quote, repriced.price]) assert.equal(Object.hasOwn(view, 'qrOpensAt'), false);
+});
