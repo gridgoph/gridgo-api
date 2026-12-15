@@ -7,6 +7,7 @@ import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-firs
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
 import { projectListingGroup } from './order-match.js';
 import { distanceMetersBetween } from './operational-model.js';
+import { findService } from './one-order-preview.js';
 import { printerMap } from './one-order-map.js';
 import { flowCalendar } from './one-order-calendar.js';
 import { notifyRequest } from './order-flow-notices.js';
@@ -155,7 +156,7 @@ function expectVersion(row, body, at) {
 }
 
 function recheck(ctx, row) {
-  const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at);
+  const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, ctx.one);
   if (row.oneOrderFlow && !job.listings.some(r => r.item.id === row.selection.itemId
     && r.item.version === row.listingVersion)) fail('order_flow_changed');
   if (job.limit.isBigOrder !== !!row.bigOrder || job.units !== row.units || job.print.express !== (row.oneOrderFlow ? row.job.service.express : row.express)) fail('order_flow_changed');
@@ -188,7 +189,11 @@ function submit(ctx) {
   }
   const { serviceId, fileIds, specs, quantity } = body;
   const input = { serviceId, fileIds, specs, quantity, artworkLinks: probedLinks(ctx, body.artworkLinks ?? []) };
-  const job = prepareJob(store, client, input, at);
+  const job = prepareJob(store, client, ctx.one ? { ...body, ...input } : input, at, ctx.one);
+  if (ctx.one) {
+    for (const key of ['specialInstructions', 'measurement', 'sizeOverrideFileIds', 'sizeCounts'])
+      if (job.job[key] != null) input[key] = job.job[key];
+  }
   const admin = body.target === 'admin';
   if (!ctx.one && !admin && body.target !== 'shop') fail('invalid_target', 400);
   if (admin !== job.limit.isBigOrder) fail('order_flow_target_changed');
@@ -425,7 +430,7 @@ function checkout(ctx, row) {
   if (row.oneOrderFlow && (!row.lastQuote || row.lastQuote.quoteId !== body.quoteId)) fail('order_flow_changed');
   const resultQuote = row.oneOrderFlow && paymentQuote(ctx, row, row.lastQuote);
   if (resultQuote && resultQuote.quote.quoteId !== body.quoteId) fail('order_flow_changed');
-  const { cart, lines, payment, catalogOptions } = resultQuote ? resultQuote.priced : binding(ctx, row);
+  const { cart, lines, payment, privateRates } = resultQuote ? resultQuote.priced : binding(ctx, row);
   const method = body.payment?.method;
   if (!payment.methods.includes(method) || (!row.oneOrderFlow && !row.payment.methods.includes(method))) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
@@ -439,15 +444,16 @@ function checkout(ctx, row) {
   if (body.approval) Object.assign(input, { approval: { ...body.approval, expectedCartVersion: cart.version } });
   // Checkout writes to the real store. Limit the negotiated option to this
   // call even if the surrounding catalogue already is the approved view.
-  const original = store.catalogOptions;
+  const original = Object.fromEntries(Object.keys(privateRates).map(key => [key, store[key]]));
   let result;
   try {
-    store.catalogOptions = catalogOptions;
+    Object.assign(store, privateRates);
     result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row });
   } finally {
-    store.catalogOptions = original;
+    Object.assign(store, original);
   }
   const order = store.orders.find(o => o.id === result.order.id);
+  if (row.oneOrderFlow) order.oneOrderFlow = true;
   if (order.totalMinor !== (row.oneOrderFlow ? payment.totalMinor : row.offerMinor) || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
       || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');
@@ -555,13 +561,15 @@ export async function routeOrderFlow(args) {
   const result = withClientCatalog(store, ctx.client, () => {
     if (route === 'services' && read && !requestId) {
       const category = url.searchParams.get('categoryCode');
-      if (!category) fail('category_required', 400);
-      const services = catalogue(store, ctx.client, at, category).map(r => r.print);
+      const query = one && url.searchParams.get('q')?.trim();
+      if (!category && !query) fail('category_required', 400);
+      const services = catalogue(store, ctx.client, at, category, null, one).map(r => r.print)
+        .filter(print => findService(print, query));
       const requests = clientRequests(store, user.id, at, category, one);
       return { status: 200, body: { services, requests } };
     }
     if (one && ['calendar', 'shops'].includes(route) && !requestId && record(ctx.body)) {
-      const job = prepareJob(store, ctx.client, ctx.body, at);
+      const job = prepareJob(store, ctx.client, ctx.body, at, true);
       if (job.limit.isBigOrder) return { status: 200, body: { target: 'admin', triggers: job.limit.triggers } };
       const preview = prepareFlowPreview(store, job);
       if (preview?.pending) return { status: 202, body: { previewPending: true }, mutated: preview.mutated };

@@ -26,7 +26,7 @@ import path from "node:path";
 
 import { approvalCaseFor, authorizationContextFor, identityHasMembership } from "./authorization-context.js";
 import { ARTWORK_UPLOAD_CONTENT_TYPES } from "./file-formats.js";
-import { inspectArtwork } from "./artwork-inspection.js";
+import { inspectArtwork, printSize } from "./artwork-inspection.js";
 import { readArtworkColors } from "./artwork-colors.js";
 import { payoutPlanFor, payoutStageFor } from "./payout-plan.js";
 import { MAX_PROOFS_PER_MILESTONE, addStageProof, distinctProofIds, stageListsProof } from "./payout-proofs.js";
@@ -782,7 +782,7 @@ export function markFileDeleted(file, at) {
   return file;
 }
 
-export function publicFile(file, user = null) {
+export function publicFile(file, user = null, settings = null) {
   if (!file) return null;
   if (file.purpose === 'organization_logo') return { fileId: file.fileId, purpose: file.purpose, state: file.state,
     detectedContentType: file.detectedContentType, size: file.size, createdAt: file.createdAt, readyAt: file.readyAt };
@@ -817,7 +817,8 @@ export function publicFile(file, user = null) {
       return job ? {status:job.status,version:1,thresholds:job.request.thresholds,completedAt:job.completedAt ?? null,
         ...(job.pages ? {pages:structuredClone(job.pages)} : {}),...(job.error ? {error:job.error} : {})} : null;
     })()} : {}),
-    ...(file.detected ? { detected: { ...file.detected } } : {}),
+    ...(file.detected ? { detected: { ...file.detected,
+      ...(file.purpose === 'artwork' && settings?.oneOrderFlow?.enabled ? { printSize: printSize(file.detected) } : {}) } } : {}),
     ...(file.verificationDocumentType ? { verificationDocumentType: file.verificationDocumentType } : {}),
   };
 }

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { expressPrintRequest } from '../src/express-print.js';
 import { analysisKey } from '../src/colour-analysis.js';
 import { expressOfferOutcomes } from '../src/express-checkout-rules.js';
@@ -27,7 +28,7 @@ const job = { serviceId: 'ap_flyers', quantity: 200, specs: { box: 'a6.one_side'
 const submission = { ...job, target: 'shop', supplierId: 'supplier', addressId: null, date: '2026-10-14' };
 const readyAt = '2026-10-14T06:00:00.000Z';
 
-async function setup(t, configure = null) {
+async function setup(t, configure = null, options = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
@@ -47,7 +48,7 @@ async function setup(t, configure = null) {
     newOrderFlow: { enabled: true }, bigOrders: { enabled: true } });
   configure?.(s);
   await db.transaction(() => saveStore(db, s));
-  const api = await apiForTest(t, domainClockEnv(AT));
+  const api = await apiForTest(t, domainClockEnv(AT), options);
   const call = async (user, method, path, body, status = 200, key) => {
     const res = await api(user, method, path, body, { key });
     assert.equal(res.status, status, [user, method, path, JSON.stringify(res.body).slice(0, 500)].join(' '));
@@ -370,6 +371,16 @@ test('delivery-only maps hide home pins, enforce delivery minimums and reject wi
   assert.equal(home.pickup, null);
   assert.equal(home.deliveryAvailable, true);
   assert.equal(home.distanceMeters % 500, 0);
+  enableFlow(store);
+  const now = async quantity => (await routeOrderFlow({ store, user: actors.client, req: { method: 'POST' },
+    url: new URL(flow + '/shops', 'http://test'), readBody: async () => ({ ...docs, origin, quantity, mode: 'now' }),
+    now: () => AT, id: createId })).body;
+  assert.equal((await now(1)).pick, null);
+  const immediate = await now(5);
+  assert.equal(immediate.pick.supplierId, 'supplier');
+  assert.equal(immediate.shops[0].pickup, null);
+  assert.equal(immediate.shops[0].location, null);
+  assert.ok(immediate.shops[0].price.totalMinor < home.price.totalMinor);
   delete shop.supplierType;
   delete shop.barangay;
   shop.homePrinter.barangay = 'Home area';
@@ -822,6 +833,9 @@ test('one flow accepts once, refuses racing sends and a cancelled agreement cann
   assert.deepEqual(results.map(r => r.status).sort(), [201,409]);
   const { id, acceptBy } = results.find(r => r.status === 201).body.deal;
   assert.equal(acceptBy, '2026-10-05T00:15:00.000Z');
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id);
+  assert.deepEqual(notices.map(n => n.appRole).sort(), ['ops_admin', 'super_admin', 'supplier']);
+  assert.ok(notices.every(n => n.oneOrderFlow));
   await call('client', 'GET', base + '/requests/' + id, null, 404);
   await call('other', 'GET', requests + '/' + id, null, 404);
   assert.deepEqual((await call('supplier', 'GET', '/supplier/order-flow/requests')).requests, []);
@@ -1013,4 +1027,143 @@ test('one flow locks a replacement rush rate, duration and current price into ch
   assert.equal(store.orderLineItems[0].speedTierSnapshot.id, deal.speedTierId);
   assert.equal(store.orderLineItems[0].turnaroundMinutesSnapshot, 60);
   assert.equal(store.orders[0].supplierSubtotalMinor, 80000);
+});
+
+test('one flow only exposes approved finishing choices and prices the selected add-on per pack', { skip }, async t => {
+  const { call, db } = await setup(t, enableFlow);
+  const current = async () => (await loadStore(db)).catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId);
+  const item = await current();
+  const service = async () => (await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral')).services.find(s => s.serviceId === job.serviceId);
+  const path = '/me/catalog-items/' + item.id + '/option-groups';
+  await call('supplier', 'PATCH', path + '/' + item.templateData.groupId, { expectedVersion: item.version, name: 'Replace grid' }, 409);
+  await call('supplier', 'POST', path, { expectedVersion: item.version, name: 'Fold', kind: 'addon',
+    options: [{ label: 'Half fold', priceModifierMinor: 500 }] }, 201);
+  assert.ok(!(await service()).controls.some(c => c.label === 'Fold'));
+  await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+    { expectedVersion: (await current()).version, status: 'approved', photosUnbranded: true });
+  const fold = (await service()).controls.find(c => c.label === 'Fold');
+  assert.ok(fold?.optional);
+  const input = { ...datedJob, specialInstructions: 'Fold before packing', specs: { ...job.specs, [fold.key]: fold.options[0].id } };
+  const { path: request, quote } = await agreedJob(call, input);
+  const pickup = await quote('pickup');
+  assert.equal(pickup.payment.totalMinor, 88450);
+  await call('client', 'POST', request + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId, payment: { method: 'qr' } });
+  const stored = await loadStore(db);
+  assert.equal(stored.orderLineItems[0].specialInstructions, input.specialInstructions);
+  assert.equal(stored.orders[0].supplierSubtotalMinor, 61000);
+  assert.ok(stored.orderLineItemOptions.some(o => o.optionLabelSnapshot === 'Half fold'));
+});
+
+test('one flow sized listings require a size choice, apply printer width and retain the override', { skip }, async t => {
+  const { call, db } = await setup(t, s => {
+    enableFlow(s);
+    s.files.find(f => f.fileId === 'art').detected = { kind: 'pdf', pageCount: 1, measureUnit: 'mm', widthMilli: 609600, heightMilli: 914400 };
+    Object.assign(s.catalogItems.find(i => i.id === 'item_supplier'), { name: 'Outdoor banner', subcategoryCode: 'tarpaulins_outdoor_banners',
+      pricingUnit: 'per_area', measureUnit: 'ft', printerMaxWidthFeet: 8 });
+    Object.assign(s.catalogItems.find(i => i.id === 'item_replacement'), { name: 'Sintra board', subcategoryCode: 'posters_standees' });
+  });
+  const { file } = await call('client', 'GET', '/files/art');
+  assert.equal(file.detected.printSize.widthFeet, 2);
+  assert.equal(file.detected.printSize.heightInches, 36);
+  const search = await call('client', 'GET', flow + '/services?q=foam%20board');
+  assert.ok(search.services.some(s => s.serviceId === 'listing_marketing_piece'));
+  const services = await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
+  const banner = services.services.find(s => s.serviceId === 'listing_tarpaulin_ft');
+  const input = { ...datedJob, serviceId: banner.serviceId, quantity: 1, specs: { box: banner.controls[0].options[0].id },
+    measurement: { width: 4000, height: 6000 } };
+  assert.equal((await call('client', 'POST', flow + '/shops', input, 409)).error, 'size_confirmation_required');
+  input.sizeOverrideFileIds = ['art'];
+  const large = await call('client', 'POST', flow + '/shops', { ...input, measurement: { width: 9000, height: 6000 } });
+  assert.equal(large.pick, null);
+  const { path, quote } = await agreedJob(call, input);
+  const pickup = await quote('pickup');
+  assert.equal(pickup.payment.totalMinor, 34800);
+  await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId, payment: { method: 'qr' } });
+  const stored = await loadStore(db);
+  assert.deepEqual(stored.orderLineItems[0].structuredSpecSnapshot.sizeOverrideFileIds, ['art']);
+  const order = stored.orders[0];
+  const client = publicOrderFor(order, actors.client, stored);
+  assert.equal('oneOrderFlow' in client, false);
+  assert.deepEqual(client.productionItems[0].measurement, { widthMilli: 4000, heightMilli: 6000, unit: 'ft' });
+  const released = { ...order, fileCheck: { status: 'passed' } };
+  assert.deepEqual(publicOrderFor(released, actors.supplier, stored).productionItems[0].sizeOverrideFileIds, ['art']);
+  assert.ok(publicOrderFor(released, actors.rider, stored).productionItems.every(line => !line.sizeOverrideFileIds));
+});
+
+test('one flow PDF upload and metadata agree on the physical print size', { skip }, async t => {
+  const bytes = await readFile(new URL('./fixtures/artwork-check/page.pdf', import.meta.url));
+  const { call } = await setup(t, enableFlow, { storageHandler(req, res) {
+    req.resume();
+    req.on('end', () => {
+      const headers = { ETag: '"fixture"', 'Content-Type': 'application/pdf' };
+      if (req.method === 'HEAD') headers['Content-Length'] = bytes.length;
+      res.writeHead(200, headers);
+      res.end(req.method === 'GET' ? bytes : undefined);
+    });
+  } });
+  const form = new FormData();
+  form.append('purpose', 'artwork');
+  form.append('file', new Blob([bytes], { type: 'application/pdf' }), 'page.pdf');
+  const { file } = await call('client', 'POST', '/files', form, 201);
+  assert.ok(file.detected.printSize.widthInches > 0);
+  const read = await call('client', 'GET', '/files/' + file.fileId);
+  assert.deepEqual(read.file.detected.printSize, file.detected.printSize);
+});
+
+test('one flow review clients see only review printers and cannot select a live shop', { skip }, async t => {
+  const { call, add, db } = await setup(t, s => {
+    paymentSetup(s);
+    for (const u of s.users) if (['client', 'supplier'].includes(u.id)) u.reviewData = true;
+  });
+  await secondPrinter(add);
+  const result = await call('client', 'POST', flow + '/shops', datedJob);
+  assert.deepEqual(result.shops.map(c => c.supplierId), ['supplier']);
+  const body = await sendBody(call);
+  await call('client', 'POST', requests, { ...body, supplierId: 'replacement' }, 409);
+  const { path, quote } = await agreedJob(call);
+  const notices = (await loadStore(db)).notifications.filter(n => n.oneOrderFlow);
+  assert.deepEqual(notices.map(n => n.userId).sort(), ['client', 'supplier']);
+  assert.ok(notices.every(n => n.reviewData));
+  const delivery = await quote('delivery');
+  assert.deepEqual(delivery.payment.methods, ['qr']);
+  await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: delivery.quoteId, payment: { method: 'cash' } }, 409);
+});
+
+test('one flow accepts an agreed board price without changing the public volume break', { skip }, async t => {
+  const { call, db } = await setup(t, s => {
+    enableFlow(s);
+    Object.assign(s.catalogItems.find(i => i.id === 'item_supplier'), { name: 'Sintra board', subcategoryCode: 'posters_standees' });
+    s.catalogPriceTiers = [{ id: 'board_bulk', catalogItemId: 'item_supplier', minQuantity: 2,
+      unitPriceMinor: 800, createdAt: AT, updatedAt: AT }];
+  });
+  const board = (await call('client', 'GET', flow + '/services?q=sintra')).services[0];
+  const input = { ...datedJob, serviceId: board.serviceId, quantity: 2, specs: { box: board.controls[0].options[0].id } };
+  const { id } = (await call('client', 'POST', requests, await sendBody(call, input), 201)).deal;
+  const { deal } = await call('supplier', 'POST', shopRequests + '/' + id + '/reply',
+    { expectedVersion: 1, action: 'offer', unitMinor: 900, fileChecked: true, readyAt });
+  const path = requests + '/' + id;
+  await call('client', 'POST', path + '/reply', { expectedVersion: 2, action: 'accept', offerId: deal.events[0].id });
+  const { quoteId } = await call('client', 'POST', path + '/quote', { expectedVersion: 3, fulfillmentMode: 'pickup' });
+  await call('client', 'POST', path + '/checkout', { expectedVersion: 3, quoteId, payment: { method: 'qr' } });
+  const stored = await loadStore(db);
+  assert.equal(stored.orders[0].supplierSubtotalMinor, 1800);
+  assert.equal(stored.catalogPriceTiers.find(t => t.catalogItemId === 'item_supplier').unitPriceMinor, 800);
+});
+
+test('one flow keeps the same measured document when Print now cannot finish before closing', { skip }, async t => {
+  const { db, add } = await setup(t, enableFlow);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const store = await loadStore(db);
+  const probe = async (route, fields) => (await routeOrderFlow({ store, user: actors.client, req: { method: 'POST' },
+    url: new URL(flow + route, 'http://test'), readBody: async () => ({ ...documentJob, ...fields }),
+    now: () => '2026-10-05T09:55:00.000Z', id: createId })).body;
+  const calendar = await probe('/calendar', { days: 3 });
+  assert.equal(calendar.expressAvailable, false);
+  assert.equal(calendar.earliestDay, '2026-10-06');
+  const now = await probe('/shops', { mode: 'now' });
+  assert.equal(now.pick, null);
+  assert.equal(now.earliestDay, calendar.earliestDay);
+  const dated = await probe('/shops', { mode: 'dated', date: now.earliestDay });
+  assert.equal(dated.pick.supplierId, 'supplier');
+  assert.equal(dated.shops[0].price.totalMinor, calendar.days[1].priceMinor);
 });

@@ -4,7 +4,7 @@
 Pay](https://github.com/gridgoph/gridgo-client/issues/661) takes precedence
 over the [earlier flow](https://github.com/gridgoph/gridgo-client/issues/540).
 [Service previews and rush](https://github.com/gridgoph/gridgo-client/issues/660)
-supply the service controls and size check. The routes below are planned.
+supply the service controls and size check. The new routes are opt-in.
 Keep the switch off until the full API and companion apps are ready.
 
 ## Release and conventions
@@ -37,7 +37,17 @@ Reuse [artwork uploads](STORAGE_API.md) and the existing category service
 shape. Client `GET /services?categoryCode=…` returns `{services,requests}`.
 Use the returned `serviceId`, control keys, option IDs, formats, quantity
 step and minima. Only open services with a priced, approved combination
-can be ordered. Preserve the Documents and Plans preview.
+can be ordered. Documents and Plans keep the measured preview in both modes.
+A dated document follows regular fees, file review and payout stages.
+
+Use `GET /services?q=foam%20board` for cross-category search. Add
+`categoryCode` to limit it. Approved per-unit and area listings for banners,
+signage and marketing can appear alongside Add products services. For
+example, `listing_tarpaulin_ft` uses feet and `listing_marketing_piece`
+uses a fixed product choice. Treat IDs as opaque and pass the selected
+`box` and any other controls back in `specs`. Omit unselected controls with
+`optional:true`. On `ap_shirts`, optional top-level `sizeCounts` maps S, M,
+L and XL to nonnegative integer piece counts totaling `quantity`.
 
 Use this job at the top level of calendar, map and send requests.
 
@@ -76,7 +86,11 @@ keep the chosen size. Requote a changed measurement. For Keep include the
 affected IDs in `sizeOverrideFileIds`. A new file or size needs a fresh
 choice. Show enlargement or distortion as applicable. The shop receives
 the selected size, override and masked `specialInstructions` (300 characters
-maximum) on the job and order line. Existing artwork warnings still apply.
+maximum) on the job and order line. After file release, read
+`productionItems[].measurement` (`widthMilli`, `heightMilli`, `unit`),
+`sizeOverrideFileIds`, `sizeCounts` and selected `options` as applicable.
+The override IDs and garment counts are withheld from riders. Existing
+artwork warnings still apply.
 
 Use approved [listing option groups](SUPPLIER_CATALOG_API.md) for finishes.
 Shop owners use `POST /me/catalog-items/:id/option-groups` and
@@ -85,6 +99,14 @@ Shop owners use `POST /me/catalog-items/:id/option-groups` and
 choice IDs in `specs` to each listing's own options. A missing choice excludes
 that listing. Use the full quote after selection. Never add marked-up
 component prices or accept a price from the app.
+
+On non-Express Add products listings create a separate group with
+`kind:"addon"`, e.g. `name:"Fold"` and
+`options:[{label:"Half fold",priceModifierMinor:500}]`. Use the listing's
+`expectedVersion` on writes. The grid stays protected. Changes must pass
+catalogue review. The service maps normalized group and option labels to
+opaque IDs. A negotiated unit price replaces the applicable base rate for
+that order only. Selected finishes and flat rush surcharges still apply.
 
 | Service | Controls when offered |
 | --- | --- |
@@ -344,8 +366,8 @@ and payout plans. A pending receipt or cash choice never proves held funds.
 Reuse `order_flow_update` inbox rows with `orderFlowRequestId` and add
 `oneOrderFlow:true` for routing. Notify the selected shop on send, counter,
 client agreement or cancellation, the client on offer, decline or agreement,
-the other party on message and both once on expiry. Preserve Admin notices
-and order events. Commit audit, inbox and invalidations together. Push after
+the other party on message and both once on expiry. Admin inboxes get a
+status update within the same review audience. Preserve order events. Commit audit, inbox and invalidations together. Push after
 commit carries the existing allowlist only. Refetch detail on notification,
 resume and countdown expiry. A delayed push cannot extend a request.
 
@@ -355,6 +377,9 @@ with a different key until the client has checked the current request.
 | HTTP | Codes and recovery |
 | --- | --- |
 | 400 | `invalid_request`, `invalid_order_job`, `invalid_order_specs`, `invalid_request_date`, `invalid_preference_ranking`, `invalid_reply`. Correct input |
+| 400 | `invalid_measurement`, `invalid_special_instructions`, `fulfillment_required`. Check units, text and delivery address |
+| 409 | `size_confirmation_required`. Use the file size or confirm the differing files and requote |
+| 409 | `fulfillment_unavailable`. Refresh the agreement and choose a supported mode |
 | 401 / 403 | `unauthorized` / `forbidden`. Check session and membership |
 | 404 | `not_found`, `request_not_found`, `file_not_found`. Check rollout and ownership |
 | 409 | `shop_ineligible`, `deadline_not_met`, `speed_tier_unavailable`, `order_flow_target_changed`, `order_flow_changed`. Refresh calendar, map or quote |

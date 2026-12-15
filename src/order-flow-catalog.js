@@ -1,6 +1,7 @@
 // Category ordering uses the approved Add products table, including its stable
 // box keys. Never accept a listing ID, price, page count or file type from a job.
-import { baseRateMinor } from './pricing.js';
+import { sizedServices, previewControls, previewOptionIds, previewFacts, previewDimensions } from './one-order-preview.js';
+import { applicableVolumeTier, baseRateMinor } from './pricing.js';
 import { READY_TIME_CHIPS } from './product-template-data.js';
 import { ensureExpressPreview } from './express-print.js';
 import { derivedOptions, liveCategoryCode } from './add-products.js';
@@ -39,7 +40,7 @@ const pack = item => item.pricingUnit === 'per_package' ? item.packageQty : 1;
 const gcd = (a, b) => b ? gcd(b, a % b) : a;
 const control = (key, label, values) => ({ key, label, options: values.map(id => ({ id, label: id.replaceAll('_', ' ') })) });
 
-export function catalogue(store, client, at, category, serviceId) {
+export function catalogue(store, client, at, category, serviceId, one = false) {
   const blockers = supplierMatchBlockersFor(store, at);
   const profiles = new Map(store.supplierProfiles.map(p => [p.userId, p]));
   const result = [];
@@ -120,18 +121,22 @@ export function catalogue(store, client, at, category, serviceId) {
     };
     result.push({ print, listings, categoryCode, sort: service.sortOrder });
   }
+  if (one) {
+    result.push(...sizedServices(store, client, at, category, serviceId, profiles, blockers));
+    for (const entry of result) previewControls(store, entry);
+  }
   return result.sort((a, b) => a.sort - b.sort);
 }
 
-export function prepareJob(store, client, input, at) {
+export function prepareJob(store, client, input, at, one = false) {
   const { serviceId, quantity, specs, fileIds, artworkLinks = [] } = input;
   if (typeof serviceId !== 'string' || !serviceId || !positive(quantity) || quantity > 2147483647 || !specs || typeof specs !== 'object' || Array.isArray(specs)
       || !Array.isArray(fileIds) || !fileIds.length || unique(fileIds).length !== fileIds.length) fail('invalid_order_job', 400);
-  const entry = catalogue(store, client, at, null, serviceId)[0];
+  const entry = catalogue(store, client, at, null, serviceId, one)[0];
   if (!entry || entry.print.status !== 'open') fail('service_unavailable');
   const { print } = entry;
-  if (quantity % print.quantityStep || Object.keys(specs).length !== print.controls.length ||
-      print.controls.some(c => !c.options.some(o => o.id === specs[c.key]))) fail('invalid_order_specs', 400);
+  if (quantity % print.quantityStep || Object.keys(specs).some(k => !print.controls.some(c => c.key === k)) ||
+      print.controls.some(c => (!c.optional || Object.hasOwn(specs, c.key)) && !c.options.some(o => o.id === specs[c.key]))) fail('invalid_order_specs', 400);
   const links = validateArtworkLinks(artworkLinks, print.formats);
   assertArtworkAttachmentLimit([...fileIds, ...links]);
   let pages = 0;
@@ -144,12 +149,12 @@ export function prepareJob(store, client, input, at) {
     const { originalFilename, detectedContentType, size, state } = f;
     const pageCount = print.perPage ? documentPagesFor(store, { pricingUnit: 'per_page' }, { artworkFileId: fileId }, null, { required: true }).printed : f.detected?.pageCount;
     if (print.perPage) pages += pageCount;
-    return { formatCode, file: { fileId, originalFilename, detectedContentType, size, state, detected: { pageCount } } };
+    return { formatCode, file: { fileId, originalFilename, detectedContentType, size, state, detected: { pageCount, ...(one ? previewDimensions(f.detected) : {}) } } };
   });
   const units = print.perPage ? pages * quantity : quantity;
   if (!positive(units)) fail('invalid_quantity', 400);
   const limit = evaluateBigOrder(store, [{ serviceId, quantity: units }]);
-  return { ...entry, limit, units, client, at, job: { service: print, files, links, specs, quantity } };
+  return { ...entry, limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
 }
 
 function expressFiles(job, box) {
@@ -191,7 +196,7 @@ function draft(store, ctx, row, destination, id, dated) {
   const { specs, files, links, quantity } = job;
   const optionId = options.get(specs.box);
   const layouts = listingPrintLayouts(item);
-  if (!optionId || quantity % pack(item) || ctx.units < (minimumOrderPieces(item) ?? 1)
+  if (!options.has(specs.box) || quantity % pack(item) || ctx.units < (minimumOrderPieces(item) ?? 1)
       || [...files, ...links].some(f => !row.acceptedCodes.includes(f.formatCode))
       || (layouts.length && !layouts.includes(specs.layout))) fail('shop_ineligible');
   if (print.express) {
@@ -222,7 +227,11 @@ function draft(store, ctx, row, destination, id, dated) {
   }
   const cart = regularCart(client, destination, id, at);
   const line = { id: id('cline'), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
-    optionIds: [optionId], quantity: quantity / pack(item), sortOrder: 0, structuredSpec: { ...specs },
+    optionIds: row.extras ? previewOptionIds(row, specs, job.measurement, store) : [optionId],
+    quantity: quantity / pack(item), sortOrder: 0, structuredSpec: { ...specs,
+      ...(job.sizeCounts ? { sizeCounts: job.sizeCounts } : {}),
+      ...(job.sizeOverrideFileIds?.length ? { sizeOverrideFileIds: job.sizeOverrideFileIds } : {}) },
+    ...(job.measurement ? { measurement: job.measurement } : {}),
     printLayout: layouts.length ? specs.layout : null, createdAt: at, updatedAt: at };
   writeArtworkAttachments(line, { artworkAttachments: [
     ...files.map(({ file }) => ({ kind: 'file', fileId: file.fileId })), ...links.map(link => ({ ...link, kind: 'link' })),
@@ -248,11 +257,20 @@ export function priceJob(store, ctx, selection, id) {
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
   const express = print.express && !selection.dated;
-  const destination = selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
+  const deliveryOnly = selection.deferFulfillment && express && profile.homePrinter && !homePrinterStatus(store, profile, at).allowHomePickup;
+  const destination = deliveryOnly ? { fulfillmentMode: 'delivery', dropoff: { ...origin, label: 'Map location' } }
+    : selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
   const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated);
-  if (selection.deferFulfillment) delete cart.requestFulfillment;
+  if (ctx.job.specialInstructions) lines[0].specialInstructions = ctx.job.specialInstructions;
+  if (selection.deferFulfillment) {
+    // Check delivery-only printers against Express using the map location.
+    // Quote printing alone until Pay supplies the actual client address.
+    delete cart.requestFulfillment;
+    cart.fulfillmentMode = 'pickup';
+    cart.defaultDropoff = null;
+  }
   if (selection.speedTierId) for (const line of lines) line.speedTierId = selection.speedTierId;
   if (selection.schedule) {
     for (const line of lines) {
@@ -261,7 +279,7 @@ export function priceJob(store, ctx, selection, id) {
     }
   }
   const listed = print.express ? lines[0].expressPrint.rateMinor : selectedCatalogPrice(store, item, lines[0].optionIds).effectiveUnitPriceMinor;
-  let catalogOptions = store.catalogOptions;
+  const privateRates = {};
   if (unitMinor != null) {
     if (!positive(unitMinor)) fail('invalid_shop_price', 400);
     if (print.express) {
@@ -274,16 +292,28 @@ export function priceJob(store, ctx, selection, id) {
             pages: print.pagePricing.pages.map(page => ({ ...page, priceMinor: unitMinor })) };
         }
       }
+    } else if (row.custom) {
+      // Override only the base actually used for this job. Finishes and
+      // flat speed surcharges still apply through ordinary checkout pricing.
+      const speed = store.catalogSpeedTiers.find(t => t.catalogItemId === item.id && t.id === selection.speedTierId);
+      const bulk = applicableVolumeTier(store.catalogPriceTiers.filter(t => t.catalogItemId === item.id), lines[0].quantity);
+      if (speed?.priceMinor != null) {
+        privateRates.catalogSpeedTiers = store.catalogSpeedTiers.map(t => t === speed ? { ...t, priceMinor: unitMinor } : t);
+      } else if (bulk) {
+        privateRates.catalogPriceTiers = store.catalogPriceTiers.map(t => t === bulk ? { ...t, unitPriceMinor: unitMinor } : t);
+      } else {
+        privateRates.catalogItems = store.catalogItems.map(i => i.id === item.id ? { ...i, basePriceMinor: unitMinor } : i);
+      }
     } else {
       // Private price for this order only. Use the same listing engine for
       // minimums, package conversion, snapshots and the group fee.
       const optionId = lines[0].optionIds[0];
-      catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - listingBase(store, item, selection, lines[0].quantity) } : o);
+      privateRates.catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - listingBase(store, item, selection, lines[0].quantity) } : o);
     }
   }
   if (readyAt) cart.deadline = readyAt;
   const timing = { now: at, deadline: readyAt ?? null };
-  const pricingStore = catalogOptions === store.catalogOptions ? store : { ...store, catalogOptions };
+  const pricingStore = Object.keys(privateRates).length ? { ...store, ...privateRates } : store;
   const { projection } = projectListingGroup(pricingStore, lines, timing);
   if (projection.scheduling?.reason) fail('shop_ineligible');
   if (readyAt && !fitsDeadline(projection, readyAt)) fail('deadline_not_met');
@@ -319,7 +349,7 @@ export function priceJob(store, ctx, selection, id) {
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
-  return { cart, lines, catalogOptions, projection, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  return { cart, lines, privateRates, projection, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
 }
 
 // A regular category request has one option and one line. Search whole
@@ -327,7 +357,7 @@ export function priceJob(store, ctx, selection, id) {
 // client discounts. Only the private option copy changes between probes.
 export function counterPrice(store, job, selection, ceiling, id) {
   const { cart, lines, itemId } = priceJob(store, job, selection, id);
-  const item = job.listings.find(r => r.item.id === itemId).item;
+  const { item, custom } = job.listings.find(r => r.item.id === itemId);
   const option = { ...store.catalogOptions.find(o => o.id === lines[0].optionIds[0]) };
   const scratch = { ...store, catalogOptions: store.catalogOptions.map(o => o.id === option.id ? option : o) };
   // Only a voucher covering the full order can discount shop principal.
@@ -341,7 +371,7 @@ export function counterPrice(store, job, selection, ceiling, id) {
     option.priceModifierMinor = Number(mid) - base;
     let total;
     try {
-      total = job.print.express && selection.dated
+      total = custom || (job.print.express && selection.dated)
         ? priceJob(store, job, { ...selection, unitMinor: Number(mid) }, id).payment.totalMinor
         : cartVoucherPlan(scratch, cart, lines, job.at)?.groups[0].totalMinor;
     } catch (error) {

@@ -1,4 +1,5 @@
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
+import { sameReviewData } from './review-data.js';
 import { formatMinorPhp } from './payout-copy.js';
 
 // An Admin request never goes to the selected printer's request inbox.
@@ -20,8 +21,10 @@ export function notifyRequest({ store, id, at, side }, row, action) {
   const recipients = new Set();
   function send(to, title, body, type = 'order_flow_update') {
     for (const { userId, role, shopId } of to) {
+      if (row.oneOrderFlow && !store.users.some(user => user.id === userId && sameReviewData(row, user))) continue;
       store.notifications.push({ id: id('ntf'), at, userId, appRole: role, read: false,
-        ...(shopId ? { shopId } : {}), orderFlowRequestId: row.id, ...(row.oneOrderFlow ? { oneOrderFlow: true } : {}), type, title, body });
+        ...(shopId ? { shopId } : {}), orderFlowRequestId: row.id, ...(row.oneOrderFlow ? { oneOrderFlow: true } : {}),
+        type, title, body, ...(row.oneOrderFlow && row.reviewData ? { reviewData: true, title: '[Review data] ' + title } : {}) });
       recipients.add(userId);
     }
   }
@@ -64,6 +67,12 @@ export function notifyRequest({ store, id, at, side }, row, action) {
       send(team, 'Print request replaced', 'The client replaced this request.');
       break;
     // File review needs no reply. Checkout uses the order's own notices.
+  }
+  // Admin inboxes receive a status only. Private chat, artwork and price
+  // cards stay between the client and the selected printer.
+  if (row.oneOrderFlow && recipients.size) {
+    send(privilegedAdminMemberships(store), 'Print request updated',
+      'Request status is ' + (row.cancelled ? 'cancelled' : row.status) + '.');
   }
   if (recipients.size) queueInvalidate(store, { resource: 'notifications', userIds: [...recipients] });
 }

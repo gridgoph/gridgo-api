@@ -707,9 +707,20 @@ export async function routeSupplierCatalog(args) {
   // A listing saved from an Add products table keeps its grid in that save
   // only: refuse grid writes on the shop's own listing before any other check,
   // and compare the grid after the write as the backstop.
-  const gridBefore = before && isAddProductsItem(before) ? gridFingerprint(store, before) : null;
+  const groupWrite = parts[2] === "catalog-option-groups" || parts[4] === "option-groups";
+  const allowFinishing = groupWrite && store.settings?.oneOrderFlow?.enabled === true
+    && before && !before.templateData?.addProductsExpress;
+  const gridBefore = before && isAddProductsItem(before) ? gridFingerprint(store, before, { allowFinishing }) : null;
   if (gridBefore && before.supplierId === args.user?.id) {
-    if (parts[2] === "catalog-option-groups" || parts[4] === "option-groups") refuseGridWrite();
+    if (groupWrite) {
+      if (!allowFinishing) refuseGridWrite();
+      const groupId = parts[2] === "catalog-option-groups" ? pathId : parts[5] && pathIdentifier(parts[5]);
+      const group = store.catalogOptionGroups.find(g => g.id === groupId && g.catalogItemId === before.id);
+      const body = await args.readBody(req);
+      if (groupId ? group?.kind !== 'addon' || groupId === before.templateData.groupId : body?.kind !== 'addon') refuseGridWrite();
+      if (parts[2] === "catalog-items" && body?.kind != null && body.kind !== 'addon') refuseGridWrite();
+      args = { ...args, readBody: async () => body };
+    }
     if (req.method === "PATCH" && parts.length === 4) {
       const body = await args.readBody(req);
       const rest = withoutEchoedGrid(store, before, privateCatalogItem(store, before), body);
@@ -721,7 +732,7 @@ export async function routeSupplierCatalog(args) {
   const visible = req.method === 'GET' && url.pathname === '/catalog/shops' ? shopMapCatalogView(reviewed, args.user) : reviewed;
   const response = await routeSupplierCatalogExisting(visible === store ? args : {...args, store: visible});
   const item = snapshot && (store.catalogItems || []).find(row => row.id === itemId);
-  if (response?.mutated) assertGridUnchanged(store, item, gridBefore);
+  if (response?.mutated) assertGridUnchanged(store, item, gridBefore, { allowFinishing });
   const pricingChanged = response?.mutated && item && sensitiveSnapshot(snapshot) !== sensitiveSnapshot(listingSnapshot(store, item));
   if (pricingChanged) {
     if (item.templateData?.managed) item.templateData.priceOnly = false;
