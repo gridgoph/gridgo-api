@@ -2141,7 +2141,9 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   return graph.finish();
 }
 
-const HOT_READ_PATHS = new Set(['/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me', '/me/home-summary', '/me/memberships', '/me/legal/pending', '/me/surveys', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
+const CLIENT_HOME_READS = new Set(['/me', '/me/home-summary', '/me/promotions/home', '/featured-prints', '/me/express-guide']);
+export const isClientHomeReadPath = pathname => CLIENT_HOME_READS.has(pathname);
+const HOT_READ_PATHS = new Set([...CLIENT_HOME_READS, '/ops/supplier-onboarding/waiting-shops', '/orders', '/jobs', '/settings', '/taxonomy', '/zones', '/catalog', '/ops/product-type-requests', '/ops/product-setup-requests', '/ops/early-access', '/ops/catalog-reviews', '/ops/shop-failures', '/ops/colour-price-checks', '/auth/me/ops', '/auth/me/admin', '/auth/me/supplier', '/auth/me/rider', '/me/rider/payout-account', '/auth/me/client', '/auth/me', '/me/memberships', '/me/legal/pending', '/me/surveys', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices']);
 const OPS_QUEUE_READ = /^\/(claims|issues)(?:\/[^/]+)?$|^\/escalations$/;
 const USER_READ = /^\/users(?:\/[^/]+(?:\/(?:verification-documents|payout-account))?)?$/;
 const AUDIT_READ = /^\/audit$|^\/orders\/[^/]+\/audit$/;
@@ -2886,10 +2888,13 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
     if (!loaded.users.length) return graph.finish();
     const actorIds = loaded.users.map(row => row.id);
     const priced = pathname === '/express/shops';
-    if (actorIds.length !== 1 || loaded.user_role_memberships.some(row => row.role !== 'client')
-          || loaded.users[0].role !== 'client' || (context?.role && context.role !== 'client')
-        || loaded.shop_worker_sessions.some(row => row.expires_at) || context?.shopId || context?.hasWorkerToken) return loadStore(database);
+    // A preview uses only the upload identity (including shop/device gates),
+    // settings and requested files. Only the market needs cross-shop pricing,
+    // workload and perk context. A new preparation still retries as a write.
     if (pathname !== '/express/preview') {
+      if (actorIds.length !== 1 || loaded.user_role_memberships.some(row => row.role !== 'client')
+          || loaded.users[0].role !== 'client' || (context?.role && context.role !== 'client')
+          || loaded.shop_worker_sessions.some(row => row.expires_at) || context?.shopId || context?.hasWorkerToken) return loadStore(database);
       const privateLocations = await readPrinterMarket(database, graph, actorIds, priced, context);
       if (!priced) {
         const store = graph.finish();
@@ -3745,7 +3750,7 @@ const CLIENT_REWARD_READS = new Set(['/me/founding-tester', '/me/vouchers', '/me
 const PLAIN_CALLER_READS = new Map([['/me/surveys', ['client']],
   ...Array.from(SHOP_HISTORY_READS, path => [path, ['supplier']]),
   ...Array.from(CLIENT_REWARD_READS, path => [path, ['client']]),
-  ['/me/promotions/home', ['client']], ['/me/express-groups', ['client']],
+  ['/me/express-groups', ['client']],
   ['/ops/product-setup-requests', ['ops_admin', 'super_admin']], ['/ops/early-access', ['ops_admin', 'super_admin']]]);
 export const isPlainCallerReadPath = pathname => PLAIN_CALLER_READS.has(pathname);
 const hasHomePrinterFacts = rows => rows.some(row => row.data?.homePrinter || row.data?.homePrinterHistory?.length);
@@ -3856,6 +3861,25 @@ async function inHeapOrder(database, table, rows) {
   rows.sort((a, b) => rank.get(a.id) - rank.get(b.id));
 }
 
+// Keep the signed-in person's ids separate from any shops they can act for.
+// The normal actor resolver still selects the shop, refuses removed members
+// and locks shared devices, using the same snapshot as the Home response.
+async function readHomeActor(graph, ids, sessionHash, pathname) {
+  const { loaded, read } = graph;
+  if (sessionHash) await read('shop_worker_sessions', 'WHERE user_id = ANY($1::text[]) AND session_hash = $2', [ids, sessionHash]);
+  // Public cards authenticate the viewer and bind the device, but never select a shop.
+  if (pathname === '/featured-prints') return;
+  await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
+  if (loaded.shop_worker_sessions.length) {
+    await read('shop_pin_staff', 'WHERE id = ANY($1::text[])', [loaded.shop_worker_sessions.map(row => row.pin_staff_id)]);
+  }
+  if (loaded.shop_memberships.length) {
+    await read('shop_team_member_settings', 'WHERE user_id = ANY($1::text[])', [ids]);
+    const shops = loaded.shop_memberships.map(row => row.shop_id).filter(id => !ids.includes(id));
+    if (shops.length) await readIdentity(graph, [...ids, ...shops]);
+  }
+}
+
 export async function loadHotReadStore(database, clerkSubject, pathname, { after = '', status = null, sessionHash = null, role, shopId = null, clientTeamContext = null, includeReviewData = false, searchParams = new URLSearchParams(), at = new Date().toISOString() } = {}) {
   const preview = isFilePreviewReadPath('GET', pathname) || isFilePreviewReadPath('POST', pathname);
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
@@ -3881,6 +3905,14 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
     }
     if (isCatalogReadPath(pathname)) return readCatalogueRoute(database, graph, ids, pathname, searchParams);
     await readIdentityPolicy(graph, ids);
+    if (isClientHomeReadPath(pathname) && ids.length) await readHomeActor(graph, ids, sessionHash, pathname);
+    if (pathname === '/me/promotions/home') {
+      // The handler selects live rows at request time and signs ready media.
+      await read('files', `WHERE file_id IN (
+        SELECT unnest(ARRAY[logo_file_id, image_file_id, card_image_file_id])
+        FROM home_promotions WHERE removed_at IS NULL)`);
+      return graph.finish();
+    }
     if (linkedOwner && loaded.user_role_memberships.some(row => row.role !== 'client')) return loadStore(database);
     const plainRoles = PLAIN_CALLER_READS.get(pathname);
     if (plainRoles && ids.length) {
@@ -3900,13 +3932,6 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       await read('shop_memberships', 'WHERE user_id = ANY($1::text[])', [ids]);
       if (SHOP_HISTORY_READS.has(pathname)) return readShopHistory(database, graph, caller.id, pathname);
       if (CLIENT_REWARD_READS.has(pathname)) return readClientRewards(graph, caller.id, pathname);
-      if (pathname === '/me/promotions/home') {
-        // The handler selects live rows at request time and signs ready media.
-        await read('files', `WHERE file_id IN (
-          SELECT unnest(ARRAY[logo_file_id, image_file_id, card_image_file_id])
-          FROM home_promotions WHERE removed_at IS NULL)`);
-        return graph.finish();
-      }
       if (pathname === '/me/express-groups') {
         // Only active members see groups. Keep the complete projection (and
         // its original group ordering) whenever there is anything to show.
@@ -4073,7 +4098,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
       if (loaded.user_role_memberships.some(row => row.role === 'rider')) {
         await readRiderStarterContext(database, graph, ids, { orderHistory: false });
       }
-    } else if (pathname === '/me/home-summary') {
+    } else if (pathname === '/me/home-summary' || pathname === '/me/express-guide') {
       await readClientHomeGraph(graph, ids);
     } else if (pathname === '/me/surveys') {
       // publicSurvey for each of the client's orders: the client Home facts
@@ -4101,7 +4126,7 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
         await read('supplier_service_file_formats', 'WHERE supplier_service_id = ANY($1::text[])', [loaded.supplier_services.map(row => row.id)]);
         for (const name of ['taxonomy_categories', 'taxonomy_category_aliases']) await read(name, '');
       }
-      if (sessionHash) await read('audit_log', "WHERE actor_id = ANY($1::text[]) AND action = 'staff.sign_in' AND data->'detail'->>'sessionHash' = $2 LIMIT 1", [ids, sessionHash]);
+      if (pathname !== '/me' && sessionHash) await read('audit_log', "WHERE actor_id = ANY($1::text[]) AND action = 'staff.sign_in' AND data->'detail'->>'sessionHash' = $2 LIMIT 1", [ids, sessionHash]);
     } else if (pathname === '/ops/colour-price-checks') {
       await read('client_cart_lines', `WHERE cart_id IN (SELECT id FROM client_carts WHERE state = 'draft')
         AND catalog_item_id IN (SELECT id FROM supplier_catalog_items

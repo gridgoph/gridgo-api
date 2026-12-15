@@ -439,7 +439,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
   loadClientSaveStore,
   loadClientSavePreflightStore,
@@ -3347,9 +3347,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     hotRead ||= filePreviewRead;
     const personalRead = hotRead && isPersonalClientReadPath(pathname);
     const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
-    // Targeted team reads include the caller's memberships and all shared-device
+    const homeRead = hotRead && isClientHomeReadPath(pathname);
+    // Targeted Home and team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -3422,7 +3423,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
     // the plain-caller reads never consult them.
-    if (!inboxRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
+    if (!inboxRead && !homeRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -9852,6 +9853,10 @@ function dispatchDomainMutation(req, res, pathname) {
     });
 }
 
+// Caddy keeps idle upstream connections for two minutes. Let it retire
+// the socket first so a reused connection cannot race our idle close.
+server.keepAliveTimeout = 130_000;
+server.headersTimeout = server.keepAliveTimeout + 5_000;
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
 
 let retentionBusy = false;
