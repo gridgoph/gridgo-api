@@ -83,9 +83,9 @@ export function token(subject) {
   return `${payload}.${crypto.sign('RSA-SHA256', Buffer.from(payload), privateKey).toString('base64url')}`;
 }
 async function freePort() { const s = net.createServer(); s.listen(0, '127.0.0.1'); await once(s, 'listening'); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
-export async function startApi({ cwd } = {}) {
+export async function startApi({ cwd, clerkHandler } = {}) {
   const port = Number(process.env.PERF_PORT) || await freePort();
-  const clerk = http.createServer((req, res) => { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"errors":[{"code":"not_found"}]}'); });
+  const clerk = http.createServer(clerkHandler || ((req, res) => { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"errors":[{"code":"not_found"}]}'); }));
   clerk.listen(0, '127.0.0.1'); await once(clerk, 'listening');
   const storage = http.createServer((req, res) => { res.writeHead(req.method === 'HEAD' ? 200 : 404, { 'Content-Length': req.method === 'HEAD' ? '100' : '0', ETag: 'benchmark' }); res.end(); });
   storage.listen(0, '127.0.0.1'); await once(storage, 'listening');

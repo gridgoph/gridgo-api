@@ -216,7 +216,7 @@ import { fileURLToPath } from "node:url";
 import { verifyWebhook } from "@clerk/backend/webhooks";
 import { recordUserSignIn } from './last-sign-in.js';
 import {
-  activateClerkClientProfile,
+  activateClerkClientProfile, clerkClientProfile,
   applyClerkIdentityCopy,
   applyClerkWebhookEvent,
   authConfiguration,
@@ -3351,6 +3351,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
       ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        activation: pathname === '/auth/clerk/activate'
+          ? { id: id('user'), email: clerkClientProfile(req.gridgoClerkUser?.clerkUser).email } : null,
         profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
       }))
       : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
@@ -3633,7 +3635,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         store,
         config: AUTH,
         clerkBackend,
-        createId: id,
+        createId: prefix => clientSaveScope(store)?.signupId || id(prefix),
         now,
         preVerified: req.gridgoVerifiedClaims || null,
         preloadedClerkUser: req.gridgoClerkUser || null,
