@@ -3891,7 +3891,7 @@ async function readClientRewards(graph, clientId, pathname) {
     await read('promotion_invites', 'ORDER BY ctid');
     const emails = loaded.promotion_invites.map(row => row.email);
     await read('users', `WHERE id=$1 OR id=ANY($2::text[]) OR lower(btrim(email))=ANY($3::text[])
-      OR email ~ '[^!-~]'`, [clientId, loaded.promotion_invites.map(row => row.client_id), emails]);
+      OR email ~ '[^!-~]'`, [clientId, loaded.promotion_invites.flatMap(row => [row.client_id, row.founder_id]).filter(Boolean), emails]);
     await readIdentityPolicy(graph, loaded.users.map(row => row.id));
     await read('vouchers', "WHERE promotion_kind IN ('founding','friend_pass') ORDER BY ctid");
     await readVoucherContext(graph);
