@@ -668,3 +668,35 @@ test('delivery counters use bracket fees and cannot survive a destination change
   assert.equal((await reply('supplier', id, { ...accept, expectedVersion: 4 }, 409)).error, 'counter_not_current');
   assert.equal((await read()).status, 'discussing');
 });
+
+test('each option shows its lowest open shop minimum in typed units without naming a shop', { skip }, async t => {
+  const { add, call, client, db } = await setup(t, s => {
+    for (const supplierId of ['supplier', 'replacement']) {
+      const id = 'shirts_' + supplierId;
+      s.supplierServices.push({ ...s.supplierServices[0], id, supplierId, categoryCode: 'corporate_event_merch' });
+      s.supplierServiceFileFormats.push({ supplierServiceId: id, formatCode: 'pdf' });
+    }
+  });
+  const shirts = { addProductsServiceId: 'ap_shirts', readyTime: '4_7_days', unit: { code: 'shirt' },
+    minimumOrder: { pieces: 10 }, prices: [{ optionKey: 'plain_shirt.front_only', priceMinor: 25000 },
+      { optionKey: 'sport_shirt.front_back', priceMinor: 30000 }] };
+  await add(shirts);
+  const { item } = await call('replacement', 'POST', '/me/template-products',
+    { ...shirts, minimumOrder: { pieces: 5 }, prices: shirts.prices.slice(0, 1) }, 201);
+  await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision', { expectedVersion: item.version, status: 'approved' });
+  const options = async (category, service) => (await client('/services?categoryCode=' + category)).services
+    .find(s => s.serviceId === service).controls.find(c => c.key === 'box').options;
+  const shirtOptions = () => options('corporate_event_merch', 'ap_shirts');
+  const open = await shirtOptions();
+  assert.deepEqual(open.map(o => [o.id, o.minimumOrderPieces]), [['plain_shirt.front_only', 5], ['sport_shirt.front_back', 10]]);
+  assert.doesNotMatch(JSON.stringify(open), /supplier|replacement|Fixture shop/);
+  assert.equal((await options('marketing_collateral', 'ap_flyers'))[0].minimumOrderPieces, 200);
+  await add(documentTable);
+  assert.equal(Object.hasOwn((await options('document_publication', documents.serviceId))[0], 'minimumOrderPieces'), false);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.supplierProfiles.find(p => p.userId === 'replacement').isClosed = true;
+    await saveStore(db, store);
+  });
+  assert.equal((await shirtOptions())[0].minimumOrderPieces, 10);
+});

@@ -47,7 +47,7 @@ export function catalogue(store, client, at, category, serviceId) {
     if (!categoryCode || service.active === false || (serviceId && service.id !== serviceId)
         || (category && categoryCode !== category)) continue;
     const express = service.express ?? null;
-    const listings = [], rates = new Map(), codes = new Set(), offered = new Set();
+    const listings = [], rates = new Map(), codes = new Set(), offered = new Set(), minimums = new Map();
     const open = service.status === 'open' && categoryCode !== 'recognition_awards_signage';
     for (const item of open ? store.catalogItems : []) {
       if (item.templateData?.addProductsServiceId !== service.id || (item.templateData.addProductsExpress ?? null) !== express) continue;
@@ -73,12 +73,25 @@ export function catalogue(store, client, at, category, serviceId) {
         }
       }
       if (!options.size) continue;
+      // Express quantity is copies. A page minimum cannot be converted
+      // before the files are known. For packs the user enters pieces.
+      if (!express && item.supplierId !== client.id && shopHoursStatus(profile, store.settings, at).isOpenNow) {
+        const minimum = minimumOrderPieces(item) ?? (pack(item) > 1 ? pack(item) : null);
+        for (const key of options.keys()) {
+          // A shop without a minimum can take a single unit.
+          const current = minimums.get(key);
+          if (current === undefined || minimum == null || (current != null && minimum < current)) minimums.set(key, minimum);
+        }
+      }
       const acceptedCodes = listing.acceptedFormats.map(f => f.code);
       if (express) acceptedCodes.push(...EXPRESS_LINK_FORMATS.map(f => f.code));
       for (const code of acceptedCodes) codes.add(code);
       listings.push({ item, profile, options, acceptedCodes: unique(acceptedCodes) });
     }
-    const options = derivedOptions(service.table).filter(o => offered.has(o.key)).map(o => ({ id: o.key, label: o.label }));
+    const options = derivedOptions(service.table).filter(o => offered.has(o.key)).map(o => ({
+      id: o.key, label: o.label,
+      ...(minimums.get(o.key) != null ? { minimumOrderPieces: minimums.get(o.key) } : {}),
+    }));
     const controls = [{ key: 'box', label: 'Print options', options }];
     if (express === 'documents') controls.push({ key: 'sides', label: 'Sides', options: [
       { id: 'one', label: 'One side' }, { id: 'two', label: 'Two sides' },

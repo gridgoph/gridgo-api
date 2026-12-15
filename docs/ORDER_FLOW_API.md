@@ -35,6 +35,11 @@ All paths in this section start with `/me/order-flow`.
   public table is Soon. Use the control keys and option IDs as returned.
   The `box` control represents a complete filled table combination. Request
   summaries have the same fields as above, filtered by category.
+  Each box option can include `minimumOrderPieces`, the lowest minimum
+  at an eligible open shop for that option, in the quantity the client
+  enters. Two packs of 100 give 200. No shop is identified. Omit the field
+  when there is no minimum or no open listing. Express page counts do not
+  imply a copy minimum. Shirt listings specify style and print sides only.
 - `POST /shops` accepts `{ serviceId, fileIds, artworkLinks, specs, quantity, origin }`.
   Use pieces for packs, copies for Documents and Plans. An uploaded file is
   required. Origin is a coordinate pair or null. The distance fallback is
