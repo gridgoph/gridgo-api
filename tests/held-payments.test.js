@@ -5,7 +5,8 @@ import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
-import { apiForTest } from './fixtures/reschedule-http.js';
+import { assessProductionLapses } from '../src/production-penalties.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { expireIssueWindows, confirmIssueWindow, publicOrderFor, activePayoutHold } from '../src/operational-model.js';
 import { completeHandover } from '../src/hub-handover.js';
 import { heldPayment } from '../src/held-payments.js';
@@ -84,14 +85,14 @@ test('simulated shop failure never enters the transfer ledger', () => {
 });
 
 const skip = !process.env.DATABASE_URL;
-async function http(t, configure) {
+async function http(t, configure, env = {}) {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   await reset();
   const { store, order } = setup();
   configure(store, order);
   await db.transaction(() => saveStore(db, store));
-  const api = await apiForTest(t);
+  const api = await apiForTest(t, env);
   // Stop the API before truncation so its background reads cannot race teardown.
   t.after(async () => { try { await reset(); } finally { await db.close(); } });
   return { api, db };
@@ -140,6 +141,68 @@ test('paid and held reads, Admin list, problem report through resolution and Got
   const done = await api('client', 'POST', path + '/confirm', {});
   assert.equal(done.body.order?.heldPayment?.status, 'released', JSON.stringify(done.body));
   assert.equal((await loadStore(db)).orders[0].heldPaymentRelease.by, 'client');
+});
+
+test('late refunds require a governed online payment and a staff decision', () => {
+  const { store, order } = setup();
+  for (const role of [null, 'supplier', 'system']) {
+    assert.equal(shouldRefundShopFailure(store, order, 'late', role), false);
+  }
+  for (const cause of ['gridgo', 'client', 'timed_out']) {
+    assert.equal(shouldRefundShopFailure(store, order, cause, 'ops_admin'), false);
+  }
+  assert.equal(shouldRefundShopFailure(store, order, 'late', 'super_admin'), true);
+  order.cash = {};
+  assert.equal(shouldRefundShopFailure(store, order, 'late', 'ops_admin'), false);
+  delete order.cash;
+  delete order.heldPaymentVersion;
+  store.settings.heldPayments.enabled = true;
+  assert.equal(shouldRefundShopFailure(store, order, 'late', 'ops_admin'), false);
+});
+
+test('only staff confirmation of shop lateness opens a full refund, once', { skip }, async t => {
+  const at = '2026-10-11T03:00:00.000Z';
+  const { api, db } = await http(t, (store, order) => {
+    const onTime = { ...structuredClone(order), id: 'on-time', readyBy: '2026-10-12T03:00:00.000Z',
+      promiseBy: '2026-10-12T04:00:00.000Z', promisedDate: '2026-10-12T04:00:00.000Z' };
+    store.orders.push(onTime);
+    assessProductionLapses(store, { at, createId: id });
+    assert.ok(store.productionLapses.some(row => row.orderId === order.id));
+    assert.equal(store.refundRequests.length, 0);
+  }, domainClockEnv(at));
+  const confirm = (actor, orderId = 'order') => api(actor, 'POST', '/orders/' + orderId + '/shop-recovery/start',
+    { cause: 'late', reason: 'Shop confirmed it missed production' });
+  assert.equal((await confirm('ops', 'on-time')).body.error, 'shop_late_not_eligible');
+  for (const actor of ['client', 'supplier']) assert.equal((await confirm(actor)).status, 403);
+  const clientStatus = async () => (await api('client', 'GET', '/orders/order')).body.order.heldPayment.status;
+  assert.equal(await clientStatus(), 'held');
+  assert.equal((await loadStore(db)).refundRequests.length, 0);
+
+  const first = await confirm('ops');
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.recovery.status, 'refund_requested');
+  assert.equal(first.body.recovery.proposal, null);
+  assert.equal(await clientStatus(), 'refund_pending');
+  const before = await loadStore(db);
+  const retry = await confirm('admin');
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body.recovery, first.body.recovery);
+  const after = await loadStore(db);
+  for (const key of ['refundRequests', 'refundEvents', 'supplierVerificationLedger', 'notifications']) {
+    assert.deepEqual(after[key], before[key], key);
+  }
+  assert.equal(after.orders.find(row => row.id === 'order').shopFailureEvents.length, 1);
+  assert.equal(after.refundRequests.length, 1);
+  assert.equal(after.refundPayments.length, 0);
+  assert.equal(after.refundEvents.length, 1);
+  assert.equal(after.refundEvents[0].actorId, 'ops');
+  assert.equal(after.refundEvents[0].data.shopFailure, 'late');
+  const refund = after.refundRequests[0];
+  assert.equal(refund.id, first.body.recovery.refundRequestId);
+  const preview = body => api('ops', 'POST', '/refund-requests/' + refund.id + '/settlement-preview',
+    { expectedVersion: 1, shopEntitlementMinor: 0, riderEntitlementMinor: 0, ...body });
+  assert.equal((await preview({})).body.amounts.totalMinor, 12000);
+  assert.equal((await preview({ principalMinor: 9000 })).body.error, 'shop_recovery_full_refund_required');
 });
 
 for (const [state, action] of [['supplier_assigned', 'decline'], ['production', 'shop-cancel']]) {
