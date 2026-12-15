@@ -87,12 +87,13 @@ const skip = !process.env.DATABASE_URL;
 async function http(t, configure) {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
   const { store, order } = setup();
   configure(store, order);
   await db.transaction(() => saveStore(db, store));
   const api = await apiForTest(t);
+  // Stop the API before truncation so its background reads cannot race teardown.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
   return { api, db };
 }
 
@@ -113,13 +114,29 @@ test('paid and held reads, Admin list, problem report through resolution and Got
   const report = await api('client', 'POST', path + '/issues', { description: 'Wrong item' });
   assert.equal(report.status, 201, JSON.stringify(report.body));
   const { claim, issue } = report.body;
+  async function assertStatus(expected) {
+    for (const actor of ['client', 'supplier', 'ops', 'admin']) {
+      const detail = await api(actor, 'GET', path);
+      assert.equal(detail.status, 200);
+      assert.equal(detail.body.order.heldPayment.status, expected, actor + ' order detail');
+      const list = await api(actor, 'GET', '/orders');
+      assert.equal(list.status, 200);
+      assert.equal(list.body.orders[0].heldPayment.status, expected, actor + ' order list');
+    }
+    const jobs = await api('supplier', 'GET', '/jobs');
+    assert.equal(jobs.status, 200);
+    assert.equal(jobs.body.jobs[0].heldPayment.status, expected, 'supplier jobs');
+  }
+  await assertStatus('disputed');
   assert.equal((await api('ops', 'POST', '/claims/' + claim.id + '/release', { reason: 'Check hold' })).status, 200);
+  await assertStatus('disputed');
   const queue = await api('ops', 'GET', '/ops/held-payments');
   assert.equal(queue.body.items[0].status, 'disputed');
   assert.equal(queue.body.items[0].disputes[0].id, issue.id);
   assert.equal(queue.body.items[0].disputes[0].description, undefined);
   assert.equal((await api('client', 'POST', path + '/confirm', {})).status, 409);
   assert.equal((await api('ops', 'POST', '/issues/' + issue.id + '/resolve', { status: 'dismissed', reason: 'Resolved' })).status, 200);
+  await assertStatus('held');
   const done = await api('client', 'POST', path + '/confirm', {});
   assert.equal(done.body.order?.heldPayment?.status, 'released', JSON.stringify(done.body));
   assert.equal((await loadStore(db)).orders[0].heldPaymentRelease.by, 'client');
@@ -211,16 +228,19 @@ test('the release clock also closes if a receipt is still undergoing verificatio
 
 test('an outstanding adjustment waits in the same refund slot, without duplicating payout or work', () => {
   const { store, order } = setup();
+  order.groupOrder = { id: 'group' };
   store.refundRequests.push({ id: 'credit', orderId: order.id, kind: 'delivery_pin', status: 'approved' });
   recordShopFailure(store, order, { kind: 'cancelled', reason: 'Stopped', at: AT, actorId: order.supplierId, createId: id });
   assert.equal(store.refundRequests.length, 1);
   assert.equal(order.shopFailureRefund.waiting, true);
+  assert.equal(Object.hasOwn(order.groupOrder, 'refundRequestId'), false);
   assert.equal(heldPayment(store, order).status, 'refund_pending');
   assert.equal(activePayoutHold(store, order), true);
   store.refundRequests[0].status = 'paid';
   requestShopFailureRefund(store, order, { at: AT, id, actor: actors.ops });
   assert.equal(store.refundRequests.length, 2);
   assert.equal(order.shopRecovery.refundRequestId, store.refundRequests[1].id);
+  assert.equal(order.groupOrder.refundRequestId, store.refundRequests[1].id);
 });
 
 test('a paid Express refusal holds the original assignment for refund instead of rerouting', () => {
@@ -229,6 +249,7 @@ test('a paid Express refusal holds the original assignment for refund instead of
   order.timeline = [];
   order.orderType = 'express';
   order.expressOrder = { acceptFlow: 2, events: [], declines: 0 };
+  order.groupOrder = { id: 'group' };
   order.shopAcceptance = { supplierId: order.supplierId, status: 'pending' };
   declineExpress(store, order, { at: AT, id, kind: 'declined', actorId: order.supplierId });
   assert.equal(order.supplierId, 'supplier');
@@ -236,6 +257,7 @@ test('a paid Express refusal holds the original assignment for refund instead of
   assert.equal(order.expressOrder.reroute, undefined);
   assert.equal(store.refundRequests[0].orderId, order.id);
   assert.equal(store.refundRequests[0].beforeProduction, true);
+  assert.equal(order.groupOrder.refundRequestId, store.refundRequests[0].id);
   assert.equal(activePayoutHold(store, order), true);
 });
 
@@ -275,4 +297,33 @@ test('one failed basket group leaves the other group held on its own clock', () 
   assert.deepEqual(statuses(), ['refund_pending', 'released']);
   assert.deepEqual(store.refundRequests.map(row => row.orderId), [order.id]);
   assert.equal(basket.payment.status, 'confirmed');
+});
+
+test('basket list and detail show a dispute only on the reported delivery', { skip }, async t => {
+  const { api } = await http(t, (store, order) => {
+    order.basketId = 'basket';
+    store.orders.push({ ...structuredClone(order), id: 'second', supplierId: 'replacement' });
+    store.baskets.push({ id: 'basket', clientId: order.clientId, receiptOrderId: order.id, orderIds: [order.id, 'second'],
+      totalMinor: 24000, fulfillmentMode: 'delivery', deadline: order.promiseBy,
+      payment: { method: 'qr_manual', status: 'confirmed', amountMinor: 24000 }, createdAt: AT, updatedAt: AT });
+    completeHandover(store, order, { actor: actors.rider, at: new Date().toISOString(), id, note: 'Delivered', fileId: null });
+  });
+  const report = await api('client', 'POST', '/orders/order/issues', { description: 'Wrong item' });
+  assert.equal(report.status, 201, JSON.stringify(report.body));
+  for (const actor of ['client', 'ops']) {
+    for (const path of ['/baskets/basket', '/baskets']) {
+      const result = await api(actor, 'GET', path);
+      assert.equal(result.status, 200);
+      const basket = result.body.basket ?? result.body.baskets[0];
+      assert.deepEqual(basket.groups.map(group => group.order.heldPayment.status), ['disputed', 'held'], actor + ' ' + path);
+    }
+  }
+});
+
+test('a removed order cannot keep the disabled held-payments list visible', { skip }, async t => {
+  const { api } = await http(t, (store, order) => {
+    store.settings.heldPayments.enabled = false;
+    order.removedAt = AT;
+  });
+  assert.equal((await api('admin', 'GET', '/ops/held-payments?includeReviewData=1')).status, 404);
 });

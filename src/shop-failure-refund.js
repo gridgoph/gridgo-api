@@ -48,6 +48,7 @@ export function requestShopFailureRefund(store, order, { at, id, actor, kind = o
     status: 'requested', version: 1, kind: 'cancellation', reason, beforeProduction: !productionStarted(order), late: false,
     filingDeadlineAt: null, orderStateAtFiling: order.state, evidenceFileIds: [], destination: null, createdAt: at, updatedAt: at };
   failure.requestId = request.id;
+  if (order.groupOrder) order.groupOrder.refundRequestId = request.id;
   recordRecoveryRefundChoice(order, request.id);
   store.refundRequests.push(request);
   store.refundEvents.push({ id: id('revent'), requestId: request.id, requestVersion: 1, actorId: actor?.id ?? null,

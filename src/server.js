@@ -4477,7 +4477,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === 'GET' && pathname === '/ops/held-payments') {
       if (!isOps(user)) return send(res, 403, { error: 'forbidden' });
       res.setHeader('Cache-Control', 'private, no-store');
-      if (!store.settings.heldPayments?.enabled && !store.orders.some(order => order.heldPaymentVersion === 1)) {
+      if (!store.settings.heldPayments?.enabled && !store.orders.some(order => !order.removedAt && order.heldPaymentVersion === 1)) {
         return send(res, 404, { error: 'not_found' });
       }
       return send(res, 200, heldPaymentList(store, url.searchParams));

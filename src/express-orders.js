@@ -330,7 +330,6 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   if (shouldRefundShopFailure(store, order, kind)) {
     e.refundRequired = true;
     requestShopFailureRefund(store, order, { at, id, kind, actor: { id: actorId, role: 'supplier' } });
-    if (order.groupOrder) order.groupOrder.refundRequestId = order.shopFailureRefund.requestId;
     return;
   }
   // Declines affect acceptance only; missed offers also drive availability.
