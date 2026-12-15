@@ -62,6 +62,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
         ${full ? `source=source.replace('await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))', 'await load()');` : ''}
+        ${full ? `source=source.replace("let hotRead = req.method === 'GET' && isHotReadPath(pathname);", "let hotRead = req.method === 'GET' && !isDispatchLocationRead(pathname) && isHotReadPath(pathname);");` : ''}
         ${legacyRouteScope ? `source=source
           .replace('&& isClientSavePath(req.method, pathname);', '&& isClientSavePath(req.method, pathname) && !["/me", "/me/supplier-profile"].includes(pathname);')
           .replace('await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname))', 'await load()');` : ''}

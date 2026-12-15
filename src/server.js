@@ -439,7 +439,7 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isDispatchLocationRead, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
   loadClientSaveStore, loadOrderMutationStore, loadPaymentQrStore, orderPushStore,
   loadClientSavePreflightStore,
@@ -3378,9 +3378,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const personalRead = hotRead && isPersonalClientReadPath(pathname);
     const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     const homeRead = hotRead && isClientHomeReadPath(pathname);
+    const locationRead = hotRead && isDispatchLocationRead(pathname);
     // Targeted Home and team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !locationRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -3444,7 +3445,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
       : scopedClientStore || (database.inWriteTransaction() && req.method === 'POST'
-        && (isArtworkCheckout(req.method, pathname) || /^\/orders\/[^/]+\/(express\/pay(?:\/start)?|payments\/initial\/confirm)$/.test(pathname))
+        && (isArtworkCheckout(req.method, pathname) || /^\/orders\/[^/]+\/(express\/pay(?:\/start)?|express\/accept|payments\/initial\/confirm|transition)$/.test(pathname))
         ? await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))
         : await load()));
 
@@ -3456,7 +3457,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
     // the plain-caller reads never consult them.
-    if (!inboxRead && !homeRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
+    if (!inboxRead && !homeRead && !locationRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3765,7 +3766,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const transitionBody = await readBody(req);
       const requestedOrderId = pathname.split('/')[2];
       res.gridgoTransitionRefusal = async (status, response) => {
-        const latest = await load();
+        const latest = await timeRequestPhase('load', async () => hydrateCashWallets(database,
+          await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, transitionBody)));
         const order = latest.orders.find(row => row.id === requestedOrderId);
         const next = typeof transitionBody.state === 'string' ? transitionBody.state.slice(0, 100) : null;
         const message = response.message || transitionRefusalMessage(response.error);

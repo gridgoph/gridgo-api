@@ -2251,7 +2251,8 @@ const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
 /** On a scoped `/dispatch/offers` store: the caller's live offers its policy withheld (request log only). */
 export const DISPATCH_OFFERS_WITHHELD = Symbol('dispatchOffersWithheld');
-export function isHotReadPath(pathname) { return isPlainCallerReadPath(pathname) || EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
+export const isDispatchLocationRead = pathname => /^\/dispatch\/[^/]+\/location$/.test(pathname);
+export function isHotReadPath(pathname) { return isDispatchLocationRead(pathname) || isPlainCallerReadPath(pathname) || EXPRESS_SHOP_ARTWORK_ROUTE.test(pathname) || ORDER_SUBRESOURCE_READ.test(pathname) || isTeamReadPath(pathname) || BASKET_READ.test(pathname) || isStaffDeskRead(pathname) || pathname === '/dispatch/offers' || OPS_QUEUE_READ.test(pathname) || USER_READ.test(pathname) || AUDIT_READ.test(pathname) || STAFF_ITEM_READ.test(pathname) || pathname === '/me/files' || HOT_READ_PATHS.has(pathname) || ORDER_DETAIL_READ.test(pathname) || isCatalogReadPath(pathname) || isOwnCatalogReadPath(pathname) || isCartReadPath(pathname) || MATCH_READ_PATHS.has(pathname) || FILE_READ.test(pathname) || isFilePreviewReadPath('GET', pathname) || QUOTE_READ.test(pathname) || isShopMapVisibilityPath(pathname) || SHOP_HOME_READ_PATHS.has(pathname); }
 
 /** Queue SQL narrows candidates only; the existing role/review views and
  * handlers remain authoritative for visibility, ordering and errors.
@@ -2709,7 +2710,7 @@ async function readUploadIdentity(graph, clerkSubject, context = {}) {
   await read('users', 'WHERE clerk_user_id=$1', [clerkSubject]);
   const ids = loaded.users.map(row => row.id);
   await read('shop_worker_sessions', 'WHERE user_id=ANY($1::text[])', [ids]);
-  const personal = loaded.users[0]?.role === 'client' && (!context.role || context.role === 'client')
+  const personal = !context.includeTeam && loaded.users[0]?.role === 'client' && (!context.role || context.role === 'client')
     && !context.shopId && !context.hasWorkerToken && !loaded.shop_worker_sessions.some(row => row.expires_at);
   await read('platform_settings', 'WHERE singleton');
   if (personal) {
@@ -4021,6 +4022,27 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
+    if (isDispatchLocationRead(pathname)) {
+      // Resolve the caller, shop and bound worker in this same snapshot.
+      // Location never grants access through an offer or secondary job.
+      await readUploadIdentity(graph, clerkSubject, { includeTeam: true });
+      await read('orders', 'WHERE id=$1', [pathname.split('/')[2]]);
+      const order = loaded.orders[0];
+      if (order?.rider_id) {
+        // Test Operations filters pings by both the parent and the rider.
+        // Include the officer membership facts that can hide an organization.
+        const rider = order.rider_id;
+        const ids = [...new Set([...loaded.users.map(row => row.id), rider])];
+        await read('organization_memberships', 'WHERE organization_user_id=ANY($1::text[])', [ids]);
+        await readIdentity(graph, [...ids, ...loaded.organization_memberships.map(row => row.client_id)]);
+        // Suppliers see only the pickup leg. Keep timestamp ties for the
+        // existing position-based tiebreaker and apply assignment time in JS.
+        await read('location_pings', `WHERE order_id=$1 AND rider_id=$2 AND at IN (
+          SELECT max(at) FROM location_pings WHERE order_id=$1 AND rider_id=$2
+          GROUP BY coalesce(data->>'leg'='pickup', false))`, [order.id, rider]);
+      }
+      return graph.finish();
+    }
     await read('users', 'WHERE clerk_user_id = $1', [clerkSubject]);
     const ids = loaded.users.map(row => row.id);
     let linkedOwner = false;
