@@ -15,6 +15,7 @@ import { createMemberInviteWorker } from '../src/member-invite-email.js';
 import { eveningSlot, saveMemberList, parseContact } from '../src/member-list.js';
 import { createPayoutMilestones } from '../src/operational-model.js';
 import { up, down } from '../migrations/1795622400000_organization_members.js';
+import * as partnerMigration from '../migrations/1797290000000_partner_members.js';
 
 const DB = process.env.DATABASE_URL, skip = !DB;
 const NOW = () => new Date().toISOString();
@@ -543,6 +544,21 @@ test('partner logo requires a square officer upload and a versioned review, keep
   assert.equal(partnership.logoReview.status, 'rejected');
   await refused(api, 'client', 'GET', '/files/' + next, undefined, 403, 'forbidden');
   assert.equal((await rows(db, 'audit_log', "action LIKE 'organization_logo.%'")).length, 4);
+  const approval = status => mutate(db, s => {
+    Object.assign(s.approvalCases.find(c => c.id === 'case_org'), {
+      status, suspensionReason: status === 'suspended' ? 'Review' : null,
+    });
+  });
+  await approval('suspended');
+  await upload('org', 32, 403);
+  const download = '/files/' + fileId + '/download-url';
+  await refused(api, 'client', 'GET', download, undefined, 403, 'forbidden');
+  await approval('approved');
+  await ok(api, 'client', 'GET', download);
+  await ok(api, 'admin', 'PUT', '/ops/organization-partners/org', {
+    label: 'Sample Guild', partnerSince: '2026-06-01', status: 'ended', expectedVersion: 5, reason: 'Ended',
+  });
+  await refused(api, 'client', 'GET', download, undefined, 403, 'forbidden');
 });
 
 test('member card rotates, expires, is consumed once by the owning officer or booth staff and never survives removal', { skip }, async t => {
@@ -678,4 +694,73 @@ test('disabled monthly settings preserve fixed offers and later activation leave
     assert.deepEqual([perk.amountMinor, perk.maxOrdersPerTerm, perk.maxOrdersPerMonth], [1000, 5, undefined]);
   }
   assert.equal((await ok(api, 'client', 'GET', await cart(api, store))).cart.clientQuote.memberPerkMinor, 1000);
+});
+
+test('partner migration adds nullable rollout fields and card codes without rewriting historical orders', async () => {
+  const sql = [];
+  await partnerMigration.up({ sql: text => sql.push(text) });
+  const ddl = sql.join('\n');
+  assert.doesNotMatch(ddl, /\b(DROP|TRUNCATE|DELETE FROM|UPDATE orders)\b/i);
+  assert.match(ddl, /CREATE TABLE member_card_codes/i);
+  for (const column of ['member_perk_choice', 'monthly_budget_cap_minor']) {
+    const addition = ddl.match(new RegExp('ADD COLUMN ' + column + '[^;]+', 'i'));
+    assert.ok(addition);
+    assert.doesNotMatch(addition[0], /NOT NULL|DEFAULT/i);
+  }
+  await assert.rejects(partnerMigration.down(), /forward-only/i);
+});
+
+test('staff organization list, detail and business approval case include only the published partner logo', { skip }, async t => {
+  const { api } = await setup(t, s => {
+    Object.assign(s.organizationPartners[0].data, {
+      logoFileId: 'file_published', logoReview: { status: 'pending', fileId: 'file_waiting' },
+    });
+  });
+  const views = [
+    (await ok(api, 'ops', 'GET', '/ops/organizations')).organizations.find(row => row.userId === 'org'),
+    (await ok(api, 'ops', 'GET', '/ops/organizations/org')).organization,
+    (await ok(api, 'admin', 'GET', '/approval-cases/case_org')).organization,
+  ];
+  assert.deepEqual(views.map(view => view.logoFileId), Array(3).fill('file_published'));
+  assert.doesNotMatch(JSON.stringify(views), /file_waiting/);
+});
+
+for (const fallback of [true, false]) {
+  test('checkout recovers from a stale perk choice after confirming ' + (fallback ? 'a replacement membership' : 'no perk'), { skip }, async t => {
+    const { db, api, store } = await setup(t, s => {
+      if (fallback) {
+        setPerk(s, 'org', { ...PERK, amountMinor: 300 }, AT);
+        addMember(s, 'client', { at: NOW() });
+      }
+      addPartner(s, { orgId: 'club', at: AT, override: { ...PERK, amountMinor: 300 } });
+      addMember(s, 'client', { orgId: 'club', at: NOW() });
+    });
+    const path = await cart(api, store), checkout = path + '/checkout';
+    const selected = 'mem_club_client';
+    const picked = await ok(api, 'client', 'PUT', path + '/member-perk', { membershipId: selected });
+    assert.equal(picked.cart.clientQuote.memberPerk.membershipId, selected);
+    await ok(api, 'client', 'DELETE', '/me/memberships/' + selected, {});
+    await refused(api, 'client', 'POST', checkout, pay('stale', { expectedMembershipId: selected, expectedMemberPerkMinor: 300 }), 409, 'member_perk_changed');
+    const { clientQuote: quote } = (await ok(api, 'client', 'GET', path)).cart;
+    const expectedMembershipId = quote.memberPerk?.membershipId ?? null;
+    assert.equal(expectedMembershipId, fallback ? 'mem_org_client' : null);
+    assert.equal(quote.memberPerkMinor, fallback ? 300 : 0);
+    await refused(api, 'client', 'POST', checkout, pay('implicit', { expectedMemberPerkMinor: quote.memberPerkMinor }), 409, 'member_perk_changed');
+    await refused(api, 'client', 'POST', checkout, pay('wrong', { expectedMembershipId, expectedMemberPerkMinor: 1 }), 409, 'member_perk_changed');
+    assert.equal((await rows(db, 'member_perk_uses')).length, 0);
+    const { order } = await ok(api, 'client', 'POST', checkout, pay('confirmed', { expectedMembershipId, expectedMemberPerkMinor: quote.memberPerkMinor }), 201);
+    assert.equal(order.memberPerk?.membershipId ?? null, expectedMembershipId);
+    assert.equal(order.totalMinor, quote.totalMinor);
+    assert.deepEqual((await rows(db, 'member_perk_uses')).map(use => use.membership_id), fallback ? [expectedMembershipId] : []);
+    assert.equal((await rows(db, 'client_carts'))[0].member_perk_choice, null);
+  });
+}
+
+test('Partnership prefers the inactive monthly end date over an inactive fixed perk', { skip }, async t => {
+  const { api } = await setup(t, s => setPerk(s, null, { enabled: false, endsAt: '2025-01-01T00:00:00.000Z' }, AT));
+  await ok(api, 'admin', 'PUT', '/ops/organization-partners/org/monthly-perk',
+    { ...PERK, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, enabled: false, expectedVersion: 1, reason: 'Paused' });
+  const { partnership } = await ok(api, 'org', 'GET', '/me/organization/partnership');
+  assert.deepEqual(partnership.perkStatus, { live: false, endsAt: PERK.endsAt });
+  assert.equal(partnership.perk, null);
 });

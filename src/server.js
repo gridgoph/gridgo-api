@@ -148,7 +148,7 @@ import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVouche
 import { routeOrganizationMembers, needsVerifiedAddresses, sweepMembers } from './organization-members.js';
 import { memberListWorkDue } from './member-list.js';
 import { createMemberInviteWorker } from './member-invite-email.js';
-import { reconcileMemberPerks, releaseMemberPerk, selectMemberPerk, perkSnapshot, reserveMemberPerk } from './member-perks.js';
+import { partnerFor, reconcileMemberPerks, releaseMemberPerk, selectMemberPerk, perkSnapshot, reserveMemberPerk } from './member-perks.js';
 import { isEarlyAccessRoute, isStaffEarlyAccessRoute, routeEarlyAccess } from './early-access.js';
 import { createEarlyAccessEmailWorker } from './early-access-email.js';
 import { createVoucherEmailWorker } from './voucher-email.js';
@@ -4797,12 +4797,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
           // Domain-locked uploads also take the owner's upload lock (always in
           // this order), so one idempotency key is never checked concurrently.
           if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
-          const latestStore = await loadUploadMetadataStore(database, clerkSubject, clientContext);
+          const latestStore = await loadUploadMetadataStore(database, clerkSubject, { ...clientContext, purpose });
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
-          if (purpose === 'organization_logo' && latestUser) {
-            const { rowCount } = await database.query(`SELECT 1 FROM organization_partners p JOIN organization_accounts a USING(user_id)
-              WHERE p.user_id=$1 AND p.status='active' AND jsonb_typeof(a.data->'currentOfficer')='object'`, [latestUser.id]);
-            if (!rowCount) throw new AttachmentError(403, 'organization_partner_required', 'Only a partner officer can upload a logo.');
+          if (purpose === 'organization_logo' && latestUser && !partnerFor(latestStore, latestUser.id)) {
+            throw new AttachmentError(403, 'organization_partner_required', 'Only a partner officer can upload a logo.');
           }
           return work(latestStore, latestUser);
         }, uploadLock && { lockKey: uploadLock }));

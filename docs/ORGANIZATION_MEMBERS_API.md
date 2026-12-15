@@ -34,8 +34,11 @@ hide unavailable controls and continue using existing checkout totals.
 4. Resolve an approved `logoFileId` through authenticated
    `GET /files/:fileId/download-url`. It appears on the officer's organization
    in `/auth/me/client` and `/me/organization`, the member summary, Partnership,
-   membership lists, join previews, cards and checkout choices. Render initials
-   on a coloured tile when absent. Pending images stay with the owner and reviewers.
+   membership lists, join previews, cards, checkout choices and staff organization
+   and business approval details. Render initials on a coloured tile when absent.
+   Pending images stay with the owner and reviewers. Suspending approval or ending
+   the partnership stops officer uploads and new member download links. Previously
+   signed links expire normally.
 
 The officer reads `partnership.perkStatus` with `live` and `endsAt`,
 the active `perk` and `printingDiscount.status` (`starting_soon` or `live`).
@@ -90,7 +93,10 @@ selection. Picking a monthly perk releases a voucher reservation. Picking a
 voucher clears an explicit membership choice. At checkout send
 `expectedMembershipId` and `expectedMemberPerkMinor` to detect changes
 even between equally priced memberships. On `409 member_perk_changed`,
-refresh the quote and confirm the new selection before paying.
+refresh the quote and confirm the new selection before paying. Send the refreshed
+membership ID and amount, or `expectedMembershipId: null` and
+`expectedMemberPerkMinor: 0` when no perk remains. This confirmation supersedes
+a stale saved choice. Omitting the ID keeps the saved choice as a checkout guard.
 
 ## Terms
 

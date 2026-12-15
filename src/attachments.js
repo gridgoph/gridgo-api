@@ -1,4 +1,5 @@
 import { PAYOUT_QR_CONTENT_TYPES, PAYOUT_QR_MAX_BYTES } from './payout-qr.js';
+import { logoFor } from './member-perks.js';
 import { RIDER_PAYOUT_QR_PURPOSE, starterWorkActive } from './rider-starter.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { teamPhotoReadable } from './shop-team-work.js';
@@ -1473,7 +1474,8 @@ export function authorizeFileRead(user, store, file) {
   }
   if (file.purpose === 'organization_logo') {
     if (['ops_admin', 'super_admin'].some(role => hasRole(user, role)) || file.ownerId === user.id) return;
-    if ((file.references || []).some(ref => ref.field === 'organizationLogo' && ref.approved)
+    if (logoFor(store, file.ownerId) === file.fileId
+        && (file.references || []).some(ref => ref.field === 'organizationLogo' && ref.approved)
         && (hasRole(user, 'client') || hasRole(user, 'staff'))) return;
     forbidden();
   }

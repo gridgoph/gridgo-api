@@ -1718,6 +1718,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   if (!basketId) store.orderInvoices.push({ orderId, invoiceNumber: order.invoiceNumber, issuedAt: at, snapshot: invoice });
   if (!basketId) {
     cart.state = "checked_out";
+    delete cart.memberPerkChoice;
     cart.checkedOutOrderId = orderId;
     cart.checkedOutAt = at;
     lockCartFeeSchedules(store, cart, at);
@@ -1910,9 +1911,10 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   // A perk can end between the quote and this moment; a client that sends what it
   // showed is stopped here instead of being charged a different total.
   const perkMinor = memberPerk?.amountMinor ?? 0;
+  // A refreshed quote can explicitly confirm a replacement or null (no perk).
+  const { expectedMembershipId = cart.memberPerkChoice } = body;
   if ((body.expectedMemberPerkMinor !== undefined && body.expectedMemberPerkMinor !== perkMinor)
-      || (body.expectedMembershipId !== undefined && body.expectedMembershipId !== (memberPerk?.membership.id ?? null))
-      || (cart.memberPerkChoice && cart.memberPerkChoice !== memberPerk?.membership.id)) {
+      || (expectedMembershipId !== undefined && expectedMembershipId !== (memberPerk?.membership.id ?? null))) {
     fail(409, 'member_perk_changed', 'Your member perk changed. Check the new total before you pay.', { memberPerkMinor: perkMinor });
   }
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
@@ -2015,6 +2017,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
   for (const order of orders) order.invoiceNumber = first.invoiceNumber;
   store.orderInvoices.push({ orderId: first.id, invoiceNumber: first.invoiceNumber, issuedAt: at, snapshot: invoice });
   cart.state = "checked_out";
+  delete cart.memberPerkChoice;
   cart.checkedOutOrderId = first.id;
   cart.checkedOutAt = at;
   lockCartFeeSchedules(store, cart, at);

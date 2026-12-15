@@ -266,7 +266,8 @@ async function routeOfficer({ req, url, path, store, user, input, database, at, 
     return result({ ...logoReview(partner), version: partner.version });
   }
   if (path === '/me/organization/partnership' && req.method === 'GET') {
-    const perk = liveMonthlyPerk(partner, at) ?? perkSettingFor(store, user.id) ?? monthlyPerkFor(partner);
+    const perk = liveMonthlyPerk(partner, at) ?? activePerk(store, user.id, at)
+      ?? monthlyPerkFor(partner) ?? perkSettingFor(store, user.id);
     const live = Boolean(perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at));
     return result({ partnership: { label: partner.label, partnerSince: partner.partnerSince, benefits: Object.fromEntries(BENEFITS.map(key => [key, partner.data.benefits?.[key] === true])),
       ...logoReview(partner), version: partner.version, printingDiscount: organizationDiscount(store.settings),

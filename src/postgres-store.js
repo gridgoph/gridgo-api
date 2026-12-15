@@ -2078,6 +2078,12 @@ async function readSavedFilesGraph(database, graph, ids, searchParams) {
   return store;
 }
 
+async function readLogoPartner(graph, ownerIds) {
+  for (const table of ['organization_accounts', 'organization_partners']) {
+    await graph.read(table, 'WHERE user_id = ANY($1::text[])', [ownerIds]);
+  }
+}
+
 /** Authorize one ready file using the unchanged purpose/reference policies.
  * Chat references snapshot their orderId separately from their message id.
  * Load all references, including legacy line scope and refund ownership.
@@ -2118,6 +2124,8 @@ async function readFileGraph(graph, actorIds, pathname, { fileLoaded = false } =
   }
   for (const row of references) for (const field of userFields) if (row.data?.[field]) userIds.add(row.data[field]);
   await readIdentity(graph, [...userIds].filter(Boolean));
+  const logo = files.find(row => row.file_id === fileId && row.purpose === 'organization_logo');
+  if (logo) await readLogoPartner(graph, [logo.owner_id]);
   // Retain supporting photos: a shop-media reference is public only when the
   // shop still has a complete listing with a ready sample photo.
   loaded.files = [...files, ...loaded.files.filter(row => row.file_id !== fileId)];
@@ -2618,6 +2626,7 @@ export async function loadUploadIntakeStore(database, clerkSubject, context) {
   return database.snapshot(async () => {
     const graph = readGraph(database);
     await readUploadIdentity(graph, clerkSubject, context);
+    if (context?.purpose === 'organization_logo') await readLogoPartner(graph, graph.loaded.users.map(row => row.id));
     return graph.finish();
   });
 }
@@ -2648,6 +2657,7 @@ export async function loadUploadMetadataStore(database, clerkSubject, context = 
     graph.loaded.platform_settings = [{ version: user.settings_version, settings: user.settings }];
     graph.loaded.approval_cases = rows.filter(row => row.approval_id).map(row =>
       Object.fromEntries(uploadApprovalColumns.map(name => [name, row[`approval_${name}`]])));
+    if (context.purpose === 'organization_logo') await readLogoPartner(graph, [user.id]);
     return graph.finish();
   });
 }
