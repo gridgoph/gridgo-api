@@ -706,6 +706,39 @@ test('disabled monthly settings preserve fixed offers and later activation leave
   assert.deepEqual([restored.termsCount, restored.perk.maxOrdersPerTerm], [1, 5]);
 });
 
+for (const { scenario, held, expired, monthlyOnly } of [
+  { scenario: 'new join' },
+  { scenario: 'monthly-only join', monthlyOnly: true },
+  { scenario: 'new-year rejoin', expired: true },
+  { scenario: 'same-year rejoin', held: true },
+]) {
+  test('pending membership shows the applicable terms without granting a perk for a ' + scenario, { skip }, async t => {
+    const { api, store } = await setup(t, s => {
+      if (!monthlyOnly) setPerk(s, null, PERK, AT);
+      if (held) addMember(s, 'client', { at: NOW() });
+      if (expired) addMember(s, 'client', { at: '2024-08-01T00:00:00Z' });
+    });
+    await ok(api, 'admin', 'PUT', '/ops/organization-partners/org/monthly-perk', {
+      ...PERK, enabled: true, rateBps: 1000, maxOrdersPerMonth: 4, budgetCapMinor: 10000, expectedVersion: 1, reason: 'Start',
+    });
+    if (held) await ok(api, 'client', 'DELETE', '/me/memberships/mem_org_client');
+    const path = '/me/memberships', token = await inviteToken(api);
+    const { invite } = await ok(api, 'client', 'POST', path + '/preview', { token });
+    const { membership } = await ok(api, 'client', 'POST', path, { token, source: held ? 'qr' : 'link' }, 201);
+    const [listed] = (await ok(api, 'client', 'GET', path)).memberships;
+    const { member } = await ok(api, 'org', 'GET', '/me/organization/members/' + membership.id);
+    for (const perk of [invite.perk, membership.perk, listed.perk]) {
+      assert.deepEqual([perk?.rateBps, perk?.maxOrdersPerMonth, perk?.amountMinor, perk?.maxOrdersPerTerm],
+        held ? [undefined, undefined, 1000, 5] : [1000, 4, undefined, undefined]);
+    }
+    for (const row of [membership, listed]) {
+      assert.deepEqual([row.status, row.perk.available, row.perk.used, row.perk.left], ['pending', false, 0, held ? 5 : 4]);
+    }
+    assert.deepEqual([member.perksPerMonth, member.perksPerTerm], held ? [undefined, 5] : [4, null]);
+    assert.equal((await ok(api, 'client', 'GET', await cart(api, store))).cart.clientQuote.memberPerkMinor, 0);
+  });
+}
+
 test('a fixed term keeps voucher stacking until renewal, then only the monthly perk applies and past amounts stay intact', { skip }, async t => {
   const before = '2027-05-17T01:00:00Z', after = '2027-06-01T01:00:00Z', endsAt = '2027-12-01T00:00:00Z';
   const { api, db, store } = await setup(t, s => {
@@ -739,9 +772,14 @@ test('a fixed term keeps voucher stacking until renewal, then only the monthly p
   await ok(next, 'client', 'POST', draft + '/voucher', { voucherId: 'second' });
   const voucher = await quote();
   assert.deepEqual([voucher.memberPerkMinor, voucher.voucherDiscountMinor], [0, 300]);
+  await ok(next, 'client', 'PUT', draft + '/member-perk', { membershipId: member.id });
+  const { order: renewed } = await ok(next, 'client', 'POST', draft + '/checkout', pay('renewed'), 201);
+  assert.deepEqual([renewed.memberPerkMinor, renewed.memberPerk.useNumber, renewed.voucherDiscountMinor ?? 0], [725, 1, 0]);
+  const [use] = await rows(db, 'member_perk_uses', "term = '2027-28'");
+  assert.deepEqual([use.membership_id, use.data.month, Number(use.amount_minor)], [member.id, '2027-06', 725]);
   const kept = (await ok(next, 'client', 'GET', '/orders/' + order.id)).order;
   assert.deepEqual([kept.totalMinor, kept.memberPerkMinor, kept.voucherDiscountMinor], [order.totalMinor, 1000, 300]);
-  assert.deepEqual(await rows(db, 'member_perk_uses'), uses);
+  assert.deepEqual(await rows(db, 'member_perk_uses', "term = '2026-27'"), uses);
   assert.deepEqual(await invoice(), originalInvoice);
 });
 

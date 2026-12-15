@@ -49,7 +49,18 @@ export function liveMonthlyPerk(partner, at) {
   return perk?.enabled && Date.parse(perk.endsAt) > Date.parse(at) ? perk : null;
 }
 export const monthAt = at => manilaDay(at).slice(0, 7);
+// A pending request already has a term code. Only an approval records a term held.
+export const heldTerm = (row, code) => row?.data?.terms?.some(entry => entry.term === code);
+
+function joiningPerk(store, partner, at) {
+  return liveMonthlyPerk(partner, at) ?? activePerk(store, partner.userId, at);
+}
+
 export function membershipPerk(store, row, at) {
+  if (row.status === 'pending' && !heldTerm(row, row.term)) {
+    const partner = partnerFor(store, row.organizationUserId);
+    return partner && joiningPerk(store, partner, at);
+  }
   if (row.data?.monthlyPerkTerm !== row.term) return activePerk(store, row.organizationUserId, at);
   return liveMonthlyPerk(partnerFor(store, row.organizationUserId), at);
 }
@@ -200,15 +211,11 @@ export function restoreMemberPerkForRefund(store, order, { id, at, actorId, clie
   }
 }
 
-// A pending request already has a term code. Only an approval records a term held.
-export const heldTerm = (row, code) => row?.data?.terms?.some(entry => entry.term === code);
-
 export function perkOffer(store, organizationUserId, at, membership) {
   const partner = partnerFor(store, organizationUserId);
   if (!partner) return null;
   const term = schoolYear(at);
-  const perk = heldTerm(membership, term.code) ? membershipPerk(store, membership, at)
-    : liveMonthlyPerk(partner, at) ?? activePerk(store, organizationUserId, at);
+  const perk = heldTerm(membership, term.code) ? membershipPerk(store, membership, at) : joiningPerk(store, partner, at);
   if (!perk) return null;
   const left = perk.budgetCapMinor - perkSpentMinor(store, organizationUserId);
   return { ...perkTerms(perk), currency: 'PHP', fundedBy: 'GRIDGO',

@@ -75,7 +75,9 @@ the monthly program preserves each existing fixed membership's term limit and
 voucher stacking until renewal. While the program is live, new joins by officer
 approval or list confirmation and both individual and bulk renewals start
 monthly terms. Leaving and rejoining in the same school year preserves that
-term's rules and uses. Invite and list previews show the applicable terms.
+term's rules and uses. Invite previews, list matches and pending requests show
+the applicable terms. A pending perk has `available: false` and cannot be used
+at checkout. Approval determines the terms for a new school year.
 Renewal leaves recorded order, invoice, voucher and perk amounts unchanged.
 
 The monthly program takes 10% of the printing subtotal plus gross service fee,
