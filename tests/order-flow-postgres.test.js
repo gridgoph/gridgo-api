@@ -1212,6 +1212,29 @@ test('one flow pairs finishing quotes by listing and speed before taking the min
   assert.deepEqual(body.finishingPrices.map(h => h.fromMinor).sort((a, b) => a - b), [1450, 11600]);
 });
 
+test('one flow keeps the poster limit off a same-name sign from another shop', { skip }, async t => {
+  const { call } = await setup(t, s => {
+    enableFlow(s);
+    s.addProductsServices.find(p => p.id === 'ap_posters_standees').bigOrderLimit = { quantity: 20, unit: 'pcs' };
+    s.supplierServices.find(p => p.id === 'service_replacement').categoryCode = 'recognition_awards_signage';
+    Object.assign(s.catalogItems.find(i => i.id === 'item_supplier'), { name: 'Menu board', subcategoryCode: 'posters_standees' });
+    Object.assign(s.catalogItems.find(i => i.id === 'item_replacement'), { name: 'Menu board', subcategoryCode: 'business_store_signages' });
+  });
+  const { services } = await call('client', 'GET', flow + '/services?q=Menu%20board');
+  const service = services.find(s => s.serviceId === 'listing_marketing_piece');
+  const products = service.controls.find(c => c.key === 'box').options;
+  assert.equal(new Set(products.map(p => p.id)).size, 2);
+  assert.equal(new Set(products.map(p => p.label)).size, 2);
+  const shops = (box, quantity) => call('client', 'POST', flow + '/shops',
+    { ...datedJob, serviceId: service.serviceId, quantity, specs: { box } });
+  const byShop = new Map();
+  for (const product of products) byShop.set((await shops(product.id, 19)).pick.supplierId, product.id);
+  const poster = await shops(byShop.get('supplier'), 20);
+  assert.equal(poster.target, 'admin');
+  assert.equal(poster.triggers[0].serviceId, 'ap_posters_standees');
+  assert.equal((await shops(byShop.get('replacement'), 20)).pick.supplierId, 'replacement');
+});
+
 test('one flow sized Admin intake counts pieces and keeps the confirmed size through checkout', { skip }, async t => {
   const { call, client, reply, db } = await setup(t, s => {
     enableFlow(s);

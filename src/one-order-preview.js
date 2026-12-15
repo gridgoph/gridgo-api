@@ -40,13 +40,26 @@ export function sizedServices(store, client, at, category, serviceId, profiles, 
       quantityUnit: 'pcs', perPage: false, controls: [{ key: 'box', label: 'Product', options: [] }],
     } });
     const entry = families.get(id);
-    const box = key(item.name);
+    // Marketing groups posters and signs, but their piece limits differ.
+    // Keep the existing keys for services with just one subcategory.
+    const box = family === 'marketing' ? key(type + ':' + normalize(item.name)) : key(item.name);
     const products = entry.print.controls[0].options;
-    if (!products.some(o => o.id === box)) products.push({ id: box, label: item.name });
+    if (!products.some(o => o.id === box)) products.push({ id: box, label: item.name, type });
     entry.listings.push({ item, profile, listing, options: new Map([[box, null]]),
       acceptedCodes: listing.acceptedFormats.map(f => f.code), custom: true });
   }
   for (const { print, listings } of families.values()) {
+    const products = print.controls[0].options;
+    const names = new Set(), repeated = new Set();
+    for (const { label } of products) {
+      const name = normalize(label);
+      if (names.has(name)) repeated.add(name);
+      names.add(name);
+    }
+    print.controls[0].options = products.map(({ id, label, type }) => {
+      const category = repeated.has(normalize(label)) && store.taxonomy.subcategories.find(s => s.code === type);
+      return { id, label: category ? label + ' (' + category.name + ')' : label };
+    });
     print.formats = publicAcceptedFormats(store).filter(f => listings.some(row => row.acceptedCodes.includes(f.code)));
     const layouts = [...new Set(listings.flatMap(row => listingPrintLayouts(row.item)))];
     if (layouts.length) print.controls.push({ key: 'layout', label: 'Print layout', options: layouts.map(id => ({ id, label: id })) });
