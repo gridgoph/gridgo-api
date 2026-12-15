@@ -308,11 +308,14 @@ Require an individual client and strict **below** the configured limit
 vouchers, verified shop and no unpaid no-show debt. Counter cash checks
 the payable amount, enabled shop policy and eligible non-home pickup.
 
-**Rollout boundary.** The report calls for shop pickup with QR or eligible
-counter cash. The existing regular path has no shop-counter settlement.
-Keep the switch off for general release until the regular pickup scope is
-settled. Never present a hub as a shop or route a regular order through
-Express to enable cash. Doing so would change the fee and payout plan.
+### Extension point for dated shop pickup
+
+Dated pickup uses the existing collection point (GRIDGO Office) and QR
+only. Print now keeps eligible Express counter cash. Render the actual
+`pickup.kind`, location and `payment.methods` returned by Pay. Never present
+a hub as a shop or route regular work through Express to enable cash.
+Future dated shop collection would require a separate settlement decision.
+Only then could the server return `kind:"shop"` with `cash` for dated pickup.
 
 Client `POST /requests/:id/checkout` takes `expectedVersion`, `quoteId`
 and `payment:{method:"qr"|"cash"}`. Include existing approval evidence
