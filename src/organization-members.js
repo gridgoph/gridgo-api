@@ -11,7 +11,7 @@ import { sumMinor } from './refund-policy.js';
 import {
   memberFail as fail, memberEvent, schoolYear, termFromCode, partnerFor, perkSettingFor, activePerk,
   usablePerk, membershipPerk, monthlyTerms, monthlyPerkFor, liveMonthlyPerk, usedCount, perkTerms, logoFor,
-  perkSpentMinor, perkLabel, perkOffer, membershipLive,
+  perkSpentMinor, perkLabel, perkOffer, membershipLive, heldTerm,
 } from './member-perks.js';
 import { checkMemberList, saveMemberList, listOpenEntries, removeEntry, closeOrganizationEntries, closeClientEntries, matchEntries, matchedEntries, parseMemberSince, sweepMemberList } from './member-list.js';
 import { routeOrganizationEvents, eventSummaries } from './organization-events.js';
@@ -54,16 +54,21 @@ function ownMembership(store, row, at) {
   status: statusAt(row, at), memberSince: row.memberSince, term: publicTerm(row.term), termsCount: termsCount(row),
   requestedAt: row.requestedAt, ...(row.status === 'removed' ? { removedReason: row.data.removedReason || null } : {}), ...memberPerkView(store, row, at) };
 }
-function publicMatch(store, entry, at) {
+function publicMatch(store, entry, at, existing) {
   return { id: entry.id, logoFileId: logoFor(store, entry.organization_user_id), label: perkLabel(store, entry.organization_user_id), organizationName: (store.organizationAccounts || [])
     .find(account => account.userId === entry.organization_user_id)?.name || null, memberSince: entry.member_since, term: publicTerm(entry.term),
-  expiresAt: entry.expires_at, perk: perkOffer(store, entry.organization_user_id, at) };
+  expiresAt: entry.expires_at, perk: perkOffer(store, entry.organization_user_id, at, existing) };
 }
 async function clientBody(store, database, user, at) {
   const memberships = (store.organizationMemberships || []).filter(row => row.clientId === user.id)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)).map(row => ownMembership(store, row, at));
-  const matches = (await matchedEntries(database, user.id, at)).filter(entry => partnerFor(store, entry.organization_user_id) && joinable(store, user, entry.organization_user_id)
-    && !rowsFor(store, entry.organization_user_id).some(row => row.clientId === user.id && membershipLive(row, at))).map(entry => publicMatch(store, entry, at));
+  const matches = [];
+  for (const entry of await matchedEntries(database, user.id, at)) {
+    const orgId = entry.organization_user_id;
+    if (!partnerFor(store, orgId) || !joinable(store, user, orgId)) continue;
+    const existing = rowsFor(store, orgId).find(row => row.clientId === user.id);
+    if (!existing || !membershipLive(existing, at)) matches.push(publicMatch(store, entry, at, existing));
+  }
   return { serverTime: at, memberships, matches };
 }
 function joinable(store, user, organizationUserId) {
@@ -98,11 +103,9 @@ async function inviteFor(store, database, user, token, at) {
   return link && partnerFor(store, link.organization_user_id) && joinable(store, user, link.organization_user_id) ? link : null;
 }
 
-/** The single way a person becomes a member: an officer's approval or their own list confirmation. */
+/** Choose terms on first approval, list confirmation or renewal. Rejoining a held term keeps its rules. */
 function activate(store, row, { memberSince, term, by, at }) {
-  // A partner setting alone cannot switch an existing fixed-perk membership.
-  const firstMembership = !termsCount(row);
-  if ((firstMembership || row.data.monthlyPerkTerm) && liveMonthlyPerk(partnerFor(store, row.organizationUserId), at)) {
+  if (!heldTerm(row, term.code) && liveMonthlyPerk(partnerFor(store, row.organizationUserId), at)) {
     row.data.monthlyPerkTerm = term.code;
   }
   const terms = (row.data.terms || []).filter(entry => entry.term !== term.code);
@@ -141,7 +144,7 @@ async function routeClient({ req, path, store, user, input, database, at, id, cl
     const existing = rowsFor(store, link.organization_user_id).find(row => row.clientId === user.id);
     return result({ invite: { logoFileId: logoFor(store, link.organization_user_id), label: perkLabel(store, link.organization_user_id), organizationName: (store.organizationAccounts || [])
       .find(account => account.userId === link.organization_user_id)?.name || null, term: publicTerm(link.term),
-    perk: perkOffer(store, link.organization_user_id, at), membershipStatus: existing ? statusAt(existing, at) : null } }, 200, false);
+    perk: perkOffer(store, link.organization_user_id, at, existing), membershipStatus: existing ? statusAt(existing, at) : null } }, 200, false);
   }
   if (path === '/me/memberships' && req.method === 'POST') {
     const body = await input();
