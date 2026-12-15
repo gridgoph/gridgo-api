@@ -163,9 +163,13 @@ Every recovery records `kind` and `fault`:
 `/start` is Operations/Super Admin only. `reason` is 1–2,000 trimmed characters
 (`400 shop_recovery_reason_required`); an unknown cause is `400 invalid_shop_recovery_cause`.
 `late` needs a production-stage order whose deadline has passed or that a severe lapse
-made reassignment-eligible (`409 shop_late_not_eligible`). All other recovery rules
-above apply: it never moves the order, any released shop payout goes to `ops_review`,
-and the client chooses. `late`, `gridgo` and `client` recoveries are not shop declines:
+made reassignment-eligible (`409 shop_late_not_eligible`). For a paid online order
+under [held payments](HELD_PAYMENTS_API.md#shop-failure), confirming `late`
+opens the full refund instead of offering a replacement. A pending receipt
+or adjustment still needs reconciliation. Repeating this confirmation returns
+the existing recovery without another failure event. No deadline starts a
+refund on its own. Other recoveries keep the existing client choice and
+Operations review rules. `late`, `gridgo` and `client` recoveries are not shop declines:
 supplier performance ignores them and `GET /me/shop-failures` lists only the shop's own
 `timed_out|declined|cancelled|late` events (Operations still sees all).
 

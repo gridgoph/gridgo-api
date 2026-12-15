@@ -7,9 +7,11 @@ import { ACTIVE_REFUND_STATUSES, collectionOnOrder, productionStarted, refundSet
 
 // Keep the trigger separate from intake. Never infer a payment from a
 // screenshot, an unaccepted Express offer, or a cash-at-counter selection.
-export function shouldRefundShopFailure(store, order, kind) {
+export function shouldRefundShopFailure(store, order, kind, actorRole = null) {
+  // A deadline or a production warning alone never confirms shop fault.
+  const confirmedLate = kind === 'late' && ['ops_admin', 'super_admin'].includes(actorRole);
   return onlinePaymentClock(order)
-    && ['declined', 'cancelled', 'given_back'].includes(kind)
+    && (confirmedLate || ['declined', 'cancelled', 'given_back'].includes(kind))
     && (collectionOnOrder(store, order) || order.payments?.initial?.status === 'pending_confirmation');
 }
 

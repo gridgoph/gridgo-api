@@ -166,7 +166,7 @@ export function recordShopFailure(store, order, { kind, reason, at, createId, ac
   const jobs = (store.orderJobs || []).filter((job) => job.orderId === order.id);
   // A second move after a priced one would re-price an already adjusted order.
   const pricedBefore = (order.shopMoves || []).some((move) => move.pricing?.differenceMinor);
-  const autoRefund = shouldRefundShopFailure(store, order, kind);
+  const autoRefund = shouldRefundShopFailure(store, order, kind, actorRole);
   const requiresOps = autoRefund || paidShopShare(store, order) || jobs.some((job) => job.supplierId !== order.supplierId) || pricedBefore;
   order.shopRecovery = { id: event.id, kind, fault, status: requiresOps ? 'ops_review' : 'awaiting_client', originalSupplierId: order.supplierId,
     stage: order.state, createdAt: at, originalSnapshot: { pickup: structuredClone(order.pickup || null), readyBy: order.readyBy || null, promiseBy: order.promiseBy || null },

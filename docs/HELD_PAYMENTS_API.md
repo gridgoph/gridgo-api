@@ -82,8 +82,18 @@ as unsent before preparing again.
 
 ## Shop failure
 
-A paid decline, shop cancellation or home-printer give-back opens one full
-cancellation refund through [the existing manual ledger](REFUNDS_API.md).
+A paid decline, shop cancellation, home-printer give-back or staff-confirmed
+shop lateness opens one full cancellation refund through
+[the existing manual ledger](REFUNDS_API.md).
+
+For missed dates, Operations or Super Admin must confirm the shop was late
+through `POST /orders/:id/shop-recovery/start` with `cause: "late"` and a
+reason. The [existing recovery eligibility checks](SHOP_RECOVERY_API.md) apply.
+Neither a deadline passing nor a production warning opens a refund. Repeating
+the confirmation returns the same recovery without creating another refund.
+The dashboard and client should show the server's `heldPayment.status` and
+refund record. Never infer a refund or a transfer from the clock.
+
 The shop cannot pass the paid job to a replacement. Unpaid Express refusals
 retain existing routing. Operations first decides a pending instant receipt.
 Rejection without other verified funds closes the unpaid job. A pending
