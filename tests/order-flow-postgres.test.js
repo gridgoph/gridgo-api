@@ -754,6 +754,7 @@ test('one flow calendar is independent, checks actual packs and separates closed
   assert.deepEqual(settings.oneOrderFlow, { enabled: false });
   const calendar = (input, status) => call('client', 'POST', flow + '/calendar', input, status);
   await calendar(job, 404);
+  assert.equal((await call('supplier', 'POST', shopRequests + '/absent/offer-preview', {}, 404)).error, 'not_found');
   await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Test preview', oneOrderFlow: { enabled: true } });
   await call('supplier', 'POST', flow + '/calendar', job, 403);
   await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
@@ -902,6 +903,8 @@ test('one flow expires exactly at the deadline and suggests without auto-sending
     readBody: async () => ({ action: 'accept', fileChecked: true, expectedVersion: 1 }) };
   const row = store.orderFlowRequests[0];
   args.user = actors[row.supplierId];
+  await assert.rejects(routeOrderFlow({ ...args, url: new URL(shopRequests + '/' + id + '/offer-preview', 'http://test'),
+    readBody: async () => ({ expectedVersion: 1, unitMinor: 35000, readyAt }) }), { code: 'request_closed' });
   await assert.rejects(routeOrderFlow(args), { code: 'request_closed' });
   assert.equal(expireOrderFlowRequests(store, { at: acceptBy, id: createId, audit }), true);
   await db.transaction(() => saveStore(db, store));
@@ -1054,6 +1057,59 @@ test('one flow uses only a published speed and exempts a rush refusal', { skip }
   assert.equal(store.orders.length, 0);
   assert.equal(store.supplierPerformanceEvents.length, 0);
   assert.equal(expressOfferOutcomes(store, 'supplier', AT).length, 0);
+});
+
+test('one flow offer preview refuses fixed Print now requests', { skip }, async t => {
+  const { call, add } = await setup(t, enableFlow);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const input = await sendBody(call, { ...documentJob, mode: 'now' });
+  const { deal } = await call('client', 'POST', requests, input, 201);
+  const result = await call('supplier', 'POST', shopRequests + '/' + deal.id + '/offer-preview',
+    { expectedVersion: deal.version, unitMinor: 350, readyAt }, 409);
+  assert.equal(result.error, 'express_fixed_price');
+});
+
+test('one flow offer preview is private, read-only and matches the sent price with finishing and rush', { skip }, async t => {
+  const { db, call } = await setup(t, enableFlow);
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  const current = async () => (await loadStore(db)).catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId);
+  const item = await current();
+  await call('supplier', 'POST', '/me/catalog-items/' + item.id + '/option-groups', {
+    expectedVersion: item.version, name: 'Fold', kind: 'addon', options: [{ label: 'Half fold', priceModifierMinor: 500 }]
+  }, 201);
+  await call('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+    { expectedVersion: (await current()).version, status: 'approved', photosUnbranded: true });
+  const { services } = await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
+  const fold = services.find(s => s.serviceId === job.serviceId).controls.find(c => c.label === 'Fold');
+  const input = { ...rushJob, specs: { ...job.specs, [fold.key]: fold.options[0].id } };
+  const { id } = (await call('client', 'POST', requests, await sendBody(call, input), 201)).deal;
+  const path = shopRequests + '/' + id, preview = path + '/offer-preview';
+  const terms = { expectedVersion: 1, unitMinor: 25000, readyAt: '2026-10-06T04:00:00.000Z' };
+  const before = await loadStore(db);
+  await call('client', 'POST', preview, terms, 403);
+  await call('replacement', 'POST', preview, terms, 404);
+  await call('client', 'POST', requests + '/' + id + '/offer-preview', terms, 404);
+  assert.equal((await call('supplier', 'POST', preview, { ...terms, expectedVersion: 2 }, 409)).error, 'request_version_conflict');
+  assert.equal((await call('supplier', 'POST', preview, { ...terms, unitMinor: 0 }, 400)).error, 'invalid_shop_price');
+  assert.equal((await call('supplier', 'POST', preview, { ...terms, readyAt }, 409)).error, 'deadline_not_met');
+  const result = await call('supplier', 'POST', preview, terms, 200, 'preview');
+  assert.deepEqual(result, { shopPayMinor: 56000 }); // two packs with a fold, plus one rush surcharge
+  const noKey = await routeOrderFlow({ store: before, user: actors.supplier, req: { method: 'POST', headers: {} },
+    url: new URL(preview, 'http://test'), now: () => AT, id: createId, readBody: async () => terms });
+  assert.deepEqual(noKey, { status: 200, body: result });
+  assert.deepEqual(await call('supplier', 'POST', preview, { ...terms, unitMinor: 26000 }, 200, 'preview'), { shopPayMinor: 58000 });
+  const after = await loadStore(db);
+  for (const key of ['orderFlowRequests', 'notifications', 'auditLog', 'orders', 'carts', 'cartLines']) {
+    assert.deepEqual(after[key], before[key], key);
+  }
+  const offer = { ...terms, action: 'offer' };
+  assert.equal((await call('supplier', 'POST', path + '/reply', offer, 409)).error, 'file_review_required');
+  const { deal } = await call('supplier', 'POST', path + '/reply', { ...offer, fileChecked: true });
+  assert.equal(deal.shopPayMinor, result.shopPayMinor);
+  assert.equal(deal.events[0].shopPayMinor, result.shopPayMinor);
+  assert.deepEqual(await call('supplier', 'POST', preview, { ...terms, expectedVersion: 2 }), result);
+  await call('client', 'POST', requests + '/' + id + '/reply', { action: 'accept', offerId: deal.events[0].id, expectedVersion: 2 });
+  assert.equal((await call('supplier', 'POST', preview, { ...terms, expectedVersion: 3 }, 409)).error, 'request_closed');
 });
 
 test('one flow supplier card keeps a negotiated rush reduction signed and private', { skip }, async t => {

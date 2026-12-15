@@ -325,6 +325,31 @@ on the pre-fulfillment amount. Only the shop sees `shopPayMinor` and
 file review, a timer or another offer. Recheck price, eligibility and
 date before agreement. A changed price requires a fresh client decision.
 
+### Preview a shop offer
+
+Only the selected shop owner can call
+`POST /supplier/one-order-flow/requests/:id/offer-preview`. Send the current
+request version, proposed unit price in centavos and proposed ready instant.
+
+```json
+{"expectedVersion":1,"unitMinor":25000,"readyAt":"2026-12-18T04:00:00.000Z"}
+```
+
+The only field in a successful 200 response is the shop's earnings for
+the whole job. For two packs with a 500 centavo finish per pack and one
+5,000 centavo rush surcharge the response is `{"shopPayMinor":56000}`.
+
+Preview uses the same listing, quantities, finishing, speed and deadline
+checks as sending the offer. It is available only while the switch is on
+and a negotiable request is `waiting` or `discussing` and unexpired.
+A stale version returns `409 request_version_conflict`. A closed request
+returns `409 request_closed`, and fixed Print now returns `409 express_fixed_price`.
+
+No idempotency key is needed. Preview leaves file review, messages, version,
+deadline and agreement untouched. To send, use `/reply` with the same
+terms and `action:"offer"`. Confirm file review there if still required.
+The server checks the terms again when sending.
+
 ### Timers and retry
 
 - Send starts `waiting` with `actionBy:"supplier"`. Both request lists and
@@ -471,6 +496,7 @@ with a different key until the client has checked the current request.
 | HTTP | Codes and recovery |
 | --- | --- |
 | 400 | `invalid_request`, `invalid_order_job`, `invalid_order_specs`, `invalid_request_date`, `invalid_preference_ranking`, `invalid_reply`. Correct input |
+| 400 | `invalid_shop_price`, `invalid_ready_time`. Send a positive integer unit price and a future instant with a time zone |
 | 400 | `invalid_measurement`, `invalid_special_instructions`, `fulfillment_required`. Check units, text and delivery address |
 | 409 | `size_confirmation_required`. Use the file size or confirm the differing files and requote |
 | 409 | `price_confirmation_required`. Show the new quote and ask for explicit approval of its total |

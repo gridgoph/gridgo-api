@@ -43,7 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
-import { routeOrderFlow, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
+import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -3364,7 +3364,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // These reads do not consume issue-window transitions. The lifecycle
     // sweep and the next relevant request still expire elapsed windows.
     const ownerOrShopRead = req.method === 'GET' && isOwnerOrShopRead(pathname);
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    const offerPreview = isOrderFlowOfferPreview(req.method, pathname);
+    if (!offerPreview && !scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     const inboxRead = req.method === 'GET' && pathname === '/notifications';
     let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
@@ -3436,6 +3437,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, includeUnavailable, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
+      : offerPreview ? await loadReadOnlyStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
       : scopedClientStore || await load());
 
@@ -3744,7 +3746,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true, deviceUnregistered: released, deviceUnclaimed: released });
     }
 
-    const auth = await authenticateRequest(req, store);
+    const auth = await authenticateRequest(req, store, { recordSignIn: !offerPreview });
     res.gridgoHomeUser=auth.user;
     let user = auth.user;
     if (user && pathname.startsWith('/me/shop-team') && !pathname.startsWith('/me/shop-team/working')) {
@@ -9829,7 +9831,8 @@ function dispatchDomainMutation(req, res, pathname) {
   void readBody(req)
     .then(() => verifyClerkBeforeMutation(req, pathname))
     .then(async (verified) => {
-      if (!verified?.claims?.sub) return handleRequest(req, res);
+      // A shop may reprice each edit without taking the order write lock.
+      if (!verified?.claims?.sub || isOrderFlowOfferPreview(req.method, pathname)) return handleRequest(req, res);
       const appUpdate = await custodyAppUpdateRequired(req, pathname);
       if (appUpdate) {
         // Refuse before opening the domain mutation transaction. The handler
