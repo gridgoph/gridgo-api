@@ -110,7 +110,8 @@ export function previewFacts(print, input, files) {
     return result;
   }
   const scale = unitMm[print.measureUnit];
-  if (!scale || !validDimension(measurement?.width) || !validDimension(measurement?.height)) reject('invalid_measurement');
+  if (!scale || !validDimension(measurement?.width) || !validDimension(measurement?.height)
+      || (measurement.unit !== undefined && measurement.unit !== print.measureUnit)) reject('invalid_measurement');
   const { width, height } = measurement;
   const changed = [];
   for (const { file } of files) {

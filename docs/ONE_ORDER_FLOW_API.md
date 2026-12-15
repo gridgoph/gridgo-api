@@ -398,6 +398,27 @@ The server checks the terms again when sending.
   when `bigOrders` is on.
   No shop timer or direct-send bypass applies.
 
+### Custom sizes in Admin intake
+
+When Preview returns `target:"admin"`, send the same job to
+`POST /me/order-flow/requests` with `target:"admin"`, `need` and `date`.
+Keep the Preview `serviceId` and `specs`, including the chosen `box`.
+The server uses the listing's subcategory to check the configured piece
+limit. One request covers one product and size. For ten 4 × 6 ft banners,
+send `quantity:10` and `measurement:{"width":4000,"height":6000,"unit":"ft"}`.
+Both dimensions are positive safe integers in thousandths per piece. The
+server fills in an omitted unit from `service.measureUnit` and rejects a
+different unit with `400 invalid_measurement`. Repeat `sizeOverrideFileIds`
+for any confirmed artwork mismatch or expect `409 size_confirmation_required`.
+The selected printer must support the width before Operations can offer.
+
+Read `request.job.measurement` on request detail or
+`bigOrder.request.measurement` on `GET /ops/big-orders/:id` before checkout.
+Both return `{width,height,unit}`. After checkout, Operations and the assigned
+shop read `productionItems[].measurement` as described under
+[Size and finishing additions](#size-and-finishing-additions). Normal file
+access rules apply. Older requests without measurements keep their shape.
+
 ## Pay and handover
 
 Only the agreeing client calls `POST /requests/:id/quote` with

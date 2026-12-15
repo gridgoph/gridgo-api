@@ -1212,6 +1212,56 @@ test('one flow pairs finishing quotes by listing and speed before taking the min
   assert.deepEqual(body.finishingPrices.map(h => h.fromMinor).sort((a, b) => a - b), [1450, 11600]);
 });
 
+test('one flow sized Admin intake counts pieces and keeps the confirmed size through checkout', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t, s => {
+    enableFlow(s);
+    s.addProductsServices.find(p => p.id === 'ap_tarpaulins_banners').bigOrderLimit = { quantity: 10, unit: 'pcs' };
+    s.files.find(f => f.fileId === 'art').detected = { kind: 'pdf', pageCount: 1, measureUnit: 'mm', widthMilli: 609600, heightMilli: 914400 };
+    for (const item of s.catalogItems) Object.assign(item, { name: 'Outdoor banner', subcategoryCode: 'tarpaulins_outdoor_banners',
+      pricingUnit: 'per_area', measureUnit: 'ft', printerMaxWidthFeet: item.supplierId === 'supplier' ? 8 : 3 });
+  });
+  const { services } = await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
+  const banner = services.find(s => s.serviceId === 'listing_tarpaulin_ft');
+  const measurement = { width: 4000, height: 6000, unit: banner.measureUnit };
+  const input = { ...datedJob, serviceId: banner.serviceId, specs: { box: banner.controls[0].options[0].id },
+    quantity: 10, measurement, sizeOverrideFileIds: ['art'] };
+  assert.ok((await call('client', 'POST', flow + '/shops', { ...input, quantity: 9 })).pick);
+  for (const route of ['/shops', '/calendar']) {
+    const result = await call('client', 'POST', flow + route, input);
+    assert.equal(result.target, 'admin');
+    assert.equal(result.triggers[0].orderedQuantity, 10);
+  }
+  const big = { ...input, target: 'admin', need: 'Event banners' };
+  await client('/requests', { ...big, quantity: 9 }, 409);
+  for (const invalid of [undefined, { ...measurement, width: 0 }, { ...measurement, height: 1.5 }, { ...measurement, unit: 'in' }]) {
+    assert.equal((await client('/requests', { ...big, measurement: invalid }, 400)).error, 'invalid_measurement');
+  }
+  assert.equal((await client('/requests', { ...big, sizeOverrideFileIds: [] }, 409)).error, 'size_confirmation_required');
+  const { version } = await call('client', 'GET', '/settings');
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Check rollout', oneOrderFlow: { enabled: false } });
+  assert.equal((await client('/requests', big, 409)).error, 'service_unavailable');
+  await call('admin', 'PATCH', '/settings', { expectedVersion: version + 1, reason: 'Resume Preview', oneOrderFlow: { enabled: true } });
+  const { id } = (await client('/requests', big, 201)).deal;
+  const queue = '/ops/big-orders/' + id;
+  assert.deepEqual((await call('ops', 'GET', queue)).bigOrder.request.measurement, measurement);
+  assert.deepEqual((await call('ops', 'GET', '/ops/order-flow/requests/' + id)).request.job.measurement, measurement);
+  await call('supplier', 'GET', '/supplier/order-flow/requests/' + id, null, 404);
+  await call('ops', 'POST', queue + '/assign', { expectedVersion: 1 });
+  const offer = { expectedVersion: 1, action: 'offer', readyAt, addressId: null, fileChecked: true, shopConfirmed: true };
+  assert.equal((await reply('ops', id, { ...offer, supplierId: 'replacement' }, 409)).error, 'shop_ineligible');
+  const card = await reply('ops', id, { ...offer, supplierId: 'supplier' });
+  await reply('client', id, { expectedVersion: 2, action: 'accept', offerId: card.deal.events[0].id });
+  await client('/requests/' + id + '/checkout', { expectedVersion: 3, payment: { method: 'qr' } });
+  const stored = await loadStore(db);
+  assert.equal(stored.orders[0].supplierSubtotalMinor, 240000);
+  const released = { ...stored.orders[0], fileCheck: { status: 'passed' } };
+  for (const viewer of [actors.supplier, actors.ops]) {
+    const [line] = publicOrderFor(released, viewer, stored).productionItems;
+    assert.deepEqual(line.measurement, { widthMilli: 4000, heightMilli: 6000, unit: 'ft' });
+    assert.deepEqual(line.sizeOverrideFileIds, ['art']);
+  }
+});
+
 test('one flow sized listings require a size choice, apply printer width and retain the override', { skip }, async t => {
   const { call, db } = await setup(t, s => {
     enableFlow(s);

@@ -153,7 +153,10 @@ export function prepareJob(store, client, input, at, one = false) {
   });
   const units = print.perPage ? pages * quantity : quantity;
   if (!positive(units)) fail('invalid_quantity', 400);
-  const limit = evaluateBigOrder(store, [{ serviceId, quantity: units }]);
+  // Preview groups custom listings under display IDs. Use the selected
+  // product's subcategory for the same piece limit as basket checkout.
+  const custom = entry.listings.find(r => r.custom && r.options.has(specs.box));
+  const limit = evaluateBigOrder(store, [custom ? { item: custom.item, quantity: units } : { serviceId, quantity: units }]);
   return { ...entry, limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
 }
 
@@ -257,7 +260,8 @@ export function priceJob(store, ctx, selection, id) {
   if (Object.hasOwn(selection, 'voucherId')) {
     store = { ...store, vouchers: store.vouchers.filter(v => v.id === selection.voucherId) };
   }
-  const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id));
+  const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id)
+    && (!r.custom || r.options.has(ctx.job.specs.box)));
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
