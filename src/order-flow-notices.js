@@ -44,6 +44,14 @@ export function notifyRequest({ store, id, at, side }, row, action) {
       } else if (row.bigOrder) send(team, 'New big order request', 'Review the request in Big orders.', 'ops_big_order_queued');
       else send(team, 'New print request', 'Review the files and send an offer.');
       break;
+    case 'opening': {
+      const deadline = new Date(row.acceptBy).toLocaleTimeString('en-PH', {
+        timeZone: 'Asia/Manila', hour: 'numeric', minute: '2-digit',
+      });
+      send(team, row.rush ? 'Rush request timer started' : 'Print request timer started',
+        'Review the request and answer by ' + deadline + ' (Manila).');
+      break;
+    }
     case 'schedule':
     case 'offer':
       send(client, action === 'schedule' ? 'New ready time' : 'New offer', name + ' offers ' + formatMinorPhp(row.offerMinor) + '.');

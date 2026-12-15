@@ -1,4 +1,4 @@
-import { schedulingDay, deadlineDayReason } from './operating-hours.js';
+import { schedulingDay, deadlineDayReason, operatingHours } from './operating-hours.js';
 import { fail, priceJob } from './order-flow-catalog.js';
 
 const DAY = 86400000;
@@ -7,6 +7,32 @@ export function dayStart(day) {
   const ms = Date.parse(day + 'T00:00:00+08:00');
   if (!Number.isFinite(ms) || schedulingDay(new Date(ms).toISOString()) !== day) fail('invalid_request_date', 400);
   return ms;
+}
+
+// The client's date is a ready-by day. Use the end of that day's
+// GRIDGO dispatch window, even when the shop can finish well in advance.
+export function datedPromise(settings, day) {
+  const start = dayStart(day);
+  const policy = operatingHours(settings);
+  const window = policy.schedule.week.find(w => w.weekday === new Date(day).getUTCDay());
+  if (!window || window.opensMinute >= policy.priorityDispatchCutoffMinute) fail('deadline_not_met');
+  return new Date(start + Math.min(window.closesMinute, policy.priorityDispatchCutoffMinute) * 60000).toISOString();
+}
+
+// Probe the frozen queue and selected speed, as in sameDayOrderBy. Find
+// the first millisecond that misses the promised time or quote validity.
+// Secured jobs must not silently become tight as the client waits to pay.
+export function datedPayExpiry(priced, at, readyAt, validUntil) {
+  let low = Date.parse(at), high = Math.min(Date.parse(readyAt), validUntil);
+  if (high <= low) fail('deadline_not_met');
+  const tight = priced.projection.scheduling.tightDeadline;
+  while (high - low > 1) {
+    const mid = low + Math.floor((high - low) / 2);
+    const { scheduling } = priced.projectAt(new Date(mid).toISOString()).projection;
+    if (scheduling.reason || (!tight && scheduling.tightDeadline)) high = mid;
+    else low = mid;
+  }
+  return new Date(high).toISOString();
 }
 
 // Price each listing and speed once per job. Calendar length never multiplies

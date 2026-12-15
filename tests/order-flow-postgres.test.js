@@ -1173,7 +1173,7 @@ test('one flow dated requests wait for the shop opening and keep a running timer
   await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
   const { defaultShopSchedule } = await import('../src/availability.js');
   const { approvalSnapshotSha256 } = await import('../src/approval-proof.js');
-  const { expireOrderFlowRequests } = await import('../src/order-flow.js');
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
   const initial = await loadStore(db);
   for (const [scenario, sent, start] of [
     ['night', '2026-10-05T14:00:00.000Z', '2026-10-06T00:00:00.000Z'],
@@ -1181,7 +1181,7 @@ test('one flow dated requests wait for the shop opening and keep a running timer
     ['holiday', '2026-10-05T01:00:00.000Z', '2026-10-07T01:30:00.000Z'],
     ['before closing', '2026-10-05T09:55:00.000Z', '2026-10-05T09:55:00.000Z'],
   ]) await t.test(scenario, async () => {
-    const store = structuredClone(initial);
+    let store = scenario === 'night' ? await loadStore(db) : structuredClone(initial);
     const profile = store.supplierProfiles.find(p => p.userId === 'supplier');
     profile.schedule = defaultShopSchedule();
     if (scenario === 'holiday') {
@@ -1230,10 +1230,120 @@ test('one flow dated requests wait for the shop opening and keep a running timer
     }
     const reply = at => run(at, 'supplier', shopRequests + '/' + deal.id + '/reply',
       { action: 'accept', expectedVersion: 1, fileChecked: true });
-    assert.equal(expireOrderFlowRequests(store, { at: start, id: createId, audit }), false);
+    if (scenario === 'night') {
+      await db.transaction(() => saveStore(db, store));
+      assert.equal(await orderFlowExpiryDue(db, sent), false);
+      assert.equal(await orderFlowExpiryDue(db, start), true);
+      store = await loadStore(db);
+    }
+    const tick = { at: start, id: createId, audit };
+    assert.equal(expireOrderFlowRequests(store, tick), sent !== start);
+    assert.equal(expireOrderFlowRequests(store, tick), false);
+    if (scenario === 'night') {
+      await db.transaction(() => saveStore(db, store));
+      assert.equal(await orderFlowExpiryDue(db, start), false);
+      assert.equal(expireOrderFlowRequests(await loadStore(db), tick), false);
+    }
+    const reminders = store.notifications.filter(n => n.appRole === 'supplier' && n.title.includes('timer started'));
+    assert.equal(reminders.length, sent === start ? 0 : 1);
+    if (reminders.length) assert.equal(reminders[0].at, start);
     await assert.rejects(reply(deadline), { code: 'request_closed' });
     const accepted = await reply(new Date(Date.parse(start) + 600000).toISOString());
     assert.equal(accepted.deal.status, 'agreed');
     assert.equal(accepted.deal.acceptBy, deadline);
   });
+});
+
+function timedPay(store, path, at, action, body) {
+  return routeOrderFlow({ store, req: { method: 'POST', headers: { 'idempotency-key': createId('pay') } },
+    url: new URL(path + '/' + action, 'http://test'), now: () => at, user: actors.client, id: createId, audit,
+    readBody: async () => ({ expectedVersion: 2, ...body }) }).then(result => result.body);
+}
+
+for (const [kind, input, expiresAt] of [
+  ['documents', documentJob, '2026-10-12T00:00:00.000Z'],
+  ['today', { ...documentJob, date: '2026-10-05' }, '2026-10-05T06:15:00.000Z'],
+  ['rush', rushJob, '2026-10-06T05:30:00.000Z'],
+]) test('one flow checkout 30 minutes later and at the actual Pay boundary for ' + kind, { skip }, async t => {
+  const { call, db, add } = await setup(t, enableFlow);
+  if (kind === 'rush') await publishRush(call, db, { surchargeMinor: 5000 });
+  else await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const { path, deal, quote } = await agreedJob(call, input);
+  assert.equal(deal.readyAt, input.date + 'T08:00:00.000Z');
+  assert.equal(deal.expiresAt, expiresAt);
+  const agreed = await quote('pickup');
+  assert.equal(agreed.expiresAt, expiresAt);
+  const payment = { quoteId: agreed.quoteId, payment: { method: 'qr' } };
+  const original = await loadStore(db);
+  const times = ['2026-10-05T00:30:00.000Z', new Date(Date.parse(expiresAt) - 1).toISOString()];
+  if (kind === 'rush') times.push('2026-10-05T17:00:00.000Z');
+  for (const at of times) {
+    const store = structuredClone(original);
+    const refreshed = await timedPay(store, path, at, 'quote', { fulfillmentMode: 'pickup' });
+    assert.equal(refreshed.quoteId, agreed.quoteId);
+    await timedPay(store, path, at, 'checkout', payment);
+    assert.equal(store.orders[0].promiseBy, deal.readyAt);
+    assert.equal(store.orders[0].totalMinor, agreed.payment.totalMinor);
+  }
+  await assert.rejects(timedPay(original, path, expiresAt, 'checkout', payment), { code: 'request_closed' });
+  assert.equal(original.orders.length, 0);
+});
+
+async function addFlowVoucher(db, code, valueMinor, endsAt = null) {
+  const { issueVoucher } = await import('../src/vouchers.js');
+  return db.transaction(async () => {
+    const store = await loadStore(db);
+    const campaign = { id: code, code, name: code, purpose: 'manual', mode: 'assigned', status: 'active',
+      valueMinor, totalLimit: 10, perAccountLimit: 1, validityDays: endsAt ? null : 7, endsAt, createdAt: AT, updatedAt: AT };
+    store.voucherCampaigns.push(campaign);
+    const { voucher } = issueVoucher(store, campaign, 'client', { id: createId, at: AT });
+    await saveStore(db, store);
+    return voucher.id;
+  });
+}
+
+for (const discount of [0, 500]) test('one flow pins the agreed voucher discount of ' + discount + ' when a larger voucher arrives', { skip }, async t => {
+  const { db, call } = await setup(t, paymentSetup);
+  const locked = discount ? await addFlowVoucher(db, 'ORIGINAL', discount) : null;
+  const { path, deal, quote } = await agreedJob(call);
+  const first = await quote('delivery');
+  const newer = await addFlowVoucher(db, 'LARGER', 1500);
+  const next = await quote('delivery');
+  assert.equal(deal.agreedMinor, 87000 - discount);
+  assert.equal(next.payment.totalMinor, deal.agreedMinor + next.payment.deliveryFeeMinor);
+  assert.equal(next.quoteId, first.quoteId);
+  assert.equal(next.priceChange, undefined);
+  await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: first.quoteId, payment: { method: 'cash' } });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].voucher?.id ?? null, locked);
+  assert.equal(store.orders[0].totalMinor, first.payment.totalMinor);
+  assert.equal(store.vouchers.find(v => v.id === newer).status, 'available');
+  assert.equal(store.voucherRedemptions.length, discount ? 1 : 0);
+});
+
+test('one flow expired voucher requires a new quote and explicit consent to the exact new total', { skip }, async t => {
+  const { db, call } = await setup(t, paymentSetup);
+  const until = '2026-10-05T00:10:00.000Z';
+  await addFlowVoucher(db, 'EXPIRING', 500, until);
+  const { path, quote } = await agreedJob(call);
+  const original = await quote('pickup');
+  await addFlowVoucher(db, 'ANOTHER', 400);
+  const store = await loadStore(db);
+  const pay = (quoteId, acceptedTotalMinor) => timedPay(store, path, until, 'checkout',
+    { quoteId, acceptedTotalMinor, payment: { method: 'qr' } });
+  await assert.rejects(pay(original.quoteId), { code: 'order_flow_changed' });
+  const next = await timedPay(store, path, until, 'quote', { fulfillmentMode: 'pickup' });
+  assert.deepEqual(next.priceChange, { reason: 'voucher_unavailable', previousPrintMinor: 86500, printMinor: 87000 });
+  assert.notEqual(next.quoteId, original.quoteId);
+  assert.equal(next.payment.totalMinor, 87000);
+  await assert.rejects(pay(next.quoteId), { code: 'price_confirmation_required' });
+  await assert.rejects(pay(next.quoteId, 86500), { code: 'price_confirmation_required' });
+  assert.equal(store.orders.length, 0);
+  await pay(next.quoteId, next.payment.totalMinor);
+  await db.transaction(() => saveStore(db, store));
+  const saved = await loadStore(db);
+  assert.equal(saved.orders[0].supplierSubtotalMinor, 60000);
+  assert.equal(saved.orders[0].totalMinor, 87000);
+  assert.equal(saved.voucherReservations.length, 0);
+  assert.equal(saved.orderFlowRequests[0].acceptedPriceChange.acceptedTotalMinor, 87000);
 });

@@ -5,11 +5,10 @@ import { bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
-import { projectListingGroup } from './order-match.js';
 import { distanceMetersBetween } from './operational-model.js';
 import { findService } from './one-order-preview.js';
 import { printerMap } from './one-order-map.js';
-import { flowCalendar } from './one-order-calendar.js';
+import { flowCalendar, datedPromise, datedPayExpiry } from './one-order-calendar.js';
 import { notifyRequest } from './order-flow-notices.js';
 import { catalogue, counterPrice, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
 import { checkoutBasket, checkedArtworkRequest, expressConfirmation, withClientCatalog } from './order-match-routes.js';
@@ -135,14 +134,31 @@ export async function orderFlowExpiryDue(db, at) {
         THEN p.settings#>>'{oneOrderFlow,enabled}' ELSE p.settings#>>'{newOrderFlow,enabled}' END) = 'true'
       AND (r.supplier_id IS NOT NULL OR p.settings#>>'{bigOrders,enabled}' = 'true')
       AND r.status IN ('waiting', 'discussing', 'agreed')
-      AND (r.data->>'expiresAt')::timestamptz <= $1 LIMIT 1`, [at]);
+      AND ((r.data->>'expiresAt')::timestamptz <= $1
+        OR (r.data->>'oneOrderFlow' = 'true' AND r.data->>'mode' = 'dated'
+          AND r.status IN ('waiting', 'discussing') AND r.data->>'openingNotifiedAt' IS NULL
+          AND (r.data->>'acceptStartsAt')::timestamptz > r.created_at
+          AND (r.data->>'acceptStartsAt')::timestamptz <= $1)) LIMIT 1`, [at]);
   return result.rowCount > 0;
 }
 
 export function expireOrderFlowRequests(store, { at, id, audit }) {
   let mutated = false;
   for (const row of store.orderFlowRequests) {
-    if (!enabled(store, row.oneOrderFlow) || !visible(store, row) || row.status === 'expired' || statusOf(row, at) !== 'expired') continue;
+    if (!enabled(store, row.oneOrderFlow) || !visible(store, row) || row.status === 'expired') continue;
+    const status = statusOf(row, at);
+    if (row.oneOrderFlow && row.mode === 'dated' && editable(status) && !row.openingNotifiedAt
+        && Date.parse(row.acceptStartsAt) > Date.parse(row.createdAt) && Date.parse(at) >= Date.parse(row.acceptStartsAt)) {
+      // A reminder does not change the deal, its version or its deadline.
+      row.openingNotifiedAt = at;
+      if (sameAudience(store, row)) {
+        notifyRequest({ store, id, at }, row, 'opening');
+        audit(store, { actor: null, action: 'order_flow.opening', entityType: 'order_flow_request',
+          entityId: row.id, detail: { acceptBy: row.acceptBy } });
+      }
+      mutated = true;
+    }
+    if (status !== 'expired') continue;
     row.status = 'expired';
     supersede(row);
     changed({ at, store, user: null, audit, id }, row, 'expired');
@@ -269,18 +285,16 @@ function offer(ctx, row) {
   if (body.totalMinor != null) fail('shop_cost_required', 400);
   const readyAt = body.readyAt;
   if (!fixed && !direct && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
-  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: fixed || direct ? null : new Date(readyAt).toISOString() }, id);
-  // Dated checkout reprojects from its own clock. Allow the client time
-  // to confirm before promising the earliest finish, even for minute jobs.
-  const directReady = direct && !fixed
-    ? projectListingGroup(store, priced.lines, { now: plus(at, EXPRESS_PAY_WINDOW_MS) }).projection.scheduling.securedReadyBy
-    : priced.projection.scheduling.securedReadyBy;
-  if (row.oneOrderFlow && (!priced.card.selectable || day(direct ? directReady : readyAt) > row.date)) fail('deadline_not_met');
+  const deadline = fixed ? null : direct ? datedPromise(store.settings, row.date) : new Date(readyAt).toISOString();
+  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: deadline }, id);
+  const promise = deadline ?? (direct ? priced.projection.scheduling.securedReadyBy : priced.card.readyAt);
+  if (row.oneOrderFlow && (!priced.card.selectable || day(promise) > row.date
+      || (direct && !fixed && priced.projection.scheduling.tightDeadline))) fail('deadline_not_met');
   if ((fixed || direct) && (facts(priced) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
   supersede(row);
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
-    readyAt: direct ? directReady : fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
+    readyAt: promise, payment: priced.payment,
     schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
   if (row.express) {
     // Persist the exact IDs used in the preview hash, never an editable draft.
@@ -298,10 +312,17 @@ function offer(ctx, row) {
   }
 }
 
-function binding(ctx, row) {
-  const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, schedule: row.schedule, unitMinor: row.unitMinor,
+function printTerms(ctx, row, selection = row.selection) {
+  return priceJob(ctx.store, recheck(ctx, row), { ...selection, schedule: row.schedule, unitMinor: row.unitMinor,
     readyAt: row.fixed ? null : row.readyAt }, ctx.id);
-  if (!row.fileChecked || facts(priced) !== row.binding || !priced.payment.methods.length ||
+}
+
+function binding(ctx, row) {
+  const priced = printTerms(ctx, row);
+  const unavailable = row.oneOrderFlow && row.selection.voucherId && !priced.quote.voucher;
+  const expected = unavailable ? row.withoutVoucherBinding : row.binding;
+  if ((row.tightDeadline === false && priced.projection.scheduling.tightDeadline) || !row.fileChecked
+      || facts(priced) !== expected || !priced.payment.methods.length ||
       (row.shopPayMinor != null && row.shopPayMinor !== priced.shopPayMinor) ||
       (row.fixed && day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (row.express) {
@@ -388,8 +409,16 @@ function reply(ctx, row) {
   else if (!row.fixed && (action === 'offer' || (!row.oneOrderFlow && action === 'schedule'))) offer(ctx, row);
   else fail(row.fixed ? 'express_fixed_price' : 'invalid_reply', row.fixed ? 409 : 400);
   if (row.oneOrderFlow && row.status === 'agreed' && action !== 'message') {
+    const agreed = binding(ctx, row);
+    row.selection.voucherId = agreed.quote.voucher?.id ?? null;
+    // An unavailable voucher is the only permitted change. Bind the
+    // undiscounted alternative now so no other price drift can ride along.
+    if (row.selection.voucherId) {
+      row.withoutVoucherBinding = facts(printTerms(ctx, row, { ...row.selection, voucherId: null }));
+    }
     row.expiresAt = row.mode === 'now' ? plus(at, EXPRESS_PAY_WINDOW_MS)
-      : new Date(Math.min(Date.parse(row.readyAt), Date.parse(row.createdAt) + quoteValidityDays(ctx.store.settings) * 86400000)).toISOString();
+      : datedPayExpiry(agreed, at, row.readyAt, Date.parse(row.createdAt) + quoteValidityDays(ctx.store.settings) * 86400000);
+    if (!row.fixed) row.tightDeadline = agreed.projection.scheduling.tightDeadline;
     row.fulfillmentModes = [...(row.shop.deliveryAvailable ? ['delivery'] : []),
       ...(row.shop.pickup ? ['pickup'] : [])];
   }
@@ -404,11 +433,12 @@ function paymentQuote(ctx, row, input) {
   if (!row.fulfillmentModes.includes(fulfillmentMode)) fail('fulfillment_unavailable');
   if (fulfillmentMode === 'delivery' ? typeof addressId !== 'string' || !addressId.trim() : addressId !== null)
     fail('fulfillment_required', 400);
-  binding(ctx, row);
+  const bound = binding(ctx, row);
   const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, deferFulfillment: false,
     addressId, schedule: row.schedule, unitMinor: row.unitMinor, readyAt: row.fixed ? null : row.readyAt }, ctx.id);
   const { cart, lines, payment, quote: totals, card, destination } = priced;
-  if (payment.totalMinor - totals.deliveryFeeMinor !== row.offerMinor || priced.shopPayMinor !== row.shopPayMinor
+  if (payment.totalMinor - totals.deliveryFeeMinor !== bound.payment.totalMinor || priced.shopPayMinor !== row.shopPayMinor
+    || totals.voucher?.id !== bound.quote.voucher?.id
     || destination.fulfillmentMode !== fulfillmentMode || (fulfillmentMode === 'delivery' && !card.deliveryAvailable)) fail('order_flow_changed');
   if (row.express) {
     cart.id = row.preview.cartId;
@@ -423,8 +453,11 @@ function paymentQuote(ctx, row, input) {
     ? { kind: 'shop', name: card.name, address: card.address, distanceMeters: card.distanceMeters, readyAt: row.readyAt }
     : { kind: 'office', name: office.label, address: office.label,
       distanceMeters: distanceMetersBetween(row.selection.origin, office), readyAt: row.readyAt };
-  const quoteId = hash([row.id, row.version, addressId, facts(priced), payment, pickup]);
-  const quote = { quoteId, expiresAt: row.expiresAt, fulfillmentMode, pickup, deliveryAddress: payment.deliveryAddress, payment };
+  const priceChange = row.selection.voucherId && !bound.quote.voucher
+    ? { reason: 'voucher_unavailable', previousPrintMinor: row.offerMinor, printMinor: bound.payment.totalMinor } : null;
+  const quoteId = hash([row.id, row.version, addressId, facts(priced), payment, pickup, priceChange]);
+  const quote = { quoteId, expiresAt: row.expiresAt, fulfillmentMode, pickup, deliveryAddress: payment.deliveryAddress, payment,
+    ...(priceChange ? { priceChange } : {}) };
   return { quote, addressId, priced };
 }
 
@@ -434,12 +467,19 @@ function checkout(ctx, row) {
   if (row.oneOrderFlow && (!row.lastQuote || row.lastQuote.quoteId !== body.quoteId)) fail('order_flow_changed');
   const resultQuote = row.oneOrderFlow && paymentQuote(ctx, row, row.lastQuote);
   if (resultQuote && resultQuote.quote.quoteId !== body.quoteId) fail('order_flow_changed');
+  if (resultQuote?.quote.priceChange && body.acceptedTotalMinor !== resultQuote.quote.payment.totalMinor) {
+    fail('price_confirmation_required');
+  }
   const { cart, lines, payment, privateRates } = resultQuote ? resultQuote.priced : binding(ctx, row);
   const method = body.payment?.method;
   if (!payment.methods.includes(method) || (!row.oneOrderFlow && !row.payment.methods.includes(method))) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
   store.carts.push(cart);
   store.cartLines.push(...lines);
+  if (row.oneOrderFlow && Object.hasOwn(row.selection, 'voucherId')) {
+    const voucherId = resultQuote.priced.quote.voucher?.id ?? null;
+    store.voucherCartChoices.push({ id: cart.id, voucherId, removed: voucherId === null });
+  }
   const checked = checkedArtworkRequest(lines);
   checked.headers = req.headers;
   const input = row.express ? { looksRight: body.looksRight, expressConfirmation: body.expressConfirmation }
@@ -457,7 +497,12 @@ function checkout(ctx, row) {
     Object.assign(store, original);
   }
   const order = store.orders.find(o => o.id === result.order.id);
-  if (row.oneOrderFlow) order.oneOrderFlow = true;
+  if (row.oneOrderFlow) {
+    order.oneOrderFlow = true;
+    if (resultQuote.quote.priceChange) row.acceptedPriceChange = {
+      ...resultQuote.quote.priceChange, acceptedTotalMinor: body.acceptedTotalMinor, quoteId: body.quoteId, at,
+    };
+  }
   if (order.totalMinor !== (row.oneOrderFlow ? payment.totalMinor : row.offerMinor) || (row.shopPayMinor != null && order.supplierSubtotalMinor !== row.shopPayMinor)
       || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');

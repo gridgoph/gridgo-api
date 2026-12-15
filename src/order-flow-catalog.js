@@ -252,6 +252,11 @@ function listingBase(store, item, selection, quantity) {
 export function priceJob(store, ctx, selection, id) {
   const { client, print, at, units } = ctx;
   const { supplierId, addressId, unitMinor, readyAt } = selection;
+  // Pay must price the agreed voucher (including an explicit absence) on
+  // every draft. Keep the normal expiry, campaign and reservation checks.
+  if (Object.hasOwn(selection, 'voucherId')) {
+    store = { ...store, vouchers: store.vouchers.filter(v => v.id === selection.voucherId) };
+  }
   const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id));
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
@@ -312,9 +317,9 @@ export function priceJob(store, ctx, selection, id) {
     }
   }
   if (readyAt) cart.deadline = readyAt;
-  const timing = { now: at, deadline: readyAt ?? null };
+  const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt };
   const pricingStore = Object.keys(privateRates).length ? { ...store, ...privateRates } : store;
-  const { projection } = projectListingGroup(pricingStore, lines, timing);
+  const { projection, projectAt } = projectListingGroup(pricingStore, lines, timing);
   if (projection.scheduling?.reason) fail('shop_ineligible');
   if (readyAt && !fitsDeadline(projection, readyAt)) fail('deadline_not_met');
   const quote = clientCartQuote(pricingStore, cart, lines, at);
@@ -354,7 +359,7 @@ export function priceJob(store, ctx, selection, id) {
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
-  return { cart, lines, privateRates, projection, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
 }
 
 // A regular category request has one option and one line. Search whole

@@ -299,13 +299,19 @@ date before agreement. A changed price requires a fresh client decision.
 - On agreement return `agreed`, `actionBy:"client"`, `readyAt` and
   `agreedMinor`. The client also gets `fulfillmentModes`, an array of
   available choices from `delivery` and `pickup`. Use `expiresAt` for the
-  active deadline. Print now has
-  the existing five-minute Express Pay window from acceptance. Dated
-  requests expire at the earlier of send plus `quoteValidityDays`
-  (default seven days) and the agreed promise. Recheck feasibility at Pay.
-  A direct dated acceptance projects the finish with five minutes to
-  confirm at Pay. A later checkout must still meet that promise.
-  Checkout and payment never restart an Express clock.
+  active deadline. Print now keeps its five-minute Pay window from
+  acceptance. Checkout and payment never restart an Express clock.
+- On direct dated acceptance, including rush, `readyAt` is the end of
+  GRIDGO's dispatch window on the selected Manila date (the earlier of
+  closing and the dispatch cutoff). The map's estimated finish may be
+  earlier. A negotiated time stays as agreed.
+- For dated orders `expiresAt` is the first instant checkout is too late
+  for the promise or quote validity ends, whichever comes first. Validity
+  runs from send for `quoteValidityDays` (default seven days). The server
+  projects review, queue, shop hours, production at the selected speed
+  and dispatch. Secured work stays secured. A client can pay an existing
+  agreement before review opens on the due day. Pay rechecks capacity,
+  prices and availability under lock. Refresh if conditions change.
 - At or after `expiresAt` the request is `expired` even before the sweep.
   Other terminal outcomes are `declined`, `cancelled` and `ordered`
   (includes `orderId`). Close offers and end request file access atomically.
@@ -358,6 +364,22 @@ Require an individual client and strict **below** the configured limit
 vouchers, verified shop and no unpaid no-show debt. Counter cash checks
 the payable amount, enabled shop policy and eligible non-home pickup.
 
+### Voucher changes at Pay
+
+Agreement fixes the selected voucher, including a choice of none. A voucher
+received later stays in the wallet. Agreement does not reserve or redeem it.
+Checkout keeps the existing reservation and redemption rules.
+
+If the agreed voucher expires, is used elsewhere or becomes unavailable,
+request a fresh quote. The response includes top-level
+`priceChange:{reason:"voucher_unavailable",previousPrintMinor:86500,printMinor:87000}`.
+Both amounts exclude fulfillment. Show the change and the full
+`payment.totalMinor` including the chosen collection or delivery fee. Ask for
+a fresh yes. Only after confirmation, send that exact total as
+`acceptedTotalMinor` with the new `quoteId` on checkout. Never carry consent
+across quotes. The client can still cancel. The same shop price and payment
+deadline apply. A stale quote or missing consent creates no order.
+
 ### Extension point for dated shop pickup
 
 Dated pickup uses the existing collection point (GRIDGO Office) and QR
@@ -388,7 +410,11 @@ and payout plans. A pending receipt or cash choice never proves held funds.
 Reuse `order_flow_update` inbox rows with `orderFlowRequestId` and add
 `oneOrderFlow:true` for routing. Notify the selected shop on send, counter,
 client agreement or cancellation, the client on offer, decline or agreement,
-the other party on message and both once on expiry. Admin inboxes get a
+the other party on message and both once on expiry. A request queued during
+closed hours gets one more shop notice at the first lifecycle pass at or after
+`acceptStartsAt` while still waiting or discussing. This notice repeats the
+original deadline. It leaves the version and clocks unchanged. Skip it after
+agreement, cancellation, decline or expiry. Admin inboxes get a
 status update within the same review audience. Preserve order events. Commit audit, inbox and invalidations together. Push after
 commit carries the existing allowlist only. Refetch detail on notification,
 resume and countdown expiry. A delayed push cannot extend a request.
@@ -401,6 +427,7 @@ with a different key until the client has checked the current request.
 | 400 | `invalid_request`, `invalid_order_job`, `invalid_order_specs`, `invalid_request_date`, `invalid_preference_ranking`, `invalid_reply`. Correct input |
 | 400 | `invalid_measurement`, `invalid_special_instructions`, `fulfillment_required`. Check units, text and delivery address |
 | 409 | `size_confirmation_required`. Use the file size or confirm the differing files and requote |
+| 409 | `price_confirmation_required`. Show the new quote and ask for explicit approval of its total |
 | 409 | `fulfillment_unavailable`. Refresh the agreement and choose a supported mode |
 | 401 / 403 | `unauthorized` / `forbidden`. Check session and membership |
 | 404 | `not_found`, `request_not_found`, `file_not_found`. Check rollout and ownership |

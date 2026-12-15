@@ -256,7 +256,7 @@ export function projectShopFinish(store, { supplierId, turnaroundHours, turnarou
  * is also the client promise for pickup and delivery.
  */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
+  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false, datedAgreement = false }) {
   const hours = Number.isSafeInteger(turnaroundDays) && turnaroundDays > 0
     ? turnaroundDays * shopProductionDayMinutes(store, supplierId) / 60
     : Number.isSafeInteger(turnaroundMinutes) && turnaroundMinutes > 0 ? turnaroundMinutes / 60
@@ -270,6 +270,14 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
   const schedule = scheduleFor(profile);
   const policy = operatingHours(store.settings);
   return now => {
+    // A previously agreed dated job can be paid before review opens on
+    // its due day. Use the opening for cutoff checks and keep real review
+    // timing. Otherwise midnight would briefly close an active Pay window.
+    let checkAt = now;
+    if (datedAgreement && deadline && schedulingDay(now) === schedulingDay(deadline)) {
+      const opening = addOpeningMilliseconds(policy.schedule, now, 0);
+      if (schedulingDay(opening) === schedulingDay(now)) checkAt = opening;
+    }
     const project = duration => {
       const sameDay = duration * 60 < dayMinutes;
       // Only a manually reviewed file waits for GRIDGO's review calendar.
@@ -286,14 +294,14 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
         ? nextShopDispatchAt(store.settings, schedule, projection.readyBy) : projection.readyBy;
       projection.promiseBy = dispatchReadyAt(store.settings, addOpeningMilliseconds(policy.schedule,
         dispatchStart, (sameDay ? policy.sameDayPromiseAllowanceMinutes : allowanceMinutesFrom(store.settings)) * 60000));
-      if (schedulingDay(projection.promiseBy) === schedulingDay(now) && deadlineDayReason(store.settings, projection.promiseBy, now)) {
+      if (schedulingDay(projection.promiseBy) === schedulingDay(now) && deadlineDayReason(store.settings, projection.promiseBy, checkAt)) {
         const tomorrow = new Date(Date.parse(`${schedulingDay(now)}T00:00:00+08:00`) + 86400000).toISOString();
         projection.promiseBy = dispatchReadyAt(store.settings, tomorrow);
       }
       return { ...projection, sameDay };
     };
     const earliest = project(shortest), secured = shortest === hours ? earliest : project(hours);
-    const reason = deadline ? deadlineDayReason(store.settings, deadline, now)
+    const reason = deadline ? deadlineDayReason(store.settings, deadline, checkAt)
       || (Date.parse(earliest.promiseBy) > Date.parse(deadline) ? 'before_shortest_time' : null) : null;
     const tight = !reason && Date.parse(secured.promiseBy) > Date.parse(deadline ?? earliest.promiseBy);
     const projection = deadline && !tight ? secured : earliest;
@@ -407,7 +415,7 @@ export function projectKnockFinish(store, supplierId, lines, now) {
   };
 }
 
-export function projectListingGroup(store, lines, { now, deadline = null } = {}) {
+export function projectListingGroup(store, lines, { now, deadline = null, datedAgreement = false } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
   const expressLines = lines.every(line => line.expressPrint && !line.expressPrint.dated);
@@ -419,9 +427,11 @@ export function projectListingGroup(store, lines, { now, deadline = null } = {})
       lines.reduce((sum, line) => sum + line.quantity, 0));
     if (night) return night;
   }
-  const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
+  const projectAt = shopFinishProjector(store, { supplierId: items[0].supplierId, deadline, datedAgreement,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
     units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose, acceptFirst });
+  const result = projectAt(now);
+  if (datedAgreement) result.projectAt = projectAt;
   if (byClose) {
     const projection = readyByCloseProjection(store, items[0].supplierId, result.projection, now);
     if (!projection) throw new MatchError(409, 'express_same_day_unavailable', 'This shop cannot finish Same day work before it closes today.');
