@@ -1,5 +1,24 @@
+import { onlinePaymentClock } from './held-payments.js';
+import { collectedRefundComponents, RefundError, sumMinor } from './refund-policy.js';
+import { formatMinorPhp } from './payout-copy.js';
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
+
+function shopFailureNotice(store, order) {
+  // Only verified cash still to be returned needs a receiving QR. Voucher
+  // funding, unpaid installments and prior adjustments are not cash due.
+  const intro = 'Your shop could not do this order.';
+  try {
+    const collected = sumMinor(Object.values(collectedRefundComponents(order, store)));
+    const returned = sumMinor((store.refundSettlements || []).filter(row => row.orderId === order.id).map(row => row.totalMinor));
+    const amount = collected - returned;
+    if (amount > 0) return `${intro} Add your QR to get ${formatMinorPhp(amount)} back.`;
+  } catch (error) {
+    // A collection needing reconciliation must still enter the refund queue.
+    if (!(error instanceof RefundError)) throw error;
+  }
+  return `${intro} Open your refund for details.`;
+}
 
 export function notifyRefund(store, request, order, kind, createId, at) {
   const recipients = [...(kind === 'supplier_paid' ? [] : [{ userId: request.clientId, role: 'client' }]),
@@ -21,7 +40,9 @@ export function notifyRefund(store, request, order, kind, createId, at) {
     seen.add(key);
     store.notifications.push({ id: createId('notif'), userId, appRole: role, orderId: order.id,
       type: `refund_${kind}`, title: 'Client refund',
-      body: order.fileCheck?.refundRequestId === request.id && kind === 'requested'
+      body: role === 'client' && kind === 'requested' && onlinePaymentClock(order) && order.shopFailureRefund?.requestId === request.id
+        ? shopFailureNotice(store, order)
+        : order.fileCheck?.refundRequestId === request.id && kind === 'requested'
         ? `Your order is on hold for a prohibited item. ${request.reason} Operations has opened a full refund request. No refund transfer has been recorded yet.`
         : request.kind === 'delivery_pin' ? 'The delivery-fee credit was updated. Fulfillment and shop entitlements continue unchanged.'
         : request.kind === 'shop_move' ? 'The replacement-shop price difference refund was updated. Your order continues with the replacement shop.' : role === 'supplier' && kind === 'rejected'

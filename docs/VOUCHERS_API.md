@@ -219,11 +219,11 @@ fee adjustments are not order refunds for this rule.
 
 A recorded `shopFailureEvents` event, or an **approved** issue decision assigning
 `fault:"shop"|"gridgo"`, counts `placed` and `received` even if the client never
-received the goods. A pending decision does not. This exception also permits
-that eligible client's normal survey route for seven days from the failure
-(or survey go-live for a failure in the preceding 14 days). The original survey
-invitation, if already present, is retained. The client can rate to finish; no
-fake delivery transition, payment or payout is created. The shop-failure refund
+received the goods. A pending decision does not. Only a GRIDGO failure can open a survey
+without handover, for seven days from the failure (or survey go-live for a
+failure in the preceding 14 days). A shop failure blocks the survey. Any open
+refund hides unsubmitted surveys without extending their window. Existing
+submissions and rewards remain intact. The shop-failure refund
 choice does not become client fault merely because the client chose it.
 
 For non-voucher refunds, staff may now include `clientCaused:true|false` in the

@@ -38,7 +38,9 @@ export const EXPRESS_ACCEPT_MS = 5 * 60_000;
  * to keep this module free of an import cycle with checkout. */
 let acceptFirstRefusal = null;
 export function onAcceptFirstRefusal(handler) { acceptFirstRefusal = handler; }
-export function expressFail(status, code, message = code) { throw Object.assign(new Error(message), {status, code}); }
+export function expressFail(status, code, message = code, details = undefined) {
+  throw Object.assign(new Error(message), { status, code, details });
+}
 export function expressRates(settings) { return settings?.expressRates ?? {bwMinor:300,colourMinor:500}; }
 export function validateExpressRates(rates) {
   if (!rates || typeof rates !== 'object' || Array.isArray(rates) || Object.keys(rates).some(k=>!['bwMinor','colourMinor'].includes(k))

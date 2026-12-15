@@ -1,3 +1,4 @@
+import { scheduledShopPayout } from './payout-plan.js';
 import { paymentDispute } from './held-payments.js';
 import {randomUUID} from 'node:crypto';
 import {appendAudit} from './audit.js';
@@ -9,7 +10,7 @@ import {resolvePayoutReceipt} from './payout-receipt.js';
 import {opsPayoutAccountProjection} from './payout-account.js';
 import {changePaymentsFor,changePayoutsFor} from './order-change-policy.js';
 import {shopMoneySettings,manilaClock,businessDate,nextShopPayout,weeklyShopPeriod,shopReceiptReviewBy} from './shop-money-settings.js';
-import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed} from './shop-money-policy.js';
+import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed,latestLaunchBonus} from './shop-money-policy.js';
 import {clientPaymentSnapshot} from './shop-payment-method.js';
 import {identityHasMembership,selectActorRole} from './authorization-context.js';
 import {assertReviewMoneyAllowed,isReviewData} from './review-data.js';
@@ -39,6 +40,61 @@ function notify(store,supplierId,type,title,body,ctx) {
   for(const r of [{userId:supplierId,role:'supplier'},...privilegedAdminMemberships(store)])(store.notifications||=[]).push({id:c.id('ntf'),at:c.at,userId:r.userId,appRole:r.role,type,title,body,read:false});
   for(const resource of ['payouts','availability'])queueInvalidate(store,{resource,supplierId,userIds:[supplierId,...privilegedAdminMemberships(store).map(r=>r.userId)]});
 }
+const bonusKinds = new Set(['bonus_award', 'bonus_adjustment', 'bonus_void']);
+const shopPay = order => order.cash || order.clientPayment?.methods.includes('counter_cash')
+  ? order.supplierSubtotalMinor || 0 : order.supplierPlatformPayoutMinor || 0;
+
+function bonusFrozen(store, orderId, supplierId) {
+  const key = `bonus:${orderId}:${supplierId}`;
+  const transfer = store.supplierVerificationLedger?.findLast(e => e.payoutKey === key);
+  return ['reserved', 'released'].includes(transfer?.kind)
+    || ledger(store).some(e => e.orderId === orderId && e.supplierId === supplierId
+      && (e.kind === 'bonus_payout' || e.kind === 'bonus_void'));
+}
+
+function voidBonus(store, orderId, supplierId, ctx) {
+  const bonus = latestLaunchBonus(store, orderId, supplierId);
+  if (!bonus || bonusFrozen(store, orderId, supplierId)) return;
+  append(store, { key: `bonus-void:${orderId}:${supplierId}`, supplierId, orderId,
+    kind: 'bonus_void', owedDeltaMinor: -bonus.data.amountMinor }, ctx);
+}
+
+function syncLaunchBonus(store, order, firstOrderAt, policy, settlement, ctx) {
+  const { id: orderId, supplierId } = order;
+  const previous = latestLaunchBonus(store, orderId, supplierId);
+  const shopPayMinor = shopPay(order);
+  if (!previous && (!policy.launchedAt || order.createdAt < policy.launchedAt)) return;
+  const terms = previous?.data ?? {
+    firstOrderAt, rateBps: policy.bonusRateBps, days: policy.bonusDays, capMinor: policy.bonusCapMinor,
+    waiveCounterFee: Date.parse(order.createdAt) < Date.parse(firstOrderAt) + policy.bonusDays * 86400000,
+  };
+  // Awards issued before this release have no pay basis. Never infer one from
+  // an old (possibly capped) amount, even on a full lifecycle sweep.
+  const changed = terms.shopPayMinor != null && terms.shopPayMinor !== shopPayMinor;
+  let amountMinor = terms.amountMinor ?? 0;
+  if (!previous || (changed && terms.waiveCounterFee && !settlement && order.state !== 'cancelled'
+      && !bonusFrozen(store, orderId, supplierId)
+      && !scheduledShopPayout(store, supplierId, `bonus:${orderId}:${supplierId}`))) {
+    const used = total(ledger(store).filter(e => e.supplierId === supplierId && bonusKinds.has(e.kind)).map(e => e.owedDeltaMinor));
+    const uncapped = Number((BigInt(shopPayMinor) * BigInt(terms.rateBps) + 5000n) / 10000n);
+    // Return this job's allocation to the available cap. Other jobs keep theirs.
+    const next = terms.waiveCounterFee ? Math.min(uncapped, Math.max(0, terms.capMinor - (used - amountMinor))) : 0;
+    append(store, {
+      key: previous ? `bonus-adjustment:${previous.id}` : `bonus-award:${orderId}:${supplierId}`,
+      supplierId, orderId, kind: previous ? 'bonus_adjustment' : 'bonus_award',
+      owedDeltaMinor: next - amountMinor, at: previous ? ctx.at : order.createdAt,
+      data: { ...terms, shopPayMinor, amountMinor: next },
+    }, ctx);
+    amountMinor = next;
+  }
+  if (order.state === 'cancelled') {
+    voidBonus(store, orderId, supplierId, ctx);
+    if ((!previous || terms.shopPayMinor != null) && ledger(store).some(e => e.key === `bonus-void:${orderId}:${supplierId}`)) amountMinor = 0;
+  }
+  const { rateBps, days, capMinor } = terms;
+  order.shopLaunchBonus = { amountMinor, firstOrderAt: terms.firstOrderAt, days, rateBps, capMinor };
+}
+
 /** Reconcile canonical entitlements/actual payments into an append-only journal.
  * Holds affect availability, never the recorded gross amount owed. */
 export function syncShopMoney(store,ctx) {
@@ -55,19 +111,11 @@ export function syncShopMoney(store,ctx) {
       const previous=total(ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===supplierId&&e.kind==='entitlement').map(e=>e.owedDeltaMinor));
       const paid=total(ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===supplierId&&e.kind==='payout').map(e=>-e.owedDeltaMinor));
       if(previous>paid)append(store,{key:`rematched:${order.id}:${supplierId}:${ledger(store).length}`,supplierId,orderId:order.id,kind:'entitlement',owedDeltaMinor:paid-previous},c);
-      const award=ledger(store).find(e=>e.key===`bonus-award:${order.id}:${supplierId}`);
-      if(award&&!ledger(store).some(e=>e.key===`bonus-paid:${order.id}:${supplierId}`))append(store,{key:`bonus-void:${order.id}:${supplierId}`,supplierId,orderId:order.id,kind:'bonus_void',owedDeltaMinor:-award.owedDeltaMinor},c);
+      voidBonus(store,order.id,supplierId,c);
     }
     order.clientPayment??=clientPaymentSnapshot(order);
-    if(!ledger(store).some(e=>e.key===`bonus-award:${order.id}:${order.supplierId}`)&&policy.launchedAt&&order.createdAt>=policy.launchedAt) {
-      const used=total(ledger(store).filter(e=>e.supplierId===order.supplierId&&['bonus_award','bonus_void'].includes(e.kind)).map(e=>e.owedDeltaMinor));
-      const eligible=Date.parse(order.createdAt)<Date.parse(first.get(order.supplierId))+policy.bonusDays*86400000;
-      const principal=order.cash||order.clientPayment.methods.includes('counter_cash')?order.supplierSubtotalMinor||0:order.supplierPlatformPayoutMinor||0;
-      const amountMinor=eligible?Math.min(Math.max(0,policy.bonusCapMinor-used),Number((BigInt(principal)*BigInt(policy.bonusRateBps)+5000n)/10000n)):0;
-      append(store,{key:`bonus-award:${order.id}:${order.supplierId}`,supplierId:order.supplierId,orderId:order.id,kind:'bonus_award',owedDeltaMinor:amountMinor,at:order.createdAt,
-        data:{amountMinor,firstOrderAt:first.get(order.supplierId),rateBps:policy.bonusRateBps,days:policy.bonusDays,capMinor:policy.bonusCapMinor,waiveCounterFee:eligible}},c);
-    }
     const settlement=refundSettlementFor(store,order);
+    syncLaunchBonus(store,order,first.get(order.supplierId),policy,settlement,c);
     // Paid stages retain their entitlement under a cancellation; recovery is a separate debt.
     const stageAmount=total((order.payoutMilestones||[]).filter(m=>m.status==='released'||(!settlement&&order.state!=='cancelled'&&m.status!=='superseded')).map(m=>m.amountMinor));
     const changes=total((store.orderChangePayments||[]).filter(p=>p.orderId===order.id&&(!settlement||changePayoutsFor(store,order).some(r=>r.changeId===p.changeId))).map(p=>p.principalMinor));
@@ -75,9 +123,6 @@ export function syncShopMoney(store,ctx) {
     const desired=order.cash||order.clientPayment.methods.includes('counter_cash')?0:total([stageAmount,changes,remainders]);
     const prior=total(ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').map(e=>e.owedDeltaMinor));
     if(desired!==prior)append(store,{key:`entitlement:${order.id}:${order.supplierId}:${ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').length}`,supplierId:order.supplierId,orderId:order.id,kind:'entitlement',owedDeltaMinor:desired-prior,at:ledger(store).some(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement')?c.at:order.commercialCommittedAt,data:{amountMinor:desired,clientPayment:order.clientPayment}},c);
-    const bonus=ledger(store).find(e=>e.key===`bonus-award:${order.id}:${order.supplierId}`);
-    if(bonus)order.shopLaunchBonus={amountMinor:bonus.data.amountMinor,firstOrderAt:bonus.data.firstOrderAt,days:bonus.data.days,rateBps:bonus.data.rateBps,capMinor:bonus.data.capMinor};
-    if(bonus&&order.state==='cancelled'&&!ledger(store).some(e=>e.key===`bonus-paid:${order.id}:${order.supplierId}`))append(store,{key:`bonus-void:${order.id}:${order.supplierId}`,supplierId:order.supplierId,orderId:order.id,kind:'bonus_void',owedDeltaMinor:-bonus.owedDeltaMinor},c);
     for(const stage of order.payoutMilestones||[])if(stage.status==='released'&&!order.cash&&!order.clientPayment.methods.includes('counter_cash')) {
       const paid=(store.supplierVerificationLedger||[]).find(e=>e.kind==='released'&&e.payoutKey===`stage:${order.id}:${stage.code}`);
       append(store,{key:`paid:stage:${order.id}:${stage.code}`,supplierId:order.supplierId,orderId:order.id,kind:'payout',owedDeltaMinor:-stage.amountMinor,at:stage.releasedAt||c.at,data:{reference:stage.reference||null,transferredMinor:paid?.data.netAmountMinor??stage.amountMinor}},c);
@@ -119,7 +164,7 @@ export function recordCounterCash(store,order,{amountMinor,reason},ctx) {
 export function shopMoneyChanged(store,before) {
   if(!before)return true;
   const financial=s=>({orders:(s.orders||[]).map(o=>({id:o.id,supplierId:o.supplierId,createdAt:o.createdAt,commercialCommittedAt:o.commercialCommittedAt,
-    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,
+    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,shopPayMinor:shopPay(o),counterCash:o.clientPayment?.methods.includes('counter_cash')===true,
     milestones:(o.payoutMilestones||[]).map(m=>({code:m.code,amountMinor:m.amountMinor,status:m.status,releasedAt:m.releasedAt,reference:m.reference}))})),
     changes:s.orderChangePayments,payouts:s.orderChangePayouts,settlements:s.refundSettlements,remainders:s.refundSupplierPayouts,
     verification:(s.supplierVerificationLedger||[]).filter(e=>['released','recovery_due','recovered'].includes(e.kind))});
@@ -175,7 +220,7 @@ function prepareItems(store,supplierId,ctx,{dry=false,keys,beforeAt}={}) {
       const p=prepareVerificationPayout(s,o,{key,amountMinor:remainder.amountMinor,...c});
       if(p.status==='held')held.push({key,reason:p.reason});else items.push({...p,orderId:o.id});
     }
-    const award=ledger(s).find(e=>e.key===`bonus-award:${o.id}:${o.supplierId}`),key=`bonus:${o.id}:${o.supplierId}`;
+    const award=latestLaunchBonus(s,o.id,o.supplierId),key=`bonus:${o.id}:${o.supplierId}`;
     const terminal=refundSettlementFor(s,o);
     const fulfilled=terminal?.disposition==='fulfilled_with_refund'&&o.state==='completed'
       &&(o.payoutMilestones||[]).every(m=>['released','superseded'].includes(m.status))
@@ -184,7 +229,7 @@ function prepareItems(store,supplierId,ctx,{dry=false,keys,beforeAt}={}) {
     const principalComplete=externalPrincipal?['delivered','issue_window_open','completed','payout_released'].includes(o.state)
       &&(o.cash?o.cashProgress?.collectedAt||o.cashProgress?.repaymentConfirmedAt:events(s).some(e=>e.key===`counter:${o.id}`))
       :fulfilled||(o.payoutMilestones||[]).every(m=>m.status==='released'||items.some(i=>i.key===`stage:${o.id}:${m.code}`));
-    if(award?.owedDeltaMinor>0&&!ledger(s).some(e=>e.key===`bonus-void:${o.id}:${o.supplierId}`)&&o.state!=='cancelled'&&principalComplete
+    if(award?.data.amountMinor>0&&!ledger(s).some(e=>e.key===`bonus-void:${o.id}:${o.supplierId}`)&&o.state!=='cancelled'&&principalComplete
       &&!ledger(s).some(e=>e.key===`bonus-paid:${o.id}:${o.supplierId}`)&&(!keys||keys.includes(key))&&!verificationReservationsForOrder(s,o).some(e=>e.payoutKey===key)) {
       const stage=(o.payoutMilestones||[]).find(m=>m.code===finalCode(o));
       try {
@@ -192,7 +237,7 @@ function prepareItems(store,supplierId,ctx,{dry=false,keys,beforeAt}={}) {
         else if(externalPrincipal) {if(activePayoutHold(s,o))fail('payout_held');}
         else {const copy=structuredClone(o);copy.payoutMilestones.find(m=>m.code===stage.code).status='pending';releaseMilestone(copy,stage.code,{...c.actor,role:'ops_admin'},c.at,s);}
       }catch(e){if(!e.code)throw e;held.push({key,reason:e.code});continue;}
-      const p=prepareVerificationPayout(s,o,{key,amountMinor:award.owedDeltaMinor,...c});
+      const p=prepareVerificationPayout(s,o,{key,amountMinor:award.data.amountMinor,...c});
       if(p.status==='held')held.push({key,reason:p.reason});else items.push({...p,orderId:o.id});
     }
   }
@@ -297,10 +342,15 @@ export async function routeShopMoney({req,url,store,user,readBody,now,id,databas
       if(!['week','month'].includes(period))fail('invalid_money_period',400);
       const from=query.get('from')||new Date(Date.parse(c.at)-(period==='week'?7:31)*86400000).toISOString();
       if(!Number.isFinite(Date.parse(from)))fail('invalid_money_period',400);
-      const history=ledger(store).filter(e=>e.supplierId===supplierId&&e.at>=from&&(!query.get('kind')||e.kind===query.get('kind'))&&(!query.get('orderId')||e.orderId===query.get('orderId'))
-        &&(!query.get('method')||(store.orders||[]).find(o=>o.id===e.orderId)?.clientPayment?.methods.includes(query.get('method'))));
-      const jobs=(store.orders||[]).filter(o=>o.supplierId===supplierId&&!o.reviewData&&o.createdAt>=from).map(o=>({orderId:o.id,createdAt:o.createdAt,clientPayment:o.clientPayment||clientPaymentSnapshot(o),shopPayMinor:o.supplierPlatformPayoutMinor,bonus:o.shopLaunchBonus||null}));
-      const days={};for(const e of history.filter(e=>['entitlement','bonus_award','bonus_void'].includes(e.kind))){const date=manilaClock(e.at).date;days[date]=total([days[date]||0,e.owedDeltaMinor]);}
+      // Installed Money screens include bonus_award in their Earnings filter
+      // and render its signed amount. Keep the journal's distinct adjustment kind.
+      const history = ledger(store).filter(e => e.supplierId === supplierId && e.at >= from
+        && (!query.get('orderId') || e.orderId === query.get('orderId'))
+        && (!query.get('method') || (store.orders || []).find(o => o.id === e.orderId)?.clientPayment?.methods.includes(query.get('method'))))
+        .map(e => e.kind === 'bonus_adjustment' ? { ...e, kind: 'bonus_award', adjustment: true } : e)
+        .filter(e => !query.get('kind') || e.kind === query.get('kind'));
+      const jobs=(store.orders||[]).filter(o=>o.supplierId===supplierId&&!o.reviewData&&o.createdAt>=from).map(o=>({orderId:o.id,createdAt:o.createdAt,clientPayment:o.clientPayment||clientPaymentSnapshot(o),shopPayMinor:shopPay(o),bonus:o.shopLaunchBonus||null}));
+      const days={};for(const e of history.filter(e=>e.kind==='entitlement'||bonusKinds.has(e.kind))){const date=manilaClock(e.at).date;days[date]=total([days[date]||0,e.owedDeltaMinor]);}
       const methods={};for(const j of jobs)for(const method of j.clientPayment.methods)methods[method]=(methods[method]||0)+1;
       const pending=events(store).find(e=>e.kind==='pay_request'&&e.supplierId===supplierId&&!payRequestClosed(store,e.id));
       return {status:200,body:{balances:shopMoneyBalances(store,supplierId,c.at),policy:shopMoneyPolicy(store,supplierId),history,jobs,earningsByDay:days,paymentMethods:methods,

@@ -23,3 +23,10 @@ export const shopMoneyDeadlineSql=`SELECT min((r.data->>'deadlineAt')::timestamp
   AND (r.data->>'weekly' IS DISTINCT FROM 'true' OR COALESCE((SELECT (settings#>>'{shopMoney,overduePauseEnabled}')::boolean FROM platform_settings WHERE singleton),${['development','test'].includes(process.env.NODE_ENV)}))
   AND NOT EXISTS(SELECT 1 FROM shop_money_events c WHERE c.supplier_id=r.supplier_id
     AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=r.id)`;
+
+// Position order survives a reload even when multiple entries share a timestamp.
+// Each adjustment snapshots the resulting entitlement, separate from its signed delta.
+export function latestLaunchBonus(store, orderId, supplierId) {
+  return store.shopMoneyLedger?.findLast(row => row.orderId === orderId && row.supplierId === supplierId
+    && (row.kind === 'bonus_award' || row.kind === 'bonus_adjustment'));
+}

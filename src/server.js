@@ -10083,7 +10083,14 @@ async function runLifecycleWork() {
             AND c.completed_at >= l.launched_at - interval '336 hours'
             AND greatest(c.completed_at,l.launched_at) <= $1
             AND greatest(c.completed_at,l.launched_at) + interval '168 hours' > $1
-            AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=o.id) LIMIT 1`, [now()]);
+            AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id=o.id)
+            AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id=o.id AND r.status NOT IN ('paid','rejected','withdrawn'))
+            AND o.data->>'shopFailureRefund' IS NULL
+            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.data->'shopFailureEvents')='array'
+              THEN o.data->'shopFailureEvents' ELSE '[]'::jsonb END) e
+              WHERE COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
+            AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.order_id=o.id AND i.data#>>'{faultDecision,status}'='approved'
+              AND i.data#>>'{faultDecision,fault}'='shop') LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;
         await enqueueMutation(async () => {
           const store = await load();

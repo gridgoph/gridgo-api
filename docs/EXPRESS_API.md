@@ -1983,6 +1983,17 @@ and the shop receives its offer. Checkout returns `409 express_payment_unavailab
 when no payment method could be offered after acceptance (for example, a total
 over the instant QR limit outside review hours while cash is switched off).
 
+When the current amount must wait for QR payment, accept-first Express quotes
+include an optional UTC timestamp such as `"qrOpensAt":"2026-12-16T00:00:00.000Z"`.
+Read it on `shops[].quote` and `shops[].price` for the file-aware printer map,
+`quote` for drafts and cart quotes, and `cart.clientQuote` for a draft cart.
+The same field appears at the top level of the 409 response for this reason.
+Quotes can carry it even when counter cash is available. In that case the client
+can still send the order. Recheck each new quote and discard an earlier timestamp
+when the field disappears. The daily Manila window includes opening and excludes
+closing. Shop hours and GRIDGO's artwork calendar do not close QR payments.
+These fields expose neither the threshold nor the configured hours.
+
 ### Price: shop price plus the GRIDGO fee
 
 Accept-first prices each page at the shop's own listing price, for documents as

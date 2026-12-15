@@ -572,3 +572,43 @@ test('the card line keeps an accepted job through its payment hold, busy at thre
   assert.equal(unpaid.state, 'cancelled');
   assert.equal((await line())[0], 2);
 });
+
+test('QR timing follows the payable amount, inclusive opening and exclusive closing', async () => {
+  const ctx = setup();
+  const input = { acceptFirst: true, fulfillmentMode: 'pickup', location, files, supplierId: 'shop_a' };
+  const quote = async at => (await caller(ctx.store, ctx.client, at)('POST', '/express/drafts', input)).body.quote;
+  const expressCheckout = { manualQrInstantMaxMinor: 4350, manualQrReviewOpens: '09:15', manualQrReviewCloses: '15:45' };
+  Object.assign(ctx.store.settings, { expressCheckout });
+  const atLimit = await quote(AT);
+  assert.equal(atLimit.totalMinor, 4350);
+  assert.equal(Object.hasOwn(atLimit, 'qrOpensAt'), false);
+  expressCheckout.manualQrInstantMaxMinor = 4349;
+  for (const [at, expected] of [
+    ['2026-09-23T01:14:59.999Z', '2026-09-23T01:15:00.000Z'],
+    ['2026-09-23T01:15:00.000Z', undefined],
+    ['2026-09-23T07:44:59.999Z', undefined],
+    ['2026-09-23T07:45:00.000Z', '2026-09-24T01:15:00.000Z'],
+    ['2026-09-23T09:30:00.000Z', '2026-09-24T01:15:00.000Z'],
+  ]) {
+    const result = await quote(at);
+    assert.equal(result.qrOpensAt, expected, at);
+    assert.equal(Object.hasOwn(result, 'qrOpensAt'), Boolean(expected));
+    const qr = expressPaymentOptions(ctx.store, { totalMinor: result.totalMinor }, ctx.client, at).methods.find(m => m.method === 'qr_ph');
+    assert.equal(qr.available, !expected);
+  }
+});
+
+test('the daily QR window stays independent of a closed operating day and cash availability', async () => {
+  const ctx = setup({ pages: 120 });
+  ctx.store.settings.operatingHours.schedule.closures = [{ startDay: '2026-09-23', endDay: '2026-09-23' }];
+  const { draft } = await send(ctx);
+  assert.equal(Object.hasOwn(draft.body.quote, 'qrOpensAt'), false);
+  assert.equal(manualReviewOpen(ctx.store.settings, '2026-09-27T02:00:00.000Z'), true);
+  const evening = setup({ pages: 120 });
+  evening.store.settings.cash = { ...evening.store.settings.cash, enabled: true };
+  evening.store.shopMoneyEvents = [{ id: 'policy_a', kind: 'policy', supplierId: 'shop_a', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  evening.call = caller(evening.store, evening.client, '2026-09-23T09:30:00.000Z');
+  const sent = await send(evening);
+  assert.equal(sent.draft.body.quote.qrOpensAt, '2026-09-24T00:00:00.000Z');
+  assert.equal(sent.order.state, 'supplier_assigned');
+});

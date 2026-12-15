@@ -214,3 +214,19 @@ test('launch lifecycle backfills recent legacy completions once without another 
   assert.equal((await api('client', 'GET', '/orders/too-old/survey')).body.survey, null);
   assert.equal(store.notifications.filter(n => n.type === 'order_survey_available' && n.userId === 'client').length, 1);
 });
+
+test('a saved invitation disappears from the targeted client list and order during a refund', { skip: !DB }, async t => {
+  const db = createDatabase({ DATABASE_URL: DB }); t.after(() => db.close());
+  const at = await setup(db);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    assert.equal(syncSurveys(store, { id, at }), true);
+    store.refundRequests.push({ id: 'refund', orderId: 'order', clientId: 'client', policyVersion: 'available_funds_v1',
+      status: 'requested', version: 1, kind: 'complaint', reason: 'Review the delivery', beforeProduction: false,
+      late: false, orderStateAtFiling: 'issue_window_open', evidenceFileIds: [], destination: null, createdAt: at, updatedAt: at });
+    await saveStore(db, store);
+  });
+  const api = await apiForTest(t);
+  assert.deepEqual((await api('client', 'GET', '/me/surveys')).body.surveys, []);
+  assert.equal((await api('client', 'GET', '/orders/order/survey')).body.survey, null);
+});

@@ -29,6 +29,11 @@ Eligible orders have state `delivered`, `issue_window_open`, `completed`, or
 - Skipping is optional dismissal. It hides the automatic prompt but does not
   consume the response or reward; the order card can reopen until expiry.
 
+An open refund suppresses new invitations, unsubmitted cards and submissions,
+including Founding Tester surveys. The original window continues to run. A shop
+failure or approved shop fault keeps the survey closed even after the refund.
+Existing answers, rewards and historical notifications remain intact.
+
 The normal `save()` boundary creates one invitation and durable
 `order_survey_available` client inbox/push notice in the handover transaction.
 The lifecycle sweep catches eligible historical orders. Reads can show a card
