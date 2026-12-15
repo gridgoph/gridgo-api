@@ -12,6 +12,7 @@
  * never marked as big orders and client/queue routes return 404. Fixed-price
  * Express can use the limits independently of that switch.
  */
+import { orderFlowStatus } from "./order-flow-status.js";
 import { bigOrdersEnabled } from "./big-orders-settings.js";
 import { liveCategoryCode, serviceProjection } from "./add-products.js";
 import { assertExpectedVersion } from "./supplier-catalog.js";
@@ -253,11 +254,11 @@ export function newBigOrder(triggers, at) {
 
 // Requests share queue filters, pagination, assignment, notes and history.
 // They have no order (or order FK in audit/inbox) until commercial checkout.
-function queueEntries(store) {
+function queueEntries(store, at) {
   const entries = (store.orders || []).filter(o => o.bigOrder);
   if (store.settings.newOrderFlow?.enabled !== true) return entries;
   return entries.concat((store.orderFlowRequests || []).filter(r => r.bigOrder && !r.orderId && !r.replacedBy)
-    .map(r => ({ id: r.id, request: r, state: r.status, clientId: r.clientId, supplierId: r.selection?.supplierId,
+    .map(r => ({ id: r.id, request: r, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId,
       fulfillmentMode: r.selection ? (r.selection.addressId ? "delivery" : "pickup") : null,
       createdAt: r.createdAt, bigOrder: r.bigOrder, orderType: r.express ? "express" : "regular" })));
 }
@@ -346,8 +347,8 @@ function expectBigOrderVersion(body, bigOrder) {
   }
 }
 
-function findBigOrder(store, orderId) {
-  const order = queueEntries(store).find(o => o.id === orderId);
+function findBigOrder(store, orderId, at) {
+  const order = queueEntries(store, at).find(o => o.id === orderId);
   if (!order) fail(404, "big_order_not_found", "Big order not found.");
   return order;
 }
@@ -487,6 +488,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
   // 3. Admin big order queue: list, detail, assign, notes, status.
   if (!isStaff(user)) fail(403, "forbidden", "Operations or Super Admin access required.");
 
+  const at = now();
   if (isOpsQueueList && method === "GET") {
     const statusParam = url.searchParams.get("status") || "open";
     if (statusParam !== "open" && statusParam !== "all" && !BIG_ORDER_STATUSES.includes(statusParam)) {
@@ -503,7 +505,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
     }
     const afterParam = url.searchParams.get("after") || null;
 
-    const allBigOrders = queueEntries(store)
+    const allBigOrders = queueEntries(store, at)
       .sort((a, b) => String(b.bigOrder.flaggedAt || "").localeCompare(String(a.bigOrder.flaggedAt || "")) || b.id.localeCompare(a.id));
 
     const counts = {
@@ -565,19 +567,18 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
 
   if (opsQueueOne && method === "GET") {
     const orderId = decodeURIComponent(opsQueueOne[1]);
-    const order = findBigOrder(store, orderId);
+    const order = findBigOrder(store, orderId, at);
     return { status: 200, body: { bigOrder: queueDetail(store, order, user) } };
   }
 
   if (opsQueueAction && method === "POST") {
     const orderId = decodeURIComponent(opsQueueAction[1]);
     const action = opsQueueAction[2];
-    const order = findBigOrder(store, orderId);
+    const order = findBigOrder(store, orderId, at);
     const bo = order.bigOrder;
     const body = await readBody(req);
     if (!isObject(body)) fail(400, "invalid_big_order_action", "Send a JSON object.", { field: "body" });
     expectBigOrderVersion(body, bo);
-    const at = now();
 
     if (action === "assign") {
       if (bo.status === "closed") fail(409, "big_order_closed", "Closed big orders cannot be reassigned.");
@@ -687,7 +688,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
         const request = order.request;
         request.version++;
         request.updatedAt = at;
-        request.status = "declined";
+        request.status = order.state = "declined";
         for (const event of request.events) if (event.status === "open") event.status = "superseded";
         store.notifications.push({ id: id("ntf"), at, userId: request.clientId, appRole: "client",
           type: "order_flow_update", orderFlowRequestId: request.id, title: "Request closed",

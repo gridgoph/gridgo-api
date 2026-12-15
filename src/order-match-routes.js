@@ -1954,7 +1954,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
         placed.expressOrder.routing.shopsPerRound = 1;
       }
       assertAcceptFirstPayable(store, placed, user, at);
-      beginAcceptFirst(store, placed, { at, createId });
+      beginAcceptFirst(store, placed, { at, createId, agreement });
       result.order = publicMatchedOrder(store, placed);
     }
     return result;

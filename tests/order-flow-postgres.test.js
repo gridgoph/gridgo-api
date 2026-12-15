@@ -1,4 +1,9 @@
 import test from 'node:test';
+import { expressPrintRequest } from '../src/express-print.js';
+import { analysisKey } from '../src/colour-analysis.js';
+import { expressOfferOutcomes } from '../src/express-checkout-rules.js';
+import { selectActorRole } from '../src/authorization-context.js';
+import { seedLegalDocuments } from '../src/legal.js';
 import { DEFAULT_SERVICE_FEE_SCHEDULE } from '../src/service-fee.js';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
@@ -333,9 +338,136 @@ test('delivery-only maps hide home pins, enforce delivery minimums and reject wi
   assert.equal(home.pickup, null);
   assert.equal(home.deliveryAvailable, true);
   assert.equal(home.distanceMeters % 500, 0);
+  delete shop.supplierType;
+  delete shop.barangay;
+  shop.homePrinter.barangay = 'Home area';
+  const [fallback] = await quote(docs);
+  assert.equal(fallback.name, 'Home area');
+  assert.equal(fallback.location, null);
+  delete shop.homePrinter.barangay;
+  assert.equal((await quote(docs))[0].name, 'Barangay unavailable');
   shop.mapVisibility = { clients: false };
   await assert.rejects(quote(docs), { code: 'service_unavailable' });
   delete shop.mapVisibility;
   store.files.find(f => f.fileId === 'art').savedFileDeletionRequestedAt = AT;
   await assert.rejects(quote(docs), { code: 'artwork_file_check_failed' });
+});
+
+const documents = { ...submission, serviceId: 'ap_document_printing', quantity: 1,
+  specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+const documentTable = { addProductsServiceId: documents.serviceId, readyTime: 15,
+  prices: [{ optionKey: 'bw.a4', priceMinor: 300 }, { optionKey: 'light.a4', priceMinor: 500 },
+    { optionKey: 'full.a4', priceMinor: 1000 }] };
+
+test('measured A4 quotes and checkout use the prepared page tiers on that listing', { skip }, async t => {
+  const { add, client, reply, db } = await setup(t, store => {
+    const source = store.files.find(f => f.fileId === 'art');
+    const request = expressPrintRequest(store.settings, { paper: 'a4', colourMode: 'auto',
+      layout: 'fit_to_paper', sides: 'one' }, 'documents');
+    const key = analysisKey(request);
+    for (const [fileId, coverage] of Object.entries({ mono: [0, 0], mixed: [0, 6000] })) {
+      const outputFileId = 'out_' + fileId;
+      const file = { ...source, fileId, objectKey: 'private/' + fileId, detected: { pageCount: 2 }, references: [] };
+      const pages = coverage.map((strongColourBps, i) => ({ page: i + 1, strongColourBps, printColour: strongColourBps ? 'colour' : 'bw' }));
+      store.files.push({ ...file, colourAnalyses: [{ key, request, status: 'ready', requestedAt: AT, completedAt: AT, outputFileId, pages }] },
+        { ...file, fileId: outputFileId, objectKey: 'private/' + outputFileId, references: [], expressRendering: { key, sourceFileId: fileId } });
+    }
+  });
+  await add(documentTable);
+  for (const [fileId, subtotal] of [['mono', 600], ['mixed', 1300]]) {
+    const body = { ...documents, specs: { ...documents.specs, box: 'light.a4' }, fileIds: [fileId] };
+    const { shops } = await client('/shops', body);
+    assert.equal(shops.length, 1);
+    const { id } = (await client('/requests', body, 201)).deal;
+    await reply('supplier', id, { action: 'accept', expectedVersion: 1, fileChecked: true });
+    const { payment } = (await client('/requests/' + id)).deal;
+    assert.equal(payment.totalMinor, shops[0].price.totalMinor);
+    const order = await client('/requests/' + id + '/checkout', { expectedVersion: 2, looksRight: true,
+      expressConfirmation: payment.expressConfirmation, payment: { method: 'qr' } });
+    assert.equal((await loadStore(db)).orders.find(o => o.id === order.orderId).supplierSubtotalMinor, subtotal);
+  }
+});
+
+test('multi-role Admin and client complete a big Express quote with client artwork consent and no shop offer', { skip }, async t => {
+  const { db, add, call } = await setup(t, store => {
+    store.userRoleMemberships.push({ userId: 'other', role: 'ops_admin', createdAt: AT },
+      { userId: 'replacement', role: 'client', createdAt: AT });
+    store.clientProfiles.push({ userId: 'replacement', clientKind: 'personal', updatedAt: AT });
+    store.files.find(f => f.fileId === 'art').ownerId = 'replacement';
+  });
+  await db.transaction(() => seedLegalDocuments(db));
+  await add(documentTable);
+  const { id } = (await call('replacement', 'POST', base + '/requests', { ...documents, target: 'admin',
+    quantity: 250, need: 'Event copies' }, 201)).deal;
+  const path = '/order-flow/requests/' + id;
+  await call('other', 'POST', '/ops/big-orders/' + id + '/assign', { expectedVersion: 1 });
+  assert.equal((await call('other', 'GET', '/ops' + path)).deal.id, id);
+  await call('client', 'GET', '/ops' + path, null, 403);
+  const offer = await call('other', 'POST', '/ops' + path + '/reply', { action: 'offer', readyAt, unitMinor: 200,
+    expectedVersion: 1, supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true });
+  const { deal } = await call('replacement', 'POST', '/me' + path + '/reply', { action: 'accept',
+    expectedVersion: 2, offerId: offer.deal.events[0].id });
+  const { orderId } = await call('replacement', 'POST', '/me' + path + '/checkout', { expectedVersion: 3,
+    looksRight: true, expressConfirmation: deal.payment.expressConfirmation, payment: { method: 'qr' },
+    legalConsentVersion: 1, artworkRights: { accepted: true, versionIds: ['acceptable-use-1'], method: 'checkbox', app: 'client', device: 'test' } });
+  const store = await loadStore(db);
+  assert.equal(store.orders[0].supplierSubtotalMinor, 200000);
+  assert.equal(store.orders[0].totalMinor, deal.agreedMinor);
+  assert.equal(store.orders[0].expressOrder.priceMode, 'discussion');
+  assert.equal(store.orders[0].bigOrder.requestId, id);
+  assert.equal(store.auditLog.find(a => a.action === 'express.accepted').actorRole, 'ops_admin');
+  assert.deepEqual((await db.query("SELECT user_id FROM legal_acceptances WHERE purpose='artwork' AND order_id=$1", [orderId])).rows,
+    [{ user_id: 'replacement' }]);
+  assert.ok(!store.notifications.some(n => n.type === 'shop_express_offer'));
+  assert.deepEqual(expressOfferOutcomes(store, 'supplier', AT), []);
+  assert.deepEqual((await call('other', 'GET', '/ops/big-orders')).items.map(i => i.orderId), [orderId]);
+});
+
+test('counter cash replay preserves the real shop response and Pay window without sending another offer', { skip }, async t => {
+  const { db, add } = await setup(t);
+  await add(documentTable);
+  const store = await loadStore(db);
+  store.settings.cash = { ...store.settings.cash, enabled: true };
+  store.shopMoneyEvents = [{ id: 'policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  store.userRoleMemberships.push({ userId: 'supplier', role: 'client', createdAt: AT });
+  const supplier = selectActorRole(store, store.users.find(u => u.id === 'supplier'), 'client');
+  const later = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+  const post = async (user, path, body, seconds) => (await routeOrderFlow({ store, user,
+    req: { method: 'POST', headers: { 'idempotency-key': path } }, url: new URL(path, 'http://test'),
+    now: () => later(seconds), id: createId, audit: () => {}, readBody: async () => body })).body;
+  const { id } = (await post(actors.client, base + '/requests', documents, 0)).deal;
+  const path = '/order-flow/requests/' + id;
+  await post(supplier, '/supplier' + path + '/reply', { action: 'accept', fileChecked: true, expectedVersion: 1 }, 30);
+  const request = store.orderFlowRequests[0];
+  assert.equal(request.offeredRole, 'supplier');
+  assert.equal(request.expiresAt, later(330));
+  const pay = { expectedVersion: 2, payment: { method: 'cash' }, looksRight: true,
+    expressConfirmation: request.payment.expressConfirmation, fileReplacementAcknowledged: true };
+  const checkout = seconds => post(actors.client, '/me' + path + '/checkout', pay, seconds);
+  const result = await checkout(120);
+  assert.deepEqual(await checkout(121), result);
+  assert.equal(store.orders.length, 1);
+  const [order] = store.orders;
+  assert.equal(order.state, 'payment_authorized');
+  assert.equal(order.paymentMethod, 'counter_cash');
+  assert.equal(order.shopAcceptance.assignedAt, AT);
+  assert.equal(order.shopAcceptance.acceptedAt, later(30));
+  assert.equal(order.expressOrder.payBy, later(330));
+  assert.equal(store.auditLog.find(a => a.action === 'express.accepted').actorRole, 'supplier');
+  assert.ok(!store.notifications.some(n => n.type === 'shop_express_offer'));
+  assert.deepEqual(expressOfferOutcomes(store, 'supplier', later(121)), []);
+});
+
+test('Admin intake protects saved artwork until expiry and projects the same status on every read', { skip }, async t => {
+  const { db, call, client } = await setup(t, s => { s.files.find(f => f.fileId === 'art').savedAt = AT; });
+  const { id } = (await client('/requests', { ...job, target: 'admin', need: 'Event prints',
+    date: submission.date, quantity: 1000 }, 201)).deal;
+  assert.equal((await call('client', 'DELETE', '/me/files/art', null, 409)).error, 'file_in_use');
+  const detail = '/ops/order-flow/requests/' + id;
+  assert.ok((await call('ops', 'GET', detail)).request.job.files[0].file.downloadUrl);
+  await db.query("UPDATE order_flow_requests SET data=jsonb_set(data,'{expiresAt}',to_jsonb($1::text)) WHERE id=$2", [AT, id]);
+  assert.equal((await call('ops', 'GET', detail)).deal.status, 'expired');
+  assert.equal((await call('ops', 'GET', '/ops/big-orders')).items[0].orderState, 'expired');
+  assert.equal((await call('ops', 'GET', '/ops/big-orders/' + id)).bigOrder.orderState, 'expired');
+  assert.equal((await call('client', 'DELETE', '/me/files/art')).file.state, 'deleted');
 });

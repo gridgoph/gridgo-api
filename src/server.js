@@ -4491,7 +4491,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (flowResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (flowResponse.mutated) await save(store);
-      if (flowResponse.order) await recordArtworkConsent(database, user, flowResponse.order, await readBody(req));
+      if (flowResponse.order) await recordArtworkConsent(database, flowResponse.client, flowResponse.order, await readBody(req));
       return send(res, flowResponse.status, flowResponse.body);
     }
     const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });

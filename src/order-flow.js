@@ -8,6 +8,7 @@ import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
 import { catalogue, fail, positive, prepareFlowPreview, prepareJob, priceJob, shopQuotes } from './order-flow-catalog.js';
 import { checkoutBasket, checkedArtworkRequest, expressConfirmation, withClientCatalog } from './order-match-routes.js';
+import { orderFlowStatus as statusOf, activeOrderFlowRequest as active } from './order-flow-status.js';
 import { quoteValidityDays } from './quote-requests.js';
 import { isReviewData, sameReviewData } from './review-data.js';
 import { shopMoneySettings } from './shop-money-settings.js';
@@ -19,9 +20,6 @@ const day = at => plus(at, 8 * 3600000).slice(0, 10);
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
 const editable = status => ['waiting', 'discussing'].includes(status);
 const visible = (store, row) => !row.bigOrder || bigOrdersEnabled(store.settings);
-const statusOf = (row, at) => row.bigOrder?.status === 'closed' ? 'declined'
-  : row.status !== 'ordered' && row.status !== 'declined' && row.expiresAt <= at ? 'expired' : row.status;
-const active = (row, at) => ['waiting', 'discussing', 'agreed'].includes(statusOf(row, at));
 const linkProof = Symbol('order-flow-links');
 
 function date(value, at) {
@@ -192,7 +190,7 @@ function offer(ctx, row) {
   supersede(row);
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor,
     readyAt: fixed ? priced.card.readyAt : new Date(readyAt).toISOString(), payment: priced.payment,
-    schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredBy: ctx.user.id, offeredRole: ctx.user.role });
+    schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
   if (row.express) {
     // Persist the exact IDs used in the preview hash, never an editable draft.
     row.preview = { cartId: priced.cart.id, lineIds: priced.lines.map(l => l.id) };
@@ -265,7 +263,7 @@ function reply(ctx, row) {
 function checkout(ctx, row) {
   const { store, client, body, req, at, id } = ctx;
   if (row.status !== 'agreed') fail('agreement_required');
-  const { cart, lines, payment } = binding(ctx, row);
+  const { cart, lines, payment, catalogOptions } = binding(ctx, row);
   const method = body.payment?.method;
   if (!payment.methods.includes(method) || !row.payment.methods.includes(method)) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
@@ -276,13 +274,23 @@ function checkout(ctx, row) {
   const input = row.express ? { looksRight: body.looksRight, expressConfirmation: body.expressConfirmation }
     : method === 'cash' ? { payment: { method } } : {};
   if (body.approval) Object.assign(input, { approval: { ...body.approval, expectedCartVersion: cart.version } });
-  const result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row });
+  // Checkout writes to the real store. Limit the negotiated option to this
+  // call even if the surrounding catalogue already is the approved view.
+  const original = store.catalogOptions;
+  let result;
+  try {
+    store.catalogOptions = catalogOptions;
+    result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row });
+  } finally {
+    store.catalogOptions = original;
+  }
   const order = store.orders.find(o => o.id === result.order.id);
   if (order.totalMinor !== row.offerMinor || (method === 'qr' && order.payments.initial.amountMinor !== payment.dueMinor)
       || !!row.bigOrder !== !!order.bigOrder) fail('order_flow_changed');
   if (row.express) {
     order.expressOrder.priceMode = row.fixed ? 'fixed' : 'discussion';
-    commitExpressAcceptance(store, order, { at, id, actorId: row.offeredBy, actorRole: row.offeredRole });
+    commitExpressAcceptance(store, order, { at, id, actorId: row.offeredBy, actorRole: row.offeredRole,
+      acceptedAt: row.fixed ? row.offeredAt : at });
     order.expressOrder.payBy = row.expiresAt;
     order.expressOrder.paymentOptions.payBy = row.expiresAt;
   }
@@ -326,10 +334,11 @@ export async function routeOrderFlow(args) {
   const [, scope, route, requestId, action] = match;
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
-  if (side === 'ops' ? !['ops_admin', 'super_admin'].includes(user.role) : !identityHasMembership(user, side)) fail('forbidden', 403);
+  const role = side === 'ops' ? ['super_admin', 'ops_admin'].find(r => identityHasMembership(user, r)) : side;
+  if (!role || !identityHasMembership(user, role)) fail('forbidden', 403);
   if (side === 'ops' && !bigOrdersEnabled(store.settings)) fail('not_found', 404);
   const at = now();
-  const ctx = { ...args, at, side };
+  const ctx = { ...args, at, side, user: selectActorRole(store, user, role, { restrictMemberships: true }) };
   const read = req.method === 'GET';
   const row = requestId && scoped(ctx, requestId);
   if (read && route === 'requests' && !action) {
@@ -391,6 +400,7 @@ export async function routeOrderFlow(args) {
     if (route !== 'requests' || (!!row !== !!action)) fail('not_found', 404);
     return write(ctx, row, action || 'request');
   });
+  if (result.order) result.client = ctx.client;
   if (result.order?.expressOrder && ctx.body.payment.method === 'cash') {
     await routeAcceptFirst({ req, url: new URL('/orders/' + result.order.id + '/express/pay', url), store, user: ctx.client,
       readBody: async () => ({ method: 'cash_at_pickup', expectedAmountMinor: result.order.totalMinor,

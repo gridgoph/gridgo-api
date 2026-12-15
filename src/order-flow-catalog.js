@@ -174,7 +174,10 @@ function draft(store, ctx, row, destination, id) {
     };
     const scratch = { ...store, carts: [], cartLines: [], foundingTesters: [] };
     const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft' });
-    if (scratch.cartLines.some(l => !l.optionIds.includes(optionId))) fail('express_listing_unavailable');
+    // A measured document's line uses its dearest printed tier. The Express
+    // engine has checked every measured tier on this exact approved listing.
+    if (scratch.cartLines.some(line => line.catalogItemId !== item.id ||
+        (!line.expressPrint.pagePricing && !line.optionIds.includes(optionId)))) fail('express_listing_unavailable');
     return { cart: scratch.carts[0], lines: scratch.cartLines, shop: result.body.shop };
   }
   const cart = { id: id('cart'), clientId: client.id, state: 'draft', version: 1, serviceLevel: 'standard', scheduledFor: null,
@@ -208,6 +211,7 @@ export function priceJob(store, ctx, selection, id) {
     }
   }
   const listed = print.express ? lines[0].expressPrint.rateMinor : selectedCatalogPrice(store, item, lines[0].optionIds).effectiveUnitPriceMinor;
+  let catalogOptions = store.catalogOptions;
   if (unitMinor != null) {
     if (!positive(unitMinor)) fail('invalid_shop_price', 400);
     if (print.express) {
@@ -224,15 +228,16 @@ export function priceJob(store, ctx, selection, id) {
       // Private price for this order only. Use the same listing engine for
       // minimums, package conversion, snapshots and the group fee.
       const optionId = lines[0].optionIds[0];
-      store.catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - item.basePriceMinor } : o);
+      catalogOptions = store.catalogOptions.map(o => o.id === optionId ? { ...o, priceModifierMinor: unitMinor - item.basePriceMinor } : o);
     }
   }
   if (readyAt) cart.deadline = readyAt;
   const timing = { now: at, deadline: readyAt ?? null };
-  const { projection } = projectListingGroup(store, lines, timing);
+  const pricingStore = catalogOptions === store.catalogOptions ? store : { ...store, catalogOptions };
+  const { projection } = projectListingGroup(pricingStore, lines, timing);
   if (projection.scheduling?.reason) fail('shop_ineligible');
   if (readyAt && !fitsDeadline(projection, readyAt)) fail('deadline_not_met');
-  const quote = clientCartQuote(store, cart, lines, at);
+  const quote = clientCartQuote(pricingStore, cart, lines, at);
   if (!positive(quote.totalMinor) || quote.status !== 'priced') fail('shop_ineligible');
   const { totalMinor, clientItemSubtotalMinor, deliveryFeeMinor } = quote;
   const home = !!profile.homePrinter || profile.supplierType === 'home';
@@ -240,7 +245,7 @@ export function priceJob(store, ctx, selection, id) {
   const pickup = print.express ? (destination.fulfillmentMode === 'pickup' ? 'shop' : null) : store.settings.hubPickupEnabled ? 'office' : null;
   const open = shop?.isOpenNow ?? shopHoursStatus(profile, store.settings, at).isOpenNow;
   const card = {
-    serviceId: print.serviceId, supplierId, name: home ? shop.barangay : profile.shopName, printerType: home ? 'home' : 'shop',
+    serviceId: print.serviceId, supplierId, name: home ? (profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable') : profile.shopName, printerType: home ? 'home' : 'shop',
     address: home ? '' : profile.shop.label || '', location: home ? null : { lat: profile.shop.lat, lng: profile.shop.lng },
     distanceMeters: home ? Math.max(500, Math.ceil(distance / 500) * 500) : distance, distanceApproximate: home,
     catalogItemIds: [], rating: publicShopRating(store, supplierId), jobsAhead: shop?.jobsAhead ?? 0, busy: !!shop?.busy,
@@ -263,7 +268,7 @@ export function priceJob(store, ctx, selection, id) {
   const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: print.express ? totalMinor : quote.downpaymentMinor,
     methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
-  return { cart, lines, card, payment, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  return { cart, lines, catalogOptions, card, payment, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
 }
 
 export function shopQuotes(store, ctx, origin, id) {

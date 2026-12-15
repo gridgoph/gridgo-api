@@ -32,6 +32,8 @@ All paths in this section start with `/me/order-flow`.
   to send for delivery. The service must cover the exact options, all files and
   links, whole packs and the minimum quantity. A 202 response with
   `previewPending: true` means retry this read after Express print preparation.
+  Measured Documents use the actual tiers of the prepared pages. The same
+  approved listing must cover every required tier on the selected paper.
 - `POST /requests` sends the job without origin. Include `target: "shop"`,
   `supplierId`, Manila calendar `date` and `addressId` (null for pickup).
   Regular pickup is at GRIDGO Office. Express pickup uses an eligible printer.
@@ -64,7 +66,14 @@ row has `requestId`, `requestVersion` and null `orderId`. Pass the request ID
 to the existing queue detail, assign, notes and status routes. Read the deal
 at `GET /ops/order-flow/requests/:id`. Authorized recipients can read signed
 files and links while the request is live. Customer contact information and
-internal coordination notes stay in the Admin queue.
+internal coordination notes stay in the Admin queue. List and detail return
+`orderState: "expired"` when the deal expires. The queue's coordination
+status remains independent.
+
+Artwork on a live request is in use. Early deletion returns `409 file_in_use`
+for its owner. Expiry, replacement, decline or checkout ends that request's
+hold. Saved files, other live requests, orders and open cases retain their
+usual protections.
 
 Append `/reply` to either deal URL for POST. Send the deal's `expectedVersion`.
 Actions are `check` to confirm file review, `decline`, `message` with text,
@@ -84,6 +93,8 @@ Normal Express takes only the listed price. The shop sends `action: "accept"`
 with file review during the configured acceptance window. The existing Express
 Pay window starts then. Big Express uses the Admin conversation and starts Pay
 on the client's acceptance. Other requests use the platform quote validity.
+Checkout of an agreed Express request sends the acceptance update once.
+It creates no second offer and contributes no new offer to shop rankings.
 
 ## Payment handoff and client integration
 

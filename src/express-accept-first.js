@@ -41,7 +41,7 @@ const HELD = ['price_check', 'exhausted', 'retrying', 'discussion_choice', 'disc
 const RETRY_EVERY_MS = 30_000;
 const iso = ms => new Date(ms).toISOString();
 
-export function beginAcceptFirst(store, order, { at, createId }) {
+export function beginAcceptFirst(store, order, { at, createId, agreement = null }) {
   const e = order.expressOrder;
   e.requestId ||= order.id;
   e.attempt ||= 1;
@@ -53,15 +53,21 @@ export function beginAcceptFirst(store, order, { at, createId }) {
   // Uploads are checked automatically at upload and checkout; nobody reviews Express files by hand.
   order.fileCheck = { status: 'passed', requestedAt: at, reviewedAt: at, reviewedBy: null, reason: null, checklist: null, automatic: true };
   order.state = 'supplier_assigned';
-  startExpressAcceptance(order, at, store.settings);
+  startExpressAcceptance(order, agreement?.fixed ? agreement.createdAt : at, store.settings);
+  // Files are cleared automatically, so the job is ready for the shop the moment it accepts.
+  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'approved_for_production'; job.updatedAt = at; }
+  // Category deals arrive already accepted. The acceptance event below
+  // checkout sends the update, without inviting a second shop decision.
+  if (agreement) {
+    e.agreementSource = agreement.bigOrder ? 'admin_big_order' : 'order_flow';
+    return;
+  }
   if (e.askPrice) {
     e.priceDiscussion = { status: 'awaiting_prices', source: 'ask_price', supplierId: order.supplierId,
       startedAt: at, deadlineAt: order.shopAcceptance.deadlineAt, listedPrintingMinor: 0, product: e.product };
     audit(store, order, 'ask_price_sent', { at, id: createId, actorId: order.clientId, detail: { productCode: e.product.code } });
   }
   order.timeline.push({ at, state: 'supplier_assigned', by: 'system', note: `Sent to the shop. It has ${order.shopAcceptance.windowSeconds} seconds to accept; the client pays after it accepts.` });
-  // Files are cleared automatically, so the job is ready for the shop the moment it accepts.
-  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'approved_for_production'; job.updatedAt = at; }
   notifyOrderParties(store, order, { createId, at });
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
 }
@@ -676,9 +682,9 @@ function pay(store, user, order, body, ctx) {
   return order;
 }
 
-export function commitExpressAcceptance(store, order, { at, id, actorId, actorRole = 'supplier' }) {
+export function commitExpressAcceptance(store, order, { at, id, actorId, actorRole = 'supplier', acceptedAt = at }) {
   order.shopAcceptance.status = 'accepted';
-  order.shopAcceptance.acceptedAt = at;
+  order.shopAcceptance.acceptedAt = acceptedAt;
   order.shopAcceptance.acceptedBy = actorId;
   const awaitsPayment = order.expressOrder.paymentTiming === 'after_acceptance' && !paymentSettled(order.payments?.initial);
   if (awaitsPayment && !isAcceptFirst(order)) order.expressOrder.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
