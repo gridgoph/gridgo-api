@@ -43,7 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
-import { routeOrderFlow, prepareFlowLinks } from './order-flow.js';
+import { routeOrderFlow, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -9982,6 +9982,13 @@ async function runLifecycleWork() {
       },
       sweepRescheduleRequests,
       async () => {
+        if (!await orderFlowExpiryDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          if (expireOrderFlowRequests(store, { at: now(), id, audit })) await save(store);
+        });
+      },
+      async () => {
         const candidate=await database.query(`SELECT 1 FROM orders o JOIN order_payments p ON p.order_id=o.id AND p.code='initial' WHERE ${activeOrderSql('o.id')} AND o.state='awaiting_initial_payment'
           AND o.data#>>'{expressOrder,paymentTiming}'='after_acceptance'
           AND p.status='not_submitted'
@@ -10081,7 +10088,8 @@ async function runLifecycleWork() {
             AND o.data->>'shopFailureRefund' IS NULL
             AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(o.data->'shopFailureEvents')='array'
               THEN o.data->'shopFailureEvents' ELSE '[]'::jsonb END) e
-              WHERE COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
+              WHERE o.data#>>'{shopRecovery,status}' IS DISTINCT FROM 'accepted'
+                AND COALESCE(e->>'fault', e->>'kind', 'shop') NOT IN ('client','gridgo'))
             AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.order_id=o.id AND i.data#>>'{faultDecision,status}'='approved'
               AND i.data#>>'{faultDecision,fault}'='shop') LIMIT 1`, [now()]);
         if (!candidate.rowCount) return;

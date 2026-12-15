@@ -1358,6 +1358,7 @@ function minimizePartyContact(value, rider = false) {
 export function publicOrderFor(order, user, store = null) {
   if (!order) return null;
   const publicRecord = clone(order);
+  if (publicRecord.scheduling?.source === 'agreement') publicRecord.scheduling.readyBy = order.promiseBy;
   delete publicRecord.shopName;
   delete publicRecord.logo;
   delete publicRecord.expressOrder;

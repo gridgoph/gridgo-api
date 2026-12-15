@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, addShop, caller } from './fixtures/scheduling.js';
 import { routeExpressOrders } from '../src/express-routes.js';
-import { reopenExpressPayWindow, sweepAcceptFirst } from '../src/express-accept-first.js';
+import { assertAcceptFirstPayable, reopenExpressPayWindow, sweepAcceptFirst } from '../src/express-accept-first.js';
 import { publicExpress } from '../src/express-orders.js';
 import { serviceFeeMoney, expressFeeSchedule } from '../src/service-fee.js';
 import { expressPaymentOptions, nextExpressCheckoutSettings, expressCheckoutSettings, manualReviewOpen, expressAcceptRate } from '../src/express-checkout-rules.js';
@@ -611,4 +611,27 @@ test('the daily QR window stays independent of a closed operating day and cash a
   const sent = await send(evening);
   assert.equal(sent.draft.body.quote.qrOpensAt, '2026-09-24T00:00:00.000Z');
   assert.equal(sent.order.state, 'supplier_assigned');
+});
+
+test('a home printer above its limit stays unavailable after QR review reopens', async () => {
+  const { store, client, call } = setup();
+  const profile = store.supplierProfiles.find(p => p.userId === 'shop_a');
+  Object.assign(profile, { supplierType: 'home', homeVerificationTypes: ['tin', 'barangay_clearance'],
+    homePrinter: { startedAt: AT, starterApprovedAt: AT, online: true, location: profile.shop,
+      pinConsent: { accepted: true }, privacyAgreement: { accepted: true } } });
+  const draft = await call('POST', '/express/drafts', { acceptFirst: true, location, fulfillmentMode: 'pickup', files, supplierId: 'shop_a' });
+  const order = { supplierId: 'shop_a', homePrinter: { supplierId: 'shop_a' }, totalMinor: draft.body.quote.totalMinor };
+  Object.assign(store.settings, { expressCheckout: { manualQrInstantMaxMinor: order.totalMinor - 1 } });
+  const evening = '2026-09-23T09:30:00.000Z';
+  for (const at of [evening, '2026-09-24T01:00:00.000Z']) {
+    const options = expressPaymentOptions(store, order, client, at);
+    assert.equal(options.methods.find(m => m.method === 'qr_ph').reason, 'home_printer_order_limit');
+    assert.throws(() => assertAcceptFirstPayable(store, order, client, at),
+      { code: 'express_payment_unavailable', details: undefined });
+  }
+  const { clientCartQuote } = await import('../src/order-match-routes.js');
+  const cart = store.carts.find(c => c.id === draft.body.cartId);
+  const quote = clientCartQuote(store, cart, store.cartLines.filter(l => l.cartId === cart.id), evening);
+  assert.equal(quote.totalMinor, order.totalMinor);
+  assert.equal(Object.hasOwn(quote, 'qrOpensAt'), false);
 });

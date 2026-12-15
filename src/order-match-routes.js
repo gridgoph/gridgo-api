@@ -14,7 +14,7 @@ import { wantsPickupPin } from './pickup-pin.js';
 import { expressCardPrice, expressPaymentMethods } from './express-shop-facts.js';
 import { addAskPriceShops, askPriceListing, askPriceSelections, askPriceShops, directoryOffersPaper } from './express-ask-price.js';
 import { expressRates, expressLinePrice, expressPoint, expressShopList, assertExpressNightJob, expressGuide, updateExpressGuide, createExpressSnapshot, publicExpress, expressClientProjection, expressCatalogOptions } from './express-orders.js';
-import { expressCheckoutFeeSchedule, expressQrTiming, homePrinterLimitMinor } from './express-checkout-rules.js';
+import { expressCheckoutFeeSchedule, expressQrTiming, homePrinterLimitMinor, publicExpressFeeRule } from './express-checkout-rules.js';
 import { expressDeliveryMinimumMinor, EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { beginAcceptFirst, assertAcceptFirstPayable } from './express-accept-first.js';
 import { expressPrinterChoices, fastestPermittedPrinter } from './express-printers.js';
@@ -518,7 +518,7 @@ function syncDocumentPages(store, item, line, body, { required = false, previous
  * Null when the listing has gone: a line whose listing was withdrawn has no
  * price, and showing the last one it had is showing a price nobody will honour.
  */
-function cartLineSubtotal(store, line) {
+export function cartLineSubtotal(store, line) {
   const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
   // A line on an option the listing no longer offers has no price, whatever
   // its snapshot says (an Express draft, a sample or a held batch included):
@@ -950,11 +950,12 @@ export function clientCartQuote(store, cart, lines, at) {
     if (schedule.version === 3) {
       // Accept-first shows the shop's price and the GRIDGO fee separately.
       // Accept-first checkout collects the whole discounted total, including delivery.
-      const qrOpensAt = totalMinor == null ? null : expressQrTiming(store.settings, totalMinor, at).qrOpensAt;
+      const qrOpensAt = totalMinor == null ? null : expressQrTiming(store.settings, totalMinor, at,
+        Boolean(homeProfile(store, lines[0].supplierId))).qrOpensAt;
       const printingMinor = addMinor(subtotals, "quote.printing");
       const fee = serviceFeeMoney(printingMinor, schedule);
       Object.assign(projected, { ...(qrOpensAt ? { qrOpensAt } : {}), printingMinor, gridgoFeeMinor: fee.grossServiceFeeMinor,
-        gridgoFeeRule: { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, applied: fee.serviceFeeWorking[0].applied, roundTotalUpToMinor: schedule.roundTotalUpToMinor },
+        gridgoFeeRule: { ...publicExpressFeeRule(schedule), applied: fee.serviceFeeWorking[0].applied },
         printingLines: lines.map((line, index) => ({ lineId: line.id, pages: line.documentPages?.printed ?? null, copies: line.quantity,
           unitPriceMinor: line.expressPrint?.rateMinor ?? null, amountMinor: subtotals[index] })) });
     }
@@ -1540,13 +1541,15 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
   order.distanceZone = job.deliveryDistanceMeters == null ? null
     : distanceZoneForDistance(job.deliveryDistanceMeters, store.settings);
-  // The shop's own date, which it is held to. Never shown to the client.
-  order.readyBy = projection.readyBy;
-  // The client promise, which equals the shop finish on accept-first Express.
-  order.promiseBy = projection.promiseBy;
+  // A category agreement sets both clocks after the feasibility check.
+  // Reschedules and recovery still move the effective order dates normally.
+  order.readyBy = agreement?.readyAt ?? projection.readyBy;
+  order.promiseBy = agreement?.readyAt ?? projection.promiseBy;
   // Compatibility tag: new orders never use the retired Express override.
   order.express = projection.express === true;
-  order.scheduling = structuredClone(projection.scheduling);
+  const scheduling = structuredClone(projection.scheduling);
+  if (agreement) Object.assign(scheduling, { source: 'agreement', readyBy: agreement.readyAt });
+  order.scheduling = scheduling;
   order.reviewSchedule = structuredClone(projection.review);
   if (order.expressOrder && projection.nightWindow) order.expressOrder.nightWindow = structuredClone(projection.nightWindow);
   if (projection.scheduling.tightDeadline) {
