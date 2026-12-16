@@ -7694,10 +7694,6 @@ async function handleAuditedRequest(req, res, expectContinue) {
         if (proofFile.state !== "ready") return send(res, 409, { error: "file_not_ready", message: "Wait for the receipt upload to finish and try again." });
       }
       const submittedAt = now();
-      if (installmentCode === 'initial' && checkDatedPayment(store, order, { at: submittedAt, id, audit })) {
-        await save(store);
-        return sendPaymentOrderCancelled(res, order, installmentCode);
-      }
       if (proofFile) {
         const field = `payment:${installmentCode}:proof`;
         if (!(proofFile.references || []).some((ref) => ref.type === "order" && ref.id === order.id && ref.field === field)) {
@@ -10083,7 +10079,7 @@ async function runLifecycleWork() {
           const ctx = { at: now(), id, audit };
           let changed = expireOrderFlowRequests(store, ctx);
           for (const order of store.orders) {
-            if (checkDatedPayment(store, order, ctx, { remind: true })) changed = true;
+            if (checkDatedPayment(store, order, ctx)) changed = true;
           }
           if (changed) await save(store);
         });

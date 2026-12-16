@@ -17,15 +17,16 @@ export async function datedPaymentDue(db, at) {
       AND o.data->>'oneOrderFlow'='true' AND o.state='awaiting_initial_payment' AND ${activeOrderSql('o.id')}
       AND p.method='qr_manual' AND p.status='not_submitted' AND p.amount_minor>0
       AND p.data->>'submittedAt' IS NULL AND p.data->>'rejectedAt' IS NULL
-      AND ($1::timestamptz >= deadline OR (r.data->>'paymentReminderAt' IS NULL
-        AND $1::timestamptz >= deadline - LEAST(interval '1 hour', (deadline-o.created_at)/2)))
+      AND ($1::timestamptz >= deadline + interval '15 minutes'
+        OR ($1::timestamptz < deadline AND r.data->>'paymentReminderAt' IS NULL
+          AND $1::timestamptz >= deadline - LEAST(interval '1 hour', (deadline-o.created_at)/2)))
     LIMIT 1`, [at]);
   return result.rowCount > 0;
 }
 
-// Also called by receipt submission under the domain lock. A receipt or a
-// rejection takes this order out of the no-receipt policy permanently.
-export function checkDatedPayment(store, order, { at, id, audit }, { remind = false } = {}) {
+// Only the lifecycle timer closes an unpaid order. Receipt submission uses
+// the same lock, so it can still win until cancellation actually commits.
+export function checkDatedPayment(store, order, { at, id, audit }) {
   const initial = order.payments?.initial;
   if (!order.oneOrderFlow || order.expressOrder || order.cash || order.bigOrder
       || order.state !== 'awaiting_initial_payment' || initial?.status !== 'not_submitted'
@@ -36,10 +37,10 @@ export function checkDatedPayment(store, order, { at, id, audit }, { remind = fa
   const placed = Date.parse(order.createdAt);
   const deadline = initial.submitBy ? Date.parse(initial.submitBy) : Math.min(placed + 86400000, Date.parse(row.expiresAt));
   if (!Number.isFinite(deadline)) return false;
-  const expired = Date.parse(at) >= deadline;
+  const expired = Date.parse(at) >= deadline + 15 * 60000;
   if (!expired) {
     const reminder = deadline - Math.min(3600000, (deadline - placed) / 2);
-    if (!remind || row.paymentReminderAt || Date.parse(at) < reminder) return false;
+    if (row.paymentReminderAt || Date.parse(at) < reminder || Date.parse(at) >= deadline) return false;
     row.paymentReminderAt = at;
     notifyRequest({ store, id, at, submitBy: new Date(deadline).toISOString() }, row, 'payment_reminder');
   } else {
@@ -52,7 +53,7 @@ export function checkDatedPayment(store, order, { at, id, audit }, { remind = fa
       if (job.orderId === order.id) Object.assign(job, { state: 'cancelled', updatedAt: at });
     }
     const notices = notifyOrderParties(store, order, { createId: id, at });
-    if (notices.client) notices.client.body = note + ' GRIDGO made no charge. You can start a new request.';
+    if (notices.client) notices.client.body = note + ' If you already sent money, contact GRIDGO with your payment reference.';
     // Before artwork review the printer can see the request only.
     if (!notices.created.some(n => n.appRole === 'supplier')) notifyRequest({ store, id, at }, row, 'payment_expired');
   }

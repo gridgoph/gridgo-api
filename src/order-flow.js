@@ -530,7 +530,10 @@ function checkout(ctx, row) {
   }
   const order = store.orders.find(o => o.id === result.order.id);
   if (row.oneOrderFlow || row.customListing) order.oneOrderFlow = true;
-  if (submitBy && order.payments.initial.amountMinor > 0) order.payments.initial.submitBy = submitBy;
+  if (submitBy && order.payments.initial.amountMinor > 0) {
+    // Even a checkout seconds before the shop cutoff gets time to transfer and send proof.
+    order.payments.initial.submitBy = new Date(Math.max(Date.parse(submitBy), Date.parse(at) + 30 * 60000)).toISOString();
+  }
   if (row.oneOrderFlow && resultQuote.quote.priceChange) row.acceptedPriceChange = {
     ...resultQuote.quote.priceChange, acceptedTotalMinor: body.acceptedTotalMinor, quoteId: body.quoteId, at,
   };
