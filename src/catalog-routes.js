@@ -47,6 +47,7 @@ import {
   prepStepsForItem,
   privateCatalogItem,
   staffCatalogListing,
+  staffPublishedCatalogItem,
   publicCatalogItem,
   publicCatalogMediaFile,
   publicSupplierShop,
@@ -800,7 +801,8 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
 
   if (req.method === "GET" && /^\/catalog\/items\/[^/]+$/.test(pathname)) {
     const item = (store.catalogItems || []).find((candidate) => candidate.id === pathIdentifier(pathname.split("/")[3]));
-    const projected = item ? publicCatalogItem(store, item, { selectedOptionIds: selectedOptionIds(url) }) : null;
+    const project = staffRead ? staffPublishedCatalogItem : publicCatalogItem;
+    const projected = item ? project(store, item, { selectedOptionIds: selectedOptionIds(url) }) : null;
     return projected
       ? { status: 200, body: { item: projected } }
       : { status: 404, body: { error: "catalog_item_not_found" } };
