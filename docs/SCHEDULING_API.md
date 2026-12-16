@@ -368,10 +368,16 @@ prices are untouched. Changing a listing affects future estimates only.
 
 ## Queue lifecycle repair
 
-Queue estimates check both the per-shop job and its parent order. Picked-up,
-in-transit, delivered, issue-window, completed and cancelled work cannot consume
-queue minutes or a queue position even when an older transition left an active
-job row. Shop cancellation, decline and timeout withdraw work from the original
+Queue estimates check both the per-shop job and its parent order. A client
+proof decision (`proof_approval`) or artwork correction (`client_correction`)
+pauses the job's contribution until work resumes. Finished work leaves the
+print queue at `supplier_self_qc` or `ready_for_dispatch`. Waiting for a
+rider or collection, transit, delivery, the issue window, completion and
+cancellation add no machine time, even with a stale active job row. A job
+returned to production for reprinting counts again. These rules apply to
+Print now, rush and regular dates without changing existing promises.
+
+Shop cancellation, decline and timeout withdraw work from the original
 shop throughout recovery and pending refunds; accepted replacement work counts
 at its replacement shop. The same rule applies to direct orders, and a closed
 job cannot return through the direct-order fallback. Active payment/QA work is

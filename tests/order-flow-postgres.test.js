@@ -1025,6 +1025,35 @@ async function publishRush(call, db, tier) {
 }
 
 const rushJob = { ...datedJob, date: '2026-10-06' };
+test('Print now and rush keep their dates while finished jobs await riders and proofs await clients', { skip }, async t => {
+  const { db, call, add } = await setup(t, enableFlow);
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  await publishRush(call, db, { surchargeMinor: 5000 });
+  async function readyTimes() {
+    const times = [];
+    for (const input of [{ ...documentJob, mode: 'now' }, rushJob]) {
+      const map = await call('client', 'POST', flow + '/shops', input);
+      const card = map.shops.find(shop => shop.supplierId === 'supplier');
+      assert.ok(card?.selectable && card.readyAt, input.mode);
+      assert.equal(card.rush, input.mode === 'dated');
+      times.push(card.readyAt);
+    }
+    return times;
+  }
+  const empty = await readyTimes();
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const source = fixture();
+    for (const state of ['ready_for_dispatch', 'proof_approval', 'client_correction']) {
+      store.orders.push({ ...structuredClone(source.orders[0]), id: state, state });
+      store.orderJobs.push({ ...source.orderJobs[0], id: 'job_' + state, orderId: state,
+        state: state === 'ready_for_dispatch' ? state : 'needs_qa', estimatedHours: 24 });
+    }
+    await saveStore(db, store);
+  });
+  assert.deepEqual(await readyTimes(), empty);
+});
+
 test('one flow returns the earliest rush time and honors the map estimate through Pay', { skip }, async t => {
   const { db, call } = await setup(t, enableFlow);
   await publishRush(call, db, { surchargeMinor: 5000 });
