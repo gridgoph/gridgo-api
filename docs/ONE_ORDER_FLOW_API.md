@@ -124,7 +124,10 @@ creates a shop capability or a default extra charge.
 ## Calendar
 
 Client `POST /calendar` takes the job plus optional `from` (Manila day,
-default today) and `days` (1–120, default 120). Example for a two-day query:
+default today) and `days` (1–120, default 120). Optionally pass the picked
+`date` (Manila day) and `verifiedOnly:true` to narrow the finishing estimates.
+These two fields leave the calendar days and earliest dates unchanged.
+Here is a two-day query with an optional finish.
 
 ```json
 {
@@ -132,12 +135,28 @@ default today) and `days` (1–120, default 120). Example for a two-day query:
   "earliestDay": "2026-12-17",
   "earliestSecuredDay": "2026-12-18",
   "expressAvailable": false,
+  "finishingPrices": [{"controlKey":"option_fold","optionId":"half","fromMinor":1450}],
   "days": [
     {"day":"2026-12-17","status":"rush","reason":null,"readyBy":"2026-12-17T06:00:00.000Z","priceMinor":92000},
     {"day":"2026-12-18","status":"secured","reason":null,"readyBy":"2026-12-18T02:00:00.000Z","priceMinor":87000}
   ]
 }
 ```
+
+Join each `finishingPrices` entry to an optional service control by `controlKey`
+and its choice by `optionId`. An empty array means there are no optional choices.
+Show `fromMinor:1450` as “From +₱14.50” for the whole job. Zero is valid.
+Hide the amount for `null`, including when no comparable pair exists, a day
+is unavailable or the difference cannot be shown as a nonnegative surcharge.
+
+Each comparison uses two complete client printing quotes at the same listing
+and speed, with the choice and with its control omitted. All other specs stay
+fixed. The server takes the smallest difference across eligible pairs, including
+fees and applicable discounts. Without a date it compares ordinary speeds.
+For a picked date it uses matching speeds that meet the date, preferring
+ordinary work whenever that listing can do it. Refresh after each change.
+Never sum these hints or use them for Pay. The best price for each finish
+can come from a different printer.
 
 Both earliest fields are nullable and independent of the display slice.
 `earliestDay` is the first selectable day including priced rush. These
@@ -170,10 +189,30 @@ Preserve colour-pricing exclusions. Without a listed price there is no rush
 quote or red day. A shop may propose a price in an open conversation,
 subject to availability and explicit agreement. A message cannot override
 capacity. Snapshot the selected tier, duration and accepted amounts once.
-On a rush request the supplier deal includes the selected `speedTierId`,
-`regularShopPayMinor` and current `shopPayMinor`. Compare `request.usualReadyAt`
-with the requested day. A flat surcharge applies once per line even when
-negotiating the unit rate. Only an actual order enters performance tracking.
+A flat surcharge applies once per line even when negotiating the unit rate.
+Only an actual order enters performance tracking.
+
+### Supplier request card
+
+For `mode:"dated"`, including rush, the supplier's `GET /requests` rows and
+`deal` on detail and reply include the following fields. Keep them off client
+responses. These amounts describe the current shop offer. Payout timing,
+collection and fees stay unchanged.
+
+| Field | Meaning |
+| --- | --- |
+| `regularShopPayMinor` | For rush, the ordinary shop earnings for the same job at send. For standard work, the current shop earnings. |
+| `rushShopPayMinor` | Signed difference from regular earnings, zero for standard work. A negative difference after negotiation is a reduction. |
+| `shopPayMinor` | Current shop earnings in centavos, exactly `regularShopPayMinor + rushShopPayMinor`. |
+| `speedTierId` | Published tier selected for rush. Omitted for standard work. |
+| `usualProductionDays`, `usualProductionHours` | Ordinary listing maximum at send, before queues and closures. Use working days when published, otherwise hours (0.25 means 15 minutes). The unused field is null. Older requests can lack both durations. |
+| `estimatedReadyAt` | The selected printer's estimate shown to the client at send, including the selected speed. |
+| `neededBy` | Agreed client `deal.readyAt` instant, otherwise null. Before agreement the client chooses only the Manila `date`. |
+
+For example, a 60,000 centavo ordinary quote and a 5,000 centavo rush
+difference give 65,000 centavos in shop earnings. For a replacement rate
+compare the two full job amounts. Never add a second surcharge. Detail
+also includes `request.usualReadyAt`, the ordinary completion estimate.
 
 ## Printer map and priorities
 
@@ -188,7 +227,7 @@ Example with a single eligible printer:
   "ranking": ["speed","distance","quality","cost"],
   "earliestDay": "2026-12-17",
   "earliestSecuredDay": "2026-12-18",
-  "pick": {"supplierId":"shop_1","factor":null,"reason":"Can meet your date"},
+  "pick": {"supplierId":"shop_1","factor":null,"reason":"Can meet your date","reasons":["Can meet your date"]},
   "shops": [{
     "supplierId":"shop_1","name":"Print shop","printerType":"shop","verified":true,
     "location":{"lat":7.06,"lng":125.6},"address":"Shop address",
@@ -225,6 +264,13 @@ shorter distance, higher quality and lower actual job price respectively.
 Break complete ties by stable ID. No weights. Explain the first difference
 from the runner-up, e.g. “Ready sooner”. Use a factual fallback with
 `factor:null` for ties, a sole candidate or a policy restriction.
+
+Use `pick.reasons` for one to three short facts in priority order, e.g.
+`["Can meet your date","Nearest","Top rated"]`. Print now uses “Can print today”.
+“Nearest”, “Top rated” and “Lowest printing total” require a strict win across
+all selectable pins and at least one other printer. Approximate distances
+or missing public ratings rule out the corresponding comparison. Keep
+`pick.reason` and `pick.factor` for the existing runner-up explanation.
 
 ## Send and respond
 
@@ -279,6 +325,42 @@ on the pre-fulfillment amount. Only the shop sees `shopPayMinor` and
 file review, a timer or another offer. Recheck price, eligibility and
 date before agreement. A changed price requires a fresh client decision.
 
+### Preview a shop offer
+
+Only the selected shop owner can call
+`POST /supplier/one-order-flow/requests/:id/offer-preview`. Send the current
+request version, proposed unit price in centavos and proposed ready instant.
+
+```json
+{"expectedVersion":1,"unitMinor":25000,"readyAt":"2026-12-18T04:00:00.000Z"}
+```
+
+The only field in a successful 200 response is the shop's earnings for
+the whole job. For two packs with a 500 centavo finish per pack and one
+5,000 centavo rush surcharge the response is `{"shopPayMinor":56000}`.
+
+Preview uses the same listing, quantities, finishing, speed and deadline
+checks as sending the offer. It is available only while the switch is on
+and a negotiable request is `waiting` or `discussing` and unexpired.
+A stale version returns `409 request_version_conflict`. A closed request
+returns `409 request_closed`, and fixed Print now returns `409 express_fixed_price`.
+
+For a proposed time before the shortest production time, both preview and
+send return `409` with `{"error":"deadline_not_met","earliestReadyAt":"2026-12-18T06:30:00.000Z"}`.
+Offer the returned instant or a later one on the selected day. When the
+queue makes the original estimate impossible, the server adds five minutes
+to the new earliest finish and rounds up to a five-minute mark to allow
+time to resubmit. The shop can also send the exact `estimatedReadyAt` from the request (the map's
+`readyAt` at send). Until `acceptBy`, elapsed reply time alone will not
+invalidate that estimate. The server checks the current queue, hours and
+speed again. The same rule applies through checkout. Pay still ends at
+`expiresAt`, which can be as early as `acceptBy` for an exact estimate.
+
+No idempotency key is needed. Preview leaves file review, messages, version,
+deadline and agreement untouched. To send, use `/reply` with the same
+terms and `action:"offer"`. Confirm file review there if still required.
+The server checks the terms again when sending.
+
 ### Timers and retry
 
 - Send starts `waiting` with `actionBy:"supplier"`. Both request lists and
@@ -326,6 +408,27 @@ date before agreement. A changed price requires a fresh client decision.
   under its release gates. Keep `newOrderFlow` enabled for that handoff
   when `bigOrders` is on.
   No shop timer or direct-send bypass applies.
+
+### Custom sizes in Admin intake
+
+When Preview returns `target:"admin"`, send the same job to
+`POST /me/order-flow/requests` with `target:"admin"`, `need` and `date`.
+Keep the Preview `serviceId` and `specs`, including the chosen `box`.
+The server uses the listing's subcategory to check the configured piece
+limit. One request covers one product and size. For ten 4 × 6 ft banners,
+send `quantity:10` and `measurement:{"width":4000,"height":6000,"unit":"ft"}`.
+Both dimensions are positive safe integers in thousandths per piece. The
+server fills in an omitted unit from `service.measureUnit` and rejects a
+different unit with `400 invalid_measurement`. Repeat `sizeOverrideFileIds`
+for any confirmed artwork mismatch or expect `409 size_confirmation_required`.
+The selected printer must support the width before Operations can offer.
+
+Read `request.job.measurement` on request detail or
+`bigOrder.request.measurement` on `GET /ops/big-orders/:id` before checkout.
+Both return `{width,height,unit}`. After checkout, Operations and the assigned
+shop read `productionItems[].measurement` as described under
+[Size and finishing additions](#size-and-finishing-additions). Normal file
+access rules apply. Older requests without measurements keep their shape.
 
 ## Pay and handover
 
@@ -405,6 +508,20 @@ pickup PIN, hub claim or delivery evidence and order status. Keep existing
 [fees](SERVICE_FEE_API.md), [holds](HELD_PAYMENTS_API.md), [refunds](REFUNDS_API.md)
 and payout plans. A pending receipt or cash choice never proves held funds.
 
+### One acceptance for a dated request
+
+The shop's agreement before checkout covers the original printer. After QR
+confirmation, the order waits in `needs_qa` for Operations to pass the files.
+Eligible cash delivery goes to that review with collection still due.
+When Operations passes the artwork for the agreed shop, the server records
+`shopAcceptance.status:"accepted"` and moves the order to `payment_authorized`
+in the same transaction. The shop sees it in `GET /jobs` with the agreed
+deadline and can start production directly. Show no second Accept or Decline.
+The client receives `order_supplier_accepted` and the shop receives
+`shop_job_may_start` once. A failed review, rejected receipt or prior
+cancellation cannot release the job. Existing Express, Admin intake and
+replacement shop decisions retain their own acceptance steps.
+
 ## Events and errors
 
 Reuse `order_flow_update` inbox rows with `orderFlowRequestId` and add
@@ -425,6 +542,7 @@ with a different key until the client has checked the current request.
 | HTTP | Codes and recovery |
 | --- | --- |
 | 400 | `invalid_request`, `invalid_order_job`, `invalid_order_specs`, `invalid_request_date`, `invalid_preference_ranking`, `invalid_reply`. Correct input |
+| 400 | `invalid_shop_price`, `invalid_ready_time`. Send a positive integer unit price and a future instant with a time zone |
 | 400 | `invalid_measurement`, `invalid_special_instructions`, `fulfillment_required`. Check units, text and delivery address |
 | 409 | `size_confirmation_required`. Use the file size or confirm the differing files and requote |
 | 409 | `price_confirmation_required`. Show the new quote and ask for explicit approval of its total |

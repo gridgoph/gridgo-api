@@ -1,5 +1,5 @@
 import { approvalSnapshotSha256 as hash } from './approval-proof.js';
-import { flowChoices, calendarFacts, closedReason, dayStart } from './one-order-calendar.js';
+import { flowChoices, listingChoicesForDate, calendarFacts, closedReason, dayStart } from './one-order-calendar.js';
 import { fail } from './order-flow-catalog.js';
 import { expressPoint } from './express-orders.js';
 import { publicPreference } from './order-match-routes.js';
@@ -15,6 +15,23 @@ import { publicShopRating } from './shop-rating.js';
 
 const reasons = { speed: 'Ready sooner', distance: 'Closer to you', quality: 'Higher quality score', cost: 'Lower printing total' };
 const defaults = ['speed', 'distance', 'quality', 'cost'];
+
+// Superlatives compare all selectable cards, including those subject to a
+// Top Pick restriction. A quality score is not necessarily a public rating.
+function pickReasons([winner, ...others], ranking, mode) {
+  const { card } = winner;
+  const facts = { speed: mode === 'now' ? 'Can print today' : 'Can meet your date' };
+  if (others.length) {
+    if (!card.distanceApproximate && others.every(c => !c.card.distanceApproximate && c.distance > winner.distance)) {
+      facts.distance = 'Nearest';
+    }
+    if (card.rating && others.every(c => c.card.rating && c.card.rating.average < card.rating.average)) {
+      facts.quality = 'Top rated';
+    }
+    if (others.every(c => c.cost > winner.cost)) facts.cost = 'Lowest printing total';
+  }
+  return ranking.map(key => facts[key]).filter(Boolean).slice(0, 3);
+}
 
 function unavailable(store, job, row, origin, verified, reason) {
   const { item: { supplierId }, profile: p } = row;
@@ -62,16 +79,14 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
     const { supplierId } = item;
     const verified = supplierVerified(store, supplierId);
     const options = choices.filter(c => c.selection.itemId === item.id);
-    const meets = options.filter(c => c.priced.card.selectable && schedulingDay(c.readyBy) <= date);
+    const meets = listingChoicesForDate(options, date);
     const canPrintNow = mode !== 'now' || job.print.express;
     if (!canPrintNow || !meets.length) {
       const reason = !canPrintNow ? 'express_unavailable' : options.length ? 'deadline_not_met' : 'specs_unavailable';
       disabled.set(supplierId, unavailable(store, job, row, origin, verified, reason));
       continue;
     }
-    const regular = meets.some(c => !c.rush);
     for (const choice of meets) {
-      if (regular && choice.rush) continue;
       const { priced, readyBy, rush, priceMinor, selection } = choice;
       const { speedTierId } = selection;
       const selectionToken = hash([job.client.id, job.print.serviceId, job.job.specs, job.job.quantity,
@@ -89,7 +104,8 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
   const sorted = [...candidates.values()].sort(compare);
   const [winner, next] = sorted;
   const factor = next && next.hidden === winner.hidden ? difference(winner, next) ?? null : null;
-  const pick = winner ? { supplierId: winner.card.supplierId, factor, reason: reasons[factor] ?? 'Can meet your date' } : null;
+  const pick = winner ? { supplierId: winner.card.supplierId, factor, reason: reasons[factor] ?? 'Can meet your date',
+    reasons: pickReasons(sorted, ranking, mode) } : null;
   const shops = sorted.map(c => c.card).concat([...disabled.values()].filter(c => !candidates.has(c.supplierId)));
   const { earliestDay, earliestSecuredDay } = calendarFacts(store, job, dated);
   return { candidates, date, body: { shops, pick, ranking, earliestDay, earliestSecuredDay } };

@@ -31,8 +31,8 @@ import { sumMinor } from './refund-policy.js';
 import { availableVouchers } from './vouchers.js';
 import { quoteRequestFulfillment, createExpressDraft, expressDraftLines, lockCartFeeSchedules, clientCartQuote, cartLineSubtotal, cartVoucherPlan } from './order-match-routes.js';
 
-export function fail(code, status = 409) {
-  throw Object.assign(new Error(code), { code, status });
+export function fail(code, status = 409, details) {
+  throw Object.assign(new Error(code), { code, status, details });
 }
 export const positive = n => Number.isSafeInteger(n) && n > 0;
 const unique = values => [...new Set(values)];
@@ -153,7 +153,10 @@ export function prepareJob(store, client, input, at, one = false) {
   });
   const units = print.perPage ? pages * quantity : quantity;
   if (!positive(units)) fail('invalid_quantity', 400);
-  const limit = evaluateBigOrder(store, [{ serviceId, quantity: units }]);
+  // Preview groups custom listings under display IDs. Use the selected
+  // product's subcategory for the same piece limit as basket checkout.
+  const custom = entry.listings.find(r => r.custom && r.options.has(specs.box));
+  const limit = evaluateBigOrder(store, [custom ? { item: custom.item, quantity: units } : { serviceId, quantity: units }]);
   return { ...entry, limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
 }
 
@@ -257,7 +260,8 @@ export function priceJob(store, ctx, selection, id) {
   if (Object.hasOwn(selection, 'voucherId')) {
     store = { ...store, vouchers: store.vouchers.filter(v => v.id === selection.voucherId) };
   }
-  const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id));
+  const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id)
+    && (!r.custom || r.options.has(ctx.job.specs.box)));
   if (!row || supplierId === client.id) fail('shop_ineligible');
   const { item, profile } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
@@ -317,9 +321,23 @@ export function priceJob(store, ctx, selection, id) {
     }
   }
   if (readyAt) cart.deadline = readyAt;
-  const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt };
+  const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt, datedRequest: ctx.datedRequest };
   const pricingStore = Object.keys(privateRates).length ? { ...store, ...privateRates } : store;
   const { projection, projectAt } = projectListingGroup(pricingStore, lines, timing);
+  if (ctx.datedRequest && projection.scheduling?.reason === 'before_shortest_time') {
+    const { shop, createdAt, acceptBy } = ctx.datedRequest;
+    let earliestReadyAt = projection.scheduling.earliestReadyBy;
+    // The saved map time can still be earlier than a fresh estimate.
+    if (at < acceptBy && shop.readyAt <= earliestReadyAt
+        && projectAt(createdAt).projection.scheduling.securedReadyBy <= shop.readyAt) {
+      earliestReadyAt = shop.readyAt;
+    } else {
+      // Give the printer time to resubmit a moving queue estimate.
+      const step = 5 * 60000;
+      earliestReadyAt = new Date(Math.ceil((Date.parse(earliestReadyAt) + step) / step) * step).toISOString();
+    }
+    fail('deadline_not_met', 409, { earliestReadyAt });
+  }
   if (projection.scheduling?.reason) fail('shop_ineligible');
   if (readyAt && !fitsDeadline(projection, readyAt)) fail('deadline_not_met');
   const quote = clientCartQuote(pricingStore, cart, lines, at);

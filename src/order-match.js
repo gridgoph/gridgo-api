@@ -415,7 +415,7 @@ export function projectKnockFinish(store, supplierId, lines, now) {
   };
 }
 
-export function projectListingGroup(store, lines, { now, deadline = null, datedAgreement = false } = {}) {
+export function projectListingGroup(store, lines, { now, deadline = null, datedAgreement = false, datedRequest = null } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
   const expressLines = lines.every(line => line.expressPrint && !line.expressPrint.dated);
@@ -427,9 +427,21 @@ export function projectListingGroup(store, lines, { now, deadline = null, datedA
       lines.reduce((sum, line) => sum + line.quantity, 0));
     if (night) return night;
   }
-  const projectAt = shopFinishProjector(store, { supplierId: items[0].supplierId, deadline, datedAgreement,
+  const project = shopFinishProjector(store, { supplierId: items[0].supplierId, deadline, datedAgreement,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
     units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose, acceptFirst });
+  // Hold only the exact estimate sent to this printer during its reply
+  // window. Reproject with today's queue, hours and speed so a real change
+  // still blocks the offer. Pay and checkout use the same bounded clock.
+  const echo = datedAgreement && deadline && deadline === datedRequest?.shop?.readyAt;
+  const projectAt = at => {
+    const live = project(at);
+    if (!echo || Date.parse(at) >= Date.parse(datedRequest.acceptBy)) return live;
+    const { reason, tightDeadline } = live.projection.scheduling;
+    if (reason !== 'before_shortest_time' && !tightDeadline) return live;
+    const held = project(datedRequest.createdAt);
+    return held.projection.scheduling.status === 'secured' ? held : live;
+  };
   const result = projectAt(now);
   if (datedAgreement) result.projectAt = projectAt;
   if (byClose) {

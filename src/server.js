@@ -43,7 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
-import { routeOrderFlow, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
+import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -216,7 +216,7 @@ import { fileURLToPath } from "node:url";
 import { verifyWebhook } from "@clerk/backend/webhooks";
 import { recordUserSignIn } from './last-sign-in.js';
 import {
-  activateClerkClientProfile,
+  activateClerkClientProfile, clerkClientProfile,
   applyClerkIdentityCopy,
   applyClerkWebhookEvent,
   authConfiguration,
@@ -439,9 +439,9 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isDispatchLocationRead, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
-  loadClientSaveStore,
+  loadClientSaveStore, loadOrderMutationStore, loadPaymentQrStore, orderPushStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
   loadStore, loadReadOnlyStore,
@@ -881,7 +881,8 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
     (notification) => !previousNotificationIds.has(notification.id),
   );
   await saveStore(database, store, { finalSave });
-  const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
+  const pushStore = await orderPushStore(database, store, createdNotifications);
+  const queuedPushes = await enqueueNotificationPushes(database, pushStore, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
 }
@@ -2515,10 +2516,10 @@ function deliveryBalanceSettled(order) {
   return paymentSettled(balance);
 }
 
-function syncJobsWithOrder(store, order, at) {
+function syncJobsWithOrder(store, order, at, state = order.state) {
   for (const job of store.orderJobs || []) {
     if (job.orderId !== order.id || job.state === "cancelled") continue;
-    job.state = order.state;
+    job.state = state;
     job.riderId = order.riderId ?? null;
     job.updatedAt = at;
   }
@@ -3348,9 +3349,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, result.status, result.body);
     }
 
+    if (['GET','HEAD'].includes(req.method) && [PAYMENT_QR_PUBLIC_PATH, PAYMENT_QR_PUBLIC_PATH + '.jpg'].includes(pathname)) {
+      return servePaymentQr(req, res, await timeRequestPhase('load', () => loadPaymentQrStore(database)));
+    }
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
       ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        activation: pathname === '/auth/clerk/activate'
+          ? { id: id('user'), email: clerkClientProfile(req.gridgoClerkUser?.clerkUser).email } : null,
         profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
       }))
       : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
@@ -3364,7 +3370,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // These reads do not consume issue-window transitions. The lifecycle
     // sweep and the next relevant request still expire elapsed windows.
     const ownerOrShopRead = req.method === 'GET' && isOwnerOrShopRead(pathname);
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    const offerPreview = isOrderFlowOfferPreview(req.method, pathname);
+    if (!offerPreview && !scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     const inboxRead = req.method === 'GET' && pathname === '/notifications';
     let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
@@ -3372,9 +3379,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const personalRead = hotRead && isPersonalClientReadPath(pathname);
     const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
     const homeRead = hotRead && isClientHomeReadPath(pathname);
+    const locationRead = hotRead && isDispatchLocationRead(pathname);
     // Targeted Home and team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !locationRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -3436,8 +3444,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, includeUnavailable, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
+      : offerPreview ? await loadReadOnlyStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
-      : scopedClientStore || await load());
+      : scopedClientStore || (database.inWriteTransaction() && req.method === 'POST'
+        && (isArtworkCheckout(req.method, pathname) || /^\/orders\/[^/]+\/(express\/pay(?:\/start)?|express\/accept|payments\/initial\/confirm|transition)$/.test(pathname))
+        ? await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))
+        : await load()));
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
@@ -3447,7 +3459,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
     // the plain-caller reads never consult them.
-    if (!inboxRead && !homeRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
+    if (!inboxRead && !homeRead && !locationRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3465,13 +3477,6 @@ async function handleAuditedRequest(req, res, expectContinue) {
       && pathname.startsWith("/public/announcement-images/")
     ) {
       return serveAnnouncementImage(req, res, store, pathname);
-    }
-
-    if (
-      (req.method === "GET" || req.method === "HEAD")
-      && (pathname === PAYMENT_QR_PUBLIC_PATH || pathname === `${PAYMENT_QR_PUBLIC_PATH}.jpg`)
-    ) {
-      return servePaymentQr(req, res, store);
     }
 
     if (req.method === "GET" && pathname === "/season-windows") {
@@ -3633,7 +3638,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         store,
         config: AUTH,
         clerkBackend,
-        createId: id,
+        createId: prefix => clientSaveScope(store)?.signupId || id(prefix),
         now,
         preVerified: req.gridgoVerifiedClaims || null,
         preloadedClerkUser: req.gridgoClerkUser || null,
@@ -3744,7 +3749,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true, deviceUnregistered: released, deviceUnclaimed: released });
     }
 
-    const auth = await authenticateRequest(req, store);
+    const auth = await authenticateRequest(req, store, { recordSignIn: !offerPreview });
     res.gridgoHomeUser=auth.user;
     let user = auth.user;
     if (user && pathname.startsWith('/me/shop-team') && !pathname.startsWith('/me/shop-team/working')) {
@@ -3763,7 +3768,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const transitionBody = await readBody(req);
       const requestedOrderId = pathname.split('/')[2];
       res.gridgoTransitionRefusal = async (status, response) => {
-        const latest = await load();
+        const latest = await timeRequestPhase('load', async () => hydrateCashWallets(database,
+          await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, transitionBody)));
         const order = latest.orders.find(row => row.id === requestedOrderId);
         const next = typeof transitionBody.state === 'string' ? transitionBody.state.slice(0, 100) : null;
         const message = response.message || transitionRefusalMessage(response.error);
@@ -8174,7 +8180,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = await readBody(req);
       const order = store.orders.find((o) => o.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
-      const next = body.state;
+      // Only the printer that reviewed and agreed to this dated request
+      // can skip a second acceptance. Recovery and reassignment stay manual.
+      const agreement = order.oneOrderFlow && !order.expressOrder && !order.shopRecovery && !order.shopAcceptance
+        && Date.parse(now()) < Date.parse(order.readyBy)
+        && ['needs_qa', 'approved_for_matching'].includes(order.state)
+        && ['supplier_assigned', 'approved_for_matching'].includes(body.state)
+        && (!body.supplierId || body.supplierId === order.supplierId)
+        && store.orderFlowRequests.find(r => r.oneOrderFlow && r.mode === 'dated' && r.status === 'ordered'
+          && r.orderId === order.id && r.clientId === order.clientId && r.supplierId === order.supplierId && r.fileChecked);
+      const next = agreement && order.state === 'needs_qa' ? 'supplier_assigned' : body.state;
       // Separate acceptance from readiness on the shared transition route.
       if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
         res.gridgoRequestLogFields = `transition=${next}`;
@@ -8251,6 +8266,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // check -- which reads the retired product catalogue -- has nothing to say.
       const handingToMatchedShop = next === "supplier_assigned" && !body.supplierId && Boolean(order.supplierId);
       if (next === "supplier_assigned") {
+        // Cash delivery has no online installment to confirm. Collection
+        // and rider handoff gates still apply.
+        if (agreement && !paymentSettled(order.payments?.initial) && !(order.cash && order.paymentStatus === 'cash_due')) {
+          return send(res, 409, { error: 'payment_required' });
+        }
         const supplier = store.users.find(
           (candidate) => candidate.id === (body.supplierId || order.supplierId) && hasRole(store, candidate.id, "supplier"),
         );
@@ -8749,6 +8769,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       order.timeline.push({ at: order.updatedAt, state: next, by: actorUserId(user), note: body.note || "",
         ...(next === "out_for_delivery" ? outsideHoursMark(order, store.settings, order.updatedAt) : {}) });
+      if (agreement && next === 'supplier_assigned' && order.fileCheck?.status === 'passed') {
+        Object.assign(order.shopAcceptance, { status: 'accepted', acceptedAt: order.updatedAt, acceptedBy: agreement.offeredBy });
+        order.state = 'payment_authorized';
+        order.timeline.push({ at: order.updatedAt, state: order.state, by: 'system', note: 'Shop agreed before checkout.' });
+        audit(store, { actor: { role: 'system' }, action: 'order.prior_shop_acceptance', entityType: 'order',
+          entityId: order.id, orderId: order.id, detail: { requestId: agreement.id, supplierId: order.supplierId } });
+        syncJobsWithOrder(store, order, order.updatedAt, 'approved_for_production');
+      }
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
       }
@@ -9829,7 +9857,8 @@ function dispatchDomainMutation(req, res, pathname) {
   void readBody(req)
     .then(() => verifyClerkBeforeMutation(req, pathname))
     .then(async (verified) => {
-      if (!verified?.claims?.sub) return handleRequest(req, res);
+      // A shop may reprice each edit without taking the order write lock.
+      if (!verified?.claims?.sub || isOrderFlowOfferPreview(req.method, pathname)) return handleRequest(req, res);
       const appUpdate = await custodyAppUpdateRequired(req, pathname);
       if (appUpdate) {
         // Refuse before opening the domain mutation transaction. The handler
