@@ -48,16 +48,16 @@ const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
 /** One working day, until Operations sets its own. See `projectFinish`. */
 const DEFAULT_ALLOWANCE_MINUTES = 600;
 
-const FINISHED_ORDER_STATES = new Set(['picked_up', 'out_for_delivery', 'delivered', 'issue_window_open', 'completed', 'cancelled', 'payout_released']);
+// Finished jobs have no printing left. Proof approval and correction keep
+// the original promise when the client replies, so reserve those hours.
+const OUTSIDE_PRINT_QUEUE = new Set([
+  'supplier_self_qc', 'ready_for_dispatch',
+  'rider_assigned', 'awaiting_collection', 'picked_up', 'out_for_delivery',
+  'delivered', 'issue_window_open', 'completed', 'cancelled', 'payout_released',
+]);
 
 const ACTIVE_JOB_STATES = new Set([
-  "needs_qa",
-  "client_correction",
-  "approved_for_production",
-  "production",
-  "supplier_self_qc",
-  "ready_for_dispatch",
-  "rider_assigned",
+  'needs_qa', 'proof_approval', 'client_correction', 'approved_for_production', 'production',
 ]);
 
 export class MatchError extends Error {
@@ -161,7 +161,7 @@ function fromPrice(listings) {
  */
 function productionQueueEligible(order, supplierId) {
   if (!order) return true; // Synthetic draft reservations have no parent yet.
-  if (FINISHED_ORDER_STATES.has(order.state)) return false;
+  if (OUTSIDE_PRINT_QUEUE.has(order.state)) return false;
   const recovery = order.shopRecovery;
   // Recovery withdraws work from the failed shop even while payment/refund or
   // client consent keeps the order's ordinary lifecycle state unchanged.

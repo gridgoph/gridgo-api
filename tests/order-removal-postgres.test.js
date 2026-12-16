@@ -9,7 +9,7 @@ import { publicOrderFor } from '../src/operational-model.js';
 import { reconcileCalls, purgeClosedCalls } from '../src/order-calls.js';
 import { purgeClosedPickupChats } from '../src/pickup-chat.js';
 import { purgeClosedDeliveryChats } from '../src/delivery-chat.js';
-import { matchShop } from '../src/order-match.js';
+import { matchShop, projectShopFinish } from '../src/order-match.js';
 import { fileRelationships } from '../src/file-retention-policy.js';
 import { reviewSubject } from '../src/test-operations.js';
 import { readFunnelSummary } from '../src/pricing-dashboard.js';
@@ -79,6 +79,8 @@ test('only Super Admin receives clientEmail for typed order confirmation', { ski
   }
 });
 
+const reviewQueue = store => projectShopFinish(store, { supplierId: 'review_supplier', turnaroundHours: 1, now: AT }).queue;
+
 test('removed order and children disappear from every role graph, queue, chat, export, notification and workload', { skip }, async t => {
   const { db, api } = await setup(t);
   const before = await loadStore(db);
@@ -118,6 +120,27 @@ test('removed order and children disappear from every role graph, queue, chat, e
     assert.ok(!after[key].some(row => row.orderId === 'review' || key === 'orders' && row.id === 'review'), key);
   }
   assert.ok(!(await loadProductionSweepStore(db)).orders.some(row => row.id === 'review'));
+  // A rider is already assigned. Removing finished work cannot free print time twice.
+  assert.equal(before.orders.find(row => row.id === 'review').state, 'rider_assigned');
+  assert.deepEqual(reviewQueue(before), { jobsAhead: 0, minutes: 0 });
+  assert.deepEqual(reviewQueue(after), { jobsAhead: 0, minutes: 0 });
+});
+
+test('removing an order in production releases exactly its job and reserved print time', { skip }, async t => {
+  const { db, api } = await setup(t);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    Object.assign(store.orders.find(row => row.id === 'review'), { state: 'production', riderId: null });
+    Object.assign(store.orderJobs.find(row => row.orderId === 'review'), {
+      state: 'production', riderId: null, estimatedHours: 3,
+    });
+    await saveStore(db, store);
+  });
+  const before = await loadStore(db);
+  assert.deepEqual(reviewQueue(before), { jobsAhead: 1, minutes: 180 });
+  assert.equal((await api('admin', 'POST', '/ops/orders/review/remove', body)).status, 200);
+  const after = await loadStore(db);
+  assert.deepEqual(reviewQueue(after), { jobsAhead: 0, minutes: 0 });
   // The same matcher that supplies mobile/cart queue positions sees no removed work.
   const workloadView = store => ({ ...store,
     catalogItems: store.catalogItems.filter(row => row.supplierId === 'supplier'),
