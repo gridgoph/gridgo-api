@@ -519,8 +519,9 @@ const GRID_ITEM_FIELDS = [
 ];
 
 /** A stable fingerprint of the grid-owned data of a listing. */
-export function gridFingerprint(store, item) {
-  const groups = (store.catalogOptionGroups || []).filter((g) => g.catalogItemId === item.id)
+export function gridFingerprint(store, item, { allowFinishing = false } = {}) {
+  const groups = (store.catalogOptionGroups || []).filter((g) => g.catalogItemId === item.id
+    && (!allowFinishing || g.kind !== 'addon' || g.id === item.templateData.groupId))
     .map(({ id, name, kind, required, selectionMode }) => ({ id, name, kind: kind ?? "spec", required: required ?? null, selectionMode: selectionMode ?? null }))
     .sort((a, b) => a.id.localeCompare(b.id));
   const groupIds = new Set(groups.map((g) => g.id));
@@ -587,7 +588,7 @@ export function refuseGridWrite() {
 }
 
 /** The ordinary editor may not change a v2 listing's grid (any role, switch on or off). */
-export function assertGridUnchanged(store, item, before) {
+export function assertGridUnchanged(store, item, before, options) {
   if (before == null || !item || !(store.catalogItems || []).includes(item)) return;
-  if (gridFingerprint(store, item) !== before) refuseGridWrite();
+  if (gridFingerprint(store, item, options) !== before) refuseGridWrite();
 }

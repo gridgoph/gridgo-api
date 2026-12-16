@@ -19,7 +19,7 @@ const fail = (status, code, message = code, details) => {
 
 export const priceDiscussion = order => order.expressOrder?.priceDiscussion;
 export const discussionActive = order => ['discussing', 'price_sent'].includes(priceDiscussion(order)?.status);
-const historicalStatus = new Set(['disagreed', 'timed_out', 'declined', 'cancelled']);
+const historicalStatus = new Set(['disagreed', 'timed_out', 'declined', 'pending_review', 'cancelled']);
 
 export function priceDiscussionHistory(order, user) {
   const discussion = priceDiscussion(order);
@@ -392,7 +392,7 @@ export function resolvePriceDiscussion(store, order, status, ctx) {
     cancelled: { title: 'Price discussion closed', body: 'The client cancelled without paying.', shop: true },
   };
   if (discussion.source === 'ask_price' && !discussion.offer && status !== 'cancelled') {
-    const title = ctx.pricesInReview === true ? 'The shop’s prices are awaiting review'
+    const title = status === 'pending_review' ? 'The shop’s prices are awaiting review'
       : ctx.pricesUnpublished === true ? 'The shop can’t send a price yet' : 'The shop did not send a price';
     recordEvent(store, order, status, ctx, { title,
       body: 'You can choose another shop. Nothing was charged.', client: true });

@@ -48,16 +48,16 @@ const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
 /** One working day, until Operations sets its own. See `projectFinish`. */
 const DEFAULT_ALLOWANCE_MINUTES = 600;
 
-const FINISHED_ORDER_STATES = new Set(['picked_up', 'out_for_delivery', 'delivered', 'issue_window_open', 'completed', 'cancelled', 'payout_released']);
+// Finished jobs have no printing left. Proof approval and correction keep
+// the original promise when the client replies, so reserve those hours.
+const OUTSIDE_PRINT_QUEUE = new Set([
+  'supplier_self_qc', 'ready_for_dispatch',
+  'rider_assigned', 'awaiting_collection', 'picked_up', 'out_for_delivery',
+  'delivered', 'issue_window_open', 'completed', 'cancelled', 'payout_released',
+]);
 
 const ACTIVE_JOB_STATES = new Set([
-  "needs_qa",
-  "client_correction",
-  "approved_for_production",
-  "production",
-  "supplier_self_qc",
-  "ready_for_dispatch",
-  "rider_assigned",
+  'needs_qa', 'proof_approval', 'client_correction', 'approved_for_production', 'production',
 ]);
 
 export class MatchError extends Error {
@@ -138,7 +138,7 @@ export function onTimeRate(store, supplierId) {
   return { count: finished.length, rate: onTime.length / finished.length };
 }
 
-function capabilityScore(store, supplierId, listings) {
+export function capabilityScore(store, supplierId, listings) {
   const rating = shopRating(store, supplierId);
   if (rating && rating.count >= minimumReviewsForRating(store.settings)) return Math.min(100, rating.average * 20);
   return Math.max(...listings.map(listingCompleteness));
@@ -161,7 +161,7 @@ function fromPrice(listings) {
  */
 function productionQueueEligible(order, supplierId) {
   if (!order) return true; // Synthetic draft reservations have no parent yet.
-  if (FINISHED_ORDER_STATES.has(order.state)) return false;
+  if (OUTSIDE_PRINT_QUEUE.has(order.state)) return false;
   const recovery = order.shopRecovery;
   // Recovery withdraws work from the failed shop even while payment/refund or
   // client consent keeps the order's ordinary lifecycle state unchanged.
@@ -256,7 +256,7 @@ export function projectShopFinish(store, { supplierId, turnaroundHours, turnarou
  * is also the client promise for pickup and delivery.
  */
 export function shopFinishProjector(store, { supplierId, turnaroundHours, turnaroundDays, turnaroundMinutes,
-  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false }) {
+  minimumTurnaroundHours = null, units, express = false, deadline = null, ownHours = false, acceptFirst = false, datedAgreement = false }) {
   const hours = Number.isSafeInteger(turnaroundDays) && turnaroundDays > 0
     ? turnaroundDays * shopProductionDayMinutes(store, supplierId) / 60
     : Number.isSafeInteger(turnaroundMinutes) && turnaroundMinutes > 0 ? turnaroundMinutes / 60
@@ -270,6 +270,14 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
   const schedule = scheduleFor(profile);
   const policy = operatingHours(store.settings);
   return now => {
+    // A previously agreed dated job can be paid before review opens on
+    // its due day. Use the opening for cutoff checks and keep real review
+    // timing. Otherwise midnight would briefly close an active Pay window.
+    let checkAt = now;
+    if (datedAgreement && deadline && schedulingDay(now) === schedulingDay(deadline)) {
+      const opening = addOpeningMilliseconds(policy.schedule, now, 0);
+      if (schedulingDay(opening) === schedulingDay(now)) checkAt = opening;
+    }
     const project = duration => {
       const sameDay = duration * 60 < dayMinutes;
       // Only a manually reviewed file waits for GRIDGO's review calendar.
@@ -286,14 +294,14 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
         ? nextShopDispatchAt(store.settings, schedule, projection.readyBy) : projection.readyBy;
       projection.promiseBy = dispatchReadyAt(store.settings, addOpeningMilliseconds(policy.schedule,
         dispatchStart, (sameDay ? policy.sameDayPromiseAllowanceMinutes : allowanceMinutesFrom(store.settings)) * 60000));
-      if (schedulingDay(projection.promiseBy) === schedulingDay(now) && deadlineDayReason(store.settings, projection.promiseBy, now)) {
+      if (schedulingDay(projection.promiseBy) === schedulingDay(now) && deadlineDayReason(store.settings, projection.promiseBy, checkAt)) {
         const tomorrow = new Date(Date.parse(`${schedulingDay(now)}T00:00:00+08:00`) + 86400000).toISOString();
         projection.promiseBy = dispatchReadyAt(store.settings, tomorrow);
       }
       return { ...projection, sameDay };
     };
     const earliest = project(shortest), secured = shortest === hours ? earliest : project(hours);
-    const reason = deadline ? deadlineDayReason(store.settings, deadline, now)
+    const reason = deadline ? deadlineDayReason(store.settings, deadline, checkAt)
       || (Date.parse(earliest.promiseBy) > Date.parse(deadline) ? 'before_shortest_time' : null) : null;
     const tight = !reason && Date.parse(secured.promiseBy) > Date.parse(deadline ?? earliest.promiseBy);
     const projection = deadline && !tight ? secured : earliest;
@@ -407,20 +415,35 @@ export function projectKnockFinish(store, supplierId, lines, now) {
   };
 }
 
-export function projectListingGroup(store, lines, { now, deadline = null } = {}) {
+export function projectListingGroup(store, lines, { now, deadline = null, datedAgreement = false, datedRequest = null } = {}) {
   const items = lines.map(line => store.catalogItems.find(item => item.id === line.catalogItemId));
   const timing = items.map((item, index) => listingTiming(store, item, lines[index]));
-  const byClose = lines.every(line => line.expressPrint) && items.some(item => readyByCloseListing(store.settings, item));
+  const expressLines = lines.every(line => line.expressPrint && !line.expressPrint.dated);
+  const byClose = expressLines && items.some(item => readyByCloseListing(store.settings, item));
   // An accept-first Express line carries its routing; its files are never reviewed by hand.
   const acceptFirst = lines.every(line => line.expressPrint?.routing);
-  if (lines.every(line => line.expressPrint) && !byClose) {
+  if (expressLines && !byClose) {
     const night = projectExpressNightFinish(store, items[0].supplierId, Math.max(...timing.map(t => t.maximum)), now,
       lines.reduce((sum, line) => sum + line.quantity, 0));
     if (night) return night;
   }
-  const result = projectShopFinish(store, { supplierId: items[0].supplierId, now, deadline,
+  const project = shopFinishProjector(store, { supplierId: items[0].supplierId, deadline, datedAgreement,
     turnaroundHours: Math.max(...timing.map(row => row.maximum)), minimumTurnaroundHours: Math.max(...timing.map(row => row.minimum)),
     units: lines.reduce((sum, line) => sum + line.quantity, 0), express: items.every(item => listingExpress(item, store.settings)), ownHours: byClose, acceptFirst });
+  // Hold only the exact estimate sent to this printer during its reply
+  // window. Reproject with today's queue, hours and speed so a real change
+  // still blocks the offer. Pay and checkout use the same bounded clock.
+  const echo = datedAgreement && deadline && deadline === datedRequest?.shop?.readyAt;
+  const projectAt = at => {
+    const live = project(at);
+    if (!echo || Date.parse(at) >= Date.parse(datedRequest.acceptBy)) return live;
+    const { reason, tightDeadline } = live.projection.scheduling;
+    if (reason !== 'before_shortest_time' && !tightDeadline) return live;
+    const held = project(datedRequest.createdAt);
+    return held.projection.scheduling.status === 'secured' ? held : live;
+  };
+  const result = projectAt(now);
+  if (datedAgreement) result.projectAt = projectAt;
   if (byClose) {
     const projection = readyByCloseProjection(store, items[0].supplierId, result.projection, now);
     if (!projection) throw new MatchError(409, 'express_same_day_unavailable', 'This shop cannot finish Same day work before it closes today.');

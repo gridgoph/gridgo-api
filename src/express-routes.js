@@ -64,7 +64,8 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
    const changes = store.orders.flatMap(order => {
      const discussion = priceDiscussion(order);
      if (!discussion || order.removedAt
-       || (!['agreed', 'disagreed', 'timed_out'].includes(discussion.status) && !(discussion.source === 'ask_price' && discussion.status === 'declined'))) return [];
+       || (!['agreed', 'disagreed', 'timed_out'].includes(discussion.status)
+         && !(discussion.source === 'ask_price' && ['declined', 'pending_review'].includes(discussion.status)))) return [];
      const { offer } = discussion;
      return [{ at: discussion.resolvedAt, orderId: order.id, orderNumber: order.orderNumber ?? order.id,
        supplierId: discussion.supplierId, shopName: shops.get(discussion.supplierId) ?? 'Print shop',
@@ -105,7 +106,9 @@ export async function routeExpressOrders({req,url,store,user,readBody,id,now,aud
      saved = result;
      if (saved.listingStatus === 'live') {
        await sendPriceOffer(database, store, order, user, { printingMinor }, ctx, 'ask_price');
-     } else refuseAskPrice(store, order, 'declined', { ...ctx, ...(saved.listingStatus === 'pending_review' ? { pricesInReview: true } : { pricesUnpublished: true }) });
+     } else if (saved.listingStatus === 'pending_review') {
+       refuseAskPrice(store, order, 'pending_review', ctx);
+     } else refuseAskPrice(store, order, 'declined', { ...ctx, pricesUnpublished: true });
    }
    return { status: 200, mutated: true, body: { orderId: order.id, state: order.state, expressOrder: publicExpress(order, user), ...saved } };
  }

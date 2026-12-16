@@ -43,7 +43,8 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
-import { routeOrderFlow, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
+import { checkDatedPayment, datedPaymentDue } from './dated-payment-window.js';
+import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
@@ -216,7 +217,7 @@ import { fileURLToPath } from "node:url";
 import { verifyWebhook } from "@clerk/backend/webhooks";
 import { recordUserSignIn } from './last-sign-in.js';
 import {
-  activateClerkClientProfile,
+  activateClerkClientProfile, clerkClientProfile,
   applyClerkIdentityCopy,
   applyClerkWebhookEvent,
   authConfiguration,
@@ -439,9 +440,9 @@ import {
   loadInboxStore,
   loadDeliveryStore,
   loadPushDeliveryStore,
-  isHotReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
+  isHotReadPath, isDispatchLocationRead, isClientHomeReadPath, isTeamReadPath, isPersonalClientReadPath, SHOP_HOME_READ_PATHS, isOwnerOrShopRead, isOrderSubresourceReadPath, isFilePreviewReadPath,
   readRiderPickupPage, loadHotReadStore, loadExpressReadStore, isOrderCallsListPath, loadOrderCallsReadStore, orderCallsRead, isPlainCallerReadPath,
-  loadClientSaveStore,
+  loadClientSaveStore, loadOrderMutationStore, loadPaymentQrStore, orderPushStore,
   loadClientSavePreflightStore,
   loadCheckoutPreflightStore,
   loadStore, loadReadOnlyStore,
@@ -881,7 +882,8 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
     (notification) => !previousNotificationIds.has(notification.id),
   );
   await saveStore(database, store, { finalSave });
-  const queuedPushes = await enqueueNotificationPushes(database, store, createdNotifications, now());
+  const pushStore = await orderPushStore(database, store, createdNotifications);
+  const queuedPushes = await enqueueNotificationPushes(database, pushStore, createdNotifications, now());
   if (queuedPushes > 0 && (pushDelivery.configured || webPushDelivery.configured)) database.afterCommit(kickPushDrain);
   await realtimeTransport.enqueue(store,createdNotifications);
 }
@@ -1761,16 +1763,31 @@ function otherActiveSuperAdmin(store, targetId) {
 }
 
 /** Directory filters select authoritative memberships, retaining their role profile. */
-function roleDirectoryUser(store, user, role, { includeContactName = false } = {}) {
+function roleDirectoryUser(store, user, role, { staffDirectory = false } = {}) {
   const projected = { ...user, role };
+  if (role !== "client") delete projected.orgName;
+  if (user.role !== role) {
+    delete projected.verifiedAt;
+    delete projected.verifiedBy;
+    delete projected.verificationNote;
+    delete projected.verificationStatus;
+  }
   if (["supplier", "rider"].includes(role)) {
     const approval = (store.approvalCases || []).find((c) => c.userId === user.id && c.kind === role);
     projected.verificationStatus = approval?.status || (user.role === role ? user.verificationStatus : "unverified");
+    if (staffDirectory && user.role !== role && approval?.decidedAt) {
+      projected.verifiedAt = approval.decidedAt;
+      projected.verifiedBy = approval.decidedBy ?? null;
+      projected.verificationNote = approval.rejectionReason ?? approval.suspensionReason
+        ?? store.approvalCaseEvents.find(e => e.approvalCaseId === approval.id && e.actorKind === "approver"
+          && e.actorUserId === approval.decidedBy && e.createdAt === approval.decidedAt && e.toStatus === approval.status)?.reason
+        ?? null;
+    }
   }
   if (role === "supplier") {
     const profile = supplierProfileProjection(store, user.id);
     if (profile) { projected.supplierName = profile.shopName; projected.shop = profile.shop; }
-    if (includeContactName) projected.contactName = profile?.contactName ?? null;
+    if (staffDirectory) projected.contactName = profile?.contactName ?? null;
   } else if (role === "rider") {
     const profile = riderProfileProjection(store, user.id);
     if (profile) projected.riderProfile = profile;
@@ -2168,14 +2185,20 @@ function verificationUserResponse(store, target) {
   };
 }
 
-/**
- * The legacy verification and role routes stay the only decision surfaces for
- * one release, so their transactions must also keep the membership-era approval
- * case truthful: fixed projections and existing work gates read different
- * owners. The legacy `unverified` status has no case equivalent and maps to
- * `pending`; a demoted then re-promoted supplier or rider re-earns approval,
- * and approval never transfers between the supplier and rider kinds.
- */
+// Only an audited primary-role assignment can predate its case. A secondary
+// membership must have its own application, and demotion leaves old cases behind.
+function verificationChoices(store, person) {
+  const choices = [];
+  for (const kind of ["supplier", "rider"]) {
+    if (!hasRole(store, person.id, kind)) continue;
+    const approvalCase = store.approvalCases.find(c => c.userId === person.id && c.kind === kind);
+    if (approvalCase || person.role === kind) choices.push({ kind, approvalCase });
+  }
+  return choices;
+}
+
+// Legacy unverified maps to pending. A re-promoted supplier or rider re-earns
+// approval, and approval never transfers between the supplier and rider kinds.
 function syncApprovalCaseWithVerification(store, target, status, actor, reason, { createMissing = true } = {}) {
   const caseStatus = status === "unverified" ? "pending" : status;
   const decisionReason = typeof reason === "string" && reason.trim() ? reason.trim() : null;
@@ -2218,8 +2241,11 @@ function syncApprovalCaseWithVerification(store, target, status, actor, reason, 
       approvalCase.suspensionReason = decisionReason || "Verification suspended";
     }
   }
-  if (fromStatus !== caseStatus) {
-    if (fromStatus !== null) approvalCase.version += 1;
+  const changed = fromStatus !== caseStatus;
+  if (changed && fromStatus !== null) approvalCase.version += 1;
+  // Approval notes live on the decision event. Editing a note on an
+  // already-approved case does not advance its status version.
+  if (changed || (caseStatus === "approved" && decisionReason)) {
     store.approvalCaseEvents.push({
       id: id("ace"),
       approvalCaseId: approvalCase.id,
@@ -2491,10 +2517,10 @@ function deliveryBalanceSettled(order) {
   return paymentSettled(balance);
 }
 
-function syncJobsWithOrder(store, order, at) {
+function syncJobsWithOrder(store, order, at, state = order.state) {
   for (const job of store.orderJobs || []) {
     if (job.orderId !== order.id || job.state === "cancelled") continue;
-    job.state = order.state;
+    job.state = state;
     job.riderId = order.riderId ?? null;
     job.updatedAt = at;
   }
@@ -3324,9 +3350,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, result.status, result.body);
     }
 
+    if (['GET','HEAD'].includes(req.method) && [PAYMENT_QR_PUBLIC_PATH, PAYMENT_QR_PUBLIC_PATH + '.jpg'].includes(pathname)) {
+      return servePaymentQr(req, res, await timeRequestPhase('load', () => loadPaymentQrStore(database)));
+    }
     const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);
     const scopedClientStore = clientSave
       ? await timeRequestPhase("load", async () => loadClientSaveStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, await readBody(req), {
+        activation: pathname === '/auth/clerk/activate'
+          ? { id: id('user'), email: clerkClientProfile(req.gridgoClerkUser?.clerkUser).email } : null,
         profileActor: (context, identity) => shopRequestActor(req, context, identity, req.headers['x-gridgo-role']),
       }))
       : !req.gridgoVerifiedClaims?.claims?.sub && isProfileSavePath(req.method, pathname)
@@ -3340,16 +3371,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // These reads do not consume issue-window transitions. The lifecycle
     // sweep and the next relevant request still expire elapsed windows.
     const ownerOrShopRead = req.method === 'GET' && isOwnerOrShopRead(pathname);
-    if (!scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
+    const offerPreview = isOrderFlowOfferPreview(req.method, pathname);
+    if (!offerPreview && !scopedClientStore && !uploadIntake && !filePreviewRead && !printerDirectory && !ownerOrShopRead && !req.gridgoLockFreeRead) await expireElapsedIssueWindows();
     const inboxRead = req.method === 'GET' && pathname === '/notifications';
     let streamRead = req.method === 'GET' && pathname === '/notifications/stream';
     let hotRead = req.method === 'GET' && isHotReadPath(pathname);
     hotRead ||= filePreviewRead;
     const personalRead = hotRead && isPersonalClientReadPath(pathname);
     const notificationClaims = inboxRead || streamRead || hotRead ? await verifiedClerkClaimsFor(req) : null;
-    // Targeted team reads include the caller's memberships and all shared-device
+    const homeRead = hotRead && isClientHomeReadPath(pathname);
+    const locationRead = hotRead && isDispatchLocationRead(pathname);
+    // Targeted Home and team reads include the caller's memberships and all shared-device
     // binding facts. Other graphs retain the established team/worker fallback.
-    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !isTeamReadPath(pathname)) {
+    if ((hotRead || streamRead) && notificationClaims?.claims?.sub && !personalRead && !homeRead && !locationRead && !isTeamReadPath(pathname)) {
       const team = await database.query(`SELECT 1 FROM shop_memberships m JOIN users u ON u.id=m.user_id
         WHERE u.clerk_user_id=$1 AND (m.shop_id<>m.user_id OR m.status<>'active' OR m.role<>'owner') LIMIT 1`, [notificationClaims.claims.sub]);
       const worker = await database.query(`SELECT 1 FROM shop_worker_sessions s JOIN users u ON u.id=s.user_id
@@ -3411,8 +3445,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       })
       : expressRead ? await loadExpressReadStore(database, req.gridgoVerifiedClaims?.claims?.sub || null, pathname, expressFiles, { ...clientContext, includeUnavailable, productType: url.searchParams.get('productType'), at: hotReadOptions.at })
       : hotRead ? await readHotStore() : filePreviewRead ? await loadStore(database)
+      : offerPreview ? await loadReadOnlyStore(database)
       : shopHomeRead ? await hydrateCashWallets(database, await loadReadOnlyStore(database))
-      : scopedClientStore || await load());
+      : scopedClientStore || (database.inWriteTransaction() && req.method === 'POST'
+        && (isArtworkCheckout(req.method, pathname) || /^\/orders\/[^/]+\/(express\/pay(?:\/start)?|express\/accept|payments\/initial\/confirm|transition)$/.test(pathname))
+        ? await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))
+        : await load()));
 
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
@@ -3422,7 +3460,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
     // the plain-caller reads never consult them.
-    if (!inboxRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
+    if (!inboxRead && !homeRead && !locationRead && !expressRead && !filePreviewRead && !req.gridgoCallsStore && !(hotRead && (isOrderSubresourceReadPath(pathname) || ownerOrShopRead || isPlainCallerReadPath(pathname)))) {
       await timeRequestPhase("load", () => hydrateCashWallets(database, store));
     }
     if (clientSaveScope(store)) {
@@ -3440,13 +3478,6 @@ async function handleAuditedRequest(req, res, expectContinue) {
       && pathname.startsWith("/public/announcement-images/")
     ) {
       return serveAnnouncementImage(req, res, store, pathname);
-    }
-
-    if (
-      (req.method === "GET" || req.method === "HEAD")
-      && (pathname === PAYMENT_QR_PUBLIC_PATH || pathname === `${PAYMENT_QR_PUBLIC_PATH}.jpg`)
-    ) {
-      return servePaymentQr(req, res, store);
     }
 
     if (req.method === "GET" && pathname === "/season-windows") {
@@ -3608,7 +3639,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         store,
         config: AUTH,
         clerkBackend,
-        createId: id,
+        createId: prefix => clientSaveScope(store)?.signupId || id(prefix),
         now,
         preVerified: req.gridgoVerifiedClaims || null,
         preloadedClerkUser: req.gridgoClerkUser || null,
@@ -3719,7 +3750,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       return send(res, 200, { ok: true, deviceUnregistered: released, deviceUnclaimed: released });
     }
 
-    const auth = await authenticateRequest(req, store);
+    const auth = await authenticateRequest(req, store, { recordSignIn: !offerPreview });
     res.gridgoHomeUser=auth.user;
     let user = auth.user;
     if (user && pathname.startsWith('/me/shop-team') && !pathname.startsWith('/me/shop-team/working')) {
@@ -3738,7 +3769,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const transitionBody = await readBody(req);
       const requestedOrderId = pathname.split('/')[2];
       res.gridgoTransitionRefusal = async (status, response) => {
-        const latest = await load();
+        const latest = await timeRequestPhase('load', async () => hydrateCashWallets(database,
+          await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, transitionBody)));
         const order = latest.orders.find(row => row.id === requestedOrderId);
         const next = typeof transitionBody.state === 'string' ? transitionBody.state.slice(0, 100) : null;
         const message = response.message || transitionRefusalMessage(response.error);
@@ -4824,7 +4856,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           }
           return work(latestStore, latestUser);
         }, uploadLock && { lockKey: uploadLock }));
-        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null) });
+        const projectUpload = record => ({ file: publicFile(record, ['artwork', 'mockup'].includes(purpose) ? user : null, store.settings) });
 
         // Listing photos and shop images always get small copies (catalogue tiles,
         // galleries and logos read them); the backfill covers older uploads.
@@ -4997,7 +5029,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       authorizeFileRead(user, store, file);
       if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
           || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      return send(res, 200, { file: publicFile(file, user) });
+      return send(res, 200, { file: publicFile(file, user, store.settings) });
     }
 
     if (req.method === "GET" && /^\/files\/[^/]+\/(download-url|content)$/.test(pathname)) {
@@ -5915,7 +5947,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const testerFilter = url.searchParams.get('foundingTester');
       if (testerFilter != null && !['true', 'false'].includes(testerFilter)) return send(res, 400, { error: 'invalid_founding_tester_filter' });
       let list = role
-        ? store.users.filter((u) => hasRole(store, u.id, role)).map((u) => directoryUser(roleDirectoryUser(store, u, role, { includeContactName: true })))
+        ? store.users.filter((u) => hasRole(store, u.id, role)).map((u) => directoryUser(roleDirectoryUser(store, u, role, { staffDirectory: true })))
         : store.users.map(directoryUser);
       list = list.map(u => u.role === 'client' ? { ...u, foundingTester: publicFoundingTester(store, u.id, now()).label !== null } : u);
       if (testerFilter != null) list = list.filter(u => u.role === 'client' && u.foundingTester === (testerFilter === 'true'));
@@ -6210,31 +6242,63 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === "POST" && /^\/users\/[^/]+\/verification$/.test(pathname)) {
       if (!isSuper(user)) return send(res, 403, { error: "forbidden" });
       const uid = pathname.split("/")[2];
-      const target = store.users.find((u) => u.id === uid);
-      if (!target) return send(res, 404, { error: "user_not_found" });
-      if (target.role !== "supplier" && target.role !== "rider") {
-        return send(res, 400, { error: "not_verifiable_role", role: target.role });
+      const person = store.users.find((u) => u.id === uid);
+      if (!person) return send(res, 404, { error: "user_not_found" });
+      const choices = verificationChoices(store, person);
+      if (!choices.length) {
+        return send(res, 400, { error: "not_verifiable_role", role: person.role });
       }
       const body = await readBody(req);
       const allowed = ["unverified", "pending", "approved", "suspended", "rejected"];
-      if (!allowed.includes(body.status)) {
+      if (!allowed.includes(body?.status)) {
         return send(res, 400, { error: "invalid_verification_status", allowed });
       }
+      let candidates = choices;
+      if (body.kind !== undefined) {
+        candidates = choices.filter(c => c.kind === body.kind);
+        if (!candidates.length) return send(res, 400, { error: "not_verifiable_role", role: body.kind });
+      } else if (body.status === "approved" || body.status === "rejected") {
+        // The dashboard also offers approval on rejected, suspended and
+        // unverified cards. Only an already approved role can be ruled out.
+        const open = choices.filter(c => (c.approvalCase?.status ?? person.verificationStatus) !== "approved");
+        if (open.length === 1 && open[0].approvalCase?.status === "pending") candidates = open;
+      }
+      if (candidates.length > 1) {
+        return send(res, 409, {
+          error: "verification_kind_required",
+          message: "Choose the application to verify by setting kind to supplier or rider.",
+          kinds: candidates.map(c => c.kind),
+        });
+      }
+      const { kind, approvalCase: current } = candidates[0];
+      if (body.expectedVersion !== undefined) {
+        if (!Number.isSafeInteger(body.expectedVersion) || body.expectedVersion < 1) {
+          return send(res, 400, { error: "expected_version_required" });
+        }
+        if (current?.version !== body.expectedVersion) {
+          return send(res, 409, { error: "approval_case_stale", approvalCase: approvalCaseSummary(current) });
+        }
+      }
+
+      // Only mutate legacy user fields for the primary role. A secondary
+      // decision uses a detached response projection and persists on its case.
+      const target = person.role === kind ? person : roleDirectoryUser(store, person, kind);
       const prev = target.verificationStatus || "unverified";
       if (target.role === "rider" && body.status === "approved") {
         assertRiderLegacyVerificationReady(store, target.id, now());
       }
+      const previousCaseStatus = current?.status;
       const approvalCase = syncApprovalCaseWithVerification(
         store, target, body.status, user, body.reason || body.note || null,
       );
-      if (target.role === 'rider' && prev !== body.status) {
-        notifyRiderReview(store, approvalCase, body.status, { createId: id, at: now() });
+      if (kind === "rider" && previousCaseStatus !== approvalCase.status) {
+        notifyRiderReview(store, approvalCase, approvalCase.status, { createId: id, at: now() });
       }
       target.verificationStatus = body.status;
       target.verificationNote = body.reason || body.note || null;
-      if (body.status === "approved") {
-        target.verifiedAt = now();
-        target.verifiedBy = user.id;
+      if (body.status === "approved" || (target !== person && approvalCase.decidedAt)) {
+        target.verifiedAt = approvalCase.decidedAt;
+        target.verifiedBy = approvalCase.decidedBy;
       }
       if (body.status === "suspended" || body.status === "rejected") {
         // suspend all live services for suppliers (new matching only; in-flight orders kept)
@@ -6259,11 +6323,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         action: "user.verification",
         entityType: "user",
         entityId: target.id,
-        detail: { from: prev, to: body.status },
+        detail: { from: prev, to: body.status, kind, approvalCaseId: approvalCase.id },
         reason: body.reason || body.note || null,
       });
       await save(store);
-      return send(res, 200, verificationUserResponse(store, target));
+      return send(res, 200, { ...verificationUserResponse(store, target), approvalCase: approvalCaseSummary(approvalCase) });
     }
 
     // ---- zones ----
@@ -8117,7 +8181,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const body = await readBody(req);
       const order = store.orders.find((o) => o.id === orderId);
       if (!order) return send(res, 404, { error: "order_not_found" });
-      const next = body.state;
+      // Only the printer that reviewed and agreed to this dated request
+      // can skip a second acceptance. Recovery and reassignment stay manual.
+      const agreement = order.oneOrderFlow && !order.expressOrder && !order.shopRecovery && !order.shopAcceptance
+        && Date.parse(now()) < Date.parse(order.readyBy)
+        && ['needs_qa', 'approved_for_matching'].includes(order.state)
+        && ['supplier_assigned', 'approved_for_matching'].includes(body.state)
+        && (!body.supplierId || body.supplierId === order.supplierId)
+        && store.orderFlowRequests.find(r => r.oneOrderFlow && r.mode === 'dated' && r.status === 'ordered'
+          && r.orderId === order.id && r.clientId === order.clientId && r.supplierId === order.supplierId && r.fileChecked);
+      const next = agreement && order.state === 'needs_qa' ? 'supplier_assigned' : body.state;
       // Separate acceptance from readiness on the shared transition route.
       if (['supplier_accepted', 'payment_authorized', 'production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
         res.gridgoRequestLogFields = `transition=${next}`;
@@ -8194,6 +8267,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // check -- which reads the retired product catalogue -- has nothing to say.
       const handingToMatchedShop = next === "supplier_assigned" && !body.supplierId && Boolean(order.supplierId);
       if (next === "supplier_assigned") {
+        // Cash delivery has no online installment to confirm. Collection
+        // and rider handoff gates still apply.
+        if (agreement && !paymentSettled(order.payments?.initial) && !(order.cash && order.paymentStatus === 'cash_due')) {
+          return send(res, 409, { error: 'payment_required' });
+        }
         const supplier = store.users.find(
           (candidate) => candidate.id === (body.supplierId || order.supplierId) && hasRole(store, candidate.id, "supplier"),
         );
@@ -8692,6 +8770,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       order.timeline.push({ at: order.updatedAt, state: next, by: actorUserId(user), note: body.note || "",
         ...(next === "out_for_delivery" ? outsideHoursMark(order, store.settings, order.updatedAt) : {}) });
+      if (agreement && next === 'supplier_assigned' && order.fileCheck?.status === 'passed') {
+        Object.assign(order.shopAcceptance, { status: 'accepted', acceptedAt: order.updatedAt, acceptedBy: agreement.offeredBy });
+        order.state = 'payment_authorized';
+        order.timeline.push({ at: order.updatedAt, state: order.state, by: 'system', note: 'Shop agreed before checkout.' });
+        audit(store, { actor: { role: 'system' }, action: 'order.prior_shop_acceptance', entityType: 'order',
+          entityId: order.id, orderId: order.id, detail: { requestId: agreement.id, supplierId: order.supplierId } });
+        syncJobsWithOrder(store, order, order.updatedAt, 'approved_for_production');
+      }
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
       }
@@ -9772,7 +9858,8 @@ function dispatchDomainMutation(req, res, pathname) {
   void readBody(req)
     .then(() => verifyClerkBeforeMutation(req, pathname))
     .then(async (verified) => {
-      if (!verified?.claims?.sub) return handleRequest(req, res);
+      // A shop may reprice each edit without taking the order write lock.
+      if (!verified?.claims?.sub || isOrderFlowOfferPreview(req.method, pathname)) return handleRequest(req, res);
       const appUpdate = await custodyAppUpdateRequired(req, pathname);
       if (appUpdate) {
         // Refuse before opening the domain mutation transaction. The handler
@@ -9817,7 +9904,7 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
-      if (req.method === 'POST' && /^\/me\/order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
         const body = await readBody(req);
         if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
           const store = await loadReadOnlyStore(database);
@@ -9852,6 +9939,10 @@ function dispatchDomainMutation(req, res, pathname) {
     });
 }
 
+// Caddy keeps idle upstream connections for two minutes. Let it retire
+// the socket first so a reused connection cannot race our idle close.
+server.keepAliveTimeout = 130_000;
+server.headersTimeout = server.keepAliveTimeout + 5_000;
 server.requestTimeout = Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000);
 
 let retentionBusy = false;
@@ -9982,10 +10073,15 @@ async function runLifecycleWork() {
       },
       sweepRescheduleRequests,
       async () => {
-        if (!await orderFlowExpiryDue(database, now())) return;
+        if (!await orderFlowExpiryDue(database, now()) && !await datedPaymentDue(database, now())) return;
         await enqueueMutation(async () => {
           const store = await load();
-          if (expireOrderFlowRequests(store, { at: now(), id, audit })) await save(store);
+          const ctx = { at: now(), id, audit };
+          let changed = expireOrderFlowRequests(store, ctx);
+          for (const order of store.orders) {
+            if (checkDatedPayment(store, order, ctx)) changed = true;
+          }
+          if (changed) await save(store);
         });
       },
       async () => {

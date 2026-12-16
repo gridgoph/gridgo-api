@@ -50,6 +50,11 @@ The database files live only on the explicitly named volume `gridgo_postgres_dat
 
 MinIO bytes remain on `gridgo_minio_data`. The database stores file metadata and private object keys, never blobs.
 
+The API keeps idle HTTP connections open for 130 seconds and sets its headers
+timeout to 135 seconds. Keep the upstream pool's idle timeout below 130 seconds
+([Caddy defaults to two minutes](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#the-http-transport))
+so Caddy retires sockets before the API closes them.
+
 Caddy should stream `POST /files` to `gridgo-api:8787` without request buffering.
 If Caddy applies a body limit on that route, set it above the API's 100,000,000-byte
 multipart limit so Caddy can pass through the API's structured size refusals.
@@ -381,8 +386,9 @@ reading the tables again. Only read-only Repeatable Read request snapshots use
 that cache; a mutation (READ COMMITTED) always reads the tables live. It is
 keyed by PostgreSQL's MVCC snapshot, so any committed row change, from any
 process, makes the next complete load read again (`src/postgres-store.js`,
-`completeRowCache`). A `load` of hundreds of milliseconds with `cached=0` is a
-full read; one right after a write is expected.
+`completeRowCache`). A cache hit still decodes and hydrates a private store. Count
+`full - cached` for actual complete database reads, including locked writes.
+A full read right after a write is expected.
 
 `TRUNCATE` and table-rewriting `ALTER TABLE` are not MVCC-safe, so a request
 snapshot that began before such a commit could be answered with rows the table
@@ -909,10 +915,23 @@ read only the caller's registrations with the existing owner index.
 the full-store dispatcher across roles, review users and anonymous/unknown
 identities. Its 2,000/20,000-notification fixture asserts identical scoped graph
 rows and rejects inbox/audit/location/outbox reads; diagnostics record timings
-without imposing a flaky shared-runner latency threshold. The existing shop-team
-fallback remains unchanged. Authenticated device **writes** retain their existing
-full-store transaction and `save()` maintenance boundary; they are not covered
-by this read-only optimization.
+without imposing a flaky shared-runner latency threshold. The shop-team fallback
+still applies to startup routes outside the Home reads below. Authenticated
+device **writes** retain the existing full-store transaction and `save()`
+maintenance boundary.
+
+The five Home GETs (`/me`, `/me/home-summary`, `/me/promotions/home`,
+`/featured-prints`, `/me/express-guide`) read the relevant shop and device
+facts in the same snapshot as the caller. A second role or shop membership
+no longer forces a complete load. Express preview polls use the upload
+identity, settings and requested files. New preparations, due issue-window
+transitions and positive tester reconciliation still reload under the domain
+lock for the existing atomic save.
+
+Run `node scripts/benchmark-home-reads.mjs` only on an isolated migrated test
+database. It resets the fixture and measures concurrent Home requests with
+profile commits and previews. Set `PERF_SERVER_REF` to compare a Git revision.
+The output separates read-only requests from the two preview writes.
 
 ## Weekly shop settlement release controls
 

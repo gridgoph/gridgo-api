@@ -636,6 +636,14 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
   };
 }
 
+export function staffPublishedCatalogItem(store, item, options) {
+  const published = approvedCatalogView(store);
+  const live = published.catalogItems.find(row => row.id === item.id);
+  // Ask price answers are Express-only, even while staff review a new rate.
+  const listing = live && publicCatalogItem(published, live, { ...options, express: live.expressPricing != null });
+  return listing ? { ...listing, expressPricing: structuredClone(live.expressPricing ?? null) } : null;
+}
+
 export function publicSupplierShop(store,supplierId) {
   return homePrinterResponse(store,publicSupplierShopInternal(store,supplierId),null);
 }

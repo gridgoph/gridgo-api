@@ -175,7 +175,9 @@ export function deriveDomainEvents(store, before, { createId, at, catalogueAudie
         occurrence,
       );
     if (
-      old?.state === "supplier_assigned" &&
+      (old?.state === "supplier_assigned" ||
+        (order.oneOrderFlow && !order.expressOrder && !old?.shopAcceptance &&
+          order.shopAcceptance?.status === "accepted" && order.state === "payment_authorized")) &&
       ["supplier_accepted", "payment_authorized", "production"].includes(
         order.state,
       )

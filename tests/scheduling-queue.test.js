@@ -3,16 +3,50 @@ import assert from 'node:assert/strict';
 import { fixture } from './fixtures/scheduling.js';
 import { projectShopFinish } from '../src/order-match.js';
 
-for (const state of ['completed', 'cancelled', 'delivered', 'issue_window_open']) {
+for (const state of ['supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'awaiting_collection', 'completed', 'cancelled', 'delivered', 'issue_window_open']) {
   test(`${state} basket work with a stale active job does not delay the shop queue`, () => {
     const { store } = fixture();
     const input = { supplierId: 'shop_a', turnaroundHours: 1, now: '2026-10-19T01:00:00Z' };
     const empty = projectShopFinish(store, input);
     store.orders.push({ id: 'finished', supplierId: 'shop_a', basketId: 'basket', state });
-    store.orderJobs.push({ id: 'stale', orderId: 'finished', supplierId: 'shop_a', state: 'rider_assigned', estimatedHours: 80 });
+    store.orderJobs.push({ id: 'stale', orderId: 'finished', supplierId: 'shop_a', state: 'production', estimatedHours: 80 });
     assert.deepEqual(projectShopFinish(store, input), empty);
   });
 }
+test('finished jobs consume no press time, with or without a job row', () => {
+  const { store } = fixture();
+  const input = { supplierId: 'shop_a', turnaroundHours: 1, now: '2026-10-19T01:00:00Z' };
+  const empty = projectShopFinish(store, input);
+  for (const state of ['supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'awaiting_collection']) {
+    store.orders.push({ id: state, supplierId: 'shop_a', state, estimatedHours: 8 });
+    assert.deepEqual(projectShopFinish(store, input), empty, state);
+    store.orderJobs.push({ orderId: state, supplierId: 'shop_a', state, estimatedHours: 8 });
+    assert.deepEqual(projectShopFinish(store, input), empty, state);
+  }
+});
+
+test('proof approval and correction keep their original hours exactly once through resumption', () => {
+  const { store } = fixture();
+  const input = { supplierId: 'shop_a', turnaroundHours: 1, now: '2026-10-19T01:00:00Z' };
+  const order = { id: 'waiting', supplierId: 'shop_a', state: 'proof_approval', estimatedHours: 3 };
+  store.orders.push(order);
+  for (const state of ['proof_approval', 'client_correction']) {
+    order.state = state;
+    assert.deepEqual(projectShopFinish(store, input).queue, { jobsAhead: 1, minutes: 180 });
+    for (const jobState of [state, 'needs_qa']) {
+      store.orderJobs.push({ orderId: order.id, supplierId: order.supplierId, state: jobState, estimatedHours: 2.5 });
+      assert.deepEqual(projectShopFinish(store, input).queue, { jobsAhead: 1, minutes: 150 });
+      store.orderJobs.pop();
+    }
+  }
+  store.orderJobs.push({ orderId: order.id, supplierId: order.supplierId, state: 'needs_qa', estimatedHours: 2.5 });
+  for (const state of ['payment_authorized', 'production', 'supplier_self_qc', 'production']) {
+    order.state = state;
+    const queued = state !== 'supplier_self_qc';
+    assert.deepEqual(projectShopFinish(store, input).queue, queued ? { jobsAhead: 1, minutes: 150 } : { jobsAhead: 0, minutes: 0 });
+  }
+});
+
 test('active orders count once and synthetic draft jobs still consume queue capacity', () => {
   const { store } = fixture();
   store.orders.push({ id: 'active', supplierId: 'shop_a', state: 'production', estimatedHours: 4 });

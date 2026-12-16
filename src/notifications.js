@@ -137,6 +137,7 @@ export function publicNotification(notification, order) {
   if (notification.approvalCaseId) item.approvalCaseId = notification.approvalCaseId;
   if (notification.quoteRequestId) item.quoteRequestId = notification.quoteRequestId;
   if (notification.orderFlowRequestId) Object.assign(item, { orderFlowRequestId: notification.orderFlowRequestId });
+  if (notification.oneOrderFlow) item.oneOrderFlow = true;
   if (notification.catalogItemId) item.catalogItemId = notification.catalogItemId;
   if (order?.title) item.orderTitle = order.title;
   if (order?.state) {

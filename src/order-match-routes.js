@@ -432,7 +432,7 @@ function assertDeliveryDeadline(store, cart, lines, at) {
   }
 }
 
-function publicPreference(store, userId) {
+export function publicPreference(store, userId) {
   const stored = preferenceFor(store, userId);
   return {
     ranking: completeRanking(stored?.ranking),
@@ -1522,7 +1522,8 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   const projection = knock
     ? projectKnockFinish(store, job.supplierId, cartLines, at).projection
     : offeredProjection && offeredGroupProjection(store, cart, cartLines, at)
-      ? offeredProjection : projectListingGroup(store, cartLines, { now: at, deadline: order.deadline }).projection;
+      ? offeredProjection : projectListingGroup(store, cartLines, { now: at, deadline: order.deadline,
+        datedAgreement: agreement?.oneOrderFlow && agreement.mode === 'dated', datedRequest: agreement }).projection;
   if (order.deadline && !fitsDeadline(projection, order.deadline)) {
     fail(409, "deadline_not_met", "This cart can no longer make the requested deadline; match again.", { lineIds: cartLines.map(line => line.id) });
   }
