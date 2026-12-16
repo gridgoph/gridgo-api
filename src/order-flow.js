@@ -502,6 +502,10 @@ function checkout(ctx, row) {
   const method = body.payment?.method;
   if (!payment.methods.includes(method) || (!row.oneOrderFlow && !row.payment.methods.includes(method))) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
+  // Snapshot the accepted production window before the new job itself
+  // enters the shop queue. Quote validity has served its purpose at checkout.
+  const submitBy = row.oneOrderFlow && row.mode === 'dated' && method === 'qr'
+    ? datedPayExpiry(resultQuote.priced, at, row.readyAt, Date.parse(at) + 86400000) : null;
   store.carts.push(cart);
   store.cartLines.push(...lines);
   if (row.oneOrderFlow && Object.hasOwn(row.selection, 'voucherId')) {
@@ -526,6 +530,10 @@ function checkout(ctx, row) {
   }
   const order = store.orders.find(o => o.id === result.order.id);
   if (row.oneOrderFlow || row.customListing) order.oneOrderFlow = true;
+  if (submitBy && order.payments.initial.amountMinor > 0) {
+    // Even a checkout seconds before the shop cutoff gets time to transfer and send proof.
+    order.payments.initial.submitBy = new Date(Math.max(Date.parse(submitBy), Date.parse(at) + 30 * 60000)).toISOString();
+  }
   if (row.oneOrderFlow && resultQuote.quote.priceChange) row.acceptedPriceChange = {
     ...resultQuote.quote.priceChange, acceptedTotalMinor: body.acceptedTotalMinor, quoteId: body.quoteId, at,
   };
