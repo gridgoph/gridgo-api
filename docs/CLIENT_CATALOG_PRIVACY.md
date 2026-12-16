@@ -153,9 +153,14 @@ again. A quote is not a reservation, QA decision, or payment confirmation.
 | --- | --- |
 | `GET /ops/catalog/shops?categoryCode=...&cursor=...` | Operations/Super Admin; same published-board pagination/filter and full summaries as legacy `/catalog/shops` |
 | `GET /ops/catalog/shops/:supplierId` | Operations/Super Admin; full published board, shop identity, address/pin and supplier prices |
-| `GET /ops/catalog/items/:itemId?optionIds=...` | Operations/Super Admin; full published listing and selection figures |
+| `GET /ops/catalog/items/:itemId?optionIds=...` | Operations/Super Admin; full published listing, selection figures and approved `item.expressPricing` when present, including for Express-only listings with rates |
 | `GET /me/catalog-preview` | Supplier membership; own published board only, caller ID taken from authentication, never a query parameter |
 | Existing `GET /me/catalog-items`, `GET /me/catalog-items/:id`, `GET /me/supplier-profile` | Own supplier management reads, including unpublished listings/profile; unchanged |
+
+The staff item read uses the same document and plan rate structure as the
+draft in `GET /ops/catalog-reviews`. Until approval it returns the previous
+rates, omitting `expressPricing` if the approved version has none. Public
+item reads and shop boards omit this field.
 
 New signed reads return `401` anonymously and `403` for the wrong membership;
 `Cache-Control: private, no-store, max-age=0`. Published-board reads retain the
