@@ -13,11 +13,11 @@ for (const state of ['supplier_self_qc', 'ready_for_dispatch', 'rider_assigned',
     assert.deepEqual(projectShopFinish(store, input), empty);
   });
 }
-test('completed steps and client holds consume no press time, with or without a job row', () => {
+test('finished jobs consume no press time, with or without a job row', () => {
   const { store } = fixture();
   const input = { supplierId: 'shop_a', turnaroundHours: 1, now: '2026-10-19T01:00:00Z' };
   const empty = projectShopFinish(store, input);
-  for (const state of ['supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'awaiting_collection', 'proof_approval', 'client_correction']) {
+  for (const state of ['supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'awaiting_collection']) {
     store.orders.push({ id: state, supplierId: 'shop_a', state, estimatedHours: 8 });
     assert.deepEqual(projectShopFinish(store, input), empty, state);
     store.orderJobs.push({ orderId: state, supplierId: 'shop_a', state, estimatedHours: 8 });
@@ -25,16 +25,21 @@ test('completed steps and client holds consume no press time, with or without a 
   }
 });
 
-test('a stale QA job waits for client approval or correction, then counts once with its own duration', () => {
+test('proof approval and correction keep their original hours exactly once through resumption', () => {
   const { store } = fixture();
   const input = { supplierId: 'shop_a', turnaroundHours: 1, now: '2026-10-19T01:00:00Z' };
-  const order = { id: 'waiting', supplierId: 'shop_a', state: 'proof_approval' };
+  const order = { id: 'waiting', supplierId: 'shop_a', state: 'proof_approval', estimatedHours: 3 };
   store.orders.push(order);
-  store.orderJobs.push({ orderId: order.id, supplierId: order.supplierId, state: 'needs_qa', estimatedHours: 2.5 });
   for (const state of ['proof_approval', 'client_correction']) {
     order.state = state;
-    assert.deepEqual(projectShopFinish(store, input).queue, { jobsAhead: 0, minutes: 0 });
+    assert.deepEqual(projectShopFinish(store, input).queue, { jobsAhead: 1, minutes: 180 });
+    for (const jobState of [state, 'needs_qa']) {
+      store.orderJobs.push({ orderId: order.id, supplierId: order.supplierId, state: jobState, estimatedHours: 2.5 });
+      assert.deepEqual(projectShopFinish(store, input).queue, { jobsAhead: 1, minutes: 150 });
+      store.orderJobs.pop();
+    }
   }
+  store.orderJobs.push({ orderId: order.id, supplierId: order.supplierId, state: 'needs_qa', estimatedHours: 2.5 });
   for (const state of ['payment_authorized', 'production', 'supplier_self_qc', 'production']) {
     order.state = state;
     const queued = state !== 'supplier_self_qc';

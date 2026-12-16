@@ -48,15 +48,17 @@ const MAX_SAFE_MINOR = BigInt(Number.MAX_SAFE_INTEGER);
 /** One working day, until Operations sets its own. See `projectFinish`. */
 const DEFAULT_ALLOWANCE_MINUTES = 600;
 
-// A pending client decision has no known restart time. Finished work has
-// no print time left, even while it awaits inspection, a rider or collection.
+// Finished jobs have no printing left. Proof approval and correction keep
+// the original promise when the client replies, so reserve those hours.
 const OUTSIDE_PRINT_QUEUE = new Set([
-  'proof_approval', 'client_correction', 'supplier_self_qc', 'ready_for_dispatch',
+  'supplier_self_qc', 'ready_for_dispatch',
   'rider_assigned', 'awaiting_collection', 'picked_up', 'out_for_delivery',
   'delivered', 'issue_window_open', 'completed', 'cancelled', 'payout_released',
 ]);
 
-const ACTIVE_JOB_STATES = new Set(['needs_qa', 'approved_for_production', 'production']);
+const ACTIVE_JOB_STATES = new Set([
+  'needs_qa', 'proof_approval', 'client_correction', 'approved_for_production', 'production',
+]);
 
 export class MatchError extends Error {
   constructor(status, code, message, details = {}) {

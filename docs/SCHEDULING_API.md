@@ -368,11 +368,15 @@ prices are untouched. Changing a listing affects future estimates only.
 
 ## Queue lifecycle repair
 
-Queue estimates check both the per-shop job and its parent order. A client
-proof decision (`proof_approval`) or artwork correction (`client_correction`)
-pauses the job's contribution until work resumes. Finished work leaves the
-print queue at `supplier_self_qc` or `ready_for_dispatch`. Waiting for a
-rider or collection, transit, delivery, the issue window, completion and
+Queue estimates check both the per-shop job and its parent order. Jobs
+awaiting proof approval (`proof_approval`) or artwork correction
+(`client_correction`) keep their reserved hours because the original ready
+time still applies when the client replies. Count each job once, including
+when the per-shop row still says `needs_qa`.
+
+Finished work leaves the print queue at `supplier_self_qc` or
+`ready_for_dispatch`. Waiting for a rider or collection, transit,
+delivery, the issue window, completion and
 cancellation add no machine time, even with a stale active job row. A job
 returned to production for reprinting counts again. These rules apply to
 Print now, rush and regular dates without changing existing promises.
