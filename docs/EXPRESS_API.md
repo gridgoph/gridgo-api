@@ -2230,7 +2230,8 @@ Before the discussion, `acceptBy` is the shop offer deadline and
 `shopAcceptance.status` is `discussing` and `acceptBy` is null. The discussion
 starts in `discussing` with `offer: null`, then moves to `price_sent` after the
 card is posted. Final statuses are `agreed`, `lowered`, `disagreed`, `timed_out`,
-`declined` and `cancelled`. Only `price_sent` before `deadlineAt` lets the
+`declined`, `cancelled` and, for Ask price only, `pending_review`.
+Only `price_sent` before `deadlineAt` lets the
 owning client respond. The shop can still use the existing Express decline
 route during the discussion. A manual shop decline follows the existing
 decline behavior. Agree, Disagree, a lower price and discussion timeout do not affect its
@@ -2570,7 +2571,8 @@ Super Admin. It follows the [review-data report rules](REVIEW_DATA_API.md)
 and returns `{ priceChanges, nextOffset }`, newest result first,
 with `at`, `orderId`, `orderNumber`, `supplierId`, `shopName`, `source`,
 `product`, `listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
-`chat: { path, messageId }`. Results are `agreed`, `disagreed` and `timed_out`.
+`chat: { path, messageId }`. Results are `agreed`, `disagreed`, `timed_out`,
+`lowered` and, for Ask price, `declined` or `pending_review`.
 A discussion that times out before the shop sends a card returns null for
 the new price, reason and note. Its chat target points to the opening line.
 The list records terminal results even after the attempt moves. The audit log
@@ -2719,21 +2721,27 @@ and duplex capabilities, including for listings with an Express-only
 parent. These listings are editable in the shop's Catalogue.
 
 - `listingStatus: "live"` commits the listing and the standard chat
-  `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
+  `price_offer` in the same transaction. `priceDiscussion.status` becomes
+  `price_sent`. `offer.source` is `"ask_price"`,
   `offer.oldPrice` and `offer.reason` are null. The shop clock ends and the
   five-minute price-card clock starts at save. The client uses the unchanged
   Agree/Disagree endpoint. Agree commits the price and opens the five-minute
   Pay window. The invoice records the new principal as an Ask price
   adjustment to the unpriced line snapshots.
 - `listingStatus: "pending_review"` submits the listing to the normal
-  Operations/Super Admin catalogue queue and releases the client immediately
-  into the no-deal flow. Later approval publishes the listing for new
-  requests. It does not reopen a past request. The shop receives a review
-  notification.
+  Operations/Super Admin catalogue queue. The shop answered, but the price
+  still needs staff approval. Both `priceDiscussion.status` and the staff
+  price-change `result` are `pending_review`, with `offer: null`. This ends
+  the attempt and releases the client immediately into the no-deal flow.
+  The client and staff receive `express_price_pending_review`. The shop
+  receives a review notification and no missed-job notice. Later approval
+  publishes the listing for new requests without reopening this attempt.
 - `listingStatus: "unchanged"` means nothing was written or queued and no
   price card was sent. The shop gets no missed-job notice; the client is
   released into the no-deal flow with “The shop can’t send a price yet”.
-- `Not now` and time elapsing before save use the same no-deal flow. The
+- `Not now` sets `priceDiscussion.status` to `declined`. If the shop's minute
+  expires before it answers, the status is `timed_out`. Both have
+  `offer: null` and use the same no-deal flow. The
   shop Owner receives `express_ask_price_missed` with the message “You missed
   a job. Set your prices so students can order from you.” A late save returns
   `409 shop_acceptance_expired` or `409 express_ask_price_closed` after the
