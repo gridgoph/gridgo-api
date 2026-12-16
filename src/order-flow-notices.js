@@ -15,7 +15,7 @@ function responders(store, row) {
   return privilegedAdminMemberships(store).filter(m => !assigned || m.userId === assigned);
 }
 
-export function notifyRequest({ store, id, at, side }, row, action) {
+export function notifyRequest({ store, id, at, side, submitBy }, row, action) {
   const client = [{ userId: row.clientId, role: 'client' }];
   const team = responders(store, row);
   const recipients = new Set();
@@ -23,7 +23,8 @@ export function notifyRequest({ store, id, at, side }, row, action) {
     for (const { userId, role, shopId } of to) {
       if (row.oneOrderFlow && !store.users.some(user => user.id === userId && sameReviewData(row, user))) continue;
       store.notifications.push({ id: id('ntf'), at, userId, appRole: role, read: false,
-        ...(shopId ? { shopId } : {}), orderFlowRequestId: row.id, ...(row.oneOrderFlow ? { oneOrderFlow: true } : {}),
+        ...(shopId ? { shopId } : {}), ...(submitBy ? { orderId: row.orderId } : {}),
+        orderFlowRequestId: row.id, ...(row.oneOrderFlow ? { oneOrderFlow: true } : {}),
         type, title, body, ...(row.oneOrderFlow && row.reviewData ? { reviewData: true, title: '[Review data] ' + title } : {}) });
       recipients.add(userId);
     }
@@ -67,6 +68,16 @@ export function notifyRequest({ store, id, at, side }, row, action) {
       if (side === 'client') send(team, 'Offer accepted', 'Waiting for the client to check out.');
       send(client, 'Ready to pay', 'Your price is ' + formatMinorPhp(row.offerMinor) + '. Review and pay.');
       break;
+    case 'payment_reminder': {
+      const deadline = new Date(submitBy).toLocaleString('en-PH', {
+        timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+      });
+      send(client, 'Send your payment receipt', 'Submit your receipt before ' + deadline + ' (Manila) to keep your print slot.');
+      break;
+    }
+    case 'payment_expired':
+      send(team, 'Print slot released', 'This unpaid order was cancelled. Do not print it.');
+      break;
     case 'expired':
       send(client, 'Print request expired', 'Nothing was charged. You can send a new request.');
       send(team, 'Print request expired', 'This request is closed. No work is needed.');
@@ -84,9 +95,11 @@ export function notifyRequest({ store, id, at, side }, row, action) {
   }
   // Admin inboxes receive a status only. Private chat, artwork and price
   // cards stay between the client and the selected printer.
-  if (row.oneOrderFlow && recipients.size) {
+  // An expired order already generates the ordinary Operations cancellation.
+  if (row.oneOrderFlow && recipients.size && action !== 'payment_expired') {
     send(privilegedAdminMemberships(store), 'Print request updated',
-      'Request status is ' + (row.cancelled ? 'cancelled' : row.status) + '.');
+      submitBy ? 'Payment reminder sent.'
+        : 'Request status is ' + (row.cancelled ? 'cancelled' : row.status) + '.');
   }
   if (recipients.size) queueInvalidate(store, { resource: 'notifications', userIds: [...recipients] });
 }

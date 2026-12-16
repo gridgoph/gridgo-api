@@ -43,6 +43,7 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
+import { checkDatedPayment, datedPaymentDue } from './dated-payment-window.js';
 import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
@@ -10072,10 +10073,15 @@ async function runLifecycleWork() {
       },
       sweepRescheduleRequests,
       async () => {
-        if (!await orderFlowExpiryDue(database, now())) return;
+        if (!await orderFlowExpiryDue(database, now()) && !await datedPaymentDue(database, now())) return;
         await enqueueMutation(async () => {
           const store = await load();
-          if (expireOrderFlowRequests(store, { at: now(), id, audit })) await save(store);
+          const ctx = { at: now(), id, audit };
+          let changed = expireOrderFlowRequests(store, ctx);
+          for (const order of store.orders) {
+            if (checkDatedPayment(store, order, ctx)) changed = true;
+          }
+          if (changed) await save(store);
         });
       },
       async () => {
