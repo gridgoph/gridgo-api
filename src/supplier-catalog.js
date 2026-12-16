@@ -636,16 +636,12 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
   };
 }
 
-function expressPricingFields(item) {
-  return item.expressPricing == null ? {} : { expressPricing: structuredClone(item.expressPricing) };
-}
-
 export function staffPublishedCatalogItem(store, item, options) {
   const published = approvedCatalogView(store);
   const live = published.catalogItems.find(row => row.id === item.id);
   // Ask price answers are Express-only, even while staff review a new rate.
   const listing = live && publicCatalogItem(published, live, { ...options, express: live.expressPricing != null });
-  return listing ? { ...listing, ...expressPricingFields(live) } : null;
+  return listing ? { ...listing, expressPricing: structuredClone(live.expressPricing ?? null) } : null;
 }
 
 export function publicSupplierShop(store,supplierId) {
@@ -1378,7 +1374,7 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
     pricedByColour: item.pricedByColour === true,
     oneColour: item.oneColour === true,
     colourPricing: canonicalColourPricing(item.colourPricing),
-    ...expressPricingFields(item),
+    ...(item.expressPricing == null ? {} : {expressPricing:structuredClone(item.expressPricing)}),
     ...(item.pricingUnit === "per_page" ? { prepareFile: { recommendedDpi: { min: 300, max: 600 }, resolutionAffectsPrice: false } } : {}),
     express: item.express === true && !(staff && expressMissingLayout),
     ...(expressMissingLayout ? { expressUnavailableReason: "express_requires_print_layout" } : {}),

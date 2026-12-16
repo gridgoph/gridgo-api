@@ -773,8 +773,24 @@ test('Only the staff item read adds approved plan rates to a public listing', { 
   }
   assert.deepEqual(check(await api('ops', 'GET', `/ops${path}`), 200).item.expressPricing, expressPricing);
   for (const actor of ['client', 'supplier']) check(await api(actor, 'GET', `/ops${path}`), 403);
-  const unpriced = check(await api('ops', 'GET', '/ops/catalog/items/item_replacement'), 200).item;
-  assert.equal(Object.hasOwn(unpriced, 'expressPricing'), false);
+});
+
+test('Staff see null while the first Express rates on a live listing await approval', { skip }, async t => {
+  const { api } = await setup(t, store => {
+    store.supplierServices.find(row => row.supplierId === 'supplier').categoryCode = 'specialized_prototyping';
+    store.catalogItems.find(row => row.id === 'item_supplier').subcategoryCode = 'blueprint_cad_plotting';
+  });
+  const path = '/ops/catalog/items/item_supplier';
+  const own = check(await api('supplier', 'GET', '/me/catalog-items/item_supplier'), 200).item;
+  assert.equal(Object.hasOwn(own, 'expressPricing'), false);
+  assert.equal(check(await api('ops', 'GET', path), 200).item.expressPricing, null);
+  const expressPricing = { plans: { whiteprint: { '20x30': { bw: 3000, colour: 5000 } } } };
+  const draft = check(await api('supplier', 'PATCH', '/me/catalog-items/item_supplier', {
+    expectedVersion: own.version, expressPricing,
+  }), 200).item;
+  assert.equal(draft.reviewStatus, 'pending');
+  assert.deepEqual(draft.expressPricing, expressPricing);
+  assert.equal(check(await api('ops', 'GET', path), 200).item.expressPricing, null);
 });
 
 for (const autoLive of [true, false]) {
