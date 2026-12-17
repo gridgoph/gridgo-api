@@ -18,6 +18,7 @@ import { expressOfferCopy } from './express-offers.js';
  * and FCM error codes only.
  */
 import crypto from "node:crypto";
+import { installChannelOf, releaseStoreTarget, validReleaseFields } from "./release-channels.js";
 import fs from "node:fs";
 
 const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
@@ -54,18 +55,14 @@ export function pushPresentation(notification) {
 export const DEVICE_PLATFORMS = ["android", "ios", "web"];
 
 /**
- * Where an install came from: the APK download, Google Play (internal testing
- * today) or TestFlight. Builds that report nothing are `apk` installs, which is
- * what every install was before stores existed.
+ * Where an install came from: the APK download, Google Play (any track) or the
+ * App Store/TestFlight. Builds that report nothing are `apk` installs, which is
+ * what every install was before stores existed. The store track is never a
+ * device fact: see src/release-channels.js.
  */
 export const INSTALL_CHANNELS = ["apk", "play", "ios"];
 
-/** Where a release notice for each channel sends the person. Apps map these to fixed destinations. */
-export const RELEASE_STORE_TARGETS = { apk: "apk_download", play: "play_store", ios: "testflight" };
-
-export function installChannelOf(record) {
-  return record?.installChannel || "apk";
-}
+export { installChannelOf };
 
 /**
  * The only notification fields that may cross onto a lock screen, as an
@@ -74,17 +71,17 @@ export function installChannelOf(record) {
  * added to those records must not reach a device by default — see the money
  * visibility rules in `operational-model.js`.
  */
-const PUSH_DATA_FIELDS = ["notificationId", "type", "orderId", "at", "releaseChannel", "storeTarget", "demandVersion"];
+const PUSH_DATA_FIELDS = ["notificationId", "type", "orderId", "at", "releaseChannel", "releaseTrack", "storeTarget", "demandVersion"];
 export const PUSH_ACTION_CATEGORIES = Object.freeze(["gridgo_express_offer", "gridgo_express_knock", "gridgo_clients_waiting"]);
 
 /**
  * The `data` an *unclaimed* device may receive: the message type, plus the
- * fixed release channel and store target on an app-release notice. No
+ * fixed release channel, track and store target on an app-release notice. No
  * notification ID (there is no notification record behind an announcement), no
  * order ID, no timestamp that could correlate a handset with an order. See
  * `assertStrangerSafeMessage`.
  */
-const ANONYMOUS_PUSH_DATA_FIELDS = ["type", "releaseChannel", "storeTarget"];
+const ANONYMOUS_PUSH_DATA_FIELDS = ["type", "releaseChannel", "releaseTrack", "storeTarget"];
 
 /** The one message type an anonymous handset may ever be sent. */
 export const ANNOUNCEMENT_PUSH_TYPE = "announcement";
@@ -202,10 +199,17 @@ export function publicDevice(record) {
     appRole: record.appRole || null,
     tokenProvider: record.tokenProvider || "fcm",
     installChannel: record.installChannel || null,
+    buildNumber: Number.isSafeInteger(record.buildNumber) ? record.buildNumber : null,
     tokenTail: record.token.slice(-8),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
+}
+
+/** Each registration replaces the reported build; a build that reports none leaves no stale value. */
+function setBuildNumber(device, buildNumber) {
+  if (buildNumber) device.buildNumber = buildNumber;
+  else delete device.buildNumber;
 }
 
 /**
@@ -218,7 +222,7 @@ export function publicDevice(record) {
  *
  * Returns `{ device, created, reassignedFrom, changed }`.
  */
-export function registerDeviceToken(store, { userId, token, platform, at, appRole = null, tokenProvider = "fcm", installChannel = null, capabilities = [] }) {
+export function registerDeviceToken(store, { userId, token, platform, at, appRole = null, tokenProvider = "fcm", installChannel = null, capabilities = [], buildNumber = null }) {
   ensureDeviceTokens(store);
   const existing = store.deviceTokens.find((record) => record.token === token);
 
@@ -228,7 +232,7 @@ export function registerDeviceToken(store, { userId, token, platform, at, appRol
       userId,
       token,
       platform,
-      appRole, tokenProvider, installChannel, capabilities,
+      appRole, tokenProvider, installChannel, capabilities, ...(buildNumber ? { buildNumber } : {}),
       createdAt: at,
       updatedAt: at,
     };
@@ -245,6 +249,7 @@ export function registerDeviceToken(store, { userId, token, platform, at, appRol
   // A refresh replaces the whole set, including on downgrade or account change.
   existing.capabilities = capabilities;
   existing.appRole = appRole; existing.tokenProvider = tokenProvider; existing.installChannel = installChannel;
+  setBuildNumber(existing, buildNumber);
   // `updatedAt` moves on every re-registration: the app refreshes its token on
   // a schedule, and that recency is the only staleness signal ops has.
   existing.updatedAt = at;
@@ -312,7 +317,7 @@ function evictOldestUnclaimed(store, keep) {
  *     attacker's fabricated rows first and a real phone only until its next
  *     launch, when the app re-registers. Claimed rows are never evicted.
  */
-export function registerUnclaimedDeviceToken(store, { token, platform, at, tokenProvider = "fcm", installChannel = null, limit = UNCLAIMED_DEVICE_LIMIT }) {
+export function registerUnclaimedDeviceToken(store, { token, platform, at, tokenProvider = "fcm", installChannel = null, buildNumber = null, limit = UNCLAIMED_DEVICE_LIMIT }) {
   ensureDeviceTokens(store);
   const existing = store.deviceTokens.find((record) => record.token === token);
   if (existing) {
@@ -322,12 +327,13 @@ export function registerUnclaimedDeviceToken(store, { token, platform, at, token
     existing.platform = platform;
     existing.tokenProvider = tokenProvider;
     existing.installChannel = installChannel;
+    setBuildNumber(existing, buildNumber);
     existing.updatedAt = at;
     return { device: existing, created: false, changed: true, claimedElsewhere: false, evicted: 0 };
   }
 
   const evicted = evictOldestUnclaimed(store, Math.max(limit - 1, 0));
-  const device = { id: deviceId(), userId: null, token, platform, tokenProvider, installChannel, createdAt: at, updatedAt: at };
+  const device = { id: deviceId(), userId: null, token, platform, tokenProvider, installChannel, ...(buildNumber ? { buildNumber } : {}), createdAt: at, updatedAt: at };
   store.deviceTokens.push(device);
   return { device, created: true, changed: true, claimedElsewhere: false, evicted };
 }
@@ -527,6 +533,7 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
     orderId: trimmedString(notification.orderId),
     at: trimmedString(notification.at),
     releaseChannel: trimmedString(notification.releaseChannel),
+    releaseTrack: trimmedString(notification.releaseTrack),
     storeTarget: trimmedString(notification.storeTarget),
   };
   for (const key of Object.keys(data)) {
@@ -622,14 +629,14 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
  * title and body, plus `type: "announcement"` so the app can route it without
  * a notification record to open.
  */
-export function announcementPushMessage({ title, body, imageUrl, releaseChannel = null }, env = process.env) {
+export function announcementPushMessage({ title, body, imageUrl, releaseChannel = null, releaseTrack = null }, env = process.env) {
   const image = resolveFcmImageUrl(imageUrl, env);
   return {
     title: trimmedString(title) || "GRIDGO",
     body: trimmedString(body) || "Open GRIDGO for the latest update.",
     data: {
       type: ANNOUNCEMENT_PUSH_TYPE,
-      ...(releaseChannel ? { releaseChannel, storeTarget: RELEASE_STORE_TARGETS[releaseChannel] } : {}),
+      ...(releaseChannel ? { releaseChannel, ...(releaseTrack ? { releaseTrack } : {}), storeTarget: releaseStoreTarget(releaseChannel, releaseTrack) } : {}),
     },
     ...(image ? { image } : {}),
   };
@@ -661,8 +668,7 @@ export function assertStrangerSafeMessage(message) {
     );
   }
   // The release fields are fixed values, never free text that could carry something personal.
-  if (("releaseChannel" in data || "storeTarget" in data)
-      && RELEASE_STORE_TARGETS[data.releaseChannel] !== data.storeTarget) {
+  if (("releaseChannel" in data || "releaseTrack" in data || "storeTarget" in data) && !validReleaseFields(data)) {
     throw new PushAudienceError("refusing an unrecognised release channel or store target for an unclaimed device");
   }
 }
