@@ -554,9 +554,9 @@ reassignment and hangup at pickup/delivery. Test IPv6/carrier combinations used
 by riders. STUN-only operation is an explicit degraded mode and cannot prove
 carrier connectivity. This backend task does not perform that production rollout.
 
-## Supplier browser Web Push
+## Browser Web Push
 
-Apply migration `1792058200000_web_push` before deploying. With **all three** VAPID
+Apply migrations `1792058200000_web_push` and `1797503400000_client_web_push` before deploying. With **all three** VAPID
 variables absent, the API generates one P-256 VAPID pair under the domain advisory
 lock and persists it in PostgreSQL `web_push_vapid`. Concurrent starts and later
 container replacements reuse that row. The fallback subject is
@@ -588,7 +588,7 @@ to unsubscribe and subscribe again with the newly returned public key; switching
 back from environment keys to a different stored pair has the same consequence.
 Do not delete the key row on deploy or seed.
 
-The supplier portal origin must already be in `CLERK_AUTHORIZED_PARTIES` and the
+The supplier portal and client website origins must already be in `CLERK_AUTHORIZED_PARTIES` and the
 API CORS allowlist. In production the portal uses HTTPS; the portal release
 supplies its service worker, manifest, explicit permission action, and iPhone
 Home Screen install instructions. Allow outbound HTTPS to Apple, Google, Mozilla
