@@ -11,7 +11,7 @@ import { privilegedAdminMemberships, queueOrderInvalidate } from './notification
 import { manilaTimeLabel } from './shop-money-settings.js';
 import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
-import { clientPaymentSnapshot } from './shop-payment-method.js';
+import { chooseOnlinePayment, clearUnpaidCashChoice, clientPaymentSnapshot, staleCashRelease } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { distanceMetersBetween, paymentSettled } from './operational-model.js';
 import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion, startExpressPayment } from './express-price-discussion.js';
@@ -606,6 +606,8 @@ function pay(store, user, order, body, ctx) {
   // A new receipt is a normal installment only while the released work is still open for handover.
   const resubmit = rejected && RESUBMIT_STATES.includes(order.state) && order.shopAcceptance?.status === 'accepted';
   if (rejected && !resubmit) return lateReceipt(store, user, order, body, ctx);
+  // An order moved to this shop before the move cleared it: an earlier shop's cash choice releases nothing here.
+  if (order.state === 'awaiting_initial_payment') clearUnpaidCashChoice(order);
   // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
   if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
     && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
@@ -642,7 +644,7 @@ function pay(store, user, order, body, ctx) {
     // The expected amount belongs to this attempt only, never to a rejected one.
     if (mismatch) installment.expectedAmountMinor = body.expectedAmountMinor;
     else delete installment.expectedAmountMinor;
-    order.paymentMethod = 'qr_manual';
+    chooseOnlinePayment(order);
     order.paymentStatus = 'initial_payment_pending';
     const rules = expressCheckoutSettings(store.settings);
     // A replacement receipt keeps handover blocked until Operations confirms it.
@@ -700,6 +702,7 @@ export function commitExpressAcceptance(store, order, { at, id, actorId, actorRo
 /** Called by the shop's accept: open the five-minute payment window with its choices. */
 export function acceptFirstAccepted(store, order, at) {
   if (!isAcceptFirst(order) || paymentSettled(order.payments?.initial)) return;
+  clearUnpaidCashChoice(order);
   order.expressOrder.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
   order.expressOrder.paymentOptions = expressPaymentOptions(store, order, clientOf(store, order), at);
   if (order.expressOrder.reroute) order.expressOrder.reroute = { ...order.expressOrder.reroute, status: 'accepted', at };
@@ -738,7 +741,7 @@ export function acceptFirstPickupPayment(order, body) {
   const release = order.expressOrder?.paymentRelease;
   if (!isAcceptFirst(order) || !release) return null;
   // After a rejected receipt, only a confirmed payment hands the print over.
-  if (release.receiptRejected) return paymentSettled(order.payments?.initial) ? 'released' : null;
+  if (release.receiptRejected || staleCashRelease(order)) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
     assertReviewMoneyAllowed(order);
     // Chosen before cash was closed for these vouchers: the client's cash would not cover the shop's price.

@@ -1,3 +1,4 @@
+import { shopPaidInCash } from './shop-payment-method.js';
 import { ADJUSTMENT_REFUND_KINDS, sumMinor, refundFail } from './refund-policy.js';
 
 // A dispute outlives a separately released claim. Only Admin can close the issue.
@@ -9,9 +10,7 @@ export function paymentDispute(store, order) {
 // This is the client's release clock, independent of actual supplier transfers.
 // Never describe a pending receipt, counter collection or rider cash as held.
 export function onlinePaymentClock(order) {
-  return order.heldPaymentVersion === 1 && !order.cash && order.paymentMethod !== 'counter_cash'
-    && order.expressOrder?.paymentRelease?.kind !== 'cash_at_pickup'
-    && order.payments?.initial?.confirmationSource !== 'counter_cash';
+  return order.heldPaymentVersion === 1 && !shopPaidInCash(order);
 }
 
 export function heldPayment(store, order) {

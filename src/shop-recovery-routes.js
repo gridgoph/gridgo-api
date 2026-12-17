@@ -1,3 +1,4 @@
+import { clearUnpaidCashChoice } from './shop-payment-method.js';
 import { expressPaymentInProgress, PAYMENT_IN_PROGRESS_MESSAGE } from './express-price-discussion.js';
 import { supplierCanWork } from "./supplier-verification.js";
 import { actorUserId } from './shop-team.js';
@@ -184,6 +185,7 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
       }
       (order.shopRecoveryHistory ||= []).push({ ...structuredClone(recovery), payoutMilestones: structuredClone(order.payoutMilestones || []) });
       order.supplierId = fresh.supplierId; order.pickup = fresh.pickup;
+      clearUnpaidCashChoice(order);
       order.readyBy = chosen.readyBy; order.promiseBy = chosen.promiseBy;
       order.riderId = null; order.state = 'supplier_assigned';
       delete order.readyAt; delete order.pickupChecklist; delete order.pickupCounterCount;
