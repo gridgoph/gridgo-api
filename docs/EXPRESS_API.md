@@ -2131,7 +2131,9 @@ production-penalty or performance warning events.
 
 The client may cancel at any time before paying with
 `POST /orders/:id/express/cancel` (`{}`). Nothing is charged, a reserved voucher
-returns without forfeit, and a member perk returns on save.
+returns without forfeit, and a member perk returns on save. A voucher that cash at
+pickup already used is forfeited when the client cancels
+([vouchers](VOUCHERS_API.md#confirmation-expiry-and-cancellation)).
 
 ### Reroute in the client's sort order
 
@@ -2823,8 +2825,15 @@ The client pays with `POST /orders/:id/express/pay`:
     GRIDGO cannot pay the shop the rest. Vouchers that reduce only the GRIDGO fee keep
     cash. A Pay window saved earlier is shown and enforced the same way. An order that
     already chose cash cannot be handed over: pickup returns
-    `409 express_voucher_cash_unavailable` before any cash or PIN step. The shop cancels
-    it (`shop-cancel`), the client closes the unpaid order, and the voucher returns.
+    `409 express_voucher_cash_unavailable` before any cash or PIN step. Nobody is asked
+    for cash: `counterCollection` and `pickupPin` are left out, `onMyWayAvailable` is
+    `false`, and `on-my-way` and the client PIN reset return the same code. In
+    `payment_authorized` staff may cancel the order. Once it is in `production`,
+    `supplier_self_qc` or `ready_for_dispatch`, Operations starts a recovery with
+    `POST /orders/:id/shop-recovery/start` `{"cause":"gridgo","reason":"…"}`, which is not
+    recorded against the shop, and the client closes the order with
+    `shop-recovery/refund`. Only the client can do that last step; until then the order
+    stays open and the voucher stays used. The voucher then returns if it has not expired.
 - `{ "method": "qr_ph", "reference": "…", "proofFileId": "…" }`. The GRIDGO QR
   receipt, uploaded as a `payment_proof` file. With confirmation `manual`:
   - A total **at or under PHP 300** releases the shop when the receipt is sent

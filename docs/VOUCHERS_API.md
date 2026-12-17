@@ -151,7 +151,11 @@ Existing single-order initial-payment confirmation and basket confirmation consu
 
 Express cash at pickup uses the voucher when the client chooses cash. A later confirmation of the same order (the handover, or a payment to a replacement shop) accepts that use and records nothing new. A voucher used by another order, expired before it was used, or given back is still refused with `409 voucher_expired_or_unavailable`.
 
-An unpaid cancellation releases the reservation. If `cancelledBy` is the owning client, the voucher is forfeited (Used); otherwise it becomes available until its original expiry. When Express cash at pickup was chosen but never paid, a staff cancellation, or the client's refund choice after a shop or GRIDGO failure, restores the used voucher until its original expiry. Once cash has been confirmed, the existing refund workflow owns reconciliation.
+When an order ends and nothing was paid on it, its voucher becomes available until its original expiry, unless the owning client cancelled it; then it is forfeited (Used). This covers a reserved voucher and one that Express cash at pickup already used, however the order ends: staff cancel, rejected receipt, payment time over, or no shop left. Choosing a refund after a shop or GRIDGO failure is not a client cancellation; after a client-caused recovery it is. Cancelling an Express request before paying returns a voucher that is still only reserved.
+
+"Nothing was paid" is read from the payment record. A receipt waiting for Operations counts as paid until it is decided. Once money is confirmed, or a refund is open, the refund workflow decides. An expired voucher never returns. Each order is decided once, when it is saved as cancelled.
+
+When an unpaid Express request moves to another shop as a new order, the voucher returns and the new order reserves it, so only that order holds it. If the voucher has expired or its campaign is no longer active, the request is not moved automatically: the client sees the price without it (`price_check`) and chooses.
 
 For a voucher order, staff `POST /refund-requests/:id/settle` additionally requires `clientCaused: true|false`. This is snapshotted in the settlement with the existing audited reason; clients cannot decide fault. Refund calculation returns only verified client cash allocations, never the funded voucher value. Voucher delivery funding covers its portion of the preserved rider obligation instead of reducing rider pay.
 
