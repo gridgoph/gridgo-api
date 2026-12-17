@@ -1,6 +1,6 @@
 import { requestShopFailureRefund } from './shop-failure-refund.js';
 import { heldPaymentList, paymentDispute } from './held-payments.js';
-import { assertShopNotPaidInCash } from './shop-payment-method.js';
+import { assertShopNotPaidInCash, chooseOnlinePayment, clearUnpaidCashChoice, refreshClientPayment, staleCashRelease } from './shop-payment-method.js';
 import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
@@ -4443,7 +4443,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // client or Operations, or an unsettled refund is open, the client's refund waits for this decision,
         // and deciding it keeps the order's state. Never after the client chose a shop to pay more for.
         const reconcileReleasedReceipt = req.method === "POST" && /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
-          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit"
+          && guardedOrder && isOps(user) && (guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit" || staleCashRelease(guardedOrder))
           && guardedOrder.payments?.initial?.status === "pending_confirmation"
           && (!recoveryHeld(guardedOrder) || RECEIPT_DECISION_RECOVERY_STATUSES.has(guardedOrder.shopRecovery.status));
         if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) {
@@ -7721,7 +7721,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       installment.rejectedAt = null;
       installment.rejectedBy = null;
       installment.rejectionReason = null;
-      order.paymentMethod = "qr_manual";
+      chooseOnlinePayment(order);
       order.paymentStatus = installmentCode === "initial" ? "initial_payment_pending" : "final_online_pending";
       if (installmentCode === "initial") order.state = "initial_payment_review";
       order.updatedAt = submittedAt;
@@ -7791,6 +7791,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       installment.rejectedAt = rejectedAt;
       installment.rejectedBy = user.id;
       installment.rejectionReason = reason;
+      // A receipt still under review never released the shop, whatever an earlier shop's cash choice says.
+      if (installmentCode === "initial" && staleCashRelease(order) && order.state === "payment_authorized" && !recoveryHeld(order)) delete order.expressOrder.paymentRelease;
       if (installmentCode === "initial" && order.expressOrder?.paymentRelease) {
         // The shop already started on the receipt: work continues, handover waits for a new payment.
         order.expressOrder.paymentRelease.receiptRejected = { at: rejectedAt, reason };
@@ -7865,6 +7867,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order.state = order.expressOrder?.paymentRelease ? order.state
           : order.expressOrder?.paymentTiming==='after_acceptance'&&order.shopAcceptance?.status==='accepted'&&order.fileCheck?.status==='passed'
           ? 'payment_authorized' : order.moneyModelVersion === 3 ? "needs_qa" : "payment_authorized";
+        if (staleCashRelease(order)) delete order.expressOrder.paymentRelease;
+        refreshClientPayment(order);
         if (order.expressOrder?.paymentReview) order.expressOrder.paymentReview.confirmedAt = confirmedAt;
         if (order.expressOrder?.paymentRelease?.receiptRejected) delete order.expressOrder.paymentRelease.receiptRejected;
         // Paid up front, the one confirmation settles the whole order.
@@ -8208,7 +8212,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if(order.orderType==='express'&&homeProfile(store,order.supplierId)&&order.shopAcceptance?.status!=='accepted'
         &&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next))return send(res,409,{error:'home_express_accept_required'});
       if(order.expressOrder?.paymentTiming==='after_acceptance'&&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next)
-        && !paymentSettled(order.payments?.initial) && !(order.expressOrder.paymentRelease && !order.expressOrder.paymentRelease.receiptRejected))return send(res,409,{error:'payment_required',message:'The shop must accept A3 Express through its accept action, then the client pays before work starts.'});
+        && !paymentSettled(order.payments?.initial) && !(order.expressOrder.paymentRelease && !order.expressOrder.paymentRelease.receiptRejected && !staleCashRelease(order)))return send(res,409,{error:'payment_required',message:'The shop must accept A3 Express through its accept action, then the client pays before work starts.'});
       // Accept-first delivery reaches a rider only on a confirmed payment; a receipt lets the shop print, not dispatch.
       if(order.expressOrder?.acceptFlow===2 && order.fulfillmentMode==='delivery' && !paymentSettled(order.payments?.initial)
         && ['ready_for_dispatch','rider_assigned','picked_up','out_for_delivery','awaiting_collection','delivered','issue_window_open','completed'].includes(next))return send(res,409,{error:'payment_required'});
@@ -8712,6 +8716,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === "supplier_assigned" && body.supplierId) {
         const previousSupplierId = order.supplierId;
         order.supplierId = body.supplierId;
+        if (previousSupplierId !== order.supplierId) clearUnpaidCashChoice(order);
         // optional: record which service lines justified eligibility
         if (Array.isArray(body.matchingServiceIds)) {
           order.matchingServiceIds = body.matchingServiceIds;
@@ -8743,6 +8748,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // treat as decline
         order.supplierId = null;
         order.pickup = null;
+        clearUnpaidCashChoice(order);
         order.matchingServiceIds = null;
       }
       if (next === "rider_assigned") {

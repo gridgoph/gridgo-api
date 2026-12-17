@@ -110,7 +110,7 @@ test('a cash order released before this rule keeps its record and its repeat ans
 
 /** Reserves the share as an older server did, before this order was known to be paid in cash. */
 const reserveAsBefore = s => {
-  const { paymentMethod, clientPayment, payments, ...rest } = s.orders[0];
+  const { paymentMethod, clientPayment, payments, expressOrder, ...rest } = s.orders[0];
   return prepareVerificationPayout(s, { ...rest, payments: {} }, { key: 'stage:order:delivered', amountMinor: 10000, at: AT, id,
     actor: s.users.find(u => u.id === 'ops') });
 };
@@ -160,7 +160,7 @@ test('a refund settlement cannot send the shop a remainder it already holds in c
 test('each cash marker refuses a release by staff or the system; a launch bonus is still payable', () => {
   const at = '2026-12-17T00:00:00.000Z';
   const markers = { cash: o => { o.cash = { noShowWaitSeconds: 900 }; }, method: o => { o.paymentMethod = 'counter_cash'; },
-    snapshot: o => { o.clientPayment = { methods: ['counter_cash', 'voucher'] }; },
+    snapshot: o => { delete o.paymentMethod; o.clientPayment = { methods: ['counter_cash', 'voucher'] }; },
     receipt: o => { o.payments.initial.confirmationSource = 'counter_cash'; } };
   for (const [name, mark] of Object.entries(markers)) {
     const store = fixture(), order = pickup(store, { cash: false });

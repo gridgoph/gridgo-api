@@ -11,7 +11,7 @@ import {opsPayoutAccountProjection} from './payout-account.js';
 import {changePaymentsFor,changePayoutsFor} from './order-change-policy.js';
 import {shopMoneySettings,manilaClock,businessDate,nextShopPayout,weeklyShopPeriod,shopReceiptReviewBy} from './shop-money-settings.js';
 import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed,latestLaunchBonus} from './shop-money-policy.js';
-import {clientPaymentSnapshot,shopPaidInCash} from './shop-payment-method.js';
+import {clientPaymentSnapshot,refreshClientPayment,shopPaidInCash} from './shop-payment-method.js';
 import {identityHasMembership,selectActorRole} from './authorization-context.js';
 import {assertReviewMoneyAllowed,isReviewData} from './review-data.js';
 import {refundSettlementFor} from './refund-policy.js';
@@ -114,6 +114,7 @@ export function syncShopMoney(store,ctx) {
       voidBonus(store,order.id,supplierId,c);
     }
     order.clientPayment??=clientPaymentSnapshot(order);
+    refreshClientPayment(order);
     const settlement=refundSettlementFor(store,order);
     syncLaunchBonus(store,order,first.get(order.supplierId),policy,settlement,c);
     // Paid stages retain their entitlement under a cancellation; recovery is a separate debt.
@@ -164,7 +165,7 @@ export function recordCounterCash(store,order,{amountMinor,reason},ctx) {
 export function shopMoneyChanged(store,before) {
   if(!before)return true;
   const financial=s=>({orders:(s.orders||[]).map(o=>({id:o.id,supplierId:o.supplierId,createdAt:o.createdAt,commercialCommittedAt:o.commercialCommittedAt,
-    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,shopPayMinor:shopPay(o),counterCash:o.clientPayment?.methods.includes('counter_cash')===true,
+    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,shopPayMinor:shopPay(o),counterCash:shopPaidInCash(o),
     milestones:(o.payoutMilestones||[]).map(m=>({code:m.code,amountMinor:m.amountMinor,status:m.status,releasedAt:m.releasedAt,reference:m.reference}))})),
     changes:s.orderChangePayments,payouts:s.orderChangePayouts,settlements:s.refundSettlements,remainders:s.refundSupplierPayouts,
     verification:(s.supplierVerificationLedger||[]).filter(e=>['released','recovery_due','recovered'].includes(e.kind))});
@@ -306,6 +307,14 @@ export function sweepShopMoney(store,ctx) {
   return journalChanged||events(store).length!==before;
 }
 
+/** shopPaidInCash for order row `o`; tests keep both in step. */
+export const shopPaidInCashSql=`COALESCE(jsonb_typeof(o.data->'cash')='object',false) OR COALESCE(
+  (SELECT p.data->>'confirmationSource'='counter_cash' FROM order_payments p WHERE p.order_id=o.id AND p.code='initial'
+    AND p.status='confirmed' AND p.data->>'confirmationSource'<>''),
+  o.data->>'paymentMethod' IS DISTINCT FROM 'qr_manual' AND (COALESCE(o.data->>'paymentMethod'='counter_cash',false)
+    OR COALESCE(o.data#>'{clientPayment,methods}' @> '["counter_cash"]',false)
+    OR COALESCE(o.data#>>'{expressOrder,paymentRelease,method}'='cash_at_pickup',false)))`;
+
 /** Cheap lifecycle preflight; avoid loading the domain graph every tick. */
 export async function shopMoneyWorkDue(database,at) {
   const settings=(await database.query('SELECT settings FROM platform_settings WHERE singleton')).rows[0]?.settings||{};
@@ -322,7 +331,7 @@ export async function shopMoneyWorkDue(database,at) {
     AND NOT EXISTS(SELECT 1 FROM shop_money_events n WHERE n.event_key='receipt-overdue:'||r.id) LIMIT 1`,[at])).rowCount)return true;
   return (await database.query(`SELECT 1 FROM orders o WHERE o.supplier_id IS NOT NULL AND o.commercial_committed_at IS NOT NULL
     AND o.supplier_platform_payout_minor>0 AND NOT o.review_data AND o.state<>'cancelled'
-    AND jsonb_typeof(o.data->'cash') IS DISTINCT FROM 'object' AND o.data->>'paymentMethod' IS DISTINCT FROM 'counter_cash'
+    AND NOT (${shopPaidInCashSql})
     AND NOT EXISTS(SELECT 1 FROM order_removals r WHERE r.order_id=o.id)
     AND NOT EXISTS(SELECT 1 FROM shop_money_ledger l WHERE l.order_id=o.id AND l.kind='entitlement') LIMIT 1`)).rowCount>0;
 }
