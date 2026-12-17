@@ -149,7 +149,7 @@ import { routePromotions } from './promotion-routes.js';
 import { reconcilePromotionInvites } from './promotions.js';
 import { testerBootstrapNeedsWrite } from './client-bootstrap.js';
 import { routeVouchers } from './voucher-routes.js';
-import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
+import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, returnUnpaidVoucher } from './vouchers.js';
 import { routeOrganizationMembers, needsVerifiedAddresses, sweepMembers } from './organization-members.js';
 import { memberListWorkDue } from './member-list.js';
 import { createMemberInviteWorker } from './member-invite-email.js';
@@ -745,7 +745,7 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
   syncSupplierInvoiceExpectations(maintenance, originalDomainStore(store), { at: now(), id, audit });
   flushMaintenanceInvalidates();
   await reconcileCalls(database, store, { createId: id, at: now(), ...(scope ? { orderIds: maintenance.orders.map(row => row.id) } : {}) });
-  cancelVoucherReservations(maintenance, { id, at: now() });
+  cancelVoucherReservations(maintenance, { id, at: now(), partial: Boolean(scope) });
   reconcileMemberPerks(maintenance, { id, at: now() });
   flushMaintenanceInvalidates();
   syncSurveys(maintenance, { id, at: now() });
@@ -8393,13 +8393,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order.cancelledAt = now();
         order.cancelledBy = user.id;
         // A staff cancel never forfeits the client's voucher, even when the same person is the client.
-        if (isOps(user)) {
-          releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
-          // Cash at pickup used the voucher when it was chosen, but no cash was paid: give it back too.
-          if (order.expressOrder?.paymentRelease?.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
-            restoreVoucherForRefund(store, order, { id, at: order.cancelledAt, actorId: user.id, clientCaused: false, reason });
-          }
-        }
+        if (isOps(user)) returnUnpaidVoucher(store, order, { id, at: order.cancelledAt, actorId: user.id, clientCaused: false, reason });
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }

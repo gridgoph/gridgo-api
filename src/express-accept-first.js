@@ -4,12 +4,12 @@ import { expressPrinterOrder } from './express-printers.js';
 import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress, expressEvent } from './express-orders.js';
-import { PICKUP_PIN_VERSION } from './pickup-pin.js';
+import { PICKUP_PIN_VERSION, assertVoucherCashAllowed } from './pickup-pin.js';
 import { createExpressDraft, createAskPriceOrder, checkoutBasket, checkedArtworkRequest, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { manilaTimeLabel } from './shop-money-settings.js';
-import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
+import { releaseVoucherReservations, returnUnpaidVoucher, voucherCanMove, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
 import { chooseOnlinePayment, clearUnpaidCashChoice, clientPaymentSnapshot, staleCashRelease } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
@@ -219,7 +219,8 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   const { at, id } = ctx, e = order.expressOrder, client = clientOf(store, order);
   if (!client) fail(409, 'express_client_unavailable');
   const oldCart = (store.carts || []).find(cart => cart.checkedOutOrderId === order.id);
-  releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
+  // The next order reserves the voucher again, so only that order holds it.
+  returnUnpaidVoucher(store, order, { id, at, clientCaused: false, reason: 'Sent to another printer. Nothing was charged.' });
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
   const input = rerouteDraft(order);
   if (replacement) input.files[replacement.index] = replacement.file;
@@ -311,7 +312,8 @@ function advance(store, order, ctx) {
   };
   if ((r.roundAsked ?? 1) >= expressRoutingRules(order).shopsPerRound) { hold(store, order, 'exhausted', ctx, { searchAway: awayPreview() }); return null; }
   for (const row of fresh.filter(item => inScope(item, r))) {
-    if (!withinAgreedPrice(row, order) || approvalPolicy(store.settings).required) {
+    // Without its voucher the next order would cost the client more, so they choose first.
+    if (!withinAgreedPrice(row, order) || approvalPolicy(store.settings).required || (order.voucher && !voucherCanMove(store, order, ctx.at))) {
       hold(store, order, 'price_check', ctx, { candidate: candidateView(row, order), approvalRequired: approvalPolicy(store.settings).required });
       return null;
     }
@@ -744,9 +746,7 @@ export function acceptFirstPickupPayment(order, body) {
   if (release.receiptRejected || staleCashRelease(order)) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
     assertReviewMoneyAllowed(order);
-    // Chosen before cash was closed for these vouchers: the client's cash would not cover the shop's price.
-    if (voucherPaysShop(order)) fail(409, 'express_voucher_cash_unavailable',
-      'This voucher pays part of the printing, so this order cannot be paid in cash. Do not take cash or hand it over. Contact GRIDGO.');
+    assertVoucherCashAllowed(order);
     if (body.cashReceived !== true) fail(409, 'express_cash_confirmation_required');
     return 'cash';
   }

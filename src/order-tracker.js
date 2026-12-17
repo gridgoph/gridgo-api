@@ -1,7 +1,7 @@
 import { actorUserId, isShopStaff } from './shop-team.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { queueOrderInvalidate } from './notifications.js';
-import { pickupPinOrder } from './pickup-pin.js';
+import { pickupPinOrder, voucherCashBlocked } from './pickup-pin.js';
 import { quickMessages } from './quick-messages.js';
 
 /**
@@ -93,7 +93,7 @@ export function orderTracker(store, order, user, at = new Date().toISOString()) 
     notifiesEveryStep: true,
     pickup: !delivery && order.orderType === 'express' ? {
       handover: pickupPinOrder(order) ? 'on_my_way_pin' : 'counter_code',
-      onMyWayAvailable: pickupPinOrder(order) && order.state === 'ready_for_dispatch' && !e?.pickedUpAt && own,
+      onMyWayAvailable: pickupPinOrder(order) && order.state === 'ready_for_dispatch' && !e?.pickedUpAt && own && !voucherCashBlocked(order),
       onMyWayAt: e?.onMyWay?.at || null,
       walkMinutes: e?.onMyWay?.walkMinutes ?? null,
     } : null,

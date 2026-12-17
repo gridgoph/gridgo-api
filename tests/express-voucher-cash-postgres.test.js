@@ -4,7 +4,7 @@ import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
-import { issueVoucher } from '../src/vouchers.js';
+import { cancelVoucherReservations, issueVoucher } from '../src/vouchers.js';
 import { runShopSettlement } from '../src/shop-money.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -22,7 +22,7 @@ test.after(async () => {
 });
 
 /** One accept-first pickup order with a reserved voucher, at a shop that takes counter cash. */
-async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, weekly = false, replacement = false, pin = false } = {}) {
+async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, weekly = false, replacement = false, pin = false, held = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -46,6 +46,7 @@ async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, wee
     store.supplierProfiles.find(row => row.userId === 'replacement').shop = { lat: 7.062, lng: 125.601, label: 'Second counter' };
   }
   store.settings.cash = { ...(store.settings.cash || {}), enabled: true };
+  if (held) store.settings.heldPayments = { enabled: true };
   if (weekly) store.settings.shopMoney = { ...(store.settings.shopMoney || {}), weeklyNettingEnabled: true };
   store.shopMoneyEvents = ['supplier', 'replacement'].map(supplierId => ({ id: `vc_${supplierId}`, key: `vc_${supplierId}`, kind: 'policy', supplierId, at: AT,
     data: { counterCashEnabled: true, version: 1 } }));
@@ -196,7 +197,7 @@ for (const [name, start, change] of [
 }
 
 test('a voucher that pays part of the shop price closes cash, keeps QR, and stops an order that already chose cash', { skip }, async t => {
-  const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true });
+  const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true, pin: true });
   const api = await apiForTest(t, domainClockEnv(at(30)));
   check(await api('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
   const view = async () => check(await api('client', 'GET', o.path), 200).order.expressOrder.payment.options;
@@ -220,6 +221,8 @@ test('a voucher that pays part of the shop price closes cash, keeps QR, and stop
     row.paymentMethod = 'counter_cash'; row.paymentStatus = 'cash_due'; row.state = 'ready_for_dispatch';
     Object.assign(row.payments.initial, { method: 'cash', submittedAt: at(30) });
     row.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: at(30) };
+    row.expressOrder.onMyWay = { at: at(30), updatedAt: at(30), walkMinutes: 5, clientLabel: 'A client' };
+    row.expressOrder.pickupPin = { code: '123456', issuedAt: at(30), failedAttempts: 0, totalFailedAttempts: 0 };
     const reservation = store.voucherReservations.find(item => item.data.orderIds.includes(row.id));
     reservation.status = 'consumed'; store.vouchers.find(item => item.id === row.voucher.id).status = 'used';
     store.voucherRedemptions.push({ id: 'vrd_covers', voucherId: row.voucher.id, reservationId: reservation.id, clientId: 'client', amountMinor: 2000,
@@ -230,12 +233,24 @@ test('a voucher that pays part of the shop price closes cash, keeps QR, and stop
   assert.match(refused.message, /Do not take cash/);
   ({ order } = await o.state());
   assert.deepEqual([order.state, order.payments.initial.status, (await o.state()).counter.length], ['ready_for_dispatch', 'not_submitted', 0]);
-  // The way out: the shop reports it cannot finish, the client closes the unpaid order and keeps the voucher.
-  check(await api('supplier', 'POST', `${o.path}/shop-cancel`, { reason: 'Cash cannot be taken' }), 200);
+  // Nobody is asked for cash and no PIN is given, even when the client was already on the way.
+  for (const [who, path] of [['client', 'on-my-way'], ['ops', 'pickup-pin/reset']]) {
+    assert.equal(check(await api(who, 'POST', `${o.path}/express/${path}`, who === 'ops' ? { reason: 'New PIN' } : {}), 409).error, 'express_voucher_cash_unavailable');
+  }
+  const asked = async who => check(await api(who, 'GET', o.path), 200).order;
+  const [shopView, clientView] = [await asked('supplier'), await asked('client')];
+  assert.equal(shopView.expressOrder.counterCollection, undefined);
+  assert.equal(clientView.expressOrder.pickupPin, undefined);
+  assert.equal(clientView.tracker.pickup.onMyWayAvailable, false);
+  // Staff cannot cancel a printed order. They start a GRIDGO-caused recovery, and the client closes it.
+  assert.equal(check(await api('ops', 'POST', `${o.path}/transition`, { state: 'cancelled', reason: 'Voucher' }), 409).error, 'transition_not_allowed');
+  check(await api('ops', 'POST', `${o.path}/shop-recovery/start`, { cause: 'gridgo', reason: 'The voucher cannot be paid in cash' }), 200);
   const recoveryId = (await o.state()).order.shopRecovery.id;
+  assert.equal((await api('ops', 'POST', `${o.path}/shop-recovery/refund`, { recoveryId })).status, 403);
   check(await api('client', 'POST', `${o.path}/shop-recovery/refund`, { recoveryId }), 200);
   const s = await o.state();
   assert.deepEqual([s.order.state, s.voucher.status, s.redemptions[0].status], ['cancelled', 'available', 'restored']);
+  assert.deepEqual(check(await api('supplier', 'GET', '/me/shop-failures'), 200).events, []);
 });
 
 test('a voucher that pays part of the shop price still completes with QR', { skip }, async t => {
@@ -300,4 +315,166 @@ test('the weekly settlement asks the shop for the fee left after the voucher, an
   assert.equal(refund.status, 409, JSON.stringify(refund.body));
   s = await o.state();
   assertUsedOnce(s);
+});
+
+/* Every way an order can end, or move, before anything was paid. Cash was chosen at the first shop, so the voucher is used. */
+const RETURNED = ['issued', 'reserved', 'redeemed', 'no_fault', 'restored'];
+async function assertReturnedOnce(o) {
+  const s = await o.state();
+  assert.deepEqual([s.order.state, s.voucher.status, s.redemptions.map(row => row.status), s.counter.length], ['cancelled', 'available', ['restored'], 0]);
+  assert.deepEqual(s.ledger, RETURNED);
+  assert.equal(s.voucher.expiresAt, at(7 * 86400));
+  // Later saves look at this closed order again and must add nothing.
+  const before = JSON.stringify(s.store);
+  cancelVoucherReservations(s.store, { id, at: at(7200) });
+  assert.equal(JSON.stringify(s.store), before);
+}
+async function recover(o, shop, choice) {
+  check(await o.api(shop, 'POST', `${o.path}/shop-cancel`, { reason: 'Printer broke' }), 200);
+  const recoveryId = (await o.state()).order.shopRecovery.id;
+  check(await o.api('client', 'POST', `${o.path}/shop-recovery/${choice}`, { recoveryId }), 200);
+}
+/** The first shop failed and the client accepted a second one, so the cash choice is cleared. */
+async function atSecondShop(t, options) {
+  const o = await chooseCash(t, { replacement: true, ...options });
+  await recover(o, 'supplier', 'accept');
+  return o;
+}
+async function until(read) {
+  for (let n = 0; n < 100; n++) { const value = await read(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 100)); }
+  throw new Error('The timer did not act');
+}
+const payQr = o => o.api('client', 'POST', `${o.path}/express/pay`, { method: 'qr_ph', reference: 'VC-QR', proofFileId: 'vc_proof' });
+const staffCancel = o => o.api('ops', 'POST', `${o.path}/transition`, { state: 'cancelled', reason: 'Could not continue' });
+
+test('unpaid exit: staff cancel at the second shop', { skip }, async t => {
+  const o = await atSecondShop(t);
+  check(await staffCancel(o), 200);
+  await assertReturnedOnce(o);
+});
+
+test('unpaid exit: the second shop fails and the client chooses a refund', { skip }, async t => {
+  const o = await atSecondShop(t);
+  check(await o.api('replacement', 'POST', `${o.path}/express/accept`, {}), 200);
+  await recover(o, 'replacement', 'refund');
+  await assertReturnedOnce(o);
+});
+
+for (const held of [false, true]) test(`unpaid exit: a QR receipt is rejected after the second shop failed, held payments ${held ? 'on' : 'off'}`, { skip }, async t => {
+  const o = await atSecondShop(t, { held });
+  check(await o.api('replacement', 'POST', `${o.path}/express/accept`, {}), 200);
+  check(await payQr(o), 200);
+  check(await o.api('replacement', 'POST', `${o.path}/shop-cancel`, { reason: 'No paper' }), 200);
+  // The receipt may be real money, so nothing returns while it waits.
+  assertUsedOnce(await o.state());
+  check(await o.api('ops', 'POST', `${o.path}/payments/initial/reject`, { reason: 'No transfer arrived' }), 200);
+  const { order } = await o.state();
+  if (order.state !== 'cancelled') check(await o.api('client', 'POST', `${o.path}/shop-recovery/refund`, { recoveryId: order.shopRecovery.id }), 200);
+  assert.equal(order.state === 'cancelled', held);
+  await assertReturnedOnce(o);
+});
+
+test('unpaid exit: the payment time runs out at the second shop', { skip }, async t => {
+  const o = await atSecondShop(t);
+  check(await o.api('replacement', 'POST', `${o.path}/express/accept`, {}), 200);
+  // The timer compares with the database clock, so the window has to be over on both clocks.
+  await o.edit((store, order) => { order.expressOrder.payBy = at(60); });
+  const api = await apiForTest(t, { ...domainClockEnv(at(3600)), GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' });
+  await until(async () => (await o.state()).order.state === 'cancelled');
+  await assertReturnedOnce({ ...o, api });
+});
+
+test('unpaid exit: the second shop declines and no shop is left', { skip }, async t => {
+  const o = await atSecondShop(t);
+  await o.edit((store, order) => { order.expressOrder.routing.roundAsked = 3; });
+  check(await o.api('replacement', 'POST', `${o.path}/express/decline`, { reason: 'No paper' }), 200);
+  assert.equal((await o.state()).order.expressOrder.reroute.status, 'exhausted');
+  const api = await apiForTest(t, domainClockEnv(at(3600)));
+  await until(async () => (await o.state()).order.state === 'cancelled');
+  await assertReturnedOnce({ ...o, api });
+});
+
+/** The second shop declines while another shop can take the print. */
+async function declineToNextShop(o) {
+  await o.edit((store, order) => { order.expressOrder.routing.triedSupplierIds = ['replacement']; });
+  check(await o.api('replacement', 'POST', `${o.path}/express/decline`, { reason: 'No paper' }), 200);
+  const { store, order } = await o.state();
+  return { order, next: store.orders.find(row => row.expressOrder?.previousOrderId === o.orderId) };
+}
+
+test('unpaid move: the next shop keeps the discount and is the only order holding the voucher', { skip }, async t => {
+  const o = await atSecondShop(t);
+  const { order, next } = await declineToNextShop(o);
+  assert.deepEqual([order.state, order.expressOrder.reroute.nextOrderId], ['cancelled', next.id]);
+  assert.deepEqual([next.totalMinor, next.voucherDiscountMinor, next.voucher.id], [3850, 500, o.voucherId]);
+  const held = (await o.state()).store.voucherReservations.filter(row => row.status === 'reserved');
+  assert.deepEqual(held.map(row => row.data.orderIds), [[next.id]]);
+  // The moved order can then be paid in cash and handed over, with one use in the end.
+  const path = `/orders/${next.id}`;
+  check(await o.api(next.supplierId, 'POST', `${path}/express/accept`, {}), 200);
+  check(await o.api('client', 'POST', `${path}/express/pay`, CASH), 200);
+  check(await ready(o.api, { path }, next.supplierId), 200);
+  check(await o.api(next.supplierId, 'POST', `${path}/express/pickup`, { code: next.expressOrder.pickupCode, cashReceived: true }), 200);
+  const s = await o.state();
+  assert.equal(s.voucher.status, 'used');
+  assert.deepEqual(s.redemptions.map(row => [row.status, row.data.orderIds]).sort(), [['consumed', [next.id]], ['restored', [o.orderId]]]);
+});
+
+test('unpaid move: a voucher that expired meanwhile never moves the order at a higher price without asking', { skip }, async t => {
+  const o = await atSecondShop(t);
+  await o.edit((store, order) => { store.vouchers.find(row => row.id === order.voucher.id).expiresAt = at(20); });
+  const { order, next } = await declineToNextShop(o);
+  assert.equal(next, undefined);
+  assert.deepEqual([order.state, order.expressOrder.reroute.status, order.expressOrder.reroute.candidate.totalMinor], ['supplier_assigned', 'price_check', 4350]);
+  check(await staffCancel(o), 200);
+  const s = await o.state();
+  assert.deepEqual([s.voucher.status, s.redemptions[0].status, s.ledger.at(-1)], ['used', 'consumed', 'no_fault']);
+});
+
+test('unpaid exit: the client refuses a deadline change and no money can be refunded', { skip }, async t => {
+  const o = await chooseCash(t);
+  check(await o.api('supplier', 'POST', `${o.path}/transition`, { state: 'production' }), 200);
+  const { order } = await o.state();
+  const proposedReadyBy = new Date(Date.parse(order.readyBy || order.promisedDate || order.deadline) + 86400000).toISOString();
+  const { request } = check(await o.api('supplier', 'POST', `${o.path}/reschedule-request`, { reason: 'Printer is slow', proposedReadyBy }), 201);
+  check(await o.api('client', 'POST', `${o.path}/reschedule-request/answer`, { requestId: request.id, answer: 'decline' }), 200);
+  assert.equal((await o.api('client', 'POST', `${o.path}/reschedule-request/refund`, { requestId: request.id })).status, 409);
+  assertUsedOnce(await o.state());
+  // The order waits for Operations, who settle the deadline before the order can be closed.
+  check(await o.api('ops', 'POST', `${o.path}/reschedule-request/resolve`, { requestId: request.id, reason: 'The client will not wait' }), 200);
+  await recover(o, 'supplier', 'refund');
+  await assertReturnedOnce(o);
+});
+
+test('unpaid exit: a reserved voucher also returns when the client refuses a replacement', { skip }, async t => {
+  const o = await placeOrder(t);
+  o.api = await apiForTest(t, domainClockEnv(at(30)));
+  check(await o.api('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
+  await recover(o, 'supplier', 'refund');
+  const s = await o.state();
+  assert.deepEqual([s.order.state, s.voucher.status, s.reservation.status, s.ledger], ['cancelled', 'available', 'released', ['issued', 'reserved', 'released']]);
+});
+
+test('the client ending the order forfeits the used voucher, also after a client-caused recovery', { skip }, async t => {
+  const o = await atSecondShop(t);
+  check(await o.api('client', 'POST', `${o.path}/express/cancel`, {}), 200);
+  const s = await o.state();
+  assert.deepEqual([s.order.state, s.voucher.status, s.redemptions[0].status, s.ledger.at(-1)], ['cancelled', 'used', 'consumed', 'client_fault']);
+  const p = await chooseCash(t);
+  check(await p.api('ops', 'POST', `${p.path}/shop-recovery/start`, { cause: 'client', reason: 'The client asked to stop' }), 200);
+  check(await p.api('client', 'POST', `${p.path}/shop-recovery/refund`, { recoveryId: (await p.state()).order.shopRecovery.id }), 200);
+  const c = await p.state();
+  assert.deepEqual([c.order.state, c.voucher.status, c.ledger.at(-1)], ['cancelled', 'used', 'client_fault']);
+});
+
+test('confirmed QR money keeps the voucher used until the refund workflow decides', { skip }, async t => {
+  const o = await atSecondShop(t);
+  check(await o.api('replacement', 'POST', `${o.path}/express/accept`, {}), 200);
+  check(await payQr(o), 200);
+  check(await o.api('ops', 'POST', `${o.path}/payments/initial/confirm`, {}), 200);
+  await recover(o, 'replacement', 'refund');
+  const s = await o.state();
+  assertUsedOnce(s);
+  assert.equal(s.store.refundRequests.filter(row => row.orderId === o.orderId).length, 1);
+  assert.equal(s.ledger.at(-1), 'redeemed');
 });

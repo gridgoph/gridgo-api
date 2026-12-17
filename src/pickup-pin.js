@@ -1,4 +1,5 @@
 import { staleCashRelease } from './shop-payment-method.js';
+import { voucherPaysShop } from './express-checkout-rules.js';
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { homeDistance } from './home-printers.js';
 import { isReviewData } from './review-data.js';
@@ -45,10 +46,23 @@ export function wantsPickupPin(body, { fulfillmentMode, group }) {
  * the shop confirms it with `cashReceived: true` on the same PIN hand-over.
  */
 export function counterCashDueMinor(order) {
-  const release = order?.expressOrder?.paymentRelease;
-  if (isReviewData(order) || order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected || staleCashRelease(order)
-    || paymentSettled(order.payments?.initial)) return 0;
+  if (isReviewData(order) || !unpaidCashAtPickup(order) || voucherPaysShop(order)) return 0;
   return order.payments?.initial?.amountMinor || 0;
+}
+function unpaidCashAtPickup(order) {
+  const release = order?.expressOrder?.paymentRelease;
+  return order?.expressOrder?.acceptFlow === 2 && release?.method === 'cash_at_pickup' && !release.receiptRejected && !staleCashRelease(order)
+    && !paymentSettled(order.payments?.initial);
+}
+/**
+ * Cash was chosen before it was closed for vouchers that pay part of the shop's price. The client's
+ * cash would not cover that price, so no cash is asked for, no PIN is given and nothing is handed over.
+ */
+export const voucherCashBlocked = order => unpaidCashAtPickup(order) && voucherPaysShop(order);
+export function assertVoucherCashAllowed(order) {
+  if (voucherCashBlocked(order)) throw Object.assign(
+    new Error('This voucher pays part of the printing, so this order cannot be paid in cash. Do not take cash or hand it over. Contact GRIDGO.'),
+    { status: 409, code: 'express_voucher_cash_unavailable' });
 }
 
 /**
@@ -94,6 +108,7 @@ export function clientOnMyWay(store, order, body, { at, id, audit, user }) {
   if (!pickupPinOrder(order) || order.fulfillmentMode !== 'pickup') fail(409, 'express_on_my_way_unavailable');
   if (order.expressOrder.pickedUpAt) fail(409, 'express_already_picked_up');
   if (order.state !== READY_STATE) fail(409, 'express_not_ready');
+  assertVoucherCashAllowed(order);
   if (body && (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'location'))) fail(400, 'invalid_request');
   const e = order.expressOrder;
   const estimate = walkEstimate(order, parsePoint(body?.location) || e.location);
@@ -162,6 +177,7 @@ export function resetPickupPin(store, order, body, { at, id, audit, user }) {
   const kind = body?.pin === 'rider' ? 'rider' : 'client';
   const pin = kind === 'rider' ? order.expressOrder.riderPin : order.expressOrder.pickupPin;
   if (!pin || (kind === 'rider' ? pin.verifiedAt : order.expressOrder.pickedUpAt)) fail(409, 'express_pickup_pin_not_active');
+  if (kind === 'client') assertVoucherCashAllowed(order);
   const before = { lockedAt: pin.lockedAt || null, totalFailedAttempts: pin.totalFailedAttempts || 0 };
   Object.assign(pin, { code: newPin(), issuedAt: at, failedAttempts: 0, totalFailedAttempts: 0, rotatedAt: at });
   delete pin.lockedAt; delete pin.retryAfter;
@@ -193,8 +209,8 @@ export function publicPickupPin(order, user, { own, shop, staff }) {
       out.pickupPinLocked = Boolean(pin.lockedAt);
       if (shop || staff) out.pickupPinRetryAfter = pin.retryAfter || null;
     }
-    if (own && pin && !e.pickedUpAt && !pin.lockedAt) out.pickupPin = pin.code;
-    if ((shop || staff) && e.onMyWay && !e.pickedUpAt) out.counterCollection = { amountMinor: counterCashDueMinor(order) };
+    if (own && pin && !e.pickedUpAt && !pin.lockedAt && !voucherCashBlocked(order)) out.pickupPin = pin.code;
+    if ((shop || staff) && e.onMyWay && !e.pickedUpAt && !voucherCashBlocked(order)) out.counterCollection = { amountMinor: counterCashDueMinor(order) };
   } else if (order.fulfillmentMode === 'pickup') out.pickupHandover = 'counter_code';
   if (e.pickupHandover && (own || shop || staff)) {
     out.handedOver = { at: e.pickupHandover.at, method: e.pickupHandover.method, cashReceived: e.pickupHandover.cashReceived === true };
