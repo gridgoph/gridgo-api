@@ -7,7 +7,7 @@ import { playBelowTargetSql } from './play-optin.js';
 import { knownPlayInstallSql } from './play-install.js';
 import { listWebSubscriptions } from "./web-push.js";
 import { seasonPushAllowed } from "./season-windows.js";
-import { activeShopMemberIds, notificationVisible } from "./notifications.js";
+import { activeShopMemberIds, hasRole, notificationVisible } from "./notifications.js";
 import { supplierCanWork } from "./supplier-verification.js";
 import { acceptsExpressKnock, installChannelOf, pushMessageFor } from "./push.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
@@ -28,7 +28,20 @@ function liveKnocks(store, notification, at) {
     && (!k.facts || !productShownSoon(store, k.facts.productType)));
 }
 
+/**
+ * A client's website browser (only web subscriptions have an endpoint) belongs
+ * to an active client and has no app to update. The phone rules below then
+ * decide the rest, so a browser never hears what the client's phone would not.
+ */
+function clientBrowserAccepts(store, device, notification) {
+  const person = (store.users || []).find(u => u.id === device.userId);
+  return !notification.releaseChannel
+    && (person?.accountStatus ?? 'active') === 'active'
+    && hasRole(store, device.userId, 'client');
+}
+
 export function deviceAcceptsNotification(store, device, notification, at) {
+  if (device.endpoint && device.appRole === 'client' && !clientBrowserAccepts(store, device, notification)) return false;
   if (notification.type === 'clients_waiting_recap') {
     const profile = store.supplierProfiles?.find(p => p.userId === notification.shopId);
     if (!releaseSwitch(store.settings, 'clientsWaiting').enabled || !profile || profile.availability?.printerDemandPings === false
