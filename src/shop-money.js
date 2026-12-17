@@ -11,7 +11,7 @@ import {opsPayoutAccountProjection} from './payout-account.js';
 import {changePaymentsFor,changePayoutsFor} from './order-change-policy.js';
 import {shopMoneySettings,manilaClock,businessDate,nextShopPayout,weeklyShopPeriod,shopReceiptReviewBy} from './shop-money-settings.js';
 import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed,latestLaunchBonus} from './shop-money-policy.js';
-import {clientPaymentSnapshot} from './shop-payment-method.js';
+import {clientPaymentSnapshot,shopPaidInCash} from './shop-payment-method.js';
 import {identityHasMembership,selectActorRole} from './authorization-context.js';
 import {assertReviewMoneyAllowed,isReviewData} from './review-data.js';
 import {refundSettlementFor} from './refund-policy.js';
@@ -41,7 +41,7 @@ function notify(store,supplierId,type,title,body,ctx) {
   for(const resource of ['payouts','availability'])queueInvalidate(store,{resource,supplierId,userIds:[supplierId,...privilegedAdminMemberships(store).map(r=>r.userId)]});
 }
 const bonusKinds = new Set(['bonus_award', 'bonus_adjustment', 'bonus_void']);
-const shopPay = order => order.cash || order.clientPayment?.methods.includes('counter_cash')
+const shopPay = order => shopPaidInCash(order)
   ? order.supplierSubtotalMinor || 0 : order.supplierPlatformPayoutMinor || 0;
 
 function bonusFrozen(store, orderId, supplierId) {
@@ -120,10 +120,10 @@ export function syncShopMoney(store,ctx) {
     const stageAmount=total((order.payoutMilestones||[]).filter(m=>m.status==='released'||(!settlement&&order.state!=='cancelled'&&m.status!=='superseded')).map(m=>m.amountMinor));
     const changes=total((store.orderChangePayments||[]).filter(p=>p.orderId===order.id&&(!settlement||changePayoutsFor(store,order).some(r=>r.changeId===p.changeId))).map(p=>p.principalMinor));
     const remainders=total((store.refundSupplierPayouts||[]).filter(p=>p.orderId===order.id&&p.status!=='superseded').map(p=>p.amountMinor));
-    const desired=order.cash||order.clientPayment.methods.includes('counter_cash')?0:total([stageAmount,changes,remainders]);
+    const desired=shopPaidInCash(order)?0:total([stageAmount,changes,remainders]);
     const prior=total(ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').map(e=>e.owedDeltaMinor));
     if(desired!==prior)append(store,{key:`entitlement:${order.id}:${order.supplierId}:${ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').length}`,supplierId:order.supplierId,orderId:order.id,kind:'entitlement',owedDeltaMinor:desired-prior,at:ledger(store).some(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement')?c.at:order.commercialCommittedAt,data:{amountMinor:desired,clientPayment:order.clientPayment}},c);
-    for(const stage of order.payoutMilestones||[])if(stage.status==='released'&&!order.cash&&!order.clientPayment.methods.includes('counter_cash')) {
+    for(const stage of order.payoutMilestones||[])if(stage.status==='released'&&!shopPaidInCash(order)) {
       const paid=(store.supplierVerificationLedger||[]).find(e=>e.kind==='released'&&e.payoutKey===`stage:${order.id}:${stage.code}`);
       append(store,{key:`paid:stage:${order.id}:${stage.code}`,supplierId:order.supplierId,orderId:order.id,kind:'payout',owedDeltaMinor:-stage.amountMinor,at:stage.releasedAt||c.at,data:{reference:stage.reference||null,transferredMinor:paid?.data.netAmountMinor??stage.amountMinor}},c);
     }
@@ -189,7 +189,7 @@ function prepareItems(store,supplierId,ctx,{dry=false,keys,beforeAt}={}) {
     if(o.supplierId!==supplierId||o.reviewData||!o.commercialCommittedAt)continue;
     if(beforeAt&&Date.parse(o.commercialCommittedAt)>=Date.parse(beforeAt)
       &&!(s.shopMoneyEvents||[]).some(e=>e.kind==='settlement_run'&&e.data.shops.some(shop=>shop.supplierId===supplierId&&shop.items.some(i=>i.orderId===o.id))))continue;
-    const externalPrincipal=o.cash||o.clientPayment?.methods.includes('counter_cash');
+    const externalPrincipal=shopPaidInCash(o);
     for(const m of externalPrincipal?[]:o.payoutMilestones||[]) {
       const key=`stage:${o.id}:${m.code}`;
       if(m.status==='released'||m.status==='superseded'||keys&&!keys.includes(key))continue;

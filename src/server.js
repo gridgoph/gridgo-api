@@ -1,5 +1,6 @@
 import { requestShopFailureRefund } from './shop-failure-refund.js';
 import { heldPaymentList, paymentDispute } from './held-payments.js';
+import { assertShopNotPaidInCash } from './shop-payment-method.js';
 import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
@@ -8465,6 +8466,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         const unreleased = (order.payoutMilestones || []).filter((milestone) => milestone.status !== "released");
         if (unreleased.length) {
+          assertShopNotPaidInCash(order);
           return send(res, 409, {
             error: "milestones_not_released",
             message: "Release every eligible supplier payout milestone before closing the supplier payout.",

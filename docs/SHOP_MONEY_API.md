@@ -74,6 +74,20 @@ Counter cash remains off for every shop by default. `PATCH /ops/shop-money/shops
 
 **Accept-first Express cash at pickup** is the first client path to `counter_cash`. It is offered only when the platform `cash.enabled` switch and this shop's `counterCashEnabled` are both on, and never for a home printer. The client chooses it after the shop accepts, before any money moves; `clientPayment` is fixed at that choice. The shop's pickup PIN entry with `cashReceived: true` confirms the cash and records the same once-only counter entry described next, keyed `counter:<orderId>`. The staff route then replays it instead of recording twice. See [Express](EXPRESS_API.md#accept-first-express-send-accept-then-pay).
 
+### Cash the shop already has
+
+When the client pays the shop in cash, the shop keeps its share and owes GRIDGO only the service share. GRIDGO never sends that share, whether the order is a solo or a group pickup. One rule (`shopPaidInCash` in `src/shop-payment-method.js`) decides this for balances, settlement runs and every payout route: the order is a cash delivery (`cash`), its `paymentMethod` or `clientPayment.methods` is `counter_cash`, or its first payment was confirmed with `confirmationSource: "counter_cash"`.
+
+Preparing or recording such a share returns `409 shop_paid_in_cash` with a `message` for staff:
+
+```json
+{ "error": "shop_paid_in_cash", "message": "This order is paid to the shop in cash, so the shop already keeps its share. Do not send a payout for it." }
+```
+
+This covers the milestone `prepare` and `release` routes, the change to `payout_released`, and `supplier-payout-prepare` and `supplier-payout` on a refund settlement. Show the message and do not retry.
+
+Still allowed: the launch bonus, which is GRIDGO's own money; replaying a share already recorded as released; and `payout-reservations/reconcile` or `cancel` for a transfer prepared before this rule, so money that really moved stays on record. The rider's own cash payment to the shop on a cash delivery is unchanged.
+
 For a future checkout that has already snapshotted `counter_cash`, staff may `POST /ops/shop-money/shops/:supplierId/counter-cash` with `orderId`, the exact sale `amountMinor`, `cashReceivedConfirmed: true` and `reason`. It records the snapshotted GRIDGO service share once in the same recovery ledger used for payout netting. During the supplier's snapshotted launch week that counter service share is waived. It cannot reclassify an online order as counter cash.
 
 At a business cutoff a negative shop net creates one Pay GRIDGO request. The 16:00 settlement notice and 17:00 unpaid reminder use the existing durable inbox/outbox, with copies to every current Operations and Super Admin membership. Reminders and overdue events are durable and deduplicated across retries/restarts.
