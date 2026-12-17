@@ -94,6 +94,17 @@ This covers the milestone `prepare` and `release` routes, the change to `payout_
 
 Still allowed: the launch bonus, which is GRIDGO's own money; replaying a share already recorded as released; and `payout-reservations/reconcile` or `cancel` for a transfer prepared before this rule, so money that really moved stays on record. A zero-net offset batch prepared before this rule that holds such a share cannot be confirmed (`409 shop_paid_in_cash`), because confirming it would clear the shop's fee debt; use `/cancel`, as no money moved. The rider's own cash payment to the shop on a cash delivery is unchanged.
 
+#### Extras the client paid online
+
+A cash order can carry extras (`change-requests`) that the client paid online. GRIDGO holds that money, so it owes the shop the extra's `principalMinor` and keeps its `feeMinor`. The cash base never becomes part of this.
+
+- **Owed** from the moment Operations confirms the extra's payment: `owedMinor` goes up by exactly that principal. An unpaid, unconfirmed, rejected or declined extra, and an unpaid extra on a cancelled order, is owed nothing. Extras confirmed before this rule become owed at the next balance update; no data change is needed.
+- **Paid** by the normal settlement run and transfer, as item `change:<orderId>:<changeId>`. The fee debt is netted from it like any other item. `/orders/:id/milestones/:code/prepare|release` stays `409 shop_paid_in_cash`, because it would pay the base.
+- **Waits** for the plan's last share: the handover (plan 4 and cash deliveries), or the closed issue window (plans 1 and 2). Until then the run lists it in `held` as `delivery_required` or `issue_window_open`. Claims, disputes, refund requests, `payoutHold` and an open cash incident hold it as `payout_held`; a supplier pause, the payout cap and review data apply as usual. On a cash delivery an onboarding shop must be verified first (`cash_supplier_verification_required`).
+- **Refunds**: a settlement replaces the unpaid extra. Its shop remainder is payable only when the extra money GRIDGO still holds covers all of it: confirmed extras, less refunded principal, paid extras and other paid remainders. A remainder one centavo larger would include the cash base and stays `409 shop_paid_in_cash`.
+- **Shop**: the shop named on the extra is the one owed. An order cannot move to another shop after an extra was paid. An older extra that names another shop is owed to nobody automatically; Operations decides.
+- **Once only**: one `order_change_payouts` row per extra. An extra paid through an older release of the base is already settled and is not paid again.
+
 For a future checkout that has already snapshotted `counter_cash`, staff may `POST /ops/shop-money/shops/:supplierId/counter-cash` with `orderId`, the exact sale `amountMinor`, `cashReceivedConfirmed: true` and `reason`. It records the snapshotted GRIDGO service share once in the same recovery ledger used for payout netting. During the supplier's snapshotted launch week that counter service share is waived. It cannot reclassify an online order as counter cash.
 
 At a business cutoff a negative shop net creates one Pay GRIDGO request. The 16:00 settlement notice and 17:00 unpaid reminder use the existing durable inbox/outbox, with copies to every current Operations and Super Admin membership. Reminders and overdue events are durable and deduplicated across retries/restarts.
