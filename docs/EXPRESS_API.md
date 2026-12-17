@@ -2849,6 +2849,11 @@ receipt goes to Operations as a late receipt (below). The shop
 is told "New payment receipt", not "Start printing" again. Handover still waits
 until Operations confirms that new receipt, which clears `receiptRejected`.
 
+A cash-at-pickup choice is valid only for the shop that accepted it. If that shop
+is replaced before the cash is paid, the choice and its `paymentRelease` are
+cleared; the client chooses again when the new shop accepts, and a QR receipt
+over the limit waits for Operations like any other.
+
 If Operations rejects a receipt over the limit, the shop was never released. The
 order returns to `awaiting_initial_payment`, `paymentReview` is cleared, and a
 fresh five-minute `payBy` starts at the rejection. The shop is told to hold the

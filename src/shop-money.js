@@ -11,7 +11,7 @@ import {opsPayoutAccountProjection} from './payout-account.js';
 import {changePaymentsFor,changePayoutsFor} from './order-change-policy.js';
 import {shopMoneySettings,manilaClock,businessDate,nextShopPayout,weeklyShopPeriod,shopReceiptReviewBy} from './shop-money-settings.js';
 import {shopMoneyPolicy,shopMoneyPaused,payRequestClosed,latestLaunchBonus} from './shop-money-policy.js';
-import {clientPaymentSnapshot} from './shop-payment-method.js';
+import {clientPaymentSnapshot,refreshClientPayment,shopPaidInCash} from './shop-payment-method.js';
 import {identityHasMembership,selectActorRole} from './authorization-context.js';
 import {assertReviewMoneyAllowed,isReviewData} from './review-data.js';
 import {refundSettlementFor} from './refund-policy.js';
@@ -41,7 +41,7 @@ function notify(store,supplierId,type,title,body,ctx) {
   for(const resource of ['payouts','availability'])queueInvalidate(store,{resource,supplierId,userIds:[supplierId,...privilegedAdminMemberships(store).map(r=>r.userId)]});
 }
 const bonusKinds = new Set(['bonus_award', 'bonus_adjustment', 'bonus_void']);
-const shopPay = order => order.cash || order.clientPayment?.methods.includes('counter_cash')
+const shopPay = order => shopPaidInCash(order)
   ? order.supplierSubtotalMinor || 0 : order.supplierPlatformPayoutMinor || 0;
 
 function bonusFrozen(store, orderId, supplierId) {
@@ -114,16 +114,17 @@ export function syncShopMoney(store,ctx) {
       voidBonus(store,order.id,supplierId,c);
     }
     order.clientPayment??=clientPaymentSnapshot(order);
+    refreshClientPayment(order);
     const settlement=refundSettlementFor(store,order);
     syncLaunchBonus(store,order,first.get(order.supplierId),policy,settlement,c);
     // Paid stages retain their entitlement under a cancellation; recovery is a separate debt.
     const stageAmount=total((order.payoutMilestones||[]).filter(m=>m.status==='released'||(!settlement&&order.state!=='cancelled'&&m.status!=='superseded')).map(m=>m.amountMinor));
     const changes=total((store.orderChangePayments||[]).filter(p=>p.orderId===order.id&&(!settlement||changePayoutsFor(store,order).some(r=>r.changeId===p.changeId))).map(p=>p.principalMinor));
     const remainders=total((store.refundSupplierPayouts||[]).filter(p=>p.orderId===order.id&&p.status!=='superseded').map(p=>p.amountMinor));
-    const desired=order.cash||order.clientPayment.methods.includes('counter_cash')?0:total([stageAmount,changes,remainders]);
+    const desired=shopPaidInCash(order)?0:total([stageAmount,changes,remainders]);
     const prior=total(ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').map(e=>e.owedDeltaMinor));
     if(desired!==prior)append(store,{key:`entitlement:${order.id}:${order.supplierId}:${ledger(store).filter(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement').length}`,supplierId:order.supplierId,orderId:order.id,kind:'entitlement',owedDeltaMinor:desired-prior,at:ledger(store).some(e=>e.orderId===order.id&&e.supplierId===order.supplierId&&e.kind==='entitlement')?c.at:order.commercialCommittedAt,data:{amountMinor:desired,clientPayment:order.clientPayment}},c);
-    for(const stage of order.payoutMilestones||[])if(stage.status==='released'&&!order.cash&&!order.clientPayment.methods.includes('counter_cash')) {
+    for(const stage of order.payoutMilestones||[])if(stage.status==='released'&&!shopPaidInCash(order)) {
       const paid=(store.supplierVerificationLedger||[]).find(e=>e.kind==='released'&&e.payoutKey===`stage:${order.id}:${stage.code}`);
       append(store,{key:`paid:stage:${order.id}:${stage.code}`,supplierId:order.supplierId,orderId:order.id,kind:'payout',owedDeltaMinor:-stage.amountMinor,at:stage.releasedAt||c.at,data:{reference:stage.reference||null,transferredMinor:paid?.data.netAmountMinor??stage.amountMinor}},c);
     }
@@ -164,7 +165,7 @@ export function recordCounterCash(store,order,{amountMinor,reason},ctx) {
 export function shopMoneyChanged(store,before) {
   if(!before)return true;
   const financial=s=>({orders:(s.orders||[]).map(o=>({id:o.id,supplierId:o.supplierId,createdAt:o.createdAt,commercialCommittedAt:o.commercialCommittedAt,
-    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,shopPayMinor:shopPay(o),counterCash:o.clientPayment?.methods.includes('counter_cash')===true,
+    cancelled:o.state==='cancelled',supplierPlatformPayoutMinor:o.supplierPlatformPayoutMinor,shopPayMinor:shopPay(o),counterCash:shopPaidInCash(o),
     milestones:(o.payoutMilestones||[]).map(m=>({code:m.code,amountMinor:m.amountMinor,status:m.status,releasedAt:m.releasedAt,reference:m.reference}))})),
     changes:s.orderChangePayments,payouts:s.orderChangePayouts,settlements:s.refundSettlements,remainders:s.refundSupplierPayouts,
     verification:(s.supplierVerificationLedger||[]).filter(e=>['released','recovery_due','recovered'].includes(e.kind))});
@@ -189,7 +190,7 @@ function prepareItems(store,supplierId,ctx,{dry=false,keys,beforeAt}={}) {
     if(o.supplierId!==supplierId||o.reviewData||!o.commercialCommittedAt)continue;
     if(beforeAt&&Date.parse(o.commercialCommittedAt)>=Date.parse(beforeAt)
       &&!(s.shopMoneyEvents||[]).some(e=>e.kind==='settlement_run'&&e.data.shops.some(shop=>shop.supplierId===supplierId&&shop.items.some(i=>i.orderId===o.id))))continue;
-    const externalPrincipal=o.cash||o.clientPayment?.methods.includes('counter_cash');
+    const externalPrincipal=shopPaidInCash(o);
     for(const m of externalPrincipal?[]:o.payoutMilestones||[]) {
       const key=`stage:${o.id}:${m.code}`;
       if(m.status==='released'||m.status==='superseded'||keys&&!keys.includes(key))continue;
@@ -306,6 +307,14 @@ export function sweepShopMoney(store,ctx) {
   return journalChanged||events(store).length!==before;
 }
 
+/** shopPaidInCash for order row `o`; tests keep both in step. */
+export const shopPaidInCashSql=`COALESCE(jsonb_typeof(o.data->'cash')='object',false) OR COALESCE(
+  (SELECT p.data->>'confirmationSource'='counter_cash' FROM order_payments p WHERE p.order_id=o.id AND p.code='initial'
+    AND p.status='confirmed' AND p.data->>'confirmationSource'<>''),
+  o.data->>'paymentMethod' IS DISTINCT FROM 'qr_manual' AND (COALESCE(o.data->>'paymentMethod'='counter_cash',false)
+    OR COALESCE(o.data#>'{clientPayment,methods}' @> '["counter_cash"]',false)
+    OR COALESCE(o.data#>>'{expressOrder,paymentRelease,method}'='cash_at_pickup',false)))`;
+
 /** Cheap lifecycle preflight; avoid loading the domain graph every tick. */
 export async function shopMoneyWorkDue(database,at) {
   const settings=(await database.query('SELECT settings FROM platform_settings WHERE singleton')).rows[0]?.settings||{};
@@ -322,7 +331,7 @@ export async function shopMoneyWorkDue(database,at) {
     AND NOT EXISTS(SELECT 1 FROM shop_money_events n WHERE n.event_key='receipt-overdue:'||r.id) LIMIT 1`,[at])).rowCount)return true;
   return (await database.query(`SELECT 1 FROM orders o WHERE o.supplier_id IS NOT NULL AND o.commercial_committed_at IS NOT NULL
     AND o.supplier_platform_payout_minor>0 AND NOT o.review_data AND o.state<>'cancelled'
-    AND jsonb_typeof(o.data->'cash') IS DISTINCT FROM 'object' AND o.data->>'paymentMethod' IS DISTINCT FROM 'counter_cash'
+    AND NOT (${shopPaidInCashSql})
     AND NOT EXISTS(SELECT 1 FROM order_removals r WHERE r.order_id=o.id)
     AND NOT EXISTS(SELECT 1 FROM shop_money_ledger l WHERE l.order_id=o.id AND l.kind='entitlement') LIMIT 1`)).rowCount>0;
 }

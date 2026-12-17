@@ -1,3 +1,4 @@
+import { clearUnpaidCashChoice } from './shop-payment-method.js';
 import { supplierCanWork, hasSupplierTransferExposure } from './supplier-verification.js';
 import { staffPageBody, STAFF_LIST_PAGE } from './staff-list-pages.js';
 import { changesFor } from './order-change-policy.js';
@@ -188,6 +189,7 @@ export async function routeOrderReschedule({ req, url, store, user, readBody, no
         fulfilmentProofFileIds: order.fulfilmentProofFileIds || [] };
       order.declinedBy = [...new Set([...(order.declinedBy || []), order.supplierId])];
       order.supplierId = replacement.supplierId; order.pickup = replacement.pickup;
+      clearUnpaidCashChoice(order);
       order.readyBy = replacement.readyBy; order.promiseBy = offer.promiseBy;
       order.state = 'supplier_assigned'; order.readyAt = null; order.riderId = null;
       order.productionNoCommunication = null; order.productionReassignmentEligible = false;

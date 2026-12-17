@@ -1,3 +1,4 @@
+import { staleCashRelease } from './shop-payment-method.js';
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { homeDistance } from './home-printers.js';
 import { isReviewData } from './review-data.js';
@@ -45,7 +46,7 @@ export function wantsPickupPin(body, { fulfillmentMode, group }) {
  */
 export function counterCashDueMinor(order) {
   const release = order?.expressOrder?.paymentRelease;
-  if (isReviewData(order) || order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected
+  if (isReviewData(order) || order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected || staleCashRelease(order)
     || paymentSettled(order.payments?.initial)) return 0;
   return order.payments?.initial?.amountMinor || 0;
 }
