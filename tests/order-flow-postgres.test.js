@@ -1015,6 +1015,22 @@ test('one flow counter cash needs an enabled Express printer and preserves the o
   assert.equal(store.orders[0].expressOrder.payBy, deal.expiresAt);
 });
 
+for (const [name, valueMinor, coversOrderTotal, methods] of [['only the fee', 100, false, ['cash', 'qr']], ['part of the shop price', 900, true, ['qr']]]) {
+  test('one flow payment choices when a voucher pays ' + name + ' of an Express pickup', { skip }, async t => {
+    const { call, db, add } = await setup(t, paymentSetup);
+    await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+    await addFlowVoucher(db, 'EXPRESSCASH', valueMinor, null, { coversOrderTotal });
+    const { path } = await agreedJob(call, { ...documentJob, mode: 'now' });
+    const store = await loadStore(db);
+    store.shopMoneyEvents = [{ id: 'policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+    const { body } = await routeOrderFlow({ store, req: { method: 'POST', headers: { 'idempotency-key': 'quote' } },
+      url: new URL(path + '/quote', 'http://test'), now: () => AT, user: actors.client, id: createId, audit,
+      readBody: async () => ({ expectedVersion: 2, fulfillmentMode: 'pickup' }) });
+    assert.deepEqual(body.payment.methods, methods);
+    assert.doesNotMatch(JSON.stringify(body), /voucherSupplierMinor/);
+  });
+}
+
 async function publishRush(call, db, tier) {
   const current = async () => (await loadStore(db)).catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId);
   const item = await current();
@@ -1705,12 +1721,12 @@ for (const [kind, input, expiresAt] of [
   assert.equal(original.orders.length, 0);
 });
 
-async function addFlowVoucher(db, code, valueMinor, endsAt = null) {
+async function addFlowVoucher(db, code, valueMinor, endsAt = null, terms = {}) {
   const { issueVoucher } = await import('../src/vouchers.js');
   return db.transaction(async () => {
     const store = await loadStore(db);
     const campaign = { id: code, code, name: code, purpose: 'manual', mode: 'assigned', status: 'active',
-      valueMinor, totalLimit: 10, perAccountLimit: 1, validityDays: endsAt ? null : 7, endsAt, createdAt: AT, updatedAt: AT };
+      valueMinor, totalLimit: 10, perAccountLimit: 1, validityDays: endsAt ? null : 7, endsAt, createdAt: AT, updatedAt: AT, ...terms };
     store.voucherCampaigns.push(campaign);
     const { voucher } = issueVoucher(store, campaign, 'client', { id: createId, at: AT });
     await saveStore(db, store);

@@ -149,7 +149,9 @@ Existing single-order initial-payment confirmation and basket confirmation consu
 
 `409 voucher_expired_or_unavailable` leaves the submitted payment unconfirmed and the accepted money snapshot unchanged. Operations must reconcile any externally transferred funds before cancelling/recreating checkout; the API never silently confirms an underpayment, increases an immutable price, or treats a voucher as cash. Rejection does not renew the reservation. Final installment confirmation does not redeem a second time.
 
-An unpaid cancellation releases the reservation. If `cancelledBy` is the owning client, the voucher is forfeited (Used); otherwise it becomes available until its original expiry. Once cash has been confirmed, the existing refund workflow owns reconciliation.
+Express cash at pickup uses the voucher when the client chooses cash. A later confirmation of the same order (the handover, or a payment to a replacement shop) accepts that use and records nothing new. A voucher used by another order, expired before it was used, or given back is still refused with `409 voucher_expired_or_unavailable`.
+
+An unpaid cancellation releases the reservation. If `cancelledBy` is the owning client, the voucher is forfeited (Used); otherwise it becomes available until its original expiry. When Express cash at pickup was chosen but never paid, a staff cancellation, or the client's refund choice after a shop or GRIDGO failure, restores the used voucher until its original expiry. Once cash has been confirmed, the existing refund workflow owns reconciliation.
 
 For a voucher order, staff `POST /refund-requests/:id/settle` additionally requires `clientCaused: true|false`. This is snapshotted in the settlement with the existing audited reason; clients cannot decide fault. Refund calculation returns only verified client cash allocations, never the funded voucher value. Voucher delivery funding covers its portion of the preserved rider obligation instead of reducing rider pay.
 

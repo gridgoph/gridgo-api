@@ -746,7 +746,8 @@ and Operations.
 
 With `cashReceived: true` the hand-over does exactly what the accept-first
 counter-code hand-over does: the payment is confirmed
-(`confirmationSource: "counter_cash"`), a reserved voucher is used, and the
+(`confirmationSource: "counter_cash"`), a voucher that is still only reserved is used
+(choosing cash normally used it already), and the
 shop's counter debt for GRIDGO's fee is recorded once in
 [Shop money](SHOP_MONEY_API.md). No second cash field or record exists.
 
@@ -2812,10 +2813,18 @@ The client pays with `POST /orders/:id/express/pay`:
   shop's counter-cash policy. It also needs pickup, an individual client, a total
   under the cash limit, and a shop that is not a home printer. Otherwise the reason
   is one of `cash_disabled`, `shop_cash_disabled`, `cash_pickup_only`,
-  `cash_individual_only`, `cash_limit_exceeded` or `home_printer_qr_only`, and QR
-  is the only choice. Choosing cash lets the shop start at once
-  (`paymentRelease.kind = "cash_at_pickup"`, state `payment_authorized`) and
-  uses a reserved voucher.
+  `cash_individual_only`, `cash_limit_exceeded`, `home_printer_qr_only` or
+  `voucher_qr_only`, and QR is the only choice. Choosing cash lets the shop start at
+  once (`paymentRelease.kind = "cash_at_pickup"`, state `payment_authorized`) and
+  uses a reserved voucher. The voucher is used once per order: the handover, or the
+  payment to a replacement shop, does not use it again.
+  - `voucher_qr_only`: the voucher pays part of the shop's own price
+    (`voucherSupplierMinor` above 0). The client's cash would not cover that price and
+    GRIDGO cannot pay the shop the rest. Vouchers that reduce only the GRIDGO fee keep
+    cash. A Pay window saved earlier is shown and enforced the same way. An order that
+    already chose cash cannot be handed over: pickup returns
+    `409 express_voucher_cash_unavailable` before any cash or PIN step. The shop cancels
+    it (`shop-cancel`), the client closes the unpaid order, and the voucher returns.
 - `{ "method": "qr_ph", "reference": "…", "proofFileId": "…" }`. The GRIDGO QR
   receipt, uploaded as a `payment_proof` file. With confirmation `manual`:
   - A total **at or under PHP 300** releases the shop when the receipt is sent

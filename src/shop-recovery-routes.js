@@ -4,6 +4,7 @@ import { actorUserId } from './shop-team.js';
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { publicRecovery, releasedReceiptRejected } from './shop-recovery-projection.js';
+import { restoreVoucherForRefund } from './vouchers.js';
 import { recordShopFailure, recoveryHeld, paidShopShare, findReplacementShop, rankedReplacements, startShopAcceptance, notifyRecovery, CANCELLABLE_SHOP_STATES } from './shop-recovery.js';
 import { routeRefunds, changeDestination } from './refunds.js';
 import { refundHold, refundSettlementFor, sumMinor, collectedRefundComponents, noCashVoucherRemedy, productionStarted, ACTIVE_REFUND_STATUSES } from './refund-policy.js';
@@ -139,6 +140,12 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
         order.cancellationReason = 'Client declined replacement; no collected funds.';
         for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'cancelled'; job.updatedAt = at; }
         recordRecoveryRefundChoice(order, null);
+        // Nothing was paid, yet cash at pickup already used the voucher. The client did not cause a
+        // shop or GRIDGO failure, so an unexpired voucher returns.
+        const fault = recovery.fault || recoveryFault(recovery.kind);
+        if (fault !== 'client' && order.expressOrder?.paymentRelease?.method === 'cash_at_pickup') {
+          restoreVoucherForRefund(store, order, { id, at, actorId: user.id, clientCaused: false, reason: order.cancellationReason });
+        }
       } else {
         const response = await routeRefunds({ req, url: new URL(`/orders/${order.id}/refund-requests`, url), store, user,
           readBody: async () => ({ kind: 'cancellation', reason: 'Original shop could not fulfil the order; client chose a full refund.',

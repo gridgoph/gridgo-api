@@ -8388,7 +8388,13 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order.cancelledAt = now();
         order.cancelledBy = user.id;
         // A staff cancel never forfeits the client's voucher, even when the same person is the client.
-        if (isOps(user)) releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
+        if (isOps(user)) {
+          releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
+          // Cash at pickup used the voucher when it was chosen, but no cash was paid: give it back too.
+          if (order.expressOrder?.paymentRelease?.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
+            restoreVoucherForRefund(store, order, { id, at: order.cancelledAt, actorId: user.id, clientCaused: false, reason });
+          }
+        }
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }

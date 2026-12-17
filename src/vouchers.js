@@ -94,10 +94,20 @@ export function reserveVoucher(store, voucher, cart, { id, at, orderIds = [], am
   Object.assign(reservation.data, { orderIds, amountMinor });
   return reservation;
 }
+/** These exact orders already used their own voucher, and no refund decision or return has touched it since. */
+function usedByTheseOrders(store, orders, discounted) {
+  const redemption = store.voucherRedemptions.find(r => r.status === 'consumed' && r.data.orderIds?.length === orders.length
+    && orders.every(o => r.data.orderIds.includes(o.id)));
+  return Boolean(redemption && !redemption.data.refundDecisions && discounted.every(o => o.voucher.id === redemption.voucherId)
+    && store.vouchers.find(v => v.id === redemption.voucherId)?.status === 'used');
+}
 export function confirmVoucher(store, orders, { id, at, actorId }) {
   initVouchers(store);
   const discounted = orders.filter(o => o.voucher);
   if (!discounted.length) return;
+  // Express cash at pickup uses the voucher when the client chooses cash. The hand-over, or the
+  // payment to a replacement shop, confirms the same order later and must not use it again.
+  if (!orders.some(o => o.state === 'cancelled') && usedByTheseOrders(store, orders, discounted)) return;
   const reservation = store.voucherReservations.find(r => r.data.orderIds?.includes(discounted[0].id));
   const voucher = store.vouchers.find(v => v.id === reservation?.voucherId);
   if (!voucher || voucher.status !== 'available' || reservation.status !== 'reserved'

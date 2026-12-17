@@ -24,7 +24,7 @@ import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
-  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst, voucherPaysShop } from './express-checkout-rules.js';
 import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
@@ -624,7 +624,7 @@ function pay(store, user, order, body, ctx) {
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
     // A replacement for a rejected receipt is another receipt: never cash that would release the shop.
-    if (resubmit || e.receiptReviewRequired || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    if (resubmit || e.receiptReviewRequired || voucherPaysShop(order) || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     // Nothing has been handed over yet, so a stale amount is simply refused.
     if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';
@@ -741,6 +741,9 @@ export function acceptFirstPickupPayment(order, body) {
   if (release.receiptRejected) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
     assertReviewMoneyAllowed(order);
+    // Chosen before cash was closed for these vouchers: the client's cash would not cover the shop's price.
+    if (voucherPaysShop(order)) fail(409, 'express_voucher_cash_unavailable',
+      'This voucher pays part of the printing, so this order cannot be paid in cash. Do not take cash or hand it over. Contact GRIDGO.');
     if (body.cashReceived !== true) fail(409, 'express_cash_confirmation_required');
     return 'cash';
   }
