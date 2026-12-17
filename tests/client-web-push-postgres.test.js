@@ -98,6 +98,25 @@ test('a suspended, removed or former client’s browser hears nothing', () => {
   }
 });
 
+test('a group notice opens alerts; no other client notice carries an order its reader cannot open', async () => {
+  const store = people();
+  const member = { ...website, userId: 'other' };
+  const group = notice({ userId: 'other', type: 'group_updates', appRole: 'client', groupId: 'group', orderId: 'order' });
+  assert.equal(deviceAcceptsNotification(store, member, group, AT), true, 'a member hears about the host’s order');
+  let url;
+  const delivery = createWebPushDelivery({ vapid, sendNotification: async (_sub, payload) => { url = JSON.parse(payload).url; } });
+  for (const [device, row] of [[member, group], [website, { ...group, userId: 'client' }]]) {
+    await delivery.send(pushMessageFor(row, {}, { at: AT }), [device]);
+    assert.equal(url, '/alerts', row.userId);
+  }
+  for (const type of ['order_in_production', 'order_payment_rejected', 'client_shop_chat_message', 'delivery_message', 'order_call_missed',
+    'express_knock_answer', 'order_flow_update', 'voucher_issued', 'invite_friend_rewarded', 'announcement']) {
+    for (const appRole of ['client', undefined]) {
+      assert.equal(deviceAcceptsNotification(store, member, notice({ userId: 'other', type, appRole, orderId: 'order' }), AT), false, type);
+    }
+  }
+});
+
 test('client browser payloads use private words and real website paths', async () => {
   const sent = [];
   const delivery = createWebPushDelivery({ vapid, sendNotification: async (_sub, payload, options) => { sent.push({ ...JSON.parse(payload), ttl: options.TTL }); } });
@@ -109,6 +128,7 @@ test('client browser payloads use private words and real website paths', async (
   assert.deepEqual([order.title, order.body, order.url, order.ttl], ['GRIDGO update', 'Open GRIDGO for the latest update.', '/order/order/details', 3600]);
   assert.deepEqual(Object.keys(order.data).sort(), ['at', 'notificationId', 'orderId', 'type']);
   assert.equal((await send({ type: 'order_in_production', appRole: 'client', orderId: '//evil.test/?x' })).url, '/order/%2F%2Fevil.test%2F%3Fx/details');
+  for (const orderId of ['.', '..']) assert.equal((await send({ type: 'order_in_production', orderId })).url, '/alerts');
   const knock = await send({ type: 'express_knock_answer', title: 'Santos Prints can take it', body: '' });
   assert.deepEqual([knock.title, knock.body, knock.url], ['GRIDGO update', 'Open GRIDGO for the latest update.', '/alerts']);
   const review = await send({ type: 'express_knock_answer', title: 'Santos Prints can take it', body: '', reviewData: true });
@@ -124,7 +144,11 @@ test('client browser payloads use private words and real website paths', async (
 
 async function database(t) {
   const db = createDatabase({ DATABASE_URL });
-  t.after(() => db.close());
+  // Other suites drain the whole queue, so leave none of ours behind.
+  t.after(async () => {
+    await db.query('TRUNCATE notification_push_outbox, web_push_subscriptions');
+    await db.close();
+  });
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   await db.transaction(() => saveStore(db, people()));
   return db;
@@ -229,6 +253,19 @@ test('HTTP: the selected membership decides the browser role; sign-out and accou
     assert.equal((await subscribe(person, 'refused', options)).status, 403, `${person} as ${role}`);
   }
   assert.equal((await subscribe(null, 'refused', CLIENT_HEADERS)).status, 401);
+
+  // A shop member working in a rider or staff workspace cannot register there, but can turn alerts off.
+  await db.query("INSERT INTO user_role_memberships(user_id, role, created_at) VALUES ('rider','supplier',now()),('ops','supplier',now()),('ops','client',now()),('admin','supplier',now())");
+  for (const [person, role] of [['rider', 'rider'], ['ops', 'ops_admin'], ['admin', 'super_admin']]) {
+    const options = { headers: { 'x-gridgo-role': role } };
+    assert.equal((await api(person, 'GET', '/web-push/public-key', null, options)).status, 403, role);
+    assert.equal((await subscribe(person, 'refused', options)).status, 403, role);
+    for (const off of [['/web-push/unsubscribe', 'endpoint'], ['/auth/logout', 'webPushEndpoint']]) {
+      assert.deepEqual(await subscribe(person, 'dual', SHOP_HEADERS), ok);
+      assert.equal((await post(person, off[0], { [off[1]]: 'https://web.push.apple.com/dual' }, options)).status, 200, `${role} ${off[0]}`);
+      assert.ok(!(await rows(db)).some(row => row.name === 'dual'), `${role} ${off[0]}`);
+    }
+  }
 
   const names = async () => (await rows(db)).map(row => row.name);
   const endpoint = name => `https://web.push.apple.com/${name}`;

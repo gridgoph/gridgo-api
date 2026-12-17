@@ -20,7 +20,11 @@ choose the role or the person.
 | `X-GRIDGO-Role: supplier`, or no header, caller has shop access | `supplier` |
 | `X-GRIDGO-Role: client` without a `client` membership | `403 forbidden` |
 | No header, caller has no shop access (clients included) | `403 forbidden` |
-| Rider or staff without shop access | `403 forbidden` |
+| `X-GRIDGO-Role` of a rider or staff role, even when the caller also has shop or client access | `403 forbidden` |
+
+The last row covers the public key and subscribe. Unsubscribe and `/auth/logout`
+keep working from any workspace for a caller with shop access, because the
+dashboard also signs out from its staff workspaces.
 
 The client website must therefore send `X-GRIDGO-Role: client` on all three
 routes. A person who is both a shop and a client gets only shop notices in the
@@ -158,7 +162,7 @@ Payload for the website service worker:
 | --- | --- |
 | `title`, `body` | Fixed private words, except announcements and season notices, which carry their public text. Never a name, address, price or file name. A knock answer names the shop on a phone; a browser shows `GRIDGO update`. |
 | `data` | The same allowlist: `notificationId`, `type`, `orderId` when there is one, `at` |
-| `url` | `/order/<encoded orderId>/details` when there is an `orderId`, otherwise `/alerts` |
+| `url` | `/order/<encoded orderId>/details` when there is an `orderId`, otherwise `/alerts`. Always `/alerts` for a `group_` type, even with an `orderId`: only the host may open the group's order. |
 | `tag` | Not sent for client notices. Use `data.notificationId` as the tag. |
 
 There is no image. The service worker should call `showNotification` with `title`

@@ -74,6 +74,11 @@ export async function removeClientWebSubscriptions(database, userId) {
  */
 export async function routeWebPush({ database, store, user, role, method, pathname, body, userAgent, delivery }) {
   if (!user) return { status: 401, body: { error: 'unauthorized' } };
+  // Only a shop or client workspace may register. Turning alerts off works from
+  // any workspace, because the dashboard signs out of staff ones too.
+  if (role && !['client', 'supplier'].includes(role) && pathname !== '/web-push/unsubscribe') {
+    return { status: 403, body: { error: 'forbidden' } };
+  }
   const appRole = role === 'client' ? 'client' : 'supplier';
   if (!(appRole === 'client' ? hasRole(store, user.id, 'client') : hasSupplierAppAccess(store, user.id))) {
     return { status: 403, body: { error: 'forbidden' } };
@@ -107,9 +112,11 @@ export async function routeWebPush({ database, store, user, role, method, pathna
 }
 
 /** The page a click opens, from allowlisted data only, never an input URL. */
-function clickPath(appRole, orderId) {
-  const order = orderId ? encodeURIComponent(orderId) : null;
-  // gridgo-client-web routes: `order/:id/details` and `alerts`.
+function clickPath(appRole, { orderId, type } = {}) {
+  const order = orderId && !/^\.\.?$/.test(orderId) ? encodeURIComponent(orderId) : null;
+  // gridgo-client-web routes: `order/:id/details` and `alerts`. A group notice
+  // reaches members who may not open the host's order (notificationVisible).
+  if (appRole === 'client' && type?.startsWith('group_')) return '/alerts';
   if (appRole === 'client') return order ? `/order/${order}/details` : '/alerts';
   return order ? `/supplier/jobs/${order}` : '/supplier';
 }
@@ -131,7 +138,7 @@ export function createWebPushDelivery({ vapid = null, sendNotification = webpush
       if (!vapid || !validSubscription(subscription)) return [{ ok: false, code: 'web_push_configuration_invalid' }];
       const client = subscription.appRole === 'client';
       const message = client ? clientBrowserMessage(source) : source;
-      const url = clickPath(subscription.appRole, message.data?.orderId);
+      const url = clickPath(subscription.appRole, message.data);
       // As on the client's phone, a ringing call is delivered now or never.
       const ttl = client && message.transient ? 0
         : Number.isFinite(message.ttlSeconds) ? Math.min(3600, message.ttlSeconds) : 3600;
