@@ -105,9 +105,11 @@ export function confirmVoucher(store, orders, { id, at, actorId }) {
   initVouchers(store);
   const discounted = orders.filter(o => o.voucher);
   if (!discounted.length) return;
-  // Express cash at pickup uses the voucher when the client chooses cash. The hand-over, or the
-  // payment to a replacement shop, confirms the same order later and must not use it again.
-  if (!orders.some(o => o.state === 'cancelled') && usedByTheseOrders(store, orders, discounted)) return;
+  // Accept-first Express cash at pickup uses the voucher when the client chooses cash, before any
+  // payment. The hand-over, or the payment to a replacement shop, confirms the same order later and
+  // must not use it again. Every other order uses its voucher with the payment, so a repeat is refused.
+  if (orders.every(o => o.expressOrder?.acceptFlow === 2 && o.state !== 'cancelled')
+    && usedByTheseOrders(store, orders, discounted)) return;
   const reservation = store.voucherReservations.find(r => r.data.orderIds?.includes(discounted[0].id));
   const voucher = store.vouchers.find(v => v.id === reservation?.voucherId);
   if (!voucher || voucher.status !== 'available' || reservation.status !== 'reserved'

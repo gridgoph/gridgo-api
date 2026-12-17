@@ -22,7 +22,7 @@ test.after(async () => {
 });
 
 /** One accept-first pickup order with a reserved voucher, at a shop that takes counter cash. */
-async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, weekly = false, replacement = false } = {}) {
+async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, weekly = false, replacement = false, pin = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -65,7 +65,8 @@ async function placeOrder(t, { voucherMinor = 500, coversOrderTotal = false, wee
   const draft = check(await call('/express/drafts', { acceptFirst: true, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
     files: [{ fileId: 'vc_art', copies: 1, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }] }), 201);
   check(await call(`/me/carts/${draft.cartId}/voucher`, { voucherId }), 200);
-  const placed = check(await call(`/me/carts/${draft.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.confirmation }), 201);
+  const placed = check(await call(`/me/carts/${draft.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.confirmation,
+    ...(pin ? { expressPickupPin: 'on_my_way' } : {}) }), 201);
   await db.transaction(() => saveStore(db, store));
   const orderId = placed.order.id;
   const state = async () => {
@@ -135,6 +136,17 @@ test('a voucher order paid in cash at pickup is handed over and uses its voucher
   assert.deepEqual(both.map(row => row.status), [200, 200]);
   check(await pickup(o.api, o), 200);
   assertHandedOver(await o.state());
+});
+
+test('a voucher order paid in cash is handed over with the pickup PIN', { skip }, async t => {
+  const o = await chooseCash(t, { pin: true });
+  check(await ready(o.api, o), 200);
+  check(await o.api('client', 'POST', `${o.path}/express/on-my-way`, {}), 200);
+  const { code } = (await o.state()).order.expressOrder.pickupPin;
+  check(await o.api('supplier', 'POST', `${o.path}/express/pickup`, { code, cashReceived: true }), 200);
+  const s = await o.state();
+  assertHandedOver(s);
+  assert.deepEqual([s.order.expressOrder.pickupHandover.method, s.order.expressOrder.pickupHandover.cashReceived], ['pickup_pin', true]);
 });
 
 test('a stuck order is handed over after its voucher has expired, because it was used in time', { skip }, async t => {
