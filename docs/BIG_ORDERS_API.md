@@ -96,8 +96,9 @@ All routes require an `ops_admin` or `super_admin` membership (`401` / `403` oth
 return `Cache-Control: private, no-store`. None of these actions alter order money,
 payments, payout stages, payout holds, or refunds.
 
-With [category orders](ORDER_FLOW_API.md) enabled, the queue also includes
-pre-checkout requests. Use their `requestId` in place of `orderId` (null until
+With [category orders](ORDER_FLOW_API.md) or the
+[one order flow](ONE_ORDER_FLOW_API.md#admin-intake-switches) enabled, the
+queue also includes pre-checkout requests. Use their `requestId` in place of `orderId` (null until
 checkout) for detail, assignment, notes and status. The deal uses
 `requestVersion` separately from the queue version. Checkout transfers the same
 entry and staff history to the new order.

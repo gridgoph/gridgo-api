@@ -13,7 +13,7 @@
  * Express can use the limits independently of that switch.
  */
 import { orderFlowStatus } from "./order-flow-status.js";
-import { bigOrdersEnabled } from "./big-orders-settings.js";
+import { adminRequestsOnly, bigOrdersEnabled } from "./big-orders-settings.js";
 import { liveCategoryCode, serviceProjection } from "./add-products.js";
 import { assertExpectedVersion } from "./supplier-catalog.js";
 import { identityHasMembership } from "./authorization-context.js";
@@ -257,7 +257,7 @@ export function newBigOrder(triggers, at) {
 // They have no order (or order FK in audit/inbox) until commercial checkout.
 function queueEntries(store, at) {
   const entries = (store.orders || []).filter(o => o.bigOrder);
-  if (store.settings.newOrderFlow?.enabled !== true) return entries;
+  if (store.settings.newOrderFlow?.enabled !== true && !adminRequestsOnly(store.settings)) return entries;
   return entries.concat((store.orderFlowRequests || []).filter(r => r.bigOrder && !r.orderId && !r.replacedBy)
     .map(r => ({ id: r.id, request: r, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId,
       fulfillmentMode: r.selection ? (r.selection.addressId ? "delivery" : "pickup") : null,
