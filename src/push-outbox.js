@@ -1,11 +1,15 @@
+import { productShownSoon, waitingCapacity } from './clients-waiting.js';
+import { expressKnockCopy } from './express-knock-copy.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
-import { expressAvailability, shopOpenForExpress } from './shop-availability.js';
+import { releaseSwitch } from './release-switches.js';
+import { expressAvailability, nightPingsMuted, shopOpenForExpress } from './shop-availability.js';
 import { playBelowTargetSql } from './play-optin.js';
 import { knownPlayInstallSql } from './play-install.js';
 import { listWebSubscriptions } from "./web-push.js";
 import { seasonPushAllowed } from "./season-windows.js";
-import { notificationVisible } from "./notifications.js";
-import { installChannelOf, pushMessageFor } from "./push.js";
+import { activeShopMemberIds, notificationVisible } from "./notifications.js";
+import { supplierCanWork } from "./supplier-verification.js";
+import { acceptsExpressKnock, installChannelOf, pushMessageFor } from "./push.js";
 import { releaseDeviceDecision } from "./release-channels.js";
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 export function retryAt(attempts, at) {
@@ -17,7 +21,20 @@ export function outboxVerdict(row, results, at) {
   if (results.some((r) => r.prune)) return "suppressed";
   return row.attempts >= 8 ? "failed" : "pending";
 }
+function liveKnocks(store, notification, at) {
+  const shopId = notification.shopId || notification.userId;
+  const ids = new Set(notification.knockIds || [notification.knockId]);
+  return (store.expressKnocks || []).filter(k => k.supplierId === shopId && ids.has(k.id)
+    && k.status === 'waiting' && Date.parse(k.expiresAt) > Date.parse(at)
+    && (!k.facts || !productShownSoon(store, k.facts.productType)));
+}
+
 export function deviceAcceptsNotification(store, device, notification, at) {
+  if (notification.type === 'clients_waiting_recap') {
+    const profile = store.supplierProfiles?.find(p => p.userId === notification.shopId);
+    if (!releaseSwitch(store.settings, 'clientsWaiting').enabled || !profile || profile.availability?.printerDemandPings === false
+      || !supplierCanWork(store, notification.shopId) || Date.parse(notification.expiresAt) <= Date.parse(at || new Date().toISOString())) return false;
+  }
   if (notification.type === 'printer_demand') {
     const instant = at || new Date().toISOString(), shopId = notification.shopId || notification.userId;
     const profile = store.supplierProfiles?.find(p => p.userId === shopId);
@@ -29,7 +46,29 @@ export function deviceAcceptsNotification(store, device, notification, at) {
       || (!modern&&current?.nightWindow?.night !== notification.night) || Date.parse(notification.expiresAt) <= Date.parse(instant)
       || (members.length && !members.some(m => m.userId === notification.userId && m.role === 'owner' && m.status === 'active'))) return false;
     // Clients waiting (version 3) is for a closed shop: once it opens, the push is moot.
-    if (notification.demandVersion === 3 && shopOpenForExpress(profile, store.settings, instant)) return false;
+    if (notification.demandVersion === 3 && (!releaseSwitch(store.settings, 'clientsWaiting').enabled
+      || shopOpenForExpress(profile, store.settings, instant) || nightPingsMuted(profile, instant))) return false;
+    if (store.waitingMarket && notification.demandVersion === 3 && notification.demandProducts?.length) {
+      const fits = waitingCapacity(store.waitingMarket, instant);
+      if (!notification.demandProducts.every(product => fits(profile, product))) return false;
+      const count = store.waitingCounts?.get(notification.id);
+      if (store.waitingCounts && (!count || count.total !== notification.demandCount
+        || Date.parse(count.first_expiry) <= Date.parse(instant))) return false;
+    }
+  }
+  if (notification.type === 'express_knock') {
+    // A capable phone enables Knock. The website already supports answering.
+    if (!releaseSwitch(store.settings, 'knock').enabled || (!device.endpoint && !acceptsExpressKnock(device))) return false;
+    const instant = at || new Date().toISOString();
+    const instantMs = Date.parse(instant);
+    const shopId = notification.shopId || notification.userId;
+    if (!Number.isFinite(Date.parse(notification.expiresAt)) || Date.parse(notification.expiresAt) <= instantMs) return false;
+    if (!liveKnocks(store, notification, instant).length) return false;
+    const person = (store.users || []).find(u => u.id === notification.userId);
+    if ((person?.accountStatus ?? 'active') !== 'active'
+      || !supplierCanWork(store, shopId)
+      || !activeShopMemberIds(store, shopId).includes(notification.userId)
+      || (store.shopTeamMemberSettings || []).some(m => m.shopId === shopId && m.userId === notification.userId && m.jobAlerts === false)) return false;
   }
   if (notification.type === 'shop_express_offer') {
     const order = store.orders?.find(order => order.id === notification.orderId);
@@ -51,7 +90,7 @@ export function deviceAcceptsNotification(store, device, notification, at) {
   if (notification.type === "dispatch_available"
       && (!availableDispatch((store.orders || []).find(order => order.id === notification.orderId), store)
         || !riderOfferVisible((store.orders || []).find(order => order.id === notification.orderId), notification.userId, at || new Date().toISOString()))) return false;
-  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at)) return false;
+  if (notification.type === "season_window" && !seasonPushAllowed(store, device, notification, at || undefined)) return false;
   // A Play or TestFlight install must not hear about an APK before its store has it, and vice versa.
   // Within a store, the release fan-out decided each device (src/release-channels.js).
   if (notification.releaseChannel) {
@@ -89,6 +128,7 @@ export async function enqueueNotificationPushes(
   database,
   store,
   notifications,
+  at = undefined,
 ) {
   let queued = 0;
   const webSubscriptions = notifications.length ? await listWebSubscriptions(database, { userIds: [...new Set(notifications.map(row => row.userId))] }) : [];
@@ -100,22 +140,27 @@ export async function enqueueNotificationPushes(
     if (!devicesByUser.has(device.userId)) devicesByUser.set(device.userId, []);
     devicesByUser.get(device.userId).push(device);
   }
+  // Batch outbox writes without changing notification or destination order.
+  const targets = [];
   for (const n of notifications) {
     if (n.push === false || !notificationVisible(store, n, n.userId)) continue;
     for (const d of webSubscriptions)
-      if (deviceAcceptsNotification(store, d, n))
-        queued += (await database.query(
-          `INSERT INTO notification_push_outbox(notification_id,web_subscription_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-          [n.id, d.id, n.userId],
-        ))?.rowCount || 0;
+      if (d.userId === n.userId && deviceAcceptsNotification(store, d, n, at)) targets.push([n.id, d.id, n.userId, true]);
     for (const d of devicesByUser.get(n.userId) || [])
-      if (deviceAcceptsNotification(store, d, n))
-        queued += (
-          await database.query(
-            `INSERT INTO notification_push_outbox(notification_id,device_id,user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-            [n.id, d.id, n.userId],
-          )
-        )?.rowCount || 0;
+      if (deviceAcceptsNotification(store, d, n, at)) targets.push([n.id, d.id, n.userId, false]);
+  }
+  for (let i = 0; i < targets.length; i += 256) {
+    const values = [];
+    const tuples = targets.slice(i, i + 256).map(([notificationId, destinationId, userId, web]) => {
+      const start = values.length + 1;
+      values.push(notificationId, destinationId, userId);
+      const destination = web ? `NULL,$${start + 1}` : `$${start + 1},NULL`;
+      return `($${start},${destination},$${start + 2})`;
+    });
+    queued += (await database.query(
+      `INSERT INTO notification_push_outbox(notification_id,device_id,web_subscription_id,user_id)
+       VALUES ${tuples.join(',')} ON CONFLICT DO NOTHING`, values,
+    ))?.rowCount || 0;
   }
   return queued;
 }
@@ -135,6 +180,14 @@ export async function enqueueNotificationPushes(
  * inbox row itself stays immutable.
  */
 export function pushedNotification(store, n, deliveryAt) {
+  if (n.type === 'express_knock' && n.knockCount > 1) {
+    const waiting = liveKnocks(store, n, deliveryAt);
+    // A group has no single knockId in the inbox. Keep its list routing
+    // and omit single-job actions even if just one client still waits.
+    if (waiting.length && waiting.length < n.knockCount) return {
+      ...n, ...expressKnockCopy(waiting), expiresAt: waiting.map(k => k.expiresAt).sort().at(-1),
+    };
+  }
   if (n.type === 'printer_demand'&&!(n.demandVersion>=2)) {
     const profile = store.supplierProfiles.find(p => p.userId === (n.shopId || n.userId));
     const { nightWindow } = expressAvailability(profile, store.settings, deliveryAt);
@@ -154,7 +207,7 @@ export function createOutboxWorker({
   database,
   loadStore,
   delivery,
-  webDelivery,
+  webDelivery = null,
   clock = () => Date.now(),
 }) {
   let busy = false;

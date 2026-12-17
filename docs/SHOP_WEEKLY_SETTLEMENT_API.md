@@ -56,19 +56,18 @@ changed keeps the explicit value it already holds (for example
 new one. No migration rewrites a stored value. `knockWaitMinutes` and
 `knocksPerClientPerDay` are read by no route yet; the Knock release reads them.
 
-### Knock, Clients waiting and shop profile switches
+### Knock, Clients waiting, shop profile and closed-shop price switches
 
-`GET /settings` carries three release switches, the same for shops and clients:
-`knock: {enabled}`, `clientsWaiting: {enabled}` and `shopProfile: {enabled}`
-(`src/release-switches.js`). Each defaults `false`, and absent on an older
-database means `false`; the projection always sends all three. Super Admin
-writes them through the versioned, reason-required `PATCH /settings`; a partial
-object keeps the stored value, Operations gets `403`, and anything but
-`{enabled: <boolean>}` is `400 invalid_knock_settings`,
-`invalid_clients_waiting_settings` or `invalid_shop_profile_settings`. The
-change is recorded in the usual `settings.operational_update` audit row with
-`previous` and `current`. Nothing reads the switches yet: no route, push or
-behaviour depends on them in this release.
+`GET /settings` carries four release switches, the same for shops and clients:
+`knock: {enabled}`, `clientsWaiting: {enabled}`, `shopProfile: {enabled}` and
+`closedShopPrice: {enabled}` (`src/release-switches.js`). Each defaults `false`,
+and absent on an older database means `false`; the projection always sends all
+four. Super Admin writes them through the versioned, reason-required `PATCH
+/settings`; a partial object keeps the stored value, Operations gets `403`, and
+anything but `{enabled: <boolean>}` is `400 invalid_knock_settings`,
+`invalid_clients_waiting_settings`, `invalid_shop_profile_settings` or
+`invalid_closed_shop_price_settings`. The change is recorded in the usual
+`settings.operational_update` audit row with `previous` and `current`.
 
 ## Settlement
 
@@ -159,6 +158,8 @@ midnight expiry; legacy night-window notifications retain their original expiry
 rules. Notifications offer availability choices, never reserve jobs or promise
 ranking priority.
 
+With `clientsWaiting` off, a request containing `job` is a silent acknowledgement for an authenticated client.
+Only legacy bodies without `job` use the ping above.
 With the `clientsWaiting` release switch on, demand carries the client's job
 facts and the alert becomes the counted Clients waiting push to closed shops:
 [Express API](EXPRESS_API.md#clients-waiting). It spends the same daily budget.

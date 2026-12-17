@@ -61,7 +61,7 @@ test('HTTP profiles, staff directory/filter, dashboard, settings gates and walle
   const reward = submitted.body.survey.reward;
   assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.reward.id, reward.id);
   const account = await api('client', 'GET', '/me');
-  assert.equal(account.body.user.foundingTester.label, 'Founding Tester');
+  assert.equal(account.body.user.foundingTester.label, 'Founding User');
   assert.match(account.headers.get('cache-control'), /private, no-store/);
   const detail = await api('ops', 'GET', '/users/client');
   assert.match(detail.headers.get('cache-control'), /private, no-store/);
@@ -83,7 +83,7 @@ test('HTTP profiles, staff directory/filter, dashboard, settings gates and walle
   assert.equal((await api('admin', 'PATCH', '/settings', { ...patch, foundingTesterLaunchAt: 'invalid' })).status, 400);
   assert.equal((await api('admin', 'PATCH', '/settings', patch)).status, 200);
   assert.equal((await api('other', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.eligible, false);
-  assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.label, 'Founding Tester');
+  assert.equal((await api('client', 'GET', '/auth/me/client')).body.clientProfile.foundingTester.label, 'Founding User');
   assert.equal((await api('admin', 'POST', `/admin/voucher-campaigns/${reward.campaignId}/issue`, { emails: ['other@example.invalid'] })).status, 409);
   const stored = await loadStore(db);
   assert.equal(stored.vouchers.length, 1);
@@ -141,7 +141,7 @@ test('reminder markers survive reload and prohibit repeats; lifecycle queues inb
 });
 
 
-test('a recorded shop failure opens the existing HTTP survey and awards without a handover', { skip: !DB }, async t => {
+test('a recorded shop failure suppresses surveys on both client reads and submission', { skip: !DB }, async t => {
   const db = createDatabase({ DATABASE_URL: DB }); t.after(() => db.close()); const at = await setup(db);
   await db.transaction(async () => {
     const store = await loadStore(db), order = store.orders[0];
@@ -151,11 +151,12 @@ test('a recorded shop failure opens the existing HTTP survey and awards without 
   });
   const api = await apiForTest(t);
   const before = await api('client', 'GET', '/orders/order/survey');
-  assert.equal(before.status, 200); assert.equal(before.body.survey.status, 'open');
+  assert.equal(before.status, 200); assert.equal(before.body.survey, null);
+  assert.deepEqual((await api('client', 'GET', '/me/surveys')).body.surveys, []);
   const response = await api('client', 'POST', '/orders/order/survey', answers);
-  assert.equal(response.status, 200, JSON.stringify(response.body));
-  assert.equal(response.body.survey.reward.valueMinor, 1500);
+  assert.equal(response.status, 409);
+  assert.equal(response.body.error, 'survey_closed');
   const store = await loadStore(db);
-  assert.equal(store.orders[0].state, 'production'); assert.equal(store.orders[0].issueWindowOpenedAt, undefined);
-  assert.equal(store.foundingTesters.find(f => f.clientId === 'client').rewardVoucherId, response.body.survey.reward.id);
+  assert.equal(store.notifications.some(n => n.type === 'order_survey_available'), false);
+  assert.equal(store.orderSurveys.length, 0);
 });

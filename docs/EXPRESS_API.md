@@ -100,32 +100,28 @@ it is 73 minutes. No new setting is involved. Production plus the shop's queue
 is then counted in the shop's own open hours with its capacity
 (`shopFinishProjector` with `acceptFirst`; `acceptFirstAcceptAndPayAllowanceMs`
 in `src/express-checkout-rules.js`).
-- **Inside GRIDGO's hours,** a send whose whole allowance ends before GRIDGO
-  closes keeps the time it had before. For example, a two-hour job sent Monday
-  10:00 is due at the shop 12:30 and promised to the client 14:30.
-- **Near GRIDGO's close or with a longer accept window,** times differ from
-  before. This applies when the allowance runs past GRIDGO's close (after 16:30
-  at the defaults), or when it is longer than the review was.
-- **Outside GRIDGO's hours,** the send no longer waits for the next GRIDGO
-  morning. A two-hour job sent Monday 16:45 at a shop open all evening is due at
-  the shop at 19:15, not Tuesday 10:15.
-- **Shop and rider:** the shop's due time and the rider's time are the order's
-  `readyBy`, which is that finish.
-- **Client:** the card's `readyAt`, the draft's `shop.readyAt` and the order's
-  `promiseBy` still add GRIDGO's promise allowance in GRIDGO's hours and the
-  dispatch cutoff after it. A daytime accept-first client time is therefore
-  later than the shop's; the Monday 16:45 job above is promised Tuesday 10:00.
-  Same day on Plans and night windows have their own rules, where the two can
-  be the same instant.
+- For pickup and delivery, the client's card `readyAt`, draft `shop.readyAt`,
+  and order `promiseBy` all show the shop's finish, which is also the order
+  `readyBy` for the shop and rider. The projection skips GRIDGO's promise
+  allowance and 16:00 dispatch cutoff.
+- At the default settings, a 30-minute job sent Friday at 14:00 finishes at
+  15:00. A two-hour job sent Monday at 16:45 at a shop open all evening
+  finishes at 19:15. A delivery ready after rider hours follows the existing
+  dispatch schedule and waits for the next rider opening.
+- The supplier listing editor's “Dates clients will see” uses the same
+  finish rule when previewing a production time on a listing enabled for
+  Documents or Plans Express.
 - **Not covered:** the allowance covers accept, a full price discussion, the
   pay window and the receipt check, each run to its configured limit. At the
   default settings that is 14 minutes; it grows with a longer accept window. As
   before this change, it does not cover a manual receipt check running past its
   target so that the total exceeds the allowance, or a rejected receipt that
   reopens the pay window.
-- **Unchanged:** a read or draft without `acceptFirst` (the manually reviewed
-  A3/legacy path) keeps waiting for the review. Night windows and Same day keep
-  their rules. Orders already placed keep their stored `readyBy` and `promiseBy`.
+- A read or draft without `acceptFirst` (the manually reviewed A3/legacy
+  path) and regular orders keep the manual review calendar and platform
+  promise allowance. Night windows and Same day on Plans keep their
+  specific rules. Orders already placed keep their stored `readyBy` and
+  `promiseBy`.
 
 Review-data suppliers never mix with ordinary clients.
 
@@ -203,7 +199,9 @@ Closed or unquoted cards omit `price`. All cards (POST and GET) also carry:
 
 - `logo`: `{fileId,url}` for the shop's ready logo image, else `null`. The
   response signs it like catalogue photos (`downloadUrl`,
-  `downloadUrlExpiresAt`). Home printers always return `null`; show initials.
+  `downloadUrlExpiresAt`, and the small-copy `thumbUrl`/`thumbCacheKey`
+  fields of `docs/STORAGE_API.md#photo-fields-on-catalogue-reads`). Home
+  printers always return `null`; show initials.
 - `services`: any of `stapling | binding | lamination | rush`, from live
   document finishing capabilities, public listings and rush-enabled services.
 - `paymentMethods`: `["qr_ph"]` or `["cash","qr_ph"]`. Cash is listed only when
@@ -299,7 +297,9 @@ An authenticated client can prefetch `GET /express/shops/locations?productType=d
 {"shops":[{"supplierId":"shop_example","name":"Example Print Shop","printerType":"shop","barangay":null,"location":{"lat":7.07,"lng":125.61,"label":"Shop counter"},"availability":"closed_now"}]}
 ```
 
-Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now`, `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+Each row represents a shop visible to this client in the chosen product family. `availability` is `open`, `closed_now` (or `closed_hours` / `on_hold` when the Super Admin `closedShopPrice` release switch is on), `express_off`, or `product_not_offered` when the available listing cannot supply the requested paper or fulfillment option. A shop that can only receive a price inquiry also carries this last status until a price is available. The app may show grey pins for unavailable shops. A home printer carries its barangay display name and `location: null`. The directory enforces review-data scope, client map visibility, account standing and catalogue approval on each fetch. The response is private and contains no price or promise for a particular file.
+
+With `closedShopPrice` on, the directory checks the requested paper against the same approved listings for open and after-hours shops. A shop that cannot supply the paper reads `product_not_offered` even outside its hours. A hold still reads `on_hold` regardless of paper support.
 
 Prefetch for the current client and product/fulfillment selection. Use `supplierId` to reconcile the directory with `POST /express/shops` as files and settings become available. Only that quote establishes file eligibility, sorting, a selectable offer and price. Clear prefetched data on account or role change.
 
@@ -313,21 +313,33 @@ after the Express choices. Send `productType: "plans"` for Plans and
 the default. The client map switch and review-data scope also apply to these
 shops. Older requests receive the existing response.
 
-Appended cards carry `expressAvailable: false`, `selectable: false`, an empty
-`catalogItemIds` array, and one `unavailableReason` value.
+Appended cards carry `expressAvailable: false`, `selectable: false`, and one
+`unavailableReason` value. While the Super Admin `closedShopPrice` release
+switch is off (the default), every appended card has an empty `catalogItemIds`
+array, no price or quote, and uses `closed_now` for closed and on-hold shops.
 
 | Reason | Meaning |
 | --- | --- |
 | `express_off` | The shop or the relevant listing has Express switched off. |
+| `express_night_capacity` | The shop opened temporarily but the queue and job cannot fit before `openUntil`. This is an unpriced, unselectable pin. Released clients show “Can't take this Express order right now”. |
 | `product_not_offered` | The shop lists the product family, but cannot take these print settings or this fulfillment choice through Express. |
-| `closed_now` | The shop or requested service is temporarily unavailable. |
+| `closed_now` | Switch off (`closedShopPrice.enabled === false`): the shop or requested service is temporarily unavailable. |
+| `closed_hours` | Switch on (`closedShopPrice.enabled === true`): the shop is closed only by its weekly hours or a closed day and prices this job like an open shop (`closedPrice: true`, `selectable: false`, `expressAvailable: false`, non-empty `catalogItemIds`, `quote`, `price`, `paymentTiming`, `deliveryMinimumMet`, `paymentMethods`, `deliveryFareMinor`, `nextOpeningAt`, and `hours` for physical shops; home printers omit `hours` and keep barangay/approximate distance privacy). A closed-by-hours shop that cannot price the requested files falls back to `product_not_offered` without `closedPrice`. |
+| `on_hold` | Switch on (`closedShopPrice.enabled === true`): manual temporary close, owner pause, missed-jobs pause, overdue fees, any other standing gate, or a shop/home printer unavailable for delivery outside GRIDGO rider hours. Always returns the minimal unpriced shape (`catalogItemIds: []`, no `quote`, `price`, `closedPrice`, `nextOpeningAt`, or `hours`) and never reveals which hold applies. |
 | `too_far_for_delivery` | The shop is outside the priced zones of an explicit Nearby delivery read. File-aware Nearest still includes eligible Out of Zone shops. |
 
-Use these cards to show the shop on the map and offer the regular ordering
-path. They carry no Express quote, payment option or fare. The usual home
-printer pin and name privacy applies. Existing Express choices carry
-`expressAvailable: true` on opted-in reads, with the existing minimum-subtotal
-prompt for Deliver where applicable.
+With the `knock` release switch on, priced `closed_hours` cards on either
+file-aware read also carry `weeklyHours` and the reading client's `knock` state.
+When `closedShopPrice` is off, only POST adds Knock fields to `closed_now` cards.
+See [Knock a closed shop](#knock-a-closed-shop).
+
+Unpriced unavailable cards (`on_hold`, `express_off`, `product_not_offered`,
+`too_far_for_delivery`, and `closed_now` while the switch is off) carry no
+Express quote, payment option or fare. Open Express choices still sort first
+and alone decide cheapest, shortest line, Nearby expansion, `awayShopCount`, and
+`filterData`. The usual home printer pin and name privacy applies. Existing
+Express choices carry `expressAvailable: true` on opted-in reads, with the
+existing minimum-subtotal prompt for Deliver where applicable.
 
 ### Shops while the preview is preparing
 
@@ -396,9 +408,10 @@ does not wait for the domain lock.
 Upload through the existing Files API or reuse an owned ready artwork file.
 The server's document metadata supplies page count; the client cannot override
 PDF counts. For a Drive source, the client must download/export the document and upload its
-bytes through the Files API to obtain readable page metadata. The existing
-`/artwork/link-check` probe does not import bytes or establish page counts; a
-Drive viewer URL alone cannot create an Express draft.
+bytes through the Files API to obtain readable page metadata. A design link is
+never priced: `/artwork/link-check` does not import bytes or establish page
+counts, so every Express file entry still needs its `fileId`. A link can travel
+**beside** the file (see [Design links](#design-links)).
 
 There is no cart **screen**. The app creates an internal draft with
 `POST /express/drafts`:
@@ -467,6 +480,37 @@ The result is the normal `{order, invoice}`, with `orderType: "express"` and
 `expressOrder`. Stored line snapshots include the rate and print settings; client
 projections omit internal pricing and pickup credentials before readiness.
 
+### Design links
+
+`GET /settings` returns `settings.expressDesignLinks: true` on a server that
+keeps them. It is a fixed capability, not an editable setting. An older server
+ignores the unknown field and would drop a link, so a client offers links only
+when the flag is `true`.
+
+Each `files[]` entry of `POST /express/drafts` may carry optional
+`artworkLinks: [{formatCode, url, label?}]`, the cart line's own shape and
+validation (`invalid_artwork_links`, `artwork_link_format_not_accepted`, at most
+ten attachments with the file). Express document listings name file types
+only, so every link format is accepted: `canva_link | google_drive | dropbox |
+we_transfer | other_link`. A `canva.link` short link is resolved before the
+draft is saved (`artwork_link_unresolved` when it cannot be); the printer-list
+quote reads that build the same draft accept it unresolved. The link sits
+beside the file: the file's pages are priced and printed, and the price is the
+same with or without a link.
+
+The links are stored on that draft line. The draft `confirmation` covers them
+only when a line has any, so a draft without links keeps the confirmation it had
+before. Change the links by recreating the draft.
+
+Checkout runs the regular cart link check on them: a private or missing link is
+refused with `409 artwork_link_check_failed` and the same message as an ordinary
+cart line. A knock (see [Knock a closed shop](#knock-a-closed-shop)) runs the
+same check when the client sends it. The order projects them as
+`productionItems[].artworkLinks` (and `artworkAttachments`) to the client, the
+shop and Operations, like any order. An accept-first move to another shop and a
+knock the shop accepts keep the links already checked; a replacement file keeps
+its line's links. Group orders and ask-price requests do not take links.
+
 ### Discard an unsubmitted Express draft
 
 The client who created a draft with `POST /express/drafts` can call
@@ -475,6 +519,14 @@ The client who created a draft with `POST /express/drafts` can call
 of that cart and releases its voucher reservation in the same transaction.
 An owner retry returns the same response. The cart reads back with zero lines,
 and checkout returns `409 cart_discarded`.
+
+With `knock.enabled` on, discard returns `409 draft_has_waiting_knock` while
+any knock on this draft is waiting or has been accepted without an order ID.
+The lines and voucher reservation stay intact so the shop can accept the job.
+After a send timeout, refresh the knock status before retrying. Declined,
+withdrawn and expired knocks do not block discard. Expiry takes effect at
+`expiresAt` even if the sweep has yet to run. An accepted knock with a linked
+order adds no restriction to the existing cart state checks.
 
 Creating a replacement still creates an independent draft. Once the client has
 the new cart ID, it can explicitly discard the old ID. A file shared with
@@ -944,7 +996,7 @@ bearer, `X-GRIDGO-Role: supplier` and the selected `X-GRIDGO-Shop-Id`. Active
 Owners and Staff may read; **Owners alone may write in this release**. Manager
 team permissions are a separate release; this does not grant a new role.
 
-The response is `{supplierId,shopName,version,hours,todayHours,isOpenNow,
+The response includes `{supplierId,shopName,version,hours,todayHours,isOpenNow,
 nextOpeningAt,expressEnabled,nightJobs,nightWindow,printerDemandPings,pausedUntil}`.
 `hours` is the existing shop-hours projection; `todayHours` contains today's
 Manila opening-minute windows (including a dated extension). `isOpenNow` also
@@ -967,6 +1019,21 @@ when a pause has expired. Reads never need a timer or a write to resume a shop.
   "pause": "one_hour"
 }
 ```
+
+Two optional booleans appear at the top level of both status responses.
+The owner may PATCH either with the current `expectedVersion`.
+Each defaults to true and is independent of `nightJobs`.
+
+| Field | Required release switch | Effect when false |
+|---|---|---|
+| `nightKnocks` | `knock.enabled` | Hide Knock and refuse new knocks from 9 PM Manila until the next opening |
+| `clientsWaitingNight` | `clientsWaiting.enabled` | Silence live Clients waiting alerts in that same window |
+
+With the corresponding release switch off, the field is absent and a PATCH containing it still returns `400 invalid_shop_status`.
+Omitting a field preserves its value.
+Staff can read both settings for their selected shop and cannot change either.
+The existing `printerDemandPings` switch controls all demand alerts including the recap.
+It does not control Knock.
 
 `nightJobs` is `off` (default), `until_21`, `until_23`, or `all_night` and recurs
 on scheduled shop days. Night windows begin at the final effective closing time
@@ -1036,15 +1103,18 @@ browser TTL; shorter hours shorten retries, and later extensions never extend
 an already-issued notice. All implemented demand events also create current Operations/Super Admin inbox rows.
 
 With the `clientsWaiting` switch on, the demand route follows
-[Clients waiting](#clients-waiting) instead; with it off, it behaves as
-described here and in [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
+[Clients waiting](#clients-waiting) instead. With it off, only legacy requests
+without a `job` field follow [Weekly shop settlement](SHOP_WEEKLY_SETTLEMENT_API.md#missed-jobs-and-demand).
 
 ### Clients waiting
 
-Piece S5 of api#583, behind the Super Admin release switch `clientsWaiting`
-(`{enabled:false}` by default). With it off, `POST /express/demand` and its
-pushes are unchanged, no demand row is stored and `GET /me/clients-waiting`
-answers `404`.
+The Super Admin release switch `clientsWaiting` defaults to `{enabled:false}`.
+When disabled, `GET /me/clients-waiting` returns `404`.
+An authenticated client sending `POST /express/demand` with the new top-level `job` field gets `200 {ok:true}` silently.
+The API still checks client membership and account standing, but takes neither the domain nor demand lock.
+It writes no demand event, consumes no alert budget and sends no notification.
+Requests without `job` retain the existing printer-demand behavior.
+The following job validation, recording and matching rules apply when the switch is enabled.
 
 **The look.** The client app sends, once per "Who prints it?" session when the
 client has a job:
@@ -1073,7 +1143,7 @@ unchanged) but never moves the end of the wait. Past 30 looks in 10 minutes
 from one client, per API process, a look is answered the same way and writes
 nothing.
 
-**How long a client waits** (CEO question Q10, built as the plan recommends):
+**How long a client waits** (decision 6):
 until the client sends any order, or 60 minutes after their first look
 (`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
 after they end.
@@ -1088,6 +1158,19 @@ and fulfilment, closed or not, and shown to clients on the map) and is within
 product whose Add products services (by Express product or its subcategory) are
 all shown as SOON is never matched.
 
+For a closed physical shop, the production queue and fastest eligible listing
+for the product must fit at least one available opening. The latest end is the
+later of the next Manila midnight and now plus the largest configured
+`shopMoney.openMinutes` duration (default choices of 60 and 180 minutes).
+Once the shop opens temporarily, only the remaining time through `openUntil` counts.
+An exact fit counts. The check runs before recording a match, spending a push
+budget slot or counting the look toward the morning recap. Grouped alerts and
+the live list recheck current capacity while keeping the original distances.
+Delivery and retries suppress a stale count when a client has ordered, a
+counted look has expired or changed, or an included product no longer fits.
+Services marked SOON also leave the live list and subsequent grouped alerts.
+A manual closure alone still allows demand alerts, as with legacy demand.
+
 A matched shop gets a push only when all of these hold: it is closed for Express
 (`shopOpenForExpress`: not open for pickup or delivery, not in its night
 window, and for a home printer not online), it has not muted
@@ -1101,8 +1184,7 @@ previous demand alert used. Every push counts all of the shop's waiting
 clients, including those beyond the budget.
 
 The push is a `printer_demand` inbox row with `demandVersion: 3`, to the shop's
-active Owners only (CEO question Q1 is open; `clientsWaitingRecipients` is the
-one place staff would be added). The words are screen 5 of the report:
+active Owners (`clientsWaitingRecipients`). The words are screen 5 of the report:
 
 - Two or more clients: `3 clients near you want to print now` /
   `You're closed. 12 pages B&W, 2 A1 plans and 1 page colour. Nearest is 400 m away.`
@@ -1110,16 +1192,49 @@ one place staff would be added). The words are screen 5 of the report:
 - One client: `A client needs plans now` (or `documents`) /
   `2 sheets A1 Whiteprint, 600 m from your shop. Open now and the job can be yours.`
 
-`now` stands in for the screen's `by 4 PM` because Express has no needed-by time
-(CEO question Q11); the per-job words and the three-job limit are interim
-wording awaiting the CEO. All of it is in `clientsWaitingCopy`.
+Express has no needed-by date yet. Both forms use `now` (decision 7).
+`clientsWaitingCopy` formats the jobs and names up to three (decision 10).
 
-Push data keeps the allowlist (`notificationId`, `type`, `at`). Each counted push
-carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
+For `printer_demand`, the inbox and stream return the stored numeric `demandVersion` when present.
+Version 3 pushes carry `notificationId`, `type`, `at` and `demandVersion: "3"`.
+Route these to `/clients-waiting` without matching title text.
+Legacy pushes keep their original data and presentation.
+Only the multi-client form has the `gridgo_clients_waiting` category for **Open for 1 hour** and **Not today**.
+Android receives the Expo data envelope with `categoryId` and a JSON `body` containing the routing data.
+Both native APNs and FCM for iOS set `aps.category`.
+The stored `demandCount` is internal. A missing count or a single client yields an ordinary alert with no buttons.
+
+The outbox sends only the newest counted alert for each recipient and shop
+in its delivery snapshot, even when an older alert retries in another batch.
+Each counted push carries the collapse key `clients-waiting-<shopId>` (Android `tag`, APNs
 `apns-collapse-id`), so the newest replaces the last on the lock screen. It
 expires with the latest waiting client. Delivery rechecks mute, owner
 membership and expiry, and drops the push once the shop is open. Operations and
 Super Admin get their `ops_printer_demand` inbox row as before.
+
+**Night pings and morning recap.** The shop can turn off `clientsWaitingNight` through [shop status](#my-shop-status-and-night-documents).
+Live pings use the [Night knocks window](#knock-a-closed-shop), including closed days and overnight opening hours.
+Delivery rechecks the setting, including retries that cross 9 PM.
+Muted looks stay in the list and spend no budget.
+Day and night pings share `shopMoney.demandAlertsPerDay`.
+
+At the first lifecycle tick from 07:00 Manila, the server sends each eligible shop's active owners one `clients_waiting_recap` for the previous Manila calendar day if at least one distinct client matched while the shop was closed.
+The recap is separate from live pings and their budget.
+It respects `clientsWaiting.enabled` and `printerDemandPings`, even at delivery.
+It can arrive before the shop opens with night pings muted.
+The notice says **You missed 5 clients yesterday** and **They looked for prints near you while you were closed. Turn on Open for a while next time.**
+It has no action buttons or client details.
+A tap on `clients_waiting_recap` should open `/clients-waiting` for the current live list and opening choices.
+The recap count belongs to yesterday and can differ from the current list.
+Push delivery expires at noon Manila.
+Operations and Super Admin receive a grouped inbox-only event.
+
+Migration `1797054000000_clients_waiting_recaps` adds `express_demand_events.closed_matches` to retain closed shop IDs by Manila day when matching a look, before any night or budget suppression.
+The event's existing 48-hour purge removes this snapshot.
+Old looks with no snapshot are excluded.
+One grouped read counts each client once per shop, including across refreshed jobs.
+The daily `express_demand_recap_runs` claim commits with inbox rows and the push outbox.
+Failures retry during the 7 AM hour without duplicating a committed run.
 
 **`GET /me/clients-waiting`** (shop app, screen 6). Owner and staff of the
 selected shop (`x-gridgo-shop-id`); staff read only. The shop must be able to
@@ -1142,11 +1257,11 @@ name, id, point, file or time is returned. The app refetches on open and on the
 
 ### Knock a closed shop
 
-Piece S2 of api#583 (the client side), behind the Super Admin release switch
-`knock` (`{enabled:false}` by default). With it off, both routes answer
+Pieces S2–S4 of api#583 (client side, shop side, and Yes → 60-second accept),
+behind the Super Admin release switch `knock` (`{enabled:false}` by default).
+With it off, every client and shop knock route answers
 `404 {"error":"not_found"}` before anything else is read, and nothing else
-changes. The shop side (its alert, its knock list, Yes and Not today) is a later
-piece; until then a knock waits and ends by expiry or withdrawal.
+changes.
 
 **`POST /express/knocks`** (client app, the closed-shop card on "Who prints it?").
 A signed-in client in good standing, with the client role and no shop context:
@@ -1172,14 +1287,15 @@ min" counters on the phone from these; it never polls. `quantity` is pages for
 documents (pages × copies) and sheets for plans. A home printer's `shopName` is
 its barangay.
 
-What the knock stores: the client (for the limits only), the shop, the draft id,
-the job facts above (product, size, colour, quantity, fulfilment), the shop's own
-list price for the job (its listings priced exactly as the draft builder prices
-an Express draft, without the GRIDGO fee or delivery), and the distance rounded
-up to 100 m (500 m for a home printer) from the draft's point (the drop-off for
-delivery). No needed-by time is stored: Express has none yet (CEO question 7).
-No route returns the client's identity, point, file or address to anyone else,
-and the client never receives the list price.
+What the knock stores: the client (for the limits and order creation only), the
+shop, the draft id, the job facts above (product, size, colour, quantity,
+fulfilment), the shop's own list price and per-line rate snapshot (`pricing_snapshot`)
+for the job (its listings priced exactly as the draft builder prices an Express
+draft, without the GRIDGO fee or delivery), the distance rounded up to 100 m
+(500 m for a home printer) from the draft's point (the drop-off for delivery),
+and `order_id` once accepted. Express jobs always show `"now"` as the needed-by
+label (`needed: "now"`, CEO answer Q7). No route returns the client's identity,
+point, file or address to the shop, and the client never receives the list price.
 
 Refusals, each `{error, message}` plus the fields named:
 
@@ -1192,6 +1308,7 @@ Refusals, each `{error, message}` plus the fields named:
 | 404 | `cart_not_found` | Not this client's draft |
 | 409 | `express_draft_required`, `cart_discarded`, `cart_checked_out`, `group_checkout_required` | Not an unsent single-client Express draft |
 | 409 | `express_files_not_ready` | A draft file (or its prepared copy) is not ready |
+| 409 | `express_delivery_minimum_not_met` | Delivery knock whose list price on the closed shop is below the Express delivery minimum (`"Delivery needs the minimum printing subtotal. Switch to pickup for no minimum."`) |
 | 409 | `knock_too_soon` | This shop was knocked within the wait, or its knock still waits. `nextKnockAt`, `knocksLeftToday` |
 | 409 | `knock_daily_limit` | `shopMoney.knocksPerClientPerDay` (3) used this Manila day. `nextKnockAt` (next Manila midnight), `knocksLeftToday: 0` |
 | 404 | `shop_not_found` | No pin for this shop on this client's Express map, whatever the cause: unknown, not approved, suspended, hidden from clients, other review data, the client's own shop, or no public Express listing for the product |
@@ -1200,6 +1317,7 @@ Refusals, each `{error, message}` plus the fields named:
 | 409 | `service_not_offered` | Its pin says `product_not_offered`: pickup from a home printer that offers none, plans from a home printer, or no listing that can price this job |
 | 409 | `shop_not_knockable` | Any standing the map folds into `closed_now`: the owner paused or closed the shop (a home printer offline or paused), GRIDGO paused it for missed jobs, it owes GRIDGO fees, another standing gate, or a home printer closed by GRIDGO's delivery hours rather than its own. No other field |
 | 409 | `shop_open` | Open now (including its night window or Open for a while): send the job the normal way |
+| 409 | `shop_app_outdated` | No active alert recipient has a claimed supplier-compatible device reporting `express_knock`. Hide Knock. |
 | 409 | `night_knocks_off` | The shop's own choice: Night knocks off, and it is between 9 PM Manila and its next opening. `nextOpeningAt` |
 
 The limits come first, then the draft, then the shop; a refusal stores nothing
@@ -1227,7 +1345,7 @@ run on through midnight are one stretch), and the quiet lasts until the first
 opening after it: a shop open 18:00-02:00 is quiet from 02:00 to 18:00. A closed
 day after 9 PM the night before stays quiet all day: with Night knocks off, a
 shop closed on Sunday cannot be knocked from Saturday 9 PM to its Monday
-opening. The shop's switch and its route are a later piece.
+opening. Owners change `nightKnocks` through [shop status](#my-shop-status-and-night-documents).
 
 **Limits** run in the create's transaction under the domain lock: one knock
 per client per shop per `knockWaitMinutes`, `knocksPerClientPerDay` per Manila
@@ -1235,36 +1353,208 @@ day, and a unique index keeps one waiting knock per client and shop, so a double
 tap makes one knock (the second answers `knock_too_soon`).
 
 **`GET /express/knocks/:id`**: the client who knocked reads `{knock, nextKnockAt,
-knocksLeftToday}` in the same shape. Anyone else gets `404 knock_not_found` (a
-shop or other role `403 membership_required`). The read takes no lock and shows
-`expired` from the exact end of the wait, before the sweep runs.
+knocksLeftToday}` in the same shape (`knock.orderId` is included once accepted).
+Anyone else gets `404 knock_not_found` (a shop or other role `403 membership_required`).
+The read takes no lock and shows `expired` from the exact end of the wait,
+before the sweep runs.
 
-**Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered;
-later pieces), `expired` (no answer by `expiresAt`), `withdrawn` (the client sent
-an Express job to a shop). The accept-first sweep, which already runs every
-second, ends waiting knocks at exactly `expiresAt` (at most 100 a tick): one
-indexed probe while none is due. When an Express order is created for a client, every waiting knock of
-theirs becomes `withdrawn` in the same transaction (CEO answer Q8), whichever
-shop or draft the order came from (by client, not by draft: a knock from a
-second draft ends too). With the switch off this costs no statement; a knock
-left waiting then ends by the sweep. Audit rows `express_knock.created`,
-`.expired` and `.withdrawn` name the knock and the shop, never the client
-(actor role `client` or `system`, no actor id).
+**Knock draft for a closed shop** (`POST /express/drafts` with `knock: true`).
+A knock needs a draft, and a normal draft refuses a closed shop
+(`409 express_shop_unavailable`), so at night or on a closed day the client asks
+for a knock draft for the shop it will knock. Same body as any Express draft
+(`supplierId` required, no `selection`), plus `"knock": true`:
 
-**The client's answer notices** (sent by the shop-side pieces;
-`knockAnswerNotice`): an inbox and push notice of type `express_knock_answer`
-whose title is the approved copy, `<shop> can take it` or
-`<shop> can't take it today`. Push data stays the allowlist (`notificationId`,
-`type`, `at`; `orderId` once an order exists); no knock id, client, location or
-price. A knock that expires unanswered has no approved wording yet: it is
-stored as `expired` and sends no notice.
+```json
+{"acceptFirst":true,"supplierId":"shop_1","location":{"lat":7.06,"lng":125.6},"fulfillmentMode":"pickup",
+ "files":[{"fileId":"file_…","copies":1,"colour":"bw","paper":"a4","sides":"one","layout":"fit_to_paper","acceptedWarnings":[]}],
+ "knock":true}
+```
+
+Returns `201` with the normal draft body plus `"knockDraft":true`:
+`{cartId, confirmation, paymentTiming, acceptFirst, quote, shop, printPreview, knockDraft:true}`.
+It is made only when this client could knock on this shop now, with the same
+refusals as `POST /express/knocks`, limits first: `409 knock_too_soon` /
+`409 knock_daily_limit` (`nextKnockAt`, `knocksLeftToday`), then the shop's
+codes `404 shop_not_found`, `409 shop_not_knockable`, `409 shop_open`,
+`409 express_off`, `409 service_not_offered`, `409 service_coming_soon`,
+`409 shop_app_outdated`, or `409 night_knocks_off` (`nextOpeningAt`); a non-boolean `knock` is
+`400 invalid_knock`, a draft without `supplierId` or with `selection` is
+`400 invalid_knock`, and a caller acting as anything but a client is
+`403 membership_required`. A refusal writes nothing. The draft is an ordinary
+Express draft priced like the shop's open price; checkout and send still refuse
+it with `409 express_shop_unavailable` while the shop is closed, so only
+`POST /express/knocks` can use it. `knock: false` makes a normal draft. With the
+switch off `knock` is ignored and the route answers exactly as before.
+
+**Closed card facts on the map** (piece S7). With the switch on, a client's
+`POST /express/shops` with `includeUnavailable: true` adds three fields to each
+`closed_now` card, and to each priced `closed_hours` card when the
+`closedShopPrice` switch is on (that card already has `nextOpeningAt`).
+With both switches on, `GET /express/shops` with `files` and
+`includeUnavailable=true` returns the same closed cards. Both methods load
+shop app support in bulk and read the client's Knock history once per map.
+
+```json
+{"supplierId":"shop_1","unavailableReason":"closed_now", "…":"the existing card fields",
+ "nextOpeningAt":"2026-10-06T00:00:00.000Z",
+ "weeklyHours":[{"days":[1,2,3,4,5,6],"opensMinute":480,"closesMinute":1020}],
+ "knock":{"canKnock":true,"reason":null,"id":null,"status":null,"expiresAt":null,"nextKnockAt":null,"knocksLeftToday":3}}
+```
+
+- `nextOpeningAt`: the next opening by the shop's weekly hours and closure
+  dates, or `null` when the shop is not closed by its hours: manually closed,
+  paused, missed-jobs pause, overdue fees or any other hold (the card never says
+  which), or a home printer closed by GRIDGO's delivery hours.
+- `weeklyHours`: the shop's weekly hours grouped, one row per distinct window
+  with its `days` (0 = Sunday) and Manila minutes after midnight, so
+  "Mon–Sat, 8:00 AM–5:00 PM" is one row; days in no row are closed. `null` for
+  a home printer.
+- `knock`: only the reading client's own knocks. `status` is their latest knock
+  on this shop made this Manila day, within the wait, or still waiting
+  (`waiting`, `accepted`, `declined`, `expired`, `withdrawn`; `waiting` past
+  `expiresAt` reads `expired`), else `null`, with its `id` and `expiresAt`
+  (`orderId` once accepted). `knocksLeftToday` is the client's knocks left this
+  Manila day. `canKnock` is whether `POST /express/knocks` would take a knock now;
+  otherwise `reason` is the code it would answer: `knock_too_soon`
+  (`nextKnockAt` = end of the wait), `knock_daily_limit` (no knocks left;
+  `nextKnockAt` = next Manila midnight, or later if this shop's wait ends later),
+  `shop_not_knockable`, `night_knocks_off` (hide Knock and show "Order the
+  regular way" until `nextOpeningAt`), `shop_open`, or another knock code.
+  If the last capable device disappears, the card reports `canKnock: false`
+  and `reason: "shop_app_outdated"`. The client may still display a current
+  limit. Writes retain the existing limits-first precedence.
+  When night knocks are suppressed, `knock.nightKnocksOff` is `true` even when
+  `reason` reports a client limit first. Hide Knock and show "Order the regular way"
+  in either case. The flag is omitted outside the quiet window and for other holds.
+
+A card without `knock` (switch off, another reason, a non-client reader, or no
+`includeUnavailable`) has no Knock button. Older apps ignore the new fields.
+The read checks team and device eligibility in bulk and adds one indexed
+query on `express_knocks` for the whole map. With the switch off it skips those reads.
+The `on_hold`, `express_off`, `product_not_offered` and `too_far_for_delivery` cards are unchanged.
+
+**Statuses**: `waiting`, then one of `accepted` or `declined` (the shop answered),
+`expired` (no answer by `expiresAt`), `withdrawn` (the client sent an Express
+job to a shop or closed their account). The accept-first sweep, which already
+runs every second, ends waiting knocks at exactly `expiresAt` (at most 100 a
+tick): one indexed probe while none is due. When an Express order is created for
+a client, every other waiting knock of theirs becomes `withdrawn` in the same
+transaction (CEO answer Q8), whichever shop or draft the order came from (by
+client, not by draft: a knock from a second draft ends too). With the switch off
+this costs no statement; a knock left waiting then ends by the sweep. Audit rows
+`express_knock.created`, `.accepted`, `.declined`, `.expired` and `.withdrawn`
+never expose client identity.
+
+**Shop alert (`express_knock`, piece S3)**
+
+The card, knock draft and send all require at least one active recipient below
+with a claimed [device](OPERATIONAL_MODEL_V2_API.md#post-devices) reporting
+`express_knock` and a compatible app role (supplier or unscoped). Only those
+native devices receive the mobile push. A web subscription alone cannot enable
+Knock. Eligible members still receive browser pushes and can list and answer
+knocks through the shop panel.
+A registration refresh, sign-out, reassignment, removal or provider pruning
+takes effect on the next check. The outbox also rechecks the release switch
+and native device capability at delivery and retry.
+
+When a knock is created, an inbox notice of type `express_knock` is written to the shop owner and every
+active staff member (including managers) whose `jobAlerts` preference is not
+`false` (CEO answer Q1 B), plus generic `ops_express_knock` rows to `ops_admin`
+and `super_admin` without client identity. All notices for one shop share the
+collapse key `express-knock-<shopId>` (`android.collapse_key`, Android Expo
+`data.tag`, APNs `apns-collapse-id`) so unanswered knocks replace one notice on
+the lock screen:
+
+- **One waiting knock**: title `"A client is knocking: can you take this job?"`,
+  body `"<job summary> · <pick up|delivery> now · <distance> away. You're closed, so only you got this."`,
+  with registered action category `gridgo_express_knock` (Android Expo
+  `data.categoryId`, iOS `aps.category`).
+- **Two or more waiting knocks**: title `"<N> clients are knocking"`, body
+  `"<Plans|Documents|Plans and documents>, <all pick up|all delivery|pick up and delivery>. Open GRIDGO to see each job."`,
+  under the same collapse key and with action buttons dropped (no `category`).
+
+Push `data` stays strictly `{notificationId, type, at}` (never client identity,
+phone, location, file, knock id or price). Before delivery or retry, the push
+outbox rechecks that the knock is still `waiting` and unexpired, the recipient
+is still an active member with `jobAlerts !== false`, and the shop can still
+work; otherwise the push is suppressed.
+
+For each recipient and shop, the outbox skips older Knock alerts when a newer
+one exists in the delivery snapshot. It removes answered, withdrawn, expired
+and SOON jobs from the grouped push and refreshes its wording and expiry.
+An empty group sends nothing. A group reduced to one job still opens the list
+without single-job actions because its inbox record has no individual `knockId`.
+Inbox history stays unchanged. Both Knock and counted Clients waiting also use
+[Web Push grouping](WEB_PUSH_API.md#delivery-and-privacy).
+
+**Shop knock routes (pieces S3 & S4)** — available to the shop owner and active
+staff/managers (allowed in `staffRouteAllowed`, `x-gridgo-role: supplier`,
+optional `x-gridgo-shop-id`), all behind `knock.enabled` and all using scoped
+queries without loading the complete domain store:
+
+- **`GET /me/knocks`** (`?limit=1..100`, default 50, lock-free): returns
+  `{count, knocks}` for this shop's waiting unexpired knocks, newest first. Each
+  knock contains `{id, status, job, needed: "now", listPriceMinor, distanceMeters, createdAt, expiresAt, answeredAt}`
+  (plus `orderId` when accepted). Both owner and staff see `listPriceMinor`
+  (CEO answer Q1 B). No client name, id, phone, email, location or file details
+  ever appear.
+- **`GET /me/knocks/:id`** (lock-free): returns `{knock}` for this shop in any
+  status (`404 knock_not_found` for another shop). When `status` is `withdrawn`,
+  `knock.statusMessage` is `"This client found another shop"` (CEO answer Q8).
+- **`POST /me/knocks/:id/decline`** ("Not today"): ends a waiting knock as
+  `declined`, writes `express_knock.declined`, notifies the client with
+  `express_knock_answer` (`"<shop> can't take it today"`), charges nothing, and
+  never counts as a missed job. Returns `200 {knock}`. Refusals: `404 knock_not_found`,
+  `409 knock_expired`, `409 knock_withdrawn` (`statusMessage`),
+  `409 knock_already_answered` (`status`, optional `orderId`).
+- **`POST /me/knocks/:id/accept`** ("Yes, I'll take it", piece S4): under the
+  domain lock and row `FOR UPDATE`, loads a scoped single-client + single-shop
+  graph (`loadKnockAcceptStore`) and creates a normal accept-first Express order
+  for **this shop only** (`routing.shopsPerRound: 1`, `expressOrder.fromKnock: true`,
+  no automatic reroute), bypassing `shop_closed` for this order only while the
+  shop stays closed to every other client (CEO answer Q2 A). Pricing uses the
+  knock's `list_price_minor` / `pricing_snapshot` even if the shop later edited
+  its catalog prices (a missing or mismatched `pricing_snapshot` refuses with
+  `409 knock_price_changed`); ready time is counted from now (`projectKnockFinish`),
+  never tomorrow's opening. Marks this knock `accepted` with `order_id`, closes
+  the client's original Express draft so it cannot be checked out at another
+  shop while the knock order is live, withdraws the client's other waiting
+  knocks in the same transaction, sends `express_knock_answer` (`"<shop> can take it"`,
+  `orderId`) to the client, and returns `201 {knock, orderId, order}`
+  (role-projected via `publicOrderFor`). Two staff accepting concurrently
+  serialize so only one order is created (the second gets
+  `409 knock_already_answered` with `orderId`). The shop then confirms within
+  the normal 60-second window via `POST /orders/:id/express/accept` while still
+  closed.
+
+**Miss or decline during the 60-second window (CEO Q2 A, Q8, Q11)**: if a knock
+order is declined or times out during the 60-second acceptance window, it is
+**never rerouted** to another shop. It closes immediately as `cancelled`
+(`reroute.status: "closed"`, `reroute.reason: "knock_missed" | "knock_declined"`,
+`repickRequired: true`), reopens the client's original Express draft so "Try
+another shop" still works, charges nothing, sends the client `express_knock_answer`
+(without a duplicate `order_cancelled` notice), and **never counts as a missed
+job and never triggers the missed-job pause**. When an expiry sweep closes one
+or more unanswered knocks, Operations and Super Admin receive at most one
+grouped inbox-only `ops_express_knock_expired` row (`push: false`) per sweep.
+
+**The client's answer notices** (`knockAnswerNotice`, type `express_knock_answer`,
+CEO answers Q8 & Q11):
+
+- Accepted: title `"<shop> can take it"`, body `""`, `orderId` set.
+- Declined (knock or 60s order): title `"<shop> can't take it today"`, body `""`.
+- Unanswered (15-min knock expiry or 60s order miss): title `"<shop> didn't answer in time"`,
+  body `"Try another shop or order the regular way. Nothing was charged."`.
+
+Push data stays the allowlist (`notificationId`, `type`, `at`; `orderId` once an
+order exists); no knock id, client, location or price.
 
 `shopName` in a read is the shop's live name, not a snapshot: the client keeps
 reading it on their own knock after the shop is later hidden or suspended.
 
-Apply `1796590000000_express_knocks` before deploying: a new, empty table with
-its own indexes, no change to an existing table (its foreign keys take a brief
-lock on `users` while they are created).
+Apply `1796590000000_express_knocks` and `1796600000000_express_knocks_accept`
+before deploying: additive table and columns (`order_id`, `pricing_snapshot`),
+safe while `knock.enabled` is off.
 
 ### Supplier app and supplier web calls
 
@@ -1409,8 +1699,8 @@ The owning client's Express order projection (detail and list, and mutations
 returning that projection) adds
 `shopName` and `logo` for an ordinary shop. `shopName` is the current supplier
 profile's display name, or `null` if unset; it never falls back to a person's
-name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` using
-the existing catalogue media/signing contract. A signing outage leaves the
+name. `logo` is `null` or `{fileId,url,downloadUrl,downloadUrlExpiresAt}` (plus
+the small-copy fields) using the existing catalogue media/signing contract. A signing outage leaves the
 metadata stub so the client can show initials. Deleted/pending logos are omitted.
 This lets a rating screen identify the shop on a phone that did not select it.
 Home printers receive neither field, including when an order's home snapshot
@@ -1481,10 +1771,9 @@ the one place the shop enters those prices. Only that listing is written.
   `36x42` is a new exact paper for Plans requests (see Plans below).
 - **Ready time:** the table's Express ready time (15/30/60/120 minutes) is the
   listing's production time; an accept-first read counts it in the shop's
-  hours after the accept-and-pay allowance (see Accept-first ready time above),
-  and the map's `readyAt` and the draft's `shop.readyAt` add GRIDGO's promise
-  allowance to it. Plans
-  Same day is the rule below.
+  hours after the accept-and-pay allowance and shows the resulting finish on
+  the map and draft (see Accept-first ready time above). Plans Same day
+  follows the rule below.
 - **Review:** the prices go live when Operations approves the listing, as any
   `expressPricing` change does; until then the approved prices (or nothing, for
   a new listing) keep quoting. The ready time and `express` switch apply at
@@ -1510,9 +1799,9 @@ ready by the shop's last closing today:
   queue and capacity, must end at or before today's closing. This projection
   (`shopFinishProjector` with `ownHours`) skips GRIDGO's manual review calendar
   (`reviewTiming`, Monday to Saturday 08:00 to 17:00) and the client promise
-  allowance (`dispatchReadyAt`). Every other listing keeps that allowance; an
-  accept-first send replaces the review calendar with its elapsed
-  accept-and-pay allowance (Accept-first ready time). Two hours is the Plans Same-day production time
+  allowance (`dispatchReadyAt`). Other accept-first quotes use the elapsed
+  accept-and-pay allowance and show the shop's finish (Accept-first ready
+  time). Two hours is the Plans Same-day production time
   the shops already chose before this release, so the rule needs no new
   number; a shop that can still finish two hours of work before closing can
   promise closing time.
@@ -1693,6 +1982,19 @@ Checkout (`POST /me/carts/:id/checkout` with `looksRight` and
 and the shop receives its offer. Checkout returns `409 express_payment_unavailable`
 when no payment method could be offered after acceptance (for example, a total
 over the instant QR limit outside review hours while cash is switched off).
+
+When the current amount must wait for QR payment, accept-first Express quotes
+include an optional UTC timestamp such as `"qrOpensAt":"2026-12-16T00:00:00.000Z"`.
+Read it on `shops[].quote` and `shops[].price` for the file-aware printer map,
+`quote` for drafts and cart quotes, and `cart.clientQuote` for a draft cart.
+The same field appears at the top level of the 409 response for this reason.
+Home printers above their order limit omit it because reopening does not
+make that order eligible.
+Quotes can carry it even when counter cash is available. In that case the client
+can still send the order. Recheck each new quote and discard an earlier timestamp
+when the field disappears. The daily Manila window includes opening and excludes
+closing. Shop hours and GRIDGO's artwork calendar do not close QR payments.
+These fields expose neither the threshold nor the configured hours.
 
 ### Price: shop price plus the GRIDGO fee
 
@@ -1928,7 +2230,8 @@ Before the discussion, `acceptBy` is the shop offer deadline and
 `shopAcceptance.status` is `discussing` and `acceptBy` is null. The discussion
 starts in `discussing` with `offer: null`, then moves to `price_sent` after the
 card is posted. Final statuses are `agreed`, `lowered`, `disagreed`, `timed_out`,
-`declined` and `cancelled`. Only `price_sent` before `deadlineAt` lets the
+`declined`, `cancelled` and, for Ask price only, `pending_review`.
+Only `price_sent` before `deadlineAt` lets the
 owning client respond. The shop can still use the existing Express decline
 route during the discussion. A manual shop decline follows the existing
 decline behavior. Agree, Disagree, a lower price and discussion timeout do not affect its
@@ -1985,7 +2288,9 @@ Turn-on order:
 
 1. Release the client app that calls `pay/start`, sends `expectedAmountMinor`
    and reads `lowered`, `priceChanges` and `price_lowered`. Confirm that old
-   builds have been updated.
+   builds have been updated. Production cannot count client builds, so a QR
+   receipt from an older build on a lowered order goes to Operations' receipt
+   check (`lowered_price_unconfirmed`) rather than releasing the shop.
 2. Release the shop app that sends a lower price from the existing card. The
    shop app must allow lowering in the Pay window and show that a lower price
    applies at once.
@@ -2019,9 +2324,17 @@ A lower price applies at once, with no Agree or Disagree:
   that commits before the lower price applies the card first. The lower price
   then applies against the agreed price.
 - In the unpaid Pay window (`awaiting_initial_payment`, accepted, before
-  `payBy`), it lowers the amount due. `payBy` does not move. This includes an
-  order the shop accepted directly and an order whose card was agreed. No
-  discussion is needed.
+  `payBy`), it lowers the amount due and restarts the Pay window: `payBy`
+  becomes the time of the lower price plus the full five-minute window, so the
+  client has a fair chance to pay the new amount. `payment.options.payBy`
+  follows it, the expiry sweep uses the new `payBy`, and a receipt after the old
+  deadline but before the new one is accepted. Each lower price restarts it
+  again. The `priceChanges` row and the `express.price_lowered` audit detail
+  record `previousPayBy` and `payBy`, and the order timeline gets a "Pay window
+  restarted" line. This includes an order the shop accepted directly and an
+  order whose card was agreed. No discussion is needed. (A lower price in an
+  open discussion, or an agreed higher card, is the acceptance itself and
+  already opens a fresh window at that moment.)
 - A shop can lower the price any number of times. A lower price never uses the
   one card. In the Pay window there is no discussion, so a price at or above
   the price in force is refused with `409 express_price_discussion_closed`.
@@ -2094,6 +2407,18 @@ keeps `expectedAmountMinor`, and `expressOrder.payment.review` records
 Operations to resolve by hand. The expected amount belongs to one receipt: a
 later receipt replaces it, or removes it when it matches. Cash at pickup with a different expected amount
 is refused with `409 express_price_changed`, because nothing has been paid yet.
+
+A QR receipt that carries no `expectedAmountMinor` on an order whose price was
+lowered (`expressOrder.priceChanges` holds a `lowered` row) is never released at
+once either, whatever the instant limit or confirmation mode: an older client
+may still show, and the client may have paid, the price from before the lower.
+The order moves to `initial_payment_review` and `expressOrder.payment.review`
+records `reason: "lowered_price_unconfirmed"`, `expectedAmountMinor: null` and
+`payableAmountMinor`, so Operations checks the transfer against the payable
+amount by hand through the usual receipt review. As for any checked receipt,
+`receiptReviewRequired` is set, so a replacement receipt is checked too. A
+receipt with `expectedAmountMinor`, and every order never lowered, behaves as
+before.
 A started payment is never thrown away silently. While the `pay/start` lock is
 live and no receipt has arrived, an unpaid file replacement (preview and submit)
 and a shop `POST /orders/:id/shop-cancel` are refused with
@@ -2121,8 +2446,9 @@ receipt is refused with `409 express_late_receipt_pending` and is not recorded. 
 with `409 express_payment_not_due`.
 
 A client that sends neither `pay/start` nor `expectedAmountMinor` keeps the
-earlier behaviour. This is why the switch stays off until the new client is
-out.
+earlier behaviour, except that its QR receipt on a lowered order is checked by
+Operations (`lowered_price_unconfirmed`, above) instead of releasing the shop.
+This is why the switch stays off until the new client is out.
 
 Cash at pickup leaves the installment `not_submitted`. It still counts as
 started, because the order leaves `awaiting_initial_payment` and the release is
@@ -2245,7 +2571,8 @@ Super Admin. It follows the [review-data report rules](REVIEW_DATA_API.md)
 and returns `{ priceChanges, nextOffset }`, newest result first,
 with `at`, `orderId`, `orderNumber`, `supplierId`, `shopName`, `source`,
 `product`, `listedPrintingMinor`, `newPrintingMinor`, `reason`, `note`, `result`, and
-`chat: { path, messageId }`. Results are `agreed`, `disagreed` and `timed_out`.
+`chat: { path, messageId }`. Results are `agreed`, `disagreed`, `timed_out`,
+`lowered` and, for Ask price, `declined` or `pending_review`.
 A discussion that times out before the shop sends a card returns null for
 the new price, reason and note. Its chat target points to the opening line.
 The list records terminal results even after the attempt moves. The audit log
@@ -2394,21 +2721,27 @@ and duplex capabilities, including for listings with an Express-only
 parent. These listings are editable in the shop's Catalogue.
 
 - `listingStatus: "live"` commits the listing and the standard chat
-  `price_offer` in the same transaction. `offer.source` is `"ask_price"`,
+  `price_offer` in the same transaction. `priceDiscussion.status` becomes
+  `price_sent`. `offer.source` is `"ask_price"`,
   `offer.oldPrice` and `offer.reason` are null. The shop clock ends and the
   five-minute price-card clock starts at save. The client uses the unchanged
   Agree/Disagree endpoint. Agree commits the price and opens the five-minute
   Pay window. The invoice records the new principal as an Ask price
   adjustment to the unpriced line snapshots.
 - `listingStatus: "pending_review"` submits the listing to the normal
-  Operations/Super Admin catalogue queue and releases the client immediately
-  into the no-deal flow. Later approval publishes the listing for new
-  requests. It does not reopen a past request. The shop receives a review
-  notification.
+  Operations/Super Admin catalogue queue. The shop answered, but the price
+  still needs staff approval. Both `priceDiscussion.status` and the staff
+  price-change `result` are `pending_review`, with `offer: null`. This ends
+  the attempt and releases the client immediately into the no-deal flow.
+  The client and staff receive `express_price_pending_review`. The shop
+  receives a review notification and no missed-job notice. Later approval
+  publishes the listing for new requests without reopening this attempt.
 - `listingStatus: "unchanged"` means nothing was written or queued and no
   price card was sent. The shop gets no missed-job notice; the client is
   released into the no-deal flow with “The shop can’t send a price yet”.
-- `Not now` and time elapsing before save use the same no-deal flow. The
+- `Not now` sets `priceDiscussion.status` to `declined`. If the shop's minute
+  expires before it answers, the status is `timed_out`. Both have
+  `offer: null` and use the same no-deal flow. The
   shop Owner receives `express_ask_price_missed` with the message “You missed
   a job. Set your prices so students can order from you.” A late save returns
   `409 shop_acceptance_expired` or `409 express_ask_price_closed` after the

@@ -395,5 +395,5 @@ export async function activateClerkClientProfile({
   store.users.push(user);
   mutated = true;
   mutated = ensureClientMembership(store, user, now) || mutated;
-  return { status: 200, error: null, message: null, user, mutated };
+  return { status: 200, error: null, message: null, user, mutated, created: true };
 }

@@ -24,6 +24,18 @@ export function validateOrganizationFee(settings) {
   return rate;
 }
 
+const TIERS = [
+  { fromMinor: 0, rateBps: 1000 },
+  { fromMinor: 500000, rateBps: 1200 },
+  { fromMinor: 1000000, rateBps: 1500 },
+];
+
+export function organizationDiscount(settings) {
+  const officialReceiptsReleased = settings.officialReceiptsReleased === true;
+  const enabled = officialReceiptsReleased && settings.organizationTiersEnabled === true;
+  return { officialReceiptsReleased, enabled, status: enabled ? 'live' : 'starting_soon', tiers: TIERS };
+}
+
 export function organizationFeeMoney(subtotalMinor, settings, eligible = false) {
   const configured = validateOrganizationFee(settings);
   if (!Number.isSafeInteger(subtotalMinor) || subtotalMinor < 0) throw organizationMoneyError('invalid_money', 'Invalid printing subtotal.');
@@ -33,7 +45,9 @@ export function organizationFeeMoney(subtotalMinor, settings, eligible = false) 
   if (BigInt(subtotalMinor) + BigInt(grossServiceFeeMinor) > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw organizationMoneyError('invalid_money', 'Printing including the service fee exceeds the safe-integer range.');
   }
-  const organizationDiscountRateBps = eligible ? configured : 0;
+  const rate = eligible && organizationDiscount(settings).enabled
+    ? TIERS.findLast(tier => subtotalMinor >= tier.fromMinor).rateBps : configured;
+  const organizationDiscountRateBps = eligible ? rate : 0;
   const organizationDiscountMinor = Math.min(grossServiceFeeMinor, round(organizationDiscountRateBps));
   return { ...fee, organizationDiscountRateBps, organizationDiscountMinor,
     serviceFeeMinor: grossServiceFeeMinor - organizationDiscountMinor };

@@ -103,7 +103,9 @@ export function expressProductionLines(order, lines, { includePending = false } 
     if (!row) return line;
     const { print, production } = row;
     return { ...line, ...production, artworkFileId: print.fileId, documentPages: print.pages,
-      artworkAttachments: [{ kind: 'file', fileId: print.fileId }], artworkLinks: [],
+      // The design links stay beside the replacement file (docs/EXPRESS_API.md#design-links).
+      artworkAttachments: [{ kind: 'file', fileId: print.fileId }, ...(line.artworkLinks || []).map(link => ({ kind: 'link', ...link }))],
+      artworkLinks: structuredClone(line.artworkLinks || []),
       expressOriginalFileId: print.sourceFileId ?? null };
   });
 }

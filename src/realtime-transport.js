@@ -121,11 +121,15 @@ export function createRealtimeTransport({
       for (const userId of invalidateAudienceIds(store, event))
         rows.push({ kind: "invalidate", userId, payload });
     }
-    for (const row of rows)
-      await database.query("SELECT pg_notify($1,$2)", [
-        CHANNEL,
-        JSON.stringify({ ...row, origin }),
-      ]);
+    // One round trip per batch while the mutation lock is held. Keep each
+    // NOTIFY separate and in enqueue order, including across batch boundaries.
+    for (let i = 0; i < rows.length; i += 256) {
+      const payloads = rows.slice(i, i + 256).map(row => JSON.stringify({ ...row, origin }));
+      await database.query(
+        "SELECT pg_notify($1, payload) FROM unnest($2::text[]) WITH ORDINALITY AS messages(payload, n) ORDER BY n",
+        [CHANNEL, payloads],
+      );
+    }
     database.afterCommit(() => {
       for (const row of rows) {
         if (row.kind === "notification") {

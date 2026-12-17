@@ -160,3 +160,23 @@ test(
     }
   },
 );
+
+test('fan-out batches database round trips and keeps notification order at commit', async () => {
+  const batches = [], published = [];
+  let commit;
+  const database = {
+    async query(sql, [, payloads]) {
+      assert.match(sql, /pg_notify.*WITH ORDINALITY.*ORDER BY n/);
+      batches.push(payloads.map(payload => JSON.parse(payload).notificationId));
+    },
+    afterCommit(callback) { commit = callback; },
+  };
+  const transport = createRealtimeTransport({ database, events: { publish: n => published.push(n.id) } });
+  const notifications = Array.from({ length: 260 }, (_, i) => ({ id: 'n' + i, userId: 'client', type: 'general' }));
+  await transport.enqueue({ notifications }, notifications);
+  assert.deepEqual(batches.map(rows => rows.length), [256, 4]);
+  assert.deepEqual(batches.flat(), notifications.map(n => n.id));
+  assert.deepEqual(published, []);
+  commit();
+  assert.deepEqual(published, batches.flat());
+});

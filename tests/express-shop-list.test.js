@@ -197,3 +197,15 @@ test('client cards keep the dated monthly badge and sort file-aware Nearest by d
   const nearby=await call('POST','/express/shops',{...pickup,sort:'nearby'});
   assert.equal(nearby.body.shops[0].supplierId,'shop_b');
 });
+
+test('the card line counts only orders still ahead at that shop', async()=>{
+  const {store,call}=setup();
+  const stale=(id,status,acceptFlow)=>({id,supplierId:'shop_b',clientId:'someone',state:'supplier_assigned',orderType:'express',
+    expressOrder:{acceptFlow},shopAcceptance:{supplierId:'shop_b',assignedAt:'2026-09-01T00:00:00.000Z',status}});
+  const count=async()=>(await call('POST','/express/shops',{...pickup,sort:'all_davao'})).body.shops.find(s=>s.supplierId==='shop_b').jobsAhead;
+  const before=await count();
+  store.orders.push(stale('old_t1','timed_out',1),stale('old_d1','declined',1),stale('old_t2','timed_out',2),stale('old_d2','declined',2));
+  assert.equal(await count(),before);
+  store.orders.push(stale('new_p','pending',2),{id:'new_print',supplierId:'shop_b',clientId:'someone',state:'production',orderType:'express'});
+  assert.equal(await count(),before+2);
+});

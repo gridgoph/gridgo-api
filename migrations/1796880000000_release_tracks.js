@@ -5,6 +5,10 @@
 // rows per release; the rewrite of its primary key is instant.
 // release_store_tracks is new and tiny: one row per (app, channel, track), the
 // highest build each track has carried and fully made available.
+// An API image from before tracks inserts store notices without one. The trigger
+// gives them the track they always meant, so that image keeps working between
+// this migration and its replacement, or after an image-only rollback, and the
+// new image still recognises the notice as already sent.
 export async function up(pgm) {
   pgm.sql(`
     ALTER TABLE release_announcements ADD COLUMN track text NOT NULL DEFAULT '';
@@ -16,6 +20,15 @@ export async function up(pgm) {
         OR (channel = 'ios' AND track IN ('testflight','app_store'))),
       DROP CONSTRAINT release_announcements_pkey,
       ADD PRIMARY KEY (app, version, channel, track);
+
+    CREATE FUNCTION release_announcement_default_track() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+      NEW.track := CASE NEW.channel WHEN 'play' THEN 'alpha' WHEN 'ios' THEN 'testflight' ELSE '' END;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER release_announcements_default_track BEFORE INSERT ON release_announcements
+      FOR EACH ROW WHEN (NEW.track = '') EXECUTE FUNCTION release_announcement_default_track();
 
     CREATE TABLE release_store_tracks (
       app text NOT NULL CHECK (app IN ('client','supplier','rider')),
@@ -40,6 +53,8 @@ export async function down(pgm) {
       END IF;
     END $$;
     DROP TABLE release_store_tracks;
+    DROP TRIGGER release_announcements_default_track ON release_announcements;
+    DROP FUNCTION release_announcement_default_track();
     ALTER TABLE release_announcements
       DROP CONSTRAINT release_announcements_pkey,
       DROP CONSTRAINT release_announcements_track_check,

@@ -51,6 +51,9 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
     let uuid=0;const bytes=new Map();
     crypto.randomUUID = () => '00000000-0000-4000-8000-'+String(++uuid).padStart(12,'0');
     crypto.randomBytes = n => { const out=Buffer.alloc(n); const next=(bytes.get(n)||0)+1;bytes.set(n,next);out.writeUInt32BE(next,n-4); return out; };
+    // Express pickup codes also enter the persisted order snapshot.
+    const originalInt = crypto.randomInt;
+    crypto.randomInt = (...args) => args.at(-1) === 1000000 ? 123456 : originalInt(...args);
     syncBuiltinESMExports();
     registerHooks({ load(url, context, next) {
       const path=url.startsWith('file:') ? relative(process.cwd(),fileURLToPath(url)) : '';
@@ -58,6 +61,8 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       if(url.endsWith('/src/server.js')) {
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
+        ${full ? `source=source.replace('await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))', 'await load()');` : ''}
+        ${full ? `source=source.replace("let hotRead = req.method === 'GET' && isHotReadPath(pathname);", "let hotRead = req.method === 'GET' && !isDispatchLocationRead(pathname) && isHotReadPath(pathname);");` : ''}
         ${legacyRouteScope ? `source=source
           .replace('&& isClientSavePath(req.method, pathname);', '&& isClientSavePath(req.method, pathname) && !["/me", "/me/supplier-profile"].includes(pathname);')
           .replace('await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname))', 'await load()');` : ''}
@@ -76,7 +81,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       ${legacyRouteScope ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace(/const asClient = .*;/, 'const asClient = false;');` : ''}
       ${traceLoads ? `if(url.endsWith('/src/postgres-store.js')) source=source.replace('export async function loadStore(database) {', 'export async function loadStore(database) { if (database.inTransaction()) console.log("benchmark_full_store_load");');` : ''}
       ${traceInvalidates ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {',
-        'async function query(text, values) { if (text === "SELECT pg_notify($1,$2)") { const { origin, ...event } = JSON.parse(values[1]); console.log("fixture_realtime " + JSON.stringify(event)); }');` : ''}
+        'async function query(text, values) { if (text.startsWith("SELECT pg_notify(")) for (const payload of [values[1]].flat()) { const { origin, ...event } = JSON.parse(payload); console.log("fixture_realtime " + JSON.stringify(event)); }');` : ''}
       ${failSql ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {', ${JSON.stringify(injected)});` : ''}
       return { ...result, source };
     } });`;

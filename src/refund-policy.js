@@ -57,6 +57,7 @@ export const ADJUSTMENT_DISPOSITIONS = Object.freeze(['delivery_adjustment', 'pr
 export const terminalSettlement = (row) => !ADJUSTMENT_DISPOSITIONS.includes(row.disposition);
 
 export function refundHold(store, order) {
+  if (order.shopFailureRefund?.waiting) return true;
   return (store?.refundRequests || []).some((request) => request.orderId === order.id && !ADJUSTMENT_REFUND_KINDS.includes(request.kind)
     && ACTIVE_REFUND_STATUSES.includes(request.status));
 }
@@ -143,7 +144,7 @@ function proportionalFee(order, principal, collected, earlier, store) {
 }
 
 export function calculateRefundSettlement(order, {
-  store = null, beforeProduction, shopEntitlementMinor, riderEntitlementMinor, earlier = {}, principalMinor, settlementPaidMinor = 0,
+  store = null, beforeProduction, fullCollection = false, shopEntitlementMinor, riderEntitlementMinor, earlier = {}, principalMinor = undefined, settlementPaidMinor = 0,
 }) {
   const collected = collectedRefundComponents(order, store);
   const funded = component => collectedVoucherFundingMinor(order, component);
@@ -177,7 +178,9 @@ export function calculateRefundSettlement(order, {
       availablePrincipalMinor, escalateTo: 'super_admin',
     });
   }
-  const feeMinor = beforeProduction ? collected.feeMinor - previous.feeMinor : proportionalFee(order, principal, collected, previous, store);
+  // Installments round the fee independently of principal. A full refund
+  // returns that exact collection even if the shop had started production.
+  const feeMinor = beforeProduction || fullCollection ? collected.feeMinor - previous.feeMinor : proportionalFee(order, principal, collected, previous, store);
   const deliveryMinor = deliveryCompleted(order) ? 0
     : Math.max(0, collected.deliveryMinor - previous.deliveryMinor - Math.max(0, riderEntitlementMinor - deliveryTopupMinor));
   const amounts = { principalMinor: principal, feeMinor, deliveryMinor };

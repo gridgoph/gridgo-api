@@ -2,8 +2,9 @@
 // no longer show (src/add-products-orphans.js), without a database.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvedCatalogView } from "../src/catalog-review-state.js";
-import { orphanedBoxes } from "../src/add-products-orphans.js";
+import { approvedCatalogView, withSettledCatalogView } from "../src/catalog-review-state.js";
+import { clientBaseShiftMinor, orphanedBoxes } from "../src/add-products-orphans.js";
+import { readOnlyStores } from "../src/read-only-stores.js";
 import { defaultAddProductsServices } from "../src/add-products.js";
 
 function store({ plans = true } = {}) {
@@ -72,4 +73,49 @@ test("a listing under review is filtered on its approved version", () => {
   const view = approvedCatalogView(s);
   assert.deepEqual(view.catalogOptions.filter((o) => o.optionGroupId === "g").map((o) => o.id), ["o_a4.one_side", "extra"]);
   assert.equal(view.catalogItems[0].reviewStatus, "approved");
+});
+
+const dropA6 = (s) => {
+  const flyers = s.addProductsServices.find((x) => x.id === "ap_flyers");
+  s.addProductsServices = s.addProductsServices.map((x) => x === flyers ? { ...flyers, table: { ...flyers.table, rows: flyers.table.rows.filter((r) => r.key !== "a6") } } : x);
+};
+
+test("the client copy of a listing that lost its cheapest box shows the kept box as base, and the table without the gone row", () => {
+  const s = store({ plans: false });
+  s.catalogItems[0].templateData.table = structuredClone(s.addProductsServices.find((x) => x.id === "ap_flyers").table);
+  dropA6(s);
+  const item = approvedCatalogView(s).catalogItems.find((i) => i.id === "table");
+  assert.equal(item.basePriceMinor, 3000, "money stays as saved: base plus modifier is the box price");
+  assert.equal(clientBaseShiftMinor(item), 3000, "shown base moves to the A4 box (3000 + 3000)");
+  assert.ok(!item.templateData.table.rows.some((r) => r.key === "a6"));
+  assert.ok(item.templateData.table.rows.some((r) => r.key === "a4"));
+  assert.ok(s.catalogItems[0].templateData.table.rows.some((r) => r.key === "a6"), "the shop's own table is untouched");
+  assert.equal(clientBaseShiftMinor(s.catalogItems[0]), 0);
+});
+
+test("a read-only store is judged once; a writable store is judged on every call", () => {
+  const frozen = store({ plans: false });
+  readOnlyStores.add(frozen);
+  assert.equal(approvedCatalogView(frozen), frozen, "nothing orphaned");
+  dropA6(frozen); // cannot happen to a real read-only store: proves the answer is remembered
+  assert.equal(approvedCatalogView(frozen), frozen, "the remembered answer is reused");
+
+  const live = store({ plans: false });
+  assert.equal(approvedCatalogView(live), live);
+  dropA6(live);
+  assert.notEqual(approvedCatalogView(live), live, "a writable store's change is seen at once");
+});
+
+test("a settled view is taken once for one projection and released after it", () => {
+  const s = store({ plans: false });
+  dropA6(s);
+  const seen = withSettledCatalogView(s, (view) => {
+    assert.equal(approvedCatalogView(s), view, "nested calls on the store reuse the view");
+    assert.equal(withSettledCatalogView(s, (inner) => inner), view, "a nested settle reuses it too");
+    return view;
+  });
+  assert.notEqual(approvedCatalogView(s), seen, "released: the next call judges the store again");
+  const flyers = s.addProductsServices.find((x) => x.id === "ap_flyers");
+  flyers.table = defaultAddProductsServices().find((x) => x.id === "ap_flyers").table;
+  assert.equal(approvedCatalogView(s), s, "a change after release is seen");
 });

@@ -322,3 +322,22 @@ test('the first writable load of a snapshot keeps its own baseline; the second s
     break;
   }
 });
+
+test('a final save retires only its own complete write graph after persisting the diff', { skip }, async t => {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await setup(db);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const client = store.users.find(row => row.id === 'client');
+    client.name = 'First edit';
+    await saveStore(db, store);
+    assert.equal(name(originalDomainStore(store), 'client'), 'First edit');
+    client.name = 'Final edit';
+    await saveStore(db, store, { finalSave: true });
+    assert.equal(originalDomainStore(store), undefined);
+    assert.equal(name(store, 'client'), 'Final edit');
+    await assert.rejects(saveStore(db, store), /read-only/);
+  });
+  assert.equal(name(await loadStore(db), 'client'), 'Final edit');
+});

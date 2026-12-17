@@ -10,7 +10,24 @@ import { fixture } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
-const OFF = { knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false } };
+const OFF = {
+  oneOrderFlow: { enabled: false },
+  newOrderFlow: { enabled: false },
+  fixedPriceExpress: { enabled: false }, heldPayments: { enabled: false },
+  knock: { enabled: false }, clientsWaiting: { enabled: false }, shopProfile: { enabled: false }, inviteFriend: { enabled: false }, inviteFriendSignupOnly: { enabled: false }, closedShopPrice: { enabled: false } };
+
+const SWITCH_ERRORS = {
+  oneOrderFlow: 'invalid_one_order_flow_settings',
+  newOrderFlow: 'invalid_new_order_flow_settings',
+  fixedPriceExpress: 'invalid_fixed_price_express_settings',
+  heldPayments: 'invalid_held_payments_settings',
+  knock: 'invalid_knock_settings',
+  clientsWaiting: 'invalid_clients_waiting_settings',
+  shopProfile: 'invalid_shop_profile_settings',
+  inviteFriend: 'invalid_invite_friend_settings',
+  inviteFriendSignupOnly: 'invalid_invite_friend_signup_only_settings',
+  closedShopPrice: 'invalid_closed_shop_price_settings',
+};
 
 test('Knock settings: defaults, an explicit stored value wins, and bounds', () => {
   const p = shopMoneySettings({});
@@ -32,7 +49,7 @@ test('Knock settings: defaults, an explicit stored value wins, and bounds', () =
   assert.deepEqual(releaseSwitches({ knock: { enabled: true } }).knock, { enabled: true });
   assert.deepEqual(defaultOperationalSettings().knock, { enabled: false });
   assert.doesNotThrow(() => validateOperationalSettings(defaultOperationalSettings()));
-  for (const [key, code] of [['knock', 'invalid_knock_settings'], ['clientsWaiting', 'invalid_clients_waiting_settings'], ['shopProfile', 'invalid_shop_profile_settings']])
+  for (const [key, code] of Object.entries(SWITCH_ERRORS))
     for (const value of [null, true, [], {}, { enabled: 'yes' }, { enabled: true, extra: 1 }])
       assert.throws(() => validateReleaseSwitches({ [key]: value }), { code }, `${key} ${JSON.stringify(value)}`);
 });
@@ -40,7 +57,7 @@ test('Knock settings: defaults, an explicit stored value wins, and bounds', () =
 test('Knock settings over HTTP: shops and clients read them, only Super Admin writes, stored values stay', { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE users, platform_settings, audit_log RESTART IDENTITY CASCADE');
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, audit_log RESTART IDENTITY CASCADE');
   const s = fixture();
   // As production can hold it: every shop money key written explicitly before
   // this release (seed and every PATCH store the whole object), no knock keys
@@ -72,7 +89,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
 
   let version = shop.version;
   const patch = (actor, body) => api(actor, 'PATCH', '/settings', { expectedVersion: version, reason: 'Knock rollout', ...body });
-  for (const body of [{ shopMoney: { knockWaitMinutes: 20 } }, { shopMoney: { demandAlertsPerDay: 3 } }, { knock: { enabled: true } }, { clientsWaiting: { enabled: true } }]) {
+  for (const body of [{ shopMoney: { knockWaitMinutes: 20 } }, { shopMoney: { demandAlertsPerDay: 3 } }, ...Object.keys(SWITCH_ERRORS).map(key => ({ [key]: { enabled: true } }))]) {
     const res = await patch('ops', body);
     assert.equal(res.status, 403, JSON.stringify(body));
     assert.deepEqual(res.body, { error: 'forbidden' });
@@ -82,7 +99,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
     assert.equal(res.status, 400, JSON.stringify(shopMoney));
     assert.equal(res.body.error, 'invalid_shop_money_settings');
   }
-  for (const [key, code] of [['knock', 'invalid_knock_settings'], ['clientsWaiting', 'invalid_clients_waiting_settings'], ['shopProfile', 'invalid_shop_profile_settings']])
+  for (const [key, code] of Object.entries(SWITCH_ERRORS))
     for (const value of [null, { enabled: 'yes' }, { enabled: true, extra: true }]) {
       const res = await patch('admin', { [key]: value });
       assert.equal(res.status, 400, `${key} ${JSON.stringify(value)}`);
@@ -105,6 +122,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
   assert.deepEqual(on.body.settings.knock, { enabled: true });
   assert.deepEqual(on.body.settings.clientsWaiting, { enabled: false });
   assert.deepEqual(on.body.settings.shopProfile, { enabled: false });
+  assert.deepEqual(on.body.settings.closedShopPrice, { enabled: false });
   assert.equal(on.body.settings.shopMoney.knockWaitMinutes, 20, 'a switch write keeps shop money');
   assert.deepEqual((await read('client')).settings.knock, { enabled: true });
 
@@ -126,7 +144,7 @@ test('Knock settings over HTTP: shops and clients read them, only Super Admin wr
 test('Knock settings over HTTP: an unset value takes the new defaults, and the shop status offers them', { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
   t.after(() => db.close());
-  await resetDatabase(db, 'TRUNCATE users, platform_settings, audit_log RESTART IDENTITY CASCADE');
+  await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, audit_log RESTART IDENTITY CASCADE');
   const s = fixture();
   delete s.settings.shopMoney;
   await db.transaction(() => saveStore(db, s));

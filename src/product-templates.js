@@ -26,6 +26,8 @@ import {
   isAddProductsItem,
   saveAddProductsTable,
 } from "./add-products-save.js";
+import { addProductsResult } from "./add-products-holds.js";
+import { staffReason } from "./add-products-staff.js";
 export { templateNotice } from "./product-template-common.js";
 export { convertPriceTable } from "./product-template-products.js";
 export { migrationPlan } from "./product-template-migration.js";
@@ -366,7 +368,29 @@ export async function routeProductTemplates(args) {
     );
     if (!item)
       fail("catalog_item_not_found", "Template product not found.", 404);
-    if (isAddProductsItem(item) || isAddProductsBody(body)) staffV2Refused();
+    if (isAddProductsItem(item) || isAddProductsBody(body)) {
+      // The staff reason, then the shop's own PUT checks in the shop's order.
+      const staffEdit = staffReason(body);
+      assertExpectedVersion(req, body, "catalog_item_stale", item.version);
+      assertAddProductsEnabled(store);
+      if (!isAddProductsBody(body))
+        fail(
+          "add_products_body_required",
+          "Save this product's table with its Add products service.",
+          409,
+        );
+      return staffTableSaved(
+        store,
+        saveAddProductsTable(
+          store,
+          supplierId,
+          staffEdit.body,
+          { ...args, staffEdit },
+          item,
+        ),
+        args,
+      );
+    }
     assertExpectedVersion(req, body, "catalog_item_stale", item.version);
     return {
       status: 200,
@@ -388,8 +412,19 @@ export async function routeProductTemplates(args) {
     const supplierId = staff ? decodeURIComponent(shop[1]) : user.id;
     const body = await args.readBody(req);
     if (isAddProductsBody(body)) {
-      if (staff) staffV2Refused();
       assertAddProductsEnabled(store);
+      if (staff) {
+        const staffEdit = staffReason(body);
+        const saved = staffTableSaved(
+          store,
+          saveAddProductsTable(store, supplierId, staffEdit.body, {
+            ...args,
+            staffEdit,
+          }),
+          args,
+        );
+        return { ...saved, status: 201 };
+      }
     }
     const item = isAddProductsBody(body)
       ? saveAddProductsTable(store, supplierId, body, args)
@@ -589,13 +624,17 @@ export async function routeProductTemplates(args) {
   }
   return null;
 }
-// Staff preparation and edits of Add products listings are a later release.
-function staffV2Refused() {
-  fail(
-    "add_products_staff_edit_unavailable",
-    "Staff cannot prepare or edit Add products listings yet.",
-    409,
-  );
+// A staff Add products save is live at once (CEO Q10); `result` says whether
+// a hold still keeps it off sale (src/add-products-staff.js).
+function staffTableSaved(store, item, args) {
+  return {
+    status: 200,
+    body: {
+      item: privateCatalogItem(store, item, { staff: true }),
+      result: addProductsResult(store, item, args.now()),
+    },
+    mutated: true,
+  };
 }
 function validateTemplate(store, t) {
   text(t.name, 120);

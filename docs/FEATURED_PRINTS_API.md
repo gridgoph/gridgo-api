@@ -26,7 +26,12 @@ setting and client Home follow-ups for gridgoph/gridgo-client issue 239.
       "sortOrder": 0,
       "url": "/catalog/media/file_sample",
       "downloadUrl": "https://storage.example/signed-sample",
-      "downloadUrlExpiresAt": "2026-10-15T00:05:00.000Z"
+      "downloadUrlExpiresAt": "2026-10-15T00:05:00.000Z",
+      "hasSmallCopy": true,
+      "thumbUrl": "https://storage.example/signed-sample-thumb",
+      "thumbCacheKey": "file_sample:thumb-v1",
+      "mediumUrl": "https://storage.example/signed-sample-medium",
+      "mediumCacheKey": "file_sample:medium-v1"
     }]
   }],
   "emptyState": null

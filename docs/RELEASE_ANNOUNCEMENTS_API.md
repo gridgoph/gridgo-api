@@ -310,3 +310,11 @@ Then ship the app builds that report `buildNumber` and the tooling that sends
 release**. Once a production record exists, a testing notice from the old tooling
 (no `storeTracks`) is refused rather than sent against a possibly stale
 production state.
+
+**Older API image on the new schema.** Between the migration and the container
+replacement, or after an image-only rollback, the previous image inserts a store
+notice without a track. A database trigger records it as `alpha` (Play) or
+`testflight` (iOS), the track it always meant, so the notice is sent as before
+and a retry on the new image does not send it again. That image does not apply
+the track rule: once a production record exists, do not send testing notices
+while it is running.

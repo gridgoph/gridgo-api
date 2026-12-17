@@ -255,8 +255,12 @@ listed faster tiers at quantity `minimumOrderQuantity ?? 1` from the approved
 listing (or the draft if there is no approved version). It also works for drafts and hidden
 listings; it is advisory and grants no matching eligibility or reservation.
 No request-supplied clock, price or additional fee is supported.
-The proposed choice clears Express, so `calendar.expressAvailable` is always
-false. `scheduling.sameDay` describes effort shorter than a shop working day;
+For a listing enabled for Documents or Plans Express, the preview applies
+the proposed duration to the accept-first day projection and sets
+`calendar.expressAvailable` to true. This estimates the shop finish without
+the dispatch cutoff, promise allowance, or regular rush tiers. Saving a
+production-time choice through the ordinary listing edit still clears Express.
+`scheduling.sameDay` describes effort shorter than a shop working day;
 it is not inferred from the editor mode's name. A long legacy exact-hours
 choice can therefore have `mode: "same_day"` and `scheduling.sameDay: false`.
 
@@ -364,10 +368,20 @@ prices are untouched. Changing a listing affects future estimates only.
 
 ## Queue lifecycle repair
 
-Queue estimates check both the per-shop job and its parent order. Picked-up,
-in-transit, delivered, issue-window, completed and cancelled work cannot consume
-queue minutes or a queue position even when an older transition left an active
-job row. Shop cancellation, decline and timeout withdraw work from the original
+Queue estimates check both the per-shop job and its parent order. Jobs
+awaiting proof approval (`proof_approval`) or artwork correction
+(`client_correction`) keep their reserved hours because the original ready
+time still applies when the client replies. Count each job once, including
+when the per-shop row still says `needs_qa`.
+
+Finished work leaves the print queue at `supplier_self_qc` or
+`ready_for_dispatch`. Waiting for a rider or collection, transit,
+delivery, the issue window, completion and
+cancellation add no machine time, even with a stale active job row. A job
+returned to production for reprinting counts again. These rules apply to
+Print now, rush and regular dates without changing existing promises.
+
+Shop cancellation, decline and timeout withdraw work from the original
 shop throughout recovery and pending refunds; accepted replacement work counts
 at its replacement shop. The same rule applies to direct orders, and a closed
 job cannot return through the direct-order fallback. Active payment/QA work is

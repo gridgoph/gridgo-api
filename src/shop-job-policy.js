@@ -26,7 +26,7 @@ export function shopJobPerformance(store,supplierId,at) {
 
 /** Called at the timeout transition, before rerouting and the atomic save. */
 export function recordMissedOffer(store,order,{at,id}) {
-  if(!isAcceptFirst(order)||order.reviewData||order.shopAcceptance?.status!=='timed_out')return;
+  if(!isAcceptFirst(order)||order.reviewData||order.expressOrder?.knock||order.shopAcceptance?.status!=='timed_out')return;
   const key=`missed-offer:${order.id}`;
   if((store.notifications||[]).some(n=>n.occurrenceKey===key))return;
   const p=store.supplierProfiles?.find(p=>p.userId===order.supplierId);if(!p)return;

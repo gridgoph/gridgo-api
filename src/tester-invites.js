@@ -106,6 +106,8 @@ export function referralChecks(store, invite) {
 }
 export function testerInviteNeedsReconciliation(store, clientId, { resume = false } = {}) {
   const invite = store.testerInvites.find(i => i.clientId === clientId);
+  // A friend mapped to Invite a friend (api#596) is rewarded there, never twice.
+  if ((store.clientReferrals || []).some(r => r.clientId === clientId)) return false;
   if (!invite || !client(store, invite.inviterId) || !foundingTesterEligible(store, clientId)
     || testerProgress(store, clientId, { preserveAward: false }).completedCount !== 5) return false;
   const previous = store.testerRewards.find(r => r.kind === 'referral' && r.clientId === clientId);

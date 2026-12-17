@@ -56,9 +56,10 @@ export function completeHandover(store, order, { actor, at, id, note, fileId, ma
   order.timeline.push({ at, state: 'delivered', by: actor.id, note, ...(fileId ? { fileId } : {}), ...mark });
   if (order.handover) order.handover.consumedAt = at;
   order.issueWindowOpenedAt = at;
-  order.issueWindowExpiresAt = issueWindowExpiresAt(at, store.settings.issueWindowHours);
+  const hours = order.heldPaymentVersion === 1 ? 24 : store.settings.issueWindowHours;
+  order.issueWindowExpiresAt = issueWindowExpiresAt(at, hours);
   order.state = 'issue_window_open'; order.updatedAt = at;
-  order.timeline.push({ at, state: 'issue_window_open', by: 'system', note: `Issue window opened for ${store.settings.issueWindowHours} hours` });
+  order.timeline.push({ at, state: 'issue_window_open', by: 'system', note: `Issue window opened for ${hours} hours` });
   notifyOrderParties(store, order, { createId: id, at });
   notifyAdmins(store, 'handover_completed', 'Order handed over', order, `handover:${order.id}`, { createId: id, at });
   queueOrderInvalidate(store, order, ['orders', 'jobs']);

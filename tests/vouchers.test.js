@@ -171,3 +171,43 @@ test('partial refunds prorate the fee actually paid after voucher funding', () =
   const refund = calculateRefundSettlement(o, { beforeProduction: false, shopEntitlementMinor: 5000, riderEntitlementMinor: 0, principalMinor: 5000 });
   assert.equal(refund.feeMinor, 250);
 });
+
+test('legacy mission and referral names change only in voucher and campaign views', async () => {
+  for (const [purpose, name, expected] of [
+    ['founding_tester', 'Thank you, Founding Tester', 'Thank you, Founding User'],
+    ['tester_referral', 'Founding Tester invite reward', 'Founding User invite reward'],
+    ['tester_referral', 'FOUNDING TESTER invite reward', 'Founding User invite reward'],
+    ['founding_tester', 'Thank you, Founding User', 'Thank you, Founding User'],
+    ['founding_launch', 'Founding 30', 'Founding 30'],
+    ['manual', 'Founding Tester discount', 'Founding Tester discount'],
+  ]) {
+    const { store, campaign, voucher } = fixture();
+    Object.assign(campaign, { purpose, name });
+    const original = structuredClone(campaign);
+    const get = async (path, role) => (await routeVouchers({ store, req: { method: 'GET' }, url: new URL(path, 'http://test'),
+      readBody: assert.fail, readRawBody: assert.fail, user: { id: role === 'client' ? 'client' : 'super', role }, now: () => AT, id })).body;
+    const wallet = await get('/me/vouchers', 'client');
+    assert.equal(wallet.vouchers[0].name, expected);
+    assert.equal(wallet.vouchers[0].valueMinor, voucher.valueMinor);
+    if (['founding_tester', 'tester_referral'].includes(purpose)) {
+      assert.equal(wallet.vouchers[0].code, campaign.code);
+      assert.deepEqual(addVoucherCode(store, 'client', campaign.code, atOptions).body, { issued: false, voucher: wallet.vouchers[0] });
+    }
+    const display = { ...original, name: expected };
+    assert.deepEqual((await get('/admin/voucher-campaigns', 'super_admin')).campaigns, [display]);
+    assert.deepEqual((await get('/admin/voucher-campaigns/campaign', 'super_admin')).campaign, display);
+    assert.deepEqual(store.voucherCampaigns, [original]);
+  }
+});
+
+test('old campaign names in new expiry reminders and staff activity use Founding User', () => {
+  const { store, campaign, voucher, cart } = fixture();
+  Object.assign(campaign, { purpose: 'tester_referral', name: 'Founding Tester invite reward' });
+  store.notifications = [];
+  sweepVouchers(store, { id, at: '2026-10-14T00:00:00.000Z' });
+  reserveVoucher(store, voucher, cart, { id, at: '2026-10-14T00:00:00.000Z' });
+  assert.equal(store.notifications.filter(n => n.type === 'voucher_expiry_48h').length, 3);
+  assert.equal(store.notifications.filter(n => n.type === 'voucher_reserved').length, 2);
+  for (const notice of store.notifications) assert.match(notice.body, /^Founding User invite reward:/);
+  assert.equal(campaign.name, 'Founding Tester invite reward');
+});

@@ -1839,9 +1839,14 @@ test("release-track migration keys existing store notices by their old track and
     // A retry of an existing notice still conflicts; a new track of the same version does not.
     await assert.rejects(client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.1','play','alpha','{}')"), /duplicate key/);
     await client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.1','play','production','{}')");
-    for (const [channel, track] of [["apk", "alpha"], ["play", "testflight"], ["ios", ""]]) {
+    for (const [channel, track] of [["apk", "alpha"], ["play", "testflight"], ["ios", "alpha"]]) {
       await assert.rejects(client.query("INSERT INTO release_announcements(app,version,channel,track,announcement) VALUES ('rider','1.0.2',$1,$2,'{}')", [channel, track]), /release_announcements_track_check/);
     }
+    // The API image from before tracks names no track; its insert keeps its old meaning.
+    await client.query("INSERT INTO release_announcements(app,version,channel,announcement) VALUES ('rider','1.0.3','apk','{}'),('rider','1.0.3','play','{}'),('rider','1.0.3','ios','{}')");
+    assert.deepEqual((await client.query("SELECT channel, track FROM release_announcements WHERE version='1.0.3' ORDER BY channel")).rows,
+      [{ channel: "apk", track: "" }, { channel: "ios", track: "testflight" }, { channel: "play", track: "alpha" }]);
+    await assert.rejects(client.query("INSERT INTO release_announcements(app,version,channel,announcement) VALUES ('rider','1.0.3','play','{}')"), /duplicate key/);
     await client.query("INSERT INTO release_store_tracks VALUES ('rider','play','production',121,115,now())");
     await assert.rejects(client.query("INSERT INTO release_store_tracks VALUES ('rider','play','alpha',120,121,now())"), /check/);
     await assert.rejects(client.query("INSERT INTO release_store_tracks VALUES ('rider','ios','alpha',120,120,now())"), /check/);
@@ -1850,7 +1855,7 @@ test("release-track migration keys existing store notices by their old track and
     await client.query("ROLLBACK");
     await client.query("DELETE FROM release_announcements WHERE track = 'production'");
     await runner(migrationOptions(schema, "down", 1, client));
-    assert.deepEqual((await client.query("SELECT channel FROM release_announcements ORDER BY channel")).rows.map(row => row.channel), ["apk", "ios", "play"]);
+    assert.deepEqual((await client.query("SELECT channel FROM release_announcements ORDER BY channel")).rows.map(row => row.channel), ["apk", "apk", "ios", "ios", "play", "play"]);
     assert.equal((await client.query("SELECT to_regclass('release_store_tracks') AS name")).rows[0].name, null);
   });
 });

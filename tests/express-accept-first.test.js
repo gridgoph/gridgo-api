@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, addShop, caller } from './fixtures/scheduling.js';
 import { routeExpressOrders } from '../src/express-routes.js';
-import { reopenExpressPayWindow, sweepAcceptFirst } from '../src/express-accept-first.js';
+import { assertAcceptFirstPayable, reopenExpressPayWindow, sweepAcceptFirst } from '../src/express-accept-first.js';
 import { publicExpress } from '../src/express-orders.js';
 import { serviceFeeMoney, expressFeeSchedule } from '../src/service-fee.js';
 import { expressPaymentOptions, nextExpressCheckoutSettings, expressCheckoutSettings, manualReviewOpen, expressAcceptRate } from '../src/express-checkout-rules.js';
@@ -539,4 +539,99 @@ test('after a checked receipt, a cash choice that would release the shop is refu
   order.expressOrder.payBy = later(360);
   await assert.rejects(ctx.express('pay', ctx.client, order.id, { method: 'cash_at_pickup' }, later(70)), e => e.code === 'express_cash_unavailable');
   assert.equal(order.expressOrder.paymentRelease ?? null, null);
+});
+
+test('the card line keeps an accepted job through its payment hold, busy at three, and drops it on cancellation', async () => {
+  const ctx = setup({ pages: 120 });
+  const card = async () => (await ctx.call('POST', '/express/shops', { location, fulfillmentMode: 'pickup', files, sort: 'all_davao' }))
+    .body.shops.find(s => s.supplierId === 'shop_a');
+  const base = (await card()).jobsAhead;
+  assert.equal(base, 0);
+  assert.equal((await card()).busy, false);
+  for (const n of [1, 2]) ctx.store.orders.push({ id: `other_${n}`, supplierId: 'shop_a', clientId: 'someone', state: 'production', orderType: 'express' });
+  const { order } = await send(ctx);
+  const line = async () => { const row = await card(); return [row.jobsAhead - base, row.busy]; };
+  assert.deepEqual(await line(), [3, true]);
+  await ctx.express('accept', ctx.shop('shop_a'), order.id, {}, later(20));
+  assert.equal(order.state, 'awaiting_initial_payment');
+  assert.deepEqual(await line(), [3, true]);
+  await ctx.express('pay', ctx.client, order.id, { method: 'qr_ph', reference: 'REF-H', proofFileId: 'file_qr' }, later(40));
+  assert.equal(order.state, 'initial_payment_review');
+  assert.deepEqual(await line(), [3, true]);
+  // Released to print: still in the line. Cancelled: out of it.
+  order.state = 'payment_authorized';
+  assert.deepEqual(await line(), [3, true]);
+  order.state = 'cancelled';
+  assert.deepEqual(await line(), [2, false]);
+  // An unpaid accepted job leaves the line when the pay window closes.
+  const { order: unpaid } = await send(ctx);
+  await ctx.express('accept', ctx.shop('shop_a'), unpaid.id, {}, later(20));
+  assert.equal((await line())[0], 3);
+  const { expireExpressPayments } = await import('../src/express-orders.js');
+  assert.equal(expireExpressPayments(ctx.store, { at: later(400), id: ctx.id }), true);
+  assert.equal(unpaid.state, 'cancelled');
+  assert.equal((await line())[0], 2);
+});
+
+test('QR timing follows the payable amount, inclusive opening and exclusive closing', async () => {
+  const ctx = setup();
+  const input = { acceptFirst: true, fulfillmentMode: 'pickup', location, files, supplierId: 'shop_a' };
+  const quote = async at => (await caller(ctx.store, ctx.client, at)('POST', '/express/drafts', input)).body.quote;
+  const expressCheckout = { manualQrInstantMaxMinor: 4350, manualQrReviewOpens: '09:15', manualQrReviewCloses: '15:45' };
+  Object.assign(ctx.store.settings, { expressCheckout });
+  const atLimit = await quote(AT);
+  assert.equal(atLimit.totalMinor, 4350);
+  assert.equal(Object.hasOwn(atLimit, 'qrOpensAt'), false);
+  expressCheckout.manualQrInstantMaxMinor = 4349;
+  for (const [at, expected] of [
+    ['2026-09-23T01:14:59.999Z', '2026-09-23T01:15:00.000Z'],
+    ['2026-09-23T01:15:00.000Z', undefined],
+    ['2026-09-23T07:44:59.999Z', undefined],
+    ['2026-09-23T07:45:00.000Z', '2026-09-24T01:15:00.000Z'],
+    ['2026-09-23T09:30:00.000Z', '2026-09-24T01:15:00.000Z'],
+  ]) {
+    const result = await quote(at);
+    assert.equal(result.qrOpensAt, expected, at);
+    assert.equal(Object.hasOwn(result, 'qrOpensAt'), Boolean(expected));
+    const qr = expressPaymentOptions(ctx.store, { totalMinor: result.totalMinor }, ctx.client, at).methods.find(m => m.method === 'qr_ph');
+    assert.equal(qr.available, !expected);
+  }
+});
+
+test('the daily QR window stays independent of a closed operating day and cash availability', async () => {
+  const ctx = setup({ pages: 120 });
+  ctx.store.settings.operatingHours.schedule.closures = [{ startDay: '2026-09-23', endDay: '2026-09-23' }];
+  const { draft } = await send(ctx);
+  assert.equal(Object.hasOwn(draft.body.quote, 'qrOpensAt'), false);
+  assert.equal(manualReviewOpen(ctx.store.settings, '2026-09-27T02:00:00.000Z'), true);
+  const evening = setup({ pages: 120 });
+  evening.store.settings.cash = { ...evening.store.settings.cash, enabled: true };
+  evening.store.shopMoneyEvents = [{ id: 'policy_a', kind: 'policy', supplierId: 'shop_a', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  evening.call = caller(evening.store, evening.client, '2026-09-23T09:30:00.000Z');
+  const sent = await send(evening);
+  assert.equal(sent.draft.body.quote.qrOpensAt, '2026-09-24T00:00:00.000Z');
+  assert.equal(sent.order.state, 'supplier_assigned');
+});
+
+test('a home printer above its limit stays unavailable after QR review reopens', async () => {
+  const { store, client, call } = setup();
+  const profile = store.supplierProfiles.find(p => p.userId === 'shop_a');
+  Object.assign(profile, { supplierType: 'home', homeVerificationTypes: ['tin', 'barangay_clearance'],
+    homePrinter: { startedAt: AT, starterApprovedAt: AT, online: true, location: profile.shop,
+      pinConsent: { accepted: true }, privacyAgreement: { accepted: true } } });
+  const draft = await call('POST', '/express/drafts', { acceptFirst: true, location, fulfillmentMode: 'pickup', files, supplierId: 'shop_a' });
+  const order = { supplierId: 'shop_a', homePrinter: { supplierId: 'shop_a' }, totalMinor: draft.body.quote.totalMinor };
+  Object.assign(store.settings, { expressCheckout: { manualQrInstantMaxMinor: order.totalMinor - 1 } });
+  const evening = '2026-09-23T09:30:00.000Z';
+  for (const at of [evening, '2026-09-24T01:00:00.000Z']) {
+    const options = expressPaymentOptions(store, order, client, at);
+    assert.equal(options.methods.find(m => m.method === 'qr_ph').reason, 'home_printer_order_limit');
+    assert.throws(() => assertAcceptFirstPayable(store, order, client, at),
+      { code: 'express_payment_unavailable', details: undefined });
+  }
+  const { clientCartQuote } = await import('../src/order-match-routes.js');
+  const cart = store.carts.find(c => c.id === draft.body.cartId);
+  const quote = clientCartQuote(store, cart, store.cartLines.filter(l => l.cartId === cart.id), evening);
+  assert.equal(quote.totalMinor, order.totalMinor);
+  assert.equal(Object.hasOwn(quote, 'qrOpensAt'), false);
 });

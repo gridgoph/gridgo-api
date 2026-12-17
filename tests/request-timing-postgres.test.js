@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDatabase } from '../src/database.js';
+import { apiForTest } from './fixtures/reschedule-http.js';
 import { setupSaveParity, saveParityApi } from './fixtures/save-parity.js';
 
 test('HTTP requests correlate response and log timings without logging input', { skip: !process.env.DATABASE_URL }, async t => {
@@ -35,4 +36,23 @@ test('HTTP requests correlate response and log timings without logging input', {
   }
   assert.match(log, new RegExp(`PATCH /me 200 .*request_id=${requestId}.*commit=`));
   assert.doesNotMatch(log, /Private profile value|private\.invalid|clerk_client|private-path-value|invalid\.private\.value/);
+});
+
+test('API keeps idle sockets longer than the Caddy upstream pool', { skip: !process.env.DATABASE_URL }, async t => {
+  // Observe the actual server at listen time without exposing debug fields.
+  const probe = `
+    import { Server } from 'node:http';
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function (...args) {
+      console.log('http-timeouts', this.keepAliveTimeout, this.headersTimeout);
+      return listen.apply(this, args);
+    };`;
+  let output = '';
+  const api = await apiForTest(t, { NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent(probe) },
+    { onOutput: chunk => { output += chunk; } });
+  const [, idle, headers] = output.match(/http-timeouts (\d+) (\d+)/);
+  assert.ok(Number(idle) > 120_000);
+  assert.ok(Number(headers) > Number(idle));
+  const response = await api(null, 'GET', '/health');
+  assert.equal(response.headers.get('keep-alive'), 'timeout=' + Number(idle) / 1000);
 });

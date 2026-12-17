@@ -1,4 +1,5 @@
 import { isPreviewDocument, previewObjectKey, expressPreviewPageCount } from './artwork-preview.js';
+import { PHOTO_VARIANT_PURPOSES, deletePhotoVariants } from './photo-variants.js';
 import { DOCX_CONTENT_TYPE } from './docx.js';
 import { invalidateRiderDocumentsForFile, markFileDeleted } from './attachments.js';
 import { assertEarlyFileDeletion, fileRelationships, retentionDecision, isSavedArtwork } from './file-retention-policy.js';
@@ -18,23 +19,23 @@ export function createFileRetention({ database, load, save, storage, enabled = f
   }
   function closureDeletable(store, file) {
     if (!['artwork', 'mockup'].includes(file?.purpose) || !file.savedFileDeletionRequestedAt) return false;
-    const links = fileRelationships(store, file);
+    const links = fileRelationships(store, file, now());
     // A closed account cannot check out its old draft carts. Historical order
     // snapshots and every open-case hold still protect the original bytes.
-    return !links.held && links.orders.every(order => ['completed', 'payout_released', 'cancelled'].includes(order.state));
+    return !links.held && !links.activeRequest && links.orders.every(order => ['completed', 'payout_released', 'cancelled'].includes(order.state));
   }
   async function finishPending(fileId) {
     return database.transaction(async () => {
       const store = await load();
       const file = store.files.find((row) => row.fileId === fileId);
-      const links = file && fileRelationships(store, file);
+      const links = file && fileRelationships(store, file, now());
       if (!file || file.state !== 'delete_pending' || !['early', 'retention', 'saved_file', 'account_closed'].includes(file.deletionSource)
         || (isSavedArtwork(file) && file.deletionSource !== 'saved_file')
         || (file.deletionSource === 'saved_file' && (links.activeCart || links.activeGroup
           || links.orders.some(order => !['completed', 'payout_released'].includes(order.state))))
         || (file.deletionSource === 'account_closed' && !closureDeletable(store, file))
         || (file.deletionSource === 'retention' && (!enabled || !retentionDecision(store, file, now()).eligible))
-        || links.held) return false;
+        || links.held || links.activeRequest) return false;
       // Keep the domain lock until deletion finishes: opening a case cannot race
       // the final protection check. The pending intent was committed separately.
       // Delete the deterministic derivative even if a crash prevented its
@@ -44,6 +45,9 @@ export function createFileRetention({ database, load, save, storage, enabled = f
       if (file.objectKey && (isPreviewDocument(file) || (file.purpose === 'artwork' && file.detectedContentType === DOCX_CONTENT_TYPE))) {
         await storage.deleteObject(previewObjectKey(file.objectKey));
         for (let page=2; page<=expressPreviewPageCount(file); page++) await storage.deleteObject(previewObjectKey(file.objectKey,page));
+      }
+      if (file.objectKey && (PHOTO_VARIANT_PURPOSES.includes(file.purpose) || file.photoVariants)) {
+        await deletePhotoVariants(storage, file.objectKey);
       }
       if (file.objectKey) await storage.deleteObject(file.objectKey);
       markFileDeleted(file, now());
@@ -56,7 +60,7 @@ export function createFileRetention({ database, load, save, storage, enabled = f
       const store = await load();
       const file = store.files.find((row) => row.fileId === fileId);
       const latestActor = typeof actor === 'function' ? await actor(store) : actor;
-      assertEarlyFileDeletion(store, file, latestActor, reason);
+      assertEarlyFileDeletion(store, file, latestActor, reason, now());
       if (file.state === 'deleted') return;
       if (!['ready', 'delete_pending'].includes(file.state)) {
         throw Object.assign(new Error('file_state_conflict'), { status: 409, code: 'file_state_conflict' });

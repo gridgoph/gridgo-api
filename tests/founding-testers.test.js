@@ -29,7 +29,8 @@ test('missions advance only on confirmed payment, actual handover, then survey; 
   deliver(store); assert.equal(view(store).completedCount, 4); assert.equal(reconcile(store), false);
   const response = submit(store);
   assert.equal(response.rewardProgram, 'founding_tester'); assert.equal(response.rewardStatus, 'founding_tester');
-  assert.equal(view(store).label, 'Founding Tester'); assert.equal(view(store).completedCount, 5);
+  assert.equal(view(store).label, 'Founding User'); assert.equal(view(store).completedCount, 5);
+  assert.equal(response.reward.name, 'Thank you, Founding User');
   assert.equal(response.reward.valueMinor, 1500); assert.equal(response.reward.expiresAt, time(30));
   assert.equal(store.voucherCampaigns[0].purpose, 'founding_tester');
   assert.equal(store.vouchers[0].emailAllowed, false); assert.equal(store.voucherEmailOutbox.length, 0);
@@ -37,7 +38,11 @@ test('missions advance only on confirmed payment, actual handover, then survey; 
   assert.equal(store.vouchers.length, 1); assert.equal(store.voucherLedger.filter(e => e.kind === 'issued').length, 1);
   assert.equal(addVoucherCode(store, 'client', response.reward.code, { id, at: AT }).body.voucher.id, response.reward.id);
   assert.equal(addVoucherCode(store, 'other', response.reward.code, { id, at: AT }).status, 400);
-  for (const userId of ['client', 'ops', 'admin']) assert.equal(store.notifications.filter(n => n.userId === userId && n.type === 'founding_tester_awarded').length, 1);
+  for (const userId of ['client', 'ops', 'admin']) {
+    const awards = store.notifications.filter(n => n.userId === userId && n.type === 'founding_tester_awarded');
+    assert.equal(awards.length, 1);
+    assert.equal(awards[0].title, 'You are a Founding User');
+  }
 });
 
 test('pickup confirmation counts, readiness does not; later surveys never earn another voucher', () => {
@@ -71,13 +76,19 @@ test('client-caused and unattributed cancellations/refunds never complete missio
   }
 });
 
-test('shop and approved GRIDGO failures count first two missions and permit a survey without delivery', () => {
+test('shop failures retain mission progress but only GRIDGO fault permits a survey without delivery', () => {
   for (const kind of ['shop_event', 'shop', 'gridgo']) {
     const store = setup(), order = store.orders[0];
     Object.assign(order, { state: 'cancelled', cancelledBy: 'client' }); order.payments.initial.status = 'pending_confirmation';
     if (kind === 'shop_event') order.shopFailureEvents = [{ at: AT, kind: 'cancelled' }];
     else store.issues.push({ orderId: 'order', faultDecision: { status: 'approved', fault: kind, recordedAt: AT } });
-    assert.equal(view(store).completedCount, 4); assert.equal(publicSurvey(store, order, AT).status, 'open');
+    assert.equal(view(store).completedCount, 4);
+    if (kind !== 'gridgo') {
+      assert.equal(syncSurveys(store, { id, at: AT }), false);
+      assert.equal(publicSurvey(store, order, AT), null);
+      continue;
+    }
+    assert.equal(publicSurvey(store, order, AT).status, 'open');
     assert.equal(submit(store).reward.valueMinor, 1500); assert.equal(view(store).completedCount, 5);
   }
   const store = setup();
@@ -119,8 +130,13 @@ test('reminders at days two and five are durable, capped, no catch-up burst, onl
   assert.equal(remind(time(2 - 1 / DAY)), false);
   assert.equal(remind(time(2)), true); assert.equal(remind(time(2)), false);
   assert.equal(remind(time(5)), true); assert.equal(remind(time(90)), false);
-  assert.equal(store.notifications.filter(n => n.userId === 'client').length, 2);
-  assert.equal(store.notifications.filter(n => n.userId === 'admin').length, 2);
+  for (const userId of ['client', 'ops', 'admin']) {
+    const reminders = store.notifications.filter(n => n.userId === userId && n.type === 'founding_tester_reminder');
+    assert.equal(reminders.length, 2);
+    for (const notice of reminders) {
+      assert.equal(notice.body, 'Your Founding User missions are waiting. Place, receive and rate an order to complete them.');
+    }
+  }
   const late = setup(); late.orders = []; late.users = late.users.filter(u => u.id === 'client');
   assert.equal(remindFoundingTesters(late, { id, at: time(5.5) }), true);
   assert.equal(remindFoundingTesters(late, { id, at: time(11) }), false);

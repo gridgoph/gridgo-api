@@ -5,7 +5,7 @@ import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress, expressEvent } from './express-orders.js';
 import { PICKUP_PIN_VERSION } from './pickup-pin.js';
-import { createExpressDraft, createAskPriceOrder, checkoutBasket, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
+import { createExpressDraft, createAskPriceOrder, checkoutBasket, checkedArtworkRequest, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { manilaTimeLabel } from './shop-money-settings.js';
@@ -24,7 +24,8 @@ import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
-  expressPaymentOptions, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
  * Accept-first Express (expressOrder.acceptFlow 2). The client sends, the shop has
@@ -40,7 +41,7 @@ const HELD = ['price_check', 'exhausted', 'retrying', 'discussion_choice', 'disc
 const RETRY_EVERY_MS = 30_000;
 const iso = ms => new Date(ms).toISOString();
 
-export function beginAcceptFirst(store, order, { at, createId }) {
+export function beginAcceptFirst(store, order, { at, createId, agreement = null }) {
   const e = order.expressOrder;
   e.requestId ||= order.id;
   e.attempt ||= 1;
@@ -52,15 +53,21 @@ export function beginAcceptFirst(store, order, { at, createId }) {
   // Uploads are checked automatically at upload and checkout; nobody reviews Express files by hand.
   order.fileCheck = { status: 'passed', requestedAt: at, reviewedAt: at, reviewedBy: null, reason: null, checklist: null, automatic: true };
   order.state = 'supplier_assigned';
-  startExpressAcceptance(order, at, store.settings);
+  startExpressAcceptance(order, agreement?.fixed ? agreement.createdAt : at, store.settings);
+  // Files are cleared automatically, so the job is ready for the shop the moment it accepts.
+  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'approved_for_production'; job.updatedAt = at; }
+  // Category deals arrive already accepted. The acceptance event below
+  // checkout sends the update, without inviting a second shop decision.
+  if (agreement) {
+    e.agreementSource = agreement.bigOrder ? 'admin_big_order' : 'order_flow';
+    return;
+  }
   if (e.askPrice) {
     e.priceDiscussion = { status: 'awaiting_prices', source: 'ask_price', supplierId: order.supplierId,
       startedAt: at, deadlineAt: order.shopAcceptance.deadlineAt, listedPrintingMinor: 0, product: e.product };
     audit(store, order, 'ask_price_sent', { at, id: createId, actorId: order.clientId, detail: { productCode: e.product.code } });
   }
   order.timeline.push({ at, state: 'supplier_assigned', by: 'system', note: `Sent to the shop. It has ${order.shopAcceptance.windowSeconds} seconds to accept; the client pays after it accepts.` });
-  // Files are cleared automatically, so the job is ready for the shop the moment it accepts.
-  for (const job of store.orderJobs || []) if (job.orderId === order.id) { job.state = 'approved_for_production'; job.updatedAt = at; }
   notifyOrderParties(store, order, { createId, at });
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
 }
@@ -70,7 +77,9 @@ export function assertAcceptFirstPayable(store, order, client, at) {
   if (order.payments?.initial && paymentSettled(order.payments.initial)) return;
   const options = expressPaymentOptions(store, order, client, at);
   if (!options.methods.some(row => row.available)) {
-    fail(409, 'express_payment_unavailable');
+    const qrOpensAt = options.methods.some(m => m.method === 'qr_ph' && m.reason === 'manual_review_closed')
+      ? expressQrTiming(store.settings, options.amountMinor, at).qrOpensAt : null;
+    fail(409, 'express_payment_unavailable', undefined, qrOpensAt ? { qrOpensAt } : undefined);
   }
 }
 
@@ -126,6 +135,11 @@ const sorters = {
 const SORT_BY = { fastest: 'readyAt', ready_soonest: 'readyAt', top_rated: 'rating', fewest_jobs: 'jobs', lowest_price: 'total', cheapest: 'total' };
 const clientTotal = row => row.quote.printingMinor + row.quote.gridgoFeeMinor + (row.quote.deliveryFeeMinor || 0);
 
+/** Each print's design links, in print order (docs/EXPRESS_API.md#design-links). */
+function orderDesignLinks(store, order) {
+  return (store.orderLineItems || []).filter(line => line.orderId === order.id)
+    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map(line => line.artworkLinks || []);
+}
 /** Printers able to take this exact request now, in the client's own list order. */
 function rerouteDraft(order) {
   const draft = draftBody(order);
@@ -209,19 +223,23 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
   const input = rerouteDraft(order);
   if (replacement) input.files[replacement.index] = replacement.file;
+  // Design links checked at the client's send go with the files to the next shop.
+  const links = orderDesignLinks(store, order);
+  input.files = input.files.map((file, index) => links[index]?.length ? { ...file, artworkLinks: structuredClone(links[index]) } : file);
   const next = withClientCatalog(store, client, () => {
     if (askPrice) {
       const request = createAskPriceOrder(store, client, { ...input, supplierId, looksRight: true, approval,
         ...(e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {}) }, id, at, { method: 'POST', headers: {} });
       return store.orders.find(row => row.id === request.body.order.id);
     }
-    const draft = createExpressDraft(store, client, { ...input, supplierId }, id, at).body;
+    const draft = createExpressDraft(store, client, { ...input, supplierId }, id, at, null, null, { designLinks: 'draft' }).body;
     const cart = store.carts.find(row => row.id === draft.cartId);
     const choice = oldCart && (store.voucherCartChoices || []).find(row => row.id === oldCart.id);
     if (choice) store.voucherCartChoices.push({ ...structuredClone(choice), id: cart.id });
     // Keep the client's hand-over choice: an "I'm on my way" PIN order stays one (src/pickup-pin.js).
     const pin = e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {};
-    const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at, { method: 'POST', headers: {} });
+    const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at,
+      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)));
     return store.orders.find(row => row.id === result.order.id);
   });
   const paidReplacement = replacementRefundPaid(order);
@@ -357,7 +375,7 @@ export function openUnpricedReplacementChoices(store, order, row, ctx) {
 }
 
 export function refuseAskPrice(store, order, status, ctx) {
-  if (!ctx.pricesInReview && !ctx.pricesUnpublished) notifyAskPriceMissed(store, order, ctx);
+  if (status !== 'pending_review' && !ctx.pricesUnpublished) notifyAskPriceMissed(store, order, ctx);
   return endPriceDiscussion(store, order, status, ctx);
 }
 
@@ -391,6 +409,42 @@ function refusal(store, order, { at, id, kind, actorId }) {
     actor: actorId ? { id: actorId, role: 'supplier' } : null });
   // The timeout transition already applied the missed-offer availability policy.
   audit(store, order, kind, { at, id, actorId, detail: { supplierId: order.supplierId } });
+  // CEO Q2 A / Q8 / Q11: a knock order is for this shop only (no reroute). A refusal or
+  // miss closes the request without charge and tells the client using the approved words.
+  if (order.expressOrder.knock) {
+    const profile = (store.supplierProfiles || []).find(p => p.userId === order.supplierId);
+    const shopName = knockShopName(profile);
+    const knockStatus = kind === 'timed_out' ? 'missed' : 'declined';
+    const notice = knockAnswerNotice({ status: knockStatus, shopName });
+    order.expressOrder.repickRequired = true;
+    closeAttempt(store, order, { at, id }, {
+      reason: notice.body || notice.title,
+      reroute: { status: 'closed', at, reason: kind === 'timed_out' ? 'knock_missed' : 'knock_declined' },
+    });
+    // Reopen the client's original Express draft so "Try another shop" works immediately.
+    const sourceCart = order.expressOrder.knock.sourceCartId
+      && (store.carts || []).find(cart => cart.id === order.expressOrder.knock.sourceCartId
+        && cart.clientId === order.clientId && cart.orderType === 'express');
+    if (sourceCart && sourceCart.state === 'discarded'
+      && (store.cartLines || []).some(line => line.cartId === sourceCart.id)) {
+      sourceCart.state = 'draft';
+      sourceCart.updatedAt = at;
+      sourceCart.version = (sourceCart.version || 1) + 1;
+    }
+    for (const recipient of [{ userId: order.clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
+      (store.notifications ||= []).push({
+        id: id('ntf'), at, userId: recipient.userId, appRole: recipient.role,
+        type: recipient.role === 'client' ? notice.type : 'ops_express_knock_closed',
+        orderId: order.id, knockId: order.expressOrder.knock.id, knockStatus,
+        title: recipient.role === 'client' ? notice.title : (kind === 'timed_out' ? 'Knock order missed' : 'Knock order declined'),
+        body: recipient.role === 'client' ? notice.body : 'The closed shop did not accept the knock order. Nothing was charged.',
+        occurrenceKey: `express-knock-order-${knockStatus}:${order.id}:${recipient.userId}:${recipient.role}`,
+        read: false,
+      });
+    }
+    queueOrderInvalidate(store, order, ['orders', 'notifications']);
+    return null;
+  }
   if (order.expressOrder.fileReplacementResend) {
     return openDisagreeChoices(store, order, { at, id }, order.expressOrder.product.requiresManualSelection,
       kind === 'timed_out' ? order.shopAcceptance.deadlineAt : at);
@@ -562,6 +616,9 @@ function pay(store, user, order, body, ctx) {
     fail(400, 'invalid_express_payment_amount');
   }
   const mismatch = body.expectedAmountMinor !== undefined && body.expectedAmountMinor !== installment.amountMinor;
+  // A client too old to send the amount may still show the price from before the shop lowered it.
+  const unconfirmedLowered = body.expectedAmountMinor === undefined
+    && (e.priceChanges || []).some(change => change.direction === 'lowered');
   acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, at);
   const option = method => (e.paymentOptions?.methods || []).find(row => row.method === method);
   if (body.method === 'cash_at_pickup') {
@@ -597,6 +654,13 @@ function pay(store, user, order, body, ctx) {
       e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'amount_mismatch',
         expectedAmountMinor: body.expectedAmountMinor, payableAmountMinor: installment.amountMinor };
       order.state = 'initial_payment_review';
+    } else if (unconfirmedLowered) {
+      // The receipt says nothing about which price the client saw: it may be the old, higher one.
+      // Operations checks the transfer by hand, whatever the instant limit is.
+      e.receiptReviewRequired ||= { at };
+      e.paymentReview = { requestedAt: at, dueAt: iso(Date.parse(at) + rules.manualQrReviewMinutes * 60_000), reason: 'lowered_price_unconfirmed',
+        expectedAmountMinor: null, payableAmountMinor: installment.amountMinor };
+      order.state = 'initial_payment_review';
     } else if (!e.receiptReviewRequired && (rules.paymentConfirmation === 'gateway' || installment.amountMinor <= rules.manualQrInstantMaxMinor)) {
       e.paymentRelease = { method: 'qr_ph', kind: 'receipt_under_limit', at };
     } else {
@@ -620,9 +684,9 @@ function pay(store, user, order, body, ctx) {
   return order;
 }
 
-export function commitExpressAcceptance(store, order, { at, id, actorId, actorRole = 'supplier' }) {
+export function commitExpressAcceptance(store, order, { at, id, actorId, actorRole = 'supplier', acceptedAt = at }) {
   order.shopAcceptance.status = 'accepted';
-  order.shopAcceptance.acceptedAt = at;
+  order.shopAcceptance.acceptedAt = acceptedAt;
   order.shopAcceptance.acceptedBy = actorId;
   const awaitsPayment = order.expressOrder.paymentTiming === 'after_acceptance' && !paymentSettled(order.payments?.initial);
   if (awaitsPayment && !isAcceptFirst(order)) order.expressOrder.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);

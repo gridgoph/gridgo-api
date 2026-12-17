@@ -175,7 +175,7 @@ test('checkout preflight keeps successful single- and multi-shop checkout respon
       await addCheckoutCart(db, 'checkout_multi', { multi: true, at: clockAt }),
     ];
     let log = '';
-    const api = await saveParityApi(t, false, { legacyRouteScope, traceLoads: true, clockAt, onOutput: text => { log += text; } });
+    const api = await saveParityApi(t, legacyRouteScope, { legacyRouteScope, traceLoads: true, clockAt, onOutput: text => { log += text; } });
     const responses = [];
     for (const [index, cartId] of ['checkout_single', 'checkout_multi'].entries()) {
       const path = `/me/carts/${cartId}/checkout`;
@@ -186,9 +186,9 @@ test('checkout preflight keeps successful single- and multi-shop checkout respon
       assert.equal(duplicate.status, 409, duplicate.body);
       responses.push(duplicate.body);
     }
-    // Legacy preflight loads on all four requests. The commits still each
-    // use the full writer on both sides of the comparison.
-    assert.equal((log.match(/benchmark_full_store_load/g) || []).length, legacyRouteScope ? 6 : 2);
+    // Legacy loads the full store for four preflights and two commits.
+    // Both stages now use scoped loads, including on a repeated request.
+    assert.equal((log.match(/benchmark_full_store_load/g) || []).length, legacyRouteScope ? 6 : 0);
     return { responses, rows: await saveRows(db) };
   }
   assert.deepEqual(await compare(false), await compare(true));

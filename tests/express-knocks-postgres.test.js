@@ -31,6 +31,8 @@ async function setup(t, { enabled = true, mutate = () => {}, http = false, clock
   const store = fixture({ additionalSuppliers: CLOSED.filter(s => s !== 'replacement') });
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   store.settings.knock = { enabled };
+  store.deviceTokens = CLOSED.map(userId => ({ id: `dev_${userId}`, userId, token: `tok_${userId}`, platform: 'android',
+    appRole: 'supplier', capabilities: ['express_knock'], createdAt: AT, updatedAt: AT }));
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) Object.assign(item, { subcategoryCode: 'document_printing', express: true, pricingUnit: 'per_page',
     printLayouts: ['fit_to_paper'], basePriceMinor: 300, turnaroundMode: 'override', turnaroundMinutes: 1, turnaroundHours: 1 / 60 });
@@ -86,6 +88,36 @@ async function setup(t, { enabled = true, mutate = () => {}, http = false, clock
   return { db, store, drafts, users, knock, refused, rows, api };
 }
 
+for (const status of ['accepted', 'declined', 'expired', 'withdrawn', 'waiting at expiry', 'no knock']) {
+  test(`Express draft discard with ${status}`, { skip }, async t => {
+    const clock = status === 'waiting at expiry' ? manila(5, '19:15') : MON_19;
+    const { db, api, drafts, knock } = await setup(t, { http: true, clock });
+    const cartId = drafts.client.cartId;
+    const discard = () => api('client', 'DELETE', `/express/drafts/${cartId}`);
+    if (status !== 'no knock') {
+      const sent = await knock('client', 'replacement', MON_19);
+      if (status !== 'waiting at expiry') {
+        await db.query(`UPDATE express_knocks SET status=$2, closed_at=$3,
+          answered_at=CASE WHEN $2 IN ('declined','accepted') THEN $3::timestamptz END WHERE id=$1`,
+        [sent.knock.id, status, clock]);
+      }
+      if (status === 'accepted') {
+        // An accepted knock still needs its draft until the order is linked.
+        const blocked = await discard();
+        assert.equal(blocked.status, 409);
+        assert.equal(blocked.body.error, 'draft_has_waiting_knock');
+        await db.query("UPDATE express_knocks SET order_id='ordered' WHERE id=$1", [sent.knock.id]);
+      }
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await discard();
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.deepEqual(result.body, { cartId, state: 'discarded' });
+    }
+    assert.equal((await db.query('SELECT 1 FROM client_cart_lines WHERE cart_id=$1', [cartId])).rowCount, 0);
+  });
+}
+
 test('a client knocks on a shop closed by its weekly hours: one waiting knock with the job facts only', { skip }, async t => {
   const { db, knock, rows } = await setup(t);
   const result = await knock('client', 'replacement', MON_19);
@@ -132,7 +164,7 @@ test('the client hears no more than the map: no pin is shop_not_found, every fol
     ['shop_paused', 'shop_paused', 'shop_paused_missed_jobs', 'shop_fees_overdue', 'shop_suspended', 'shop_suspended', 'shop_suspended',
       'shop_not_found', 'service_not_listed', 'express_off']);
   assert.deepEqual(Object.keys(KNOCK_REFUSALS).sort(), ['express_off', 'night_knocks_off', 'service_coming_soon', 'service_not_offered',
-    'shop_not_found', 'shop_not_knockable', 'shop_open']);
+    'shop_app_outdated', 'shop_not_found', 'shop_not_knockable', 'shop_open']);
 });
 
 test('a home printer is knockable only when closed by its own weekly hours', { skip }, async t => {
@@ -245,6 +277,7 @@ test('one knock per shop per wait, three per Manila day, and the day rolls over 
   assert.equal((await knock('client', 'k2', manila(5, '19:20'))).knocksLeftToday, 0);
   await assert.rejects(knock('client', 'k3', manila(5, '23:59')), error => {
     assert.equal(error.code, 'knock_daily_limit');
+    assert.match(error.message, /today.*tomorrow\./);
     assert.deepEqual(error.details, { nextKnockAt: manila(6, '00:00'), knocksLeftToday: 0 });
     return true;
   });
@@ -268,8 +301,15 @@ test('a knock expires at exactly its wait, in the sweep and in the read', { skip
   assert.deepEqual([row.status, new Date(row.closed_at).toISOString()], ['expired', end]);
   const audit = (await db.query("SELECT action, actor_role FROM audit_log WHERE action='express_knock.expired'")).rows;
   assert.deepEqual(audit, [{ action: 'express_knock.expired', actor_role: 'system' }]);
-  // No notice exists for an expired knock (its wording is not approved yet).
-  assert.equal((await db.query("SELECT count(*)::int AS n FROM notifications WHERE type LIKE '%knock%'")).rows[0].n, 0);
+  // CEO Q11: an expired knock tells the client using the approved words.
+  const answers = (await db.query("SELECT user_id, type, data->>'title' AS title, data->>'body' AS body, data->>'knockStatus' AS knock_status FROM notifications WHERE type='express_knock_answer'")).rows;
+  assert.deepEqual(answers, [{
+    user_id: 'client',
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+    knock_status: 'expired',
+  }]);
   assert.equal(await db.transaction(() => expireKnocks(db, end)), 0);
 });
 
@@ -324,6 +364,7 @@ test('HTTP: knock, read it back; only that client reads it; nothing private reac
   assert.equal((await api('replacement', 'GET', `/express/knocks/${created.body.knock.id}`)).status, 403);
   // A refusal carries its facts in the body.
   const again = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'replacement' });
+  assert.match(again.body.message, /wait.*again\./);
   assert.deepEqual([again.status, again.body.error, again.body.nextKnockAt, again.body.knocksLeftToday], [409, 'knock_too_soon', manila(5, '19:15'), 2]);
   const open = await api('client', 'POST', '/express/knocks', { cartId: drafts.client.cartId, supplierId: 'supplier' });
   assert.deepEqual([open.status, open.body.error], [409, 'shop_open']);
@@ -371,7 +412,16 @@ test('HTTP: the accept-first sweep ends a knock whose wait is over', { skip }, a
 test('the client\'s answer notices use the approved words, and push data stays the allowlist', () => {
   assert.deepEqual(knockAnswerNotice({ status: 'accepted', shopName: 'Dara Blueprint' }), { type: 'express_knock_answer', title: 'Dara Blueprint can take it', body: '' });
   assert.deepEqual(knockAnswerNotice({ status: 'declined', shopName: 'Dara Blueprint' }), { type: 'express_knock_answer', title: "Dara Blueprint can't take it today", body: '' });
-  assert.equal(knockAnswerNotice({ status: 'expired', shopName: 'Dara Blueprint' }), null);
+  assert.deepEqual(knockAnswerNotice({ status: 'expired', shopName: 'Dara Blueprint' }), {
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+  });
+  assert.deepEqual(knockAnswerNotice({ status: 'missed', shopName: 'Dara Blueprint' }), {
+    type: 'express_knock_answer',
+    title: "Dara Blueprint didn't answer in time",
+    body: 'Try another shop or order the regular way. Nothing was charged.',
+  });
   assert.equal(knockAnswerNotice({ status: 'withdrawn', shopName: 'Dara Blueprint' }), null);
   const notice = { id: 'ntf_1', userId: 'client', appRole: 'client', at: AT, read: false, knockId: 'knk_secret', ...knockAnswerNotice({ status: 'declined', shopName: 'Dara Blueprint' }) };
   const message = pushMessageFor(notice);

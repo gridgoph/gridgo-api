@@ -1,6 +1,7 @@
 import { staffPageBody, STAFF_LIST_PAGE } from './staff-list-pages.js';
 import { voidTesterReward } from './tester-rewards.js';
-import { TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
+import { cancelReferral } from './referrals.js';
+import { campaignDisplayName, TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
 import { identityHasMembership } from './authorization-context.js';
 import { initVouchers, voucherFail as fail, normalizeVoucherCode, generatedVoucherCode, issueVoucher, addVoucherCode,
   publicVoucher, voucherEvent, releaseVoucherReservations } from './vouchers.js';
@@ -83,7 +84,8 @@ export async function routeVouchers({ req, url, store, user, readBody, readRawBo
     const campaign = store.voucherCampaigns.find(c => c.id === campaigns[1]);
     if (req.method === 'GET' && !campaigns[2]) {
       if (campaigns[1] && !campaign) fail(404, 'voucher_campaign_not_found');
-      return result(campaign ? { campaign } : staffPageBody(store, url, { campaigns: store.voucherCampaigns }));
+      const display = row => ({ ...row, name: campaignDisplayName(row) });
+      return result(campaign ? { campaign: display(campaign) } : staffPageBody(store, url, { campaigns: store.voucherCampaigns.map(display) }));
     }
     if (req.method === 'POST' && !campaigns[1]) {
       const body = object(await readBody(req));
@@ -139,6 +141,12 @@ export async function routeVouchers({ req, url, store, user, readBody, readRawBo
     const voucher = store.vouchers.find(v => v.id === item[1]);
     if (!voucher) fail(404, 'voucher_not_found');
     const body = object(await readBody(req)), why = reason(body);
+    const referral = store.clientReferrals?.find(r => [r.voucherId, r.inviterVoucherId].includes(voucher.id));
+    if (referral && item[2] === 'reissue') fail(409, 'referral_voucher_managed');
+    if (referral && item[2] === 'void') {
+      cancelReferral(store, referral, why, { id, at, actorId: user.id });
+      return result({ voucher: publicVoucher(store, voucher, at) }, true);
+    }
     const testerReward = store.testerRewards?.find(r => [r.voucherId, r.inviterVoucherId].includes(voucher.id));
     if (testerReward && item[2] === 'reissue') fail(409, 'tester_reward_managed');
     if (testerReward && item[2] === 'void') {

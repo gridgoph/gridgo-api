@@ -255,7 +255,7 @@ export async function readStaffDesk(database, graph, actorIds, path, params, hel
       await read('organization_memberships', 'WHERE organization_user_id = ANY($1::text[])', [users]);
       await identities(loaded.organization_memberships.map(row => row.client_id));
     }
-    for (const table of ['organization_accounts','client_profiles']) await read(table, 'WHERE user_id = ANY($1::text[])', [users]);
+    for (const table of ['organization_accounts','client_profiles','organization_partners']) await read(table, 'WHERE user_id = ANY($1::text[])', [users]);
     await read('approval_case_events', 'WHERE approval_case_id = ANY($1::text[])', [loaded.approval_cases.map(r => r.id)]);
     await read('platform_settings', 'WHERE singleton');
     if (path.endsWith('/statements')) {
@@ -277,6 +277,7 @@ export async function readStaffDesk(database, graph, actorIds, path, params, hel
     const owners = unique([...actorIds, ...loaded.approval_cases.map(r => r.user_id)]);
     await identities(owners);
     for (const table of ['supplier_profiles','rider_profiles','client_profiles','organization_accounts']) await read(table, 'WHERE user_id = ANY($1::text[])', [owners]);
+    if (loaded.organization_accounts.length) await read('organization_partners', 'WHERE user_id = ANY($1::text[])', [loaded.organization_accounts.map(row => row.user_id)]);
     await read('approval_case_events', 'WHERE approval_case_id = ANY($1::text[])', [loaded.approval_cases.map(r => r.id)]);
     await read('platform_settings', 'WHERE singleton');
     await read('supplier_verification_ledger', 'WHERE supplier_id = ANY($1::text[])', [owners]);

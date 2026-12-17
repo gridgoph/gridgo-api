@@ -132,6 +132,11 @@ test('Documents start an unpaid minute offer and send the same five-minute price
   const saved = check(await api('replacement', 'POST', `${path}/ask-price`, { pricesMinor: prices }), 200);
   assert.equal(saved.listingStatus, 'live');
   assert.equal(saved.expressOrder.acceptBy, null);
+  assert.equal(saved.expressOrder.priceDiscussion.status, 'price_sent');
+  await assert.rejects(db.query(`
+    UPDATE orders SET data = jsonb_set(jsonb_set(data, '{expressOrder,priceDiscussion,status}', '"pending_review"'),
+      '{shopAcceptance,status}', '"withdrawn"') WHERE id = $1
+  `, [asked.id]), /invalid Express price discussion transition/);
   assert.equal(saved.expressOrder.priceDiscussion.deadlineAt, at(300));
   const card = saved.expressOrder.priceDiscussion.offer;
   assert.equal(card.source, 'ask_price');
@@ -173,13 +178,12 @@ test('Saving Plans collects only the requested rate, queues normal review and re
   check(await api('supplier', 'POST', `${path}/ask-price`, { pricesMinor: { ...values, ...prices } }), 400);
   const first = check(await api('supplier', 'POST', `${path}/ask-price`, { pricesMinor: values }), 200);
   assert.equal(first.listingStatus, 'pending_review');
+  assert.equal(first.expressOrder.priceDiscussion.status, 'pending_review');
   assert.equal(first.expressOrder.priceDiscussion.offer, null);
-  assert.equal(check(await api('client', 'GET', `/orders/${asked.id}`), 200).order.expressOrder.reroute.status, 'discussion_map');
   const pending = check(await api('ops', 'GET', '/ops/catalog-reviews'), 200).items.find(item => item.id === first.listings[0].id);
   assert.deepEqual(pending.reviewBlockers, []);
   assert.deepEqual(pending.expressPricing, { plans: { whiteprint: { '20x30': { bw: 3500 } } } });
   assert.equal(check(await api('ops', 'GET', '/ops/shops/map-visibility?product=plans&noPricesYet=true'), 200).shops.length, 2);
-  assert.equal((await loadStore(db)).notifications.some(row => row.orderId === asked.id && row.type === 'express_ask_price_missed'), false);
 
   check(await settings({ expressAskPriceAutoLive: true }), 200);
   const second = check(await ask('supplier', plan, 'client', 'plans'), 201).order;
@@ -191,8 +195,23 @@ test('Saving Plans collects only the requested rate, queues normal review and re
   // publish it: the newer answer replaces its own draft rate and stays in review.
   assert.equal(updated.listingStatus, 'pending_review');
   assert.equal(updated.listings[0].reviewStatus, 'pending');
+  assert.equal(updated.expressOrder.priceDiscussion.status, 'pending_review');
   assert.equal(updated.expressOrder.priceDiscussion.offer, null);
-  assert.equal(check(await api('client', 'GET', `/orders/${second.id}`), 200).order.expressOrder.reroute.status, 'discussion_map');
+  const changes = check(await api('ops', 'GET', '/ops/express/price-changes'), 200).priceChanges;
+  const { notifications } = await loadStore(db);
+  for (const order of [asked, second]) {
+    const { priceDiscussion, reroute } = check(await api('client', 'GET', `/orders/${order.id}`), 200).order.expressOrder;
+    assert.equal(priceDiscussion.status, 'pending_review');
+    assert.equal(priceDiscussion.offer, null);
+    assert.equal(reroute.status, 'discussion_map');
+    const row = changes.find(change => change.orderId === order.id);
+    assert.equal(row.result, 'pending_review');
+    assert.equal(row.newPrintingMinor, null);
+    assert.equal(row.chat.messageId, null);
+    const notices = notifications.filter(row => row.orderId === order.id);
+    assert.ok(notices.some(row => row.userId === 'client' && row.type === 'express_price_pending_review'));
+    assert.ok(!notices.some(row => ['express_price_declined', 'express_ask_price_missed'].includes(row.type)));
+  }
   const approved = check(await api('ops', 'POST', `/ops/catalog-reviews/${updated.listings[0].id}/decision`,
     { expectedVersion: updated.listings[0].version, status: 'approved' }), 200).item;
   assert.deepEqual(approved.expressPricing, { plans: { whiteprint: { '20x30': { bw: 3600 } } } });
@@ -237,36 +256,46 @@ async function sweepAt(db, instant) {
   });
 }
 
-test('Not now and expiry share the no-deal choices and queue the missed-job push', { skip }, async t => {
-  const { api, db, ask } = await setup(t, store => { store.settings.expressAskPriceVisible = true; });
-  const first = check(await ask(), 201).order;
-  const second = check(await ask('replacement'), 201).order;
-  const firstPath = `/orders/${first.id}/express`;
-  check(await api('supplier', 'POST', `${firstPath}/ask-price/not-now`, {}), 200);
-  const choice = check(await api('client', 'GET', `/orders/${first.id}`), 200).order.expressOrder.reroute;
-  assert.equal(choice.status, 'discussion_choice');
-  assert.equal(choice.samePriceAvailable, false);
-  assert.equal(check(await api('client', 'POST', `${firstPath}/reroute`, { action: 'same_price' }), 200).expressOrder.reroute.status, 'discussion_map');
-
-  assert.equal(await sweepAt(db, at(60)), true);
-  const current = await loadStore(db);
-  assert.equal(current.orders.find(row => row.id === second.id).expressOrder.reroute.status, 'discussion_choice');
-  const pushes = current.notifications.filter(row => row.type === 'express_ask_price_missed' && row.appRole === 'supplier');
-  assert.deepEqual(pushes.map(row => row.userId).sort(), ['replacement', 'supplier']);
-  assert.deepEqual(new Set(pushes.map(row => `${row.title}. ${row.body}`)), new Set(['You missed a job. Set your prices so students can order from you.']));
-  const push = pushMessageFor(pushes.find(row => row.userId === 'supplier'), {});
-  assert.equal(`${push.title}. ${push.body}`, 'You missed a job. Set your prices so students can order from you.');
-  const map = check(await api('client', 'GET', `${firstPath}/reroute/shops`), 200).shops;
-  assert.deepEqual(map.map(row => [row.supplierId, row.askPrice]), [['replacement', true]]);
-  const next = check(await api('client', 'POST', `${firstPath}/reroute`, { action: 'pick', supplierId: 'replacement', askPrice: true }), 200);
-  assert.equal(next.expressOrder.request.requestId, first.id);
-  assert.equal(next.expressOrder.askPrice, true);
-  const outbox = await db.query("SELECT count(*)::int AS count FROM notification_push_outbox WHERE notification_id = ANY($1::text[])", [pushes.map(row => row.id)]);
-  assert.equal(outbox.rows[0].count, 2);
-});
-
-
 for (const autoLive of [true, false]) {
+  test(`Not now and expiry share the no-deal choices and queue the missed-job push (auto-live ${autoLive})`, { skip }, async t => {
+    const { api, db, ask } = await setup(t, store => {
+      store.settings.expressAskPriceVisible = true;
+      store.settings.expressAskPriceAutoLive = autoLive;
+    });
+    const first = check(await ask(), 201).order;
+    const second = check(await ask('replacement'), 201).order;
+    const firstPath = `/orders/${first.id}/express`;
+    check(await api('supplier', 'POST', `${firstPath}/ask-price/not-now`, {}), 200);
+    const { reroute: choice, priceDiscussion } = check(await api('client', 'GET', `/orders/${first.id}`), 200).order.expressOrder;
+    assert.equal(priceDiscussion.status, 'declined');
+    assert.equal(priceDiscussion.offer, null);
+    assert.equal(choice.status, 'discussion_choice');
+    assert.equal(choice.samePriceAvailable, false);
+    assert.equal(check(await api('client', 'POST', `${firstPath}/reroute`, { action: 'same_price' }), 200).expressOrder.reroute.status, 'discussion_map');
+
+    assert.equal(await sweepAt(db, at(60)), true);
+    const expired = check(await api('client', 'GET', `/orders/${second.id}`), 200).order.expressOrder;
+    assert.equal(expired.priceDiscussion.status, 'timed_out');
+    assert.equal(expired.priceDiscussion.offer, null);
+    const changes = check(await api('ops', 'GET', '/ops/express/price-changes'), 200).priceChanges;
+    assert.equal(changes.find(row => row.orderId === first.id).result, 'declined');
+    assert.equal(changes.find(row => row.orderId === second.id).result, 'timed_out');
+    const current = await loadStore(db);
+    assert.equal(current.orders.find(row => row.id === second.id).expressOrder.reroute.status, 'discussion_choice');
+    const pushes = current.notifications.filter(row => row.type === 'express_ask_price_missed' && row.appRole === 'supplier');
+    assert.deepEqual(pushes.map(row => row.userId).sort(), ['replacement', 'supplier']);
+    assert.deepEqual(new Set(pushes.map(row => `${row.title}. ${row.body}`)), new Set(['You missed a job. Set your prices so students can order from you.']));
+    const push = pushMessageFor(pushes.find(row => row.userId === 'supplier'), {});
+    assert.equal(`${push.title}. ${push.body}`, 'You missed a job. Set your prices so students can order from you.');
+    const map = check(await api('client', 'GET', `${firstPath}/reroute/shops`), 200).shops;
+    assert.deepEqual(map.map(row => [row.supplierId, row.askPrice]), [['replacement', true]]);
+    const next = check(await api('client', 'POST', `${firstPath}/reroute`, { action: 'pick', supplierId: 'replacement', askPrice: true }), 200);
+    assert.equal(next.expressOrder.request.requestId, first.id);
+    assert.equal(next.expressOrder.askPrice, true);
+    const outbox = await db.query("SELECT count(*)::int AS count FROM notification_push_outbox WHERE notification_id = ANY($1::text[])", [pushes.map(row => row.id)]);
+    assert.equal(outbox.rows[0].count, 2);
+  });
+
   test(`Ask price publication enforces declared paper, colour and duplex capabilities (auto-live ${autoLive})`, { skip }, async t => {
     const { api, db, ask } = await setup(t, store => {
       store.settings.expressAskPriceVisible = true;
@@ -737,6 +766,61 @@ async function notAskable({ api, ask, db }, files) {
   assert.deepEqual({ listings: documentListings(after), rows: await sqlRows(db) }, before);
   assert.equal(after.orders.length, 0);
 }
+
+test('Staff see the approved Ask price rates until a colour-only edit passes review', { skip }, async t => {
+  const { api, db } = await setup(t, pricedDocuments(false));
+  const [listing] = documentListings(await loadStore(db));
+  const path = `/ops/catalog/items/${listing.id}`;
+  const rates = structuredClone(tieredPricing);
+  rates.a4.full = 2500;
+  const draft = check(await api('supplier', 'PATCH', `/me/catalog-items/${listing.id}`, {
+    expectedVersion: listing.version, expressPricing: rates,
+  }), 200).item;
+  assert.equal(draft.reviewStatus, 'pending');
+  assert.equal(draft.basePriceMinor, listing.basePriceMinor);
+  assert.deepEqual(draft.expressPricing, rates);
+  assert.deepEqual(check(await api('ops', 'GET', path), 200).item.expressPricing, tieredPricing);
+  check(await api('ops', 'POST', `/ops/catalog-reviews/${listing.id}/decision`, {
+    expectedVersion: draft.version, status: 'approved',
+  }), 200);
+  assert.deepEqual(check(await api('admin', 'GET', path), 200).item.expressPricing, rates);
+  check(await api('client', 'GET', `/catalog/items/${listing.id}`), 404);
+});
+
+test('Only the staff item read adds approved plan rates to a public listing', { skip }, async t => {
+  const expressPricing = { plans: { whiteprint: { '20x30': { bw: 3000, colour: 5000 } } } };
+  const { api } = await setup(t, store => {
+    store.supplierServices.find(row => row.supplierId === 'supplier').categoryCode = 'specialized_prototyping';
+    Object.assign(store.catalogItems.find(row => row.id === 'item_supplier'), {
+      subcategoryCode: 'blueprint_cad_plotting', express: true, expressPricing,
+    });
+  });
+  const path = '/catalog/items/item_supplier';
+  for (const actor of [null, 'client', 'ops']) {
+    const published = check(await api(actor, 'GET', path), 200).item;
+    assert.equal(Object.hasOwn(published, 'expressPricing'), false);
+  }
+  assert.deepEqual(check(await api('ops', 'GET', `/ops${path}`), 200).item.expressPricing, expressPricing);
+  for (const actor of ['client', 'supplier']) check(await api(actor, 'GET', `/ops${path}`), 403);
+});
+
+test('Staff see null while the first Express rates on a live listing await approval', { skip }, async t => {
+  const { api } = await setup(t, store => {
+    store.supplierServices.find(row => row.supplierId === 'supplier').categoryCode = 'specialized_prototyping';
+    store.catalogItems.find(row => row.id === 'item_supplier').subcategoryCode = 'blueprint_cad_plotting';
+  });
+  const path = '/ops/catalog/items/item_supplier';
+  const own = check(await api('supplier', 'GET', '/me/catalog-items/item_supplier'), 200).item;
+  assert.equal(Object.hasOwn(own, 'expressPricing'), false);
+  assert.equal(check(await api('ops', 'GET', path), 200).item.expressPricing, null);
+  const expressPricing = { plans: { whiteprint: { '20x30': { bw: 3000, colour: 5000 } } } };
+  const draft = check(await api('supplier', 'PATCH', '/me/catalog-items/item_supplier', {
+    expectedVersion: own.version, expressPricing,
+  }), 200).item;
+  assert.equal(draft.reviewStatus, 'pending');
+  assert.deepEqual(draft.expressPricing, expressPricing);
+  assert.equal(check(await api('ops', 'GET', path), 200).item.expressPricing, null);
+});
 
 for (const autoLive of [true, false]) {
   const mode = `auto-live ${autoLive ? 'on' : 'off'}`;

@@ -10,19 +10,25 @@ import { resetDatabase } from './fixtures/reset-database.js';
 
 const DB = process.env.DATABASE_URL;
 const checked = (response, status = 200) => { assert.equal(response.status, status, JSON.stringify(response.body)); return response.body; };
-async function setup(t) {
+async function clockFixture(t) {
   const db = createDatabase({ DATABASE_URL: DB });
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE tester_program_settings, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
   await db.transaction(() => saveStore(db, store));
-  const api = await apiForTest(t, { TZ: 'America/Los_Angeles' });
-  const call = async (userId, method, path, body, at) => {
+  const rejectStaffWrite = async () => { throw new Error('Unexpected staff write in clock tests'); };
+  const call = async (userId, method, path, body, at, auditEvent = rejectStaffWrite) => {
     const user = store.users.find(row => row.id === userId);
     resolveAuthorizationContext(store, user);
     return routeTesterProgram({ req: { method }, url: new URL(path, 'http://tester.invalid'), user, database: db,
-      readBody: async () => body, now: () => at, auditEvent: async () => { throw new Error('Unexpected staff write in clock tests'); } });
+      readBody: async () => body, now: () => at, auditEvent });
   };
+  return { db, store, call };
+}
+
+async function setup(t) {
+  const { db, store, call } = await clockFixture(t);
+  const api = await apiForTest(t, { TZ: 'America/Los_Angeles' });
   const enroll = async (app = 'client', userId = app) => checked(await api('ops', 'POST', '/ops/testers', { app, email: `${userId}@example.invalid` }));
   return { db, store, api, call, enroll };
 }
@@ -144,7 +150,11 @@ test('feedback triggers at streaks 3/7/10/14, uses a rolling 72-hour limit, and 
 });
 
 test('completed orders trigger feedback by read only; cooldown rejects early prompts and allows exactly 72 hours', { skip: !DB }, async t => {
-  const { db, call, enroll } = await setup(t); await enroll(); await startAt(db, '2026-10-01T00:00:00Z');
+  // Keep enrollment and feedback on one clock. A live API starts background
+  // order maintenance that can race the historical completion writes below.
+  const { db, call } = await clockFixture(t);
+  checked(await call('ops', 'POST', '/ops/testers', { app: 'client', email: 'client@example.invalid' },
+    '2026-10-01T00:00:00Z', event => assert.equal(event.action, 'tester_program.enrolled')));
   const completed = async at => db.query("UPDATE orders SET state='completed',updated_at=$1 WHERE id='order'", [at]);
   await completed('2026-10-01T01:00:00Z');
   const firstAt = '2026-10-01T02:00:00Z';

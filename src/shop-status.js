@@ -1,3 +1,4 @@
+import { releaseSwitch } from './release-switches.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { NIGHT_MODES, nightWindow, shopPaused, manilaDay, expressAvailability } from './shop-availability.js';
 import { defaultShopSchedule, weeklyWindows } from './availability.js';
@@ -9,6 +10,13 @@ import {shopMoneyPaused} from './shop-money-policy.js';
 import {shopJobPerformance} from './shop-job-policy.js';
 
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
+function nightSettings(settings) {
+  const keys = [];
+  if (releaseSwitch(settings, 'knock').enabled) keys.push('nightKnocks');
+  if (releaseSwitch(settings, 'clientsWaiting').enabled) keys.push('clientsWaitingNight');
+  return keys;
+}
+
 export function myShopStatus(store, profile, at) {
   const day = manilaDay(at), schedule = profile.schedule || defaultShopSchedule();
   const todayHours = schedule.closures?.some(c => c.startDay <= day && c.endDay >= day) ? []
@@ -26,6 +34,7 @@ export function myShopStatus(store, profile, at) {
     expressEnabled: profile.expressEnabled !== false,
     nightJobs: profile.availability?.nightJobs || 'off', nightWindow: nightWindow(profile, at),
     printerDemandPings: profile.availability?.printerDemandPings !== false,
+    ...Object.fromEntries(nightSettings(store.settings).map(key => [key, profile.availability?.[key] !== false])),
     moneyPaused,performance:shopJobPerformance(store,profile.userId,at),openUntil:Date.parse(profile.availability?.openUntil)>Date.parse(at)?profile.availability.openUntil:null,
     openOptions:{minutes:shopMoneySettings(store.settings).openMinutes,midnight:true},
     pausedUntil: shopPaused(profile, at) ? profile.availability.pausedUntil : null };
@@ -42,10 +51,11 @@ export async function routeShopStatus({ req, url, store, user, readBody, now, id
   if (req.method === 'GET') return { status: 200, body: myShopStatus(store, profile, at) };
   if (isShopStaff(user)) fail(403, 'shop_owner_required');
   const body = await readBody(req);
+  const alertKeys = ['printerDemandPings', ...nightSettings(store.settings)];
   if (!body || typeof body !== 'object' || Array.isArray(body)
-    || Object.keys(body).some(k => !['expectedVersion', 'temporarilyClosed', 'expressEnabled', 'nightJobs', 'printerDemandPings', 'pause','missedJobs','openFor'].includes(k))
+    || Object.keys(body).some(k => !['expectedVersion', 'temporarilyClosed', 'expressEnabled', 'nightJobs', ...alertKeys, 'pause','missedJobs','openFor'].includes(k))
     || !Number.isSafeInteger(body.expectedVersion)
-    || ['temporarilyClosed', 'expressEnabled', 'printerDemandPings'].some(k => Object.hasOwn(body, k) && typeof body[k] !== 'boolean')
+    || ['temporarilyClosed', 'expressEnabled', ...alertKeys].some(k => Object.hasOwn(body, k) && typeof body[k] !== 'boolean')
     || (Object.hasOwn(body, 'nightJobs') && !NIGHT_MODES.includes(body.nightJobs))
     || (Object.hasOwn(body, 'pause') && !['one_hour', 'today', null].includes(body.pause))
     ||(Object.hasOwn(body,'missedJobs')&&!['resume','closed_today'].includes(body.missedJobs))
@@ -67,7 +77,7 @@ export async function routeShopStatus({ req, url, store, user, readBody, now, id
   }
   if (Object.hasOwn(body, 'temporarilyClosed')) profile.isClosed = body.temporarilyClosed;
   if (Object.hasOwn(body, 'expressEnabled')) profile.expressEnabled = body.expressEnabled;
-  for (const key of ['nightJobs', 'printerDemandPings']) if (Object.hasOwn(body, key)) availability[key] = body[key];
+  for (const key of ['nightJobs', ...alertKeys]) if (Object.hasOwn(body, key)) availability[key] = body[key];
   if (Object.hasOwn(body, 'pause')) availability.pausedUntil = body.pause === null ? null : new Date(body.pause === 'one_hour'
     ? Date.parse(at) + 3600000 : Date.parse(`${manilaDay(at)}T00:00:00+08:00`) + 86400000).toISOString();
   profile.availability = availability;

@@ -2,6 +2,7 @@ import { STARTER_JOB_LIMIT, STARTER_MAX_TOTAL_MINOR, starterJobCount, starterMis
 import { effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { supplementTotals } from './order-change-policy.js';
 import { supplierCanWork } from "./supplier-verification.js";
+import { foundingUserCopy } from './tester-campaigns.js';
 import { sameReviewData } from './review-data.js';
 import { availableDispatch, riderOfferVisible } from "./dispatch-policy.js";
 import { supplierArtworkReleased } from "./artwork-gates.js";
@@ -95,7 +96,27 @@ export function publicNotification(notification, order) {
     at: notification.at,
   };
   if (notification.type) item.type = notification.type;
-  if (notification.type === 'printer_demand') {item.shopId=notification.shopId;item.expiresAt=notification.expiresAt;}
+  if (notification.type === 'founding_tester_awarded') item.title = foundingUserCopy(item.title);
+  if (notification.type === 'founding_tester_reminder') item.body = foundingUserCopy(item.body);
+  // Old voucher notices contain the campaign name but no campaign purpose.
+  if (notification.type?.startsWith('voucher_') && /^(Thank you, Founding Tester|Founding Tester invite reward):/i.test(item.body)) {
+    item.body = foundingUserCopy(item.body);
+  }
+  if (notification.type === 'printer_demand') {
+    item.shopId = notification.shopId;
+    item.expiresAt = notification.expiresAt;
+    if (notification.demandVersion != null) item.demandVersion = notification.demandVersion;
+  }
+  if (notification.type === 'express_knock') {
+    item.shopId = notification.shopId;
+    if (notification.knockId) item.knockId = notification.knockId;
+    if (notification.knockCount != null) item.knockCount = notification.knockCount;
+    if (notification.expiresAt) item.expiresAt = notification.expiresAt;
+  }
+  if (notification.type === 'express_knock_answer') {
+    if (notification.knockId) item.knockId = notification.knockId;
+    if (notification.knockStatus) item.knockStatus = notification.knockStatus;
+  }
   if (notification.groupId) item.groupId = notification.groupId;
   if (notification.type === 'shop_invite_claimed') item.shopId = notification.shopId;
   if (notification.type === "support_message" && notification.threadId) item.threadId = notification.threadId;
@@ -117,6 +138,8 @@ export function publicNotification(notification, order) {
   }
   if (notification.approvalCaseId) item.approvalCaseId = notification.approvalCaseId;
   if (notification.quoteRequestId) item.quoteRequestId = notification.quoteRequestId;
+  if (notification.orderFlowRequestId) Object.assign(item, { orderFlowRequestId: notification.orderFlowRequestId });
+  if (notification.oneOrderFlow) item.oneOrderFlow = true;
   if (notification.catalogItemId) item.catalogItemId = notification.catalogItemId;
   if (order?.title) item.orderTitle = order.title;
   if (order?.state) {
@@ -467,9 +490,22 @@ const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_
 
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;
-  if (['shop_job_assigned','shop_express_offer'].includes(notification.type)) {
+  if (['shop_job_assigned','shop_express_offer','express_knock'].includes(notification.type)) {
     const shop=notification.shopId || orderFromNotification(store,notification)?.supplierId || notification.userId;
     if ((store.shopTeamMemberSettings || []).some(m=>m.shopId===shop && m.userId===userId && m.jobAlerts===false))return false;
+  }
+  if (notification.type === 'clients_waiting_recap') {
+    const members = (store.shopMemberships || []).filter(m => m.shopId === notification.shopId);
+    if ((shopId && shopId !== notification.shopId) || (members.length
+      ? !members.some(m => m.userId === userId && m.status === 'active' && m.role === 'owner')
+      : notification.shopId !== userId)) return false;
+  }
+  if (notification.type === 'express_knock') {
+    const knockShopId = notification.shopId || notification.userId;
+    const person = (store.users || []).find(row => row.id === userId);
+    if ((shopId && shopId !== knockShopId)
+      || (person?.accountStatus ?? 'active') !== 'active'
+      || !activeShopMemberIds(store, knockShopId).includes(userId)) return false;
   }
   if (notification.type === 'shop_express_offer') {
     // The domain shop ID is also the original account ID. It is not proof of
@@ -505,7 +541,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   }
   const staffContext = (store.shopMemberships || []).find(m => m.userId === userId && m.shopId === (shopId || notification.shopId || userId) && m.role === 'staff');
   if (staffContext && (!requiredRole || requiredRole === 'supplier') && (!role || role === 'supplier')) {
-    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))
+    if (staffContext.status !== 'active' || notification.expressOffer?.earningsMinor != null || (!managerDispute && !['shop_job_assigned', 'shop_express_offer', 'express_knock', 'client_shop_chat_message'].includes(notification.type) && !expressPriceShopNotices.has(notification.type))
       || (notification.shopId || orderFromNotification(store, notification)?.supplierId) !== staffContext.shopId) return false;
   }
 
@@ -519,7 +555,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
     if (!legacySuperSeesOps) return false;
   }
   if (requiredRole && !(requiredRole === 'supplier' ? hasSupplierAppAccess(store, userId) : hasRole(store,userId,requiredRole)) && !(requiredRole==='ops_admin'&&hasRole(store,userId,'super_admin'))) return false;
-  if (notification.type === 'shop_invite_claimed' && requiredRole === 'supplier'
+  if ((notification.type === 'shop_invite_claimed' || (notification.type === 'order_flow_update' && notification.shopId)) && requiredRole === 'supplier'
     && ((shopId && shopId !== notification.shopId) || !(store.shopMemberships || []).some(member =>
       member.userId === userId && member.shopId === notification.shopId && member.role === 'owner' && member.status === 'active'))) return false;
   if (notification.audienceRoles && !(role ? notification.audienceRoles.includes(role) && hasRole(store,userId,role) : notification.audienceRoles.some(r=>hasRole(store,userId,r)))) return false;

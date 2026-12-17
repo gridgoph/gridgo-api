@@ -139,7 +139,7 @@ Orders also store `voucherDiscountMinor`, `voucherServiceFeeMinor`, `voucherDeli
 
 Client/Operations order and invoice projections include the voucher line. Ordinary supplier/rider projections omit wallet identifiers and discount funding fields. Operations money reporting additionally includes `voucherFunding`, while platform revenue reports the voucher discount and net fee. Supplier settlement and rider entitlements are unchanged.
 
-A member perk may be used with a voucher. The perk comes off GRIDGO's fee first; the
+The monthly percentage perk and a voucher are mutually exclusive. A legacy fixed member perk may be used with a voucher. The perk comes off GRIDGO's fee first; the
 voucher's service-fee capacity is what is left. If the perk would not lower the total, its
 use is not spent. See [organization members](ORGANIZATION_MEMBERS_API.md#perk-at-checkout).
 
@@ -219,11 +219,12 @@ fee adjustments are not order refunds for this rule.
 
 A recorded `shopFailureEvents` event, or an **approved** issue decision assigning
 `fault:"shop"|"gridgo"`, counts `placed` and `received` even if the client never
-received the goods. A pending decision does not. This exception also permits
-that eligible client's normal survey route for seven days from the failure
-(or survey go-live for a failure in the preceding 14 days). The original survey
-invitation, if already present, is retained. The client can rate to finish; no
-fake delivery transition, payment or payout is created. The shop-failure refund
+received the goods. A pending decision does not. Only a GRIDGO failure can open a survey
+without handover, for seven days from the failure (or survey go-live for a
+failure in the preceding 14 days). A shop failure blocks the survey unless an
+accepted replacement shop completes the handover. Any open
+refund hides unsubmitted surveys without extending their window. Existing
+submissions and rewards remain intact. The shop-failure refund
 choice does not become client fault merely because the client chose it.
 
 For non-voucher refunds, staff may now include `clientCaused:true|false` in the
@@ -262,7 +263,7 @@ private owner code, expiry and current availability):
 ```json
 {
   "eligible": true,
-  "label": "Founding Tester",
+  "label": "Founding User",
   "awardedAt": "2026-10-20T08:00:00.000Z",
   "missions": {"added":true,"placed":true,"tracked":true,"received":true,"rated":true},
   "completedCount": 5,
@@ -309,6 +310,11 @@ records and their reward references are not rewritten. Admin survey filtering al
 accepts `rewardStatus=founding_tester`.
 
 ### Reminders and persistence
+
+Clients, Operations and Super Admin see “Founding User” in award and reminder
+notices. Wallet, checkout and staff views also use that wording for older mission
+and referral campaigns. The API preserves stored campaign names, inbox records,
+voucher codes and the existing event types.
 
 The lifecycle sends at most two `founding_tester_reminder` notices per eligible,
 active account with **no orders at all**, at two and five elapsed days after sign-up.

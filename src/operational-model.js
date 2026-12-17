@@ -1,3 +1,5 @@
+import { heldPayment, onlinePaymentClock, paymentDispute } from './held-payments.js';
+import { appendAudit } from './audit.js';
 import { availableDispatch } from './dispatch-policy.js';
 import { expressProductionLines, expressProductionPrints, expressReplacementDefaults, paidReplacementTotals, replacementAwaitingPayment, replacementHistory } from './express-replacement-policy.js';
 import { homePrinterResponse, validateHomeSettings } from './home-printers.js';
@@ -7,7 +9,9 @@ import { expressDeliveryMinimumMinor, paymentGatewayDisplayName, validateExpress
 import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
+import { bigOrdersSettings, validateBigOrdersSettings, publicBigOrderFor } from './big-orders-settings.js';
 import { releaseSwitches, validateReleaseSwitches } from './release-switches.js';
+import { validInviteLinkBaseUrl } from './invite-link.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
@@ -290,6 +294,7 @@ export function defaultOperationalSettings() {
     supplierVerification: verificationSettings(),
     supplierOnboarding: supplierOnboardingSettings(),
     addProducts: addProductsSettings(),
+    bigOrders: bigOrdersSettings(),
     /** Knock, Clients waiting and shop profile release switches (api#583), all off. */
     ...releaseSwitches(),
     areaPriceGuides: [],
@@ -297,6 +302,7 @@ export function defaultOperationalSettings() {
     foundingTesterLaunchAt: null,
     testerMonthlyBudgetMinor: null,
     testerSignupFormUrlTemplate: null,
+    inviteLinkBaseUrl: null,
     operatingHours: defaultOperatingHours(),
     expressRates: expressRates(),
     expressDeliveryMinimumMinor: expressDeliveryMinimumMinor(),
@@ -387,6 +393,7 @@ export function validateOperationalSettings(settings) {
   }
   validateSupplierOnboardingSettings(settings);
   validateAddProductsSettings(settings);
+  validateBigOrdersSettings(settings);
   validateReleaseSwitches(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
@@ -518,6 +525,9 @@ export function validateOperationalSettings(settings) {
         && parsed.search.includes('{code}');
     } catch { valid = false; }
     if (!valid) fail(400, 'invalid_tester_signup_form_url', 'Use an HTTPS form URL with one {code} query placeholder, or null.');
+  }
+  if (settings?.inviteLinkBaseUrl != null && !validInviteLinkBaseUrl(settings.inviteLinkBaseUrl)) {
+    fail(400, 'invalid_invite_link_base_url', 'Use an HTTPS address without a code, credentials or #fragment, or null.');
   }
   const downpaymentPercent = settings?.downpaymentPercent;
   if (settings?.savedFilesLimitBytes !== undefined
@@ -1061,7 +1071,7 @@ export function moneyReportingForOrder(order, store = null) {
 
 export function activePayoutHold(store, order) {
   return Boolean(
-    refundHold(store, order) || rescheduleHold(order) || (order.shopRecovery && order.shopRecovery.status !== "accepted") || order.payoutHold ||
+    paymentDispute(store, order) || refundHold(store, order) || rescheduleHold(order) || (order.shopRecovery && order.shopRecovery.status !== "accepted") || order.payoutHold ||
       (store?.claims || []).some(
         (claim) => claim.orderId === order.id && ["open", "payout_held"].includes(claim.status),
       ),
@@ -1272,8 +1282,12 @@ function productionItemsFor(store, order, user) {
         quantityMode: line.quantityMode ?? null,
         totalSheets: line.colourPricing?.totalSheets ?? (line.measurement?.pages ? line.measurement.pages * line.quantity : null),
         colourPricing: publicColourQuote(line.colourPricing,user?.role,line.colourPricing ? orderColourClientAmount(store,order,line) : null),
-        ...(['client','supplier','ops_admin','super_admin'].includes(user?.role) ? {
+        ...(production ? {
           specialInstructions: line.specialInstructions || '',
+          ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
+          ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
+            sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
+          } : {}),
           ...(() => { const change = changesFor(store, order).filter(r => r.status === 'applied' && r.lineItemId === line.id && r.data.proposedSpec).at(-1);
             return change ? { agreedChange: { id: change.id, proposedSpec: change.data.proposedSpec, appliedAt: change.data.appliedAt } } : {}; })(),
           ...(() => { const change = changesFor(store, order).filter(r => r.status === 'applied' && r.lineItemId === line.id && r.data.colourCorrection).at(-1);
@@ -1348,10 +1362,24 @@ function minimizePartyContact(value, rider = false) {
 export function publicOrderFor(order, user, store = null) {
   if (!order) return null;
   const publicRecord = clone(order);
+  if (publicRecord.scheduling?.source === 'agreement') publicRecord.scheduling.readyBy = order.promiseBy;
   delete publicRecord.shopName;
   delete publicRecord.logo;
   delete publicRecord.expressOrder;
   delete publicRecord.groupOrder;
+  delete publicRecord.oneOrderFlow;
+  delete publicRecord.bigOrder;
+  delete publicRecord.heldPaymentVersion;
+  delete publicRecord.heldPaymentRelease;
+  delete publicRecord.shopFailureRefund;
+  if (['ops_admin', 'super_admin'].includes(user?.role)
+    || (user?.role === 'client' && user.id === order.clientId)
+    || (user?.role === 'supplier' && user.id === order.supplierId)) {
+    const payment = heldPayment(store, order);
+    if (payment) publicRecord.heldPayment = payment;
+  }
+  const projectedBigOrder = publicBigOrderFor(order, user);
+  if (projectedBigOrder) publicRecord.bigOrder = projectedBigOrder;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
   if(order.orderType === "express") publicRecord.expressOrder = publicExpress(order,user);
   delete publicRecord.actions;
@@ -1990,6 +2018,13 @@ function closeIssueWindow(store, order, at, { by, note }) {
   order.updatedAt = at;
   if (!Array.isArray(order.timeline)) order.timeline = [];
   order.timeline.push({ at, state: "completed", by, note });
+  if (onlinePaymentClock(order)) {
+    order.heldPaymentRelease = { at, by: by === 'system' ? 'timer' : 'client' };
+    appendAudit(store, { actor: by === 'system' ? null : { id: by, role: 'client' },
+      action: 'order.held_payment_released', entityType: 'order', entityId: order.id, orderId: order.id,
+      reason: note, detail: order.heldPaymentRelease, before: { state: 'issue_window_open' },
+      after: { state: order.state } }, { at });
+  }
   if (isReviewData(order) || payoutPlanVersionOf(order) !== LEGACY_PAYOUT_PLAN_VERSION || supplementTotals(store, order).totalMinor > 0) return;
   const retention = (order.payoutMilestones || []).find((item) => item.code === "retention");
   if (retention?.pofFileIds?.length && !supplierPayoutStatus(store,order.supplierId,at).held) {

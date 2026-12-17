@@ -321,3 +321,13 @@ test("a file that cannot be read is not an upload failure", () => {
   assert.equal(inspectArtwork(Buffer.alloc(4), "image/png"), null);
   assert.equal(inspectArtwork(png({ width: 10, height: 10 }), "image/webp"), null);
 });
+
+test('one flow exposes physical units only with reliable PDF or raster measurements', async () => {
+  const { printSize } = await import('../src/artwork-inspection.js');
+  const expected = { widthInches: 24, heightInches: 36, widthFeet: 2, heightFeet: 3 };
+  const detected = inspectArtwork(pdf({ box: '0 0 1728 2592' }), 'application/pdf');
+  assert.deepEqual(printSize(detected), expected);
+  assert.deepEqual(printSize(inspectArtwork(jpeg({ width: 7200, height: 10800 }), 'image/jpeg')), expected);
+  assert.equal(printSize(inspectArtwork(png({ width: 7200, height: 10800 }), 'image/png')), null);
+  assert.equal(printSize({ ...detected, pageEnvelope: { mixed: true } }), null);
+});

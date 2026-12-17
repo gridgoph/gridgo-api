@@ -367,9 +367,10 @@ test("services, service lines and listings that cannot take a v2 save", async ()
   assert.equal((await refusal(call(s, "supplier", "PUT", path, { ...flyers({ addProductsServiceId: "ap_brochures" }), expectedVersion: 1 }))).code, "template_change_not_allowed");
   assert.equal((await refusal(call(s, "supplier", "PUT", path, { templateId: "tpl_flyers", readyTime: "next_day", expectedVersion: 1, prices: [{ optionKey: "standard", priceMinor: 100 }] }))).code, "add_products_body_required");
   assert.equal((await refusal(call(s, "supplier", "PUT", path, { ...flyers(), expectedVersion: 99 }))).code, "catalog_item_stale");
-  // Staff preparation and edits of these listings are a later release.
-  assert.equal((await refusal(call(s, "ops", "POST", "/ops/shops/supplier/template-products", flyers()))).code, "add_products_staff_edit_unavailable");
-  assert.equal((await refusal(call(s, "ops", "PUT", `/ops/shops/supplier/template-products/${saved.body.item.id}`, { ...flyers(), expectedVersion: 1 }))).code, "add_products_staff_edit_unavailable");
+  // Staff edits need a reason (tests/add-products-staff.test.js), and meet the same checks.
+  assert.equal((await refusal(call(s, "ops", "POST", "/ops/shops/supplier/template-products", flyers()))).code, "reason_required");
+  assert.equal((await refusal(call(s, "ops", "PUT", `/ops/shops/supplier/template-products/${saved.body.item.id}`, { ...flyers(), expectedVersion: 1 }))).code, "reason_required");
+  assert.equal((await refusal(call(s, "ops", "POST", "/ops/shops/supplier/template-products", flyers({ reason: "Price fix" })))).code, "add_products_service_already_added");
   // A v1 listing cannot be turned into a v2 one.
   const v1 = await call(s, "supplier", "POST", "/me/template-products", { templateId: "tpl_brochures", supplierServiceId: "service_supplier", readyTime: "next_day", prices: [{ optionKey: "standard", priceMinor: 100 }] });
   assert.equal(v1.status, 201, JSON.stringify(v1.body));

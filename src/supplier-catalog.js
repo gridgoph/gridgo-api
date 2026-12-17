@@ -12,6 +12,7 @@ import { shopHoursStatus } from './shop-hours.js';
 import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
 import { approvedCatalogView } from "./catalog-review-state.js";
+import { clientBaseShiftMinor, savedBoxKey } from "./add-products-orphans.js";
 import { listingPrintLayouts } from "./print-layout.js";
 import { documentExpressNeedsLayout, listingExpress } from "./express.js";
 import { expressFlag } from "./add-products-express.js";
@@ -538,6 +539,11 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
   item = (store.catalogItems || []).find(row => row.id === item.id) || item;
   if (catalogItemBlockers(store, item, { publicOnly: true, at, express }).length) return null;
   const service = store.supplierServices.find((candidate) => candidate.id === item.supplierServiceId);
+  // An Add products listing whose cheapest box is no longer on the table shows
+  // its cheapest kept box as the base; each box's own price is unchanged.
+  const baseShift = clientBaseShiftMinor(item);
+  const shownModifier = (option) => baseShift && savedBoxKey(item, option) != null
+    ? option.priceModifierMinor - baseShift : option.priceModifierMinor;
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false }).map((group) => ({
     id: group.id,
     name: group.name,
@@ -550,8 +556,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     options: group.options.map((option) => ({
       id: option.id,
       label: option.label,
-      priceModifierMinor: option.priceModifierMinor,
-      clientPriceModifierMinor: clientModifierMinor(store, option.priceModifierMinor),
+      priceModifierMinor: shownModifier(option),
+      clientPriceModifierMinor: clientModifierMinor(store, shownModifier(option)),
       priceMultiplierBps: option.priceMultiplierBps ?? null,
       specBinding: option.specBinding ?? null,
       sortOrder: option.sortOrder,
@@ -575,8 +581,8 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     subcategoryCode: item.subcategoryCode,
     name: item.name,
     description: item.description,
-    basePriceMinor: item.pricedByColour ? null : item.basePriceMinor,
-    clientBasePriceMinor: item.pricedByColour ? null : clientMoneyMinor(store, item.basePriceMinor),
+    basePriceMinor: item.pricedByColour ? null : item.basePriceMinor + baseShift,
+    clientBasePriceMinor: item.pricedByColour ? null : clientMoneyMinor(store, item.basePriceMinor + baseShift),
     fromPriceMinor: item.pricedByColour ? clientMoneyMinor(store,fromPriceMinor) : fromPriceMinor,
     effectivePriceMinor,
     clientFromPriceMinor: clientMoneyMinor(store, fromPriceMinor),
@@ -628,6 +634,14 @@ export function publicCatalogItem(store, item, { selectedOptionIds, at, express 
     version: item.version,
     serviceVersion: service.version || 1,
   };
+}
+
+export function staffPublishedCatalogItem(store, item, options) {
+  const published = approvedCatalogView(store);
+  const live = published.catalogItems.find(row => row.id === item.id);
+  // Ask price answers are Express-only, even while staff review a new rate.
+  const listing = live && publicCatalogItem(published, live, { ...options, express: live.expressPricing != null });
+  return listing ? { ...listing, expressPricing: structuredClone(live.expressPricing ?? null) } : null;
 }
 
 export function publicSupplierShop(store,supplierId) {
@@ -840,11 +854,11 @@ function publicCatalogMediaEligible(store, file) {
   if (file.purpose === "catalog_item_photo") {
     const photo = (store.catalogItemPhotos || []).find((candidate) => candidate.fileId === file.fileId);
     const item = photo && (store.catalogItems || []).find((candidate) => candidate.id === photo.catalogItemId);
-    return Boolean(item && publicCatalogItem(store, item));
+    return Boolean(item && !catalogItemBlockers(store, item, { publicOnly: true }).length);
   }
   if (file.purpose === "supplier_shop_image") {
     const media = (store.supplierShopMedia || []).find((candidate) => candidate.fileId === file.fileId);
-    return Boolean(media && !store.supplierProfiles?.some(p=>p.userId===media.supplierId&&p.homePrinter) && publicSupplierShop(store, media.supplierId));
+    return Boolean(media && !store.supplierProfiles?.some(p=>p.userId===media.supplierId&&p.homePrinter) && publicSupplierShopInternal(store, media.supplierId, true));
   }
   return false;
 }

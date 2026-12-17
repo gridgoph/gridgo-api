@@ -3555,7 +3555,7 @@ test('saved address deletion preserves an existing order and an open cart throug
   assert.equal(persisted.auditLog.filter(row => row.action === 'client_address.delete' && row.entityId === addressId).length, 1);
 });
 
-test('Founding Tester five-step invite path through real checkout, payment, handover and survey HTTP', { skip: !DATABASE_URL }, async t => {
+test('Founding User five-step invite path through real checkout, payment, handover and survey HTTP', { skip: !DATABASE_URL }, async t => {
   const { call, database, orderId } = await placedOrder(t);
   await database.transaction(async () => {
     const store = await loadStore(database);
@@ -3584,13 +3584,14 @@ test('Founding Tester five-step invite path through real checkout, payment, hand
   assert.equal((await progress()).completedCount, 4);
   await post(`/orders/${orderId}/survey`, 'clerk_client', { fulfillmentStars: 5, easeStars: 4, priceFeeling: 3 });
   const complete = await progress();
-  assert.equal(complete.completedCount, 5); assert.equal(complete.label, 'Founding Tester');
+  assert.equal(complete.completedCount, 5); assert.equal(complete.label, 'Founding User');
   assert.equal(complete.reward.valueMinor, 1500);
   await post(`/orders/${orderId}/survey`, 'clerk_client', { fulfillmentStars: 5, easeStars: 4, priceFeeling: 3 });
   const stored = await loadStore(database);
   assert.equal(stored.vouchers.length, 3, 'one mission voucher and both referral vouchers, once');
   assert.equal(stored.testerRewards.filter(r => r.kind === 'referral' && r.status === 'issued').length, 1);
-  assert.equal((await call('/me/vouchers?tab=all', { subject: 'clerk_inviter' })).body.vouchers.length, 1);
+  const wallet = (await call('/me/vouchers?tab=all', { subject: 'clerk_inviter' })).body.vouchers;
+  assert.deepEqual(wallet.map(v => v.name), ['Founding User invite reward']);
 });
 
 test('separate shop deliveries persist through PostgreSQL, read back on the targeted cart read, and are audited', { skip: !DATABASE_URL }, async t => {

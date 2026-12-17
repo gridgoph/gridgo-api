@@ -150,13 +150,14 @@ function rawRequest(api, rawPath, { method = "POST", subject, body } = {}) {
 }
 
 function completeRiderDocuments(store, riderId) {
-  for (const kind of ['drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume']) {
+  for (const kind of ['drivers_license', 'drivers_license_back', 'or_cr', 'motorcycle_photo', 'resume']) {
     if (store.riderDocuments.some(d => d.riderId === riderId && d.kind === kind && d.isCurrent !== false)) continue;
     const fileId = `${riderId}_${kind}`;
     store.files.push({ fileId, ownerId: riderId, purpose: 'rider_verification_document', originalFilename: `${kind}.png`,
       declaredContentType: 'image/png', detectedContentType: 'image/png', size: 128, state: 'ready', objectKey: `riders/${fileId}`, references: [], createdAt: AT });
     attachRiderDocument(store, store.files.at(-1), {type: 'rider_document', record: store.users.find(u => u.id === riderId),
-      kind, ...(kind === 'motorcycle_photo' ? {description: 'Blue motorcycle, side view'} : {}), replacedDocuments: []}, { documentId: `document_${fileId}`, at: AT });
+      kind, ...(kind === 'drivers_license' ? {expiresOn: LICENSE_EXPIRY} : {}),
+      ...(kind === 'motorcycle_photo' ? {description: 'Blue motorcycle, side view'} : {}), replacedDocuments: []}, { documentId: `document_${fileId}`, at: AT });
   }
   const c = store.approvalCases.find(c => c.userId === riderId && c.kind === 'rider');
   recordRiderConsent(c, {accepted: true, version: 1}, AT);
@@ -595,6 +596,283 @@ test("client account profile routes persist versioned edits and an idempotent bu
   }
 });
 
+// Sign-in timestamps are recorded independently of the verification transaction.
+function applicantRecord(store, id) {
+  const { lastAuthenticatedAt, ...record } = store.users.find(u => u.id === id);
+  return record;
+}
+
+async function verificationFixture(t) {
+  const database = createDatabase({ DATABASE_URL });
+  t.after(() => database.close());
+  await clearAndFixture(database);
+  const clerk = await startMockClerkApi({});
+  t.after(() => new Promise(resolve => clerk.server.close(resolve)));
+  const { api, child } = await startApi({ CLERK_API_URL: clerk.url });
+  t.after(() => { child.kill("SIGTERM"); return new Promise(resolve => child.once("exit", resolve)); });
+  const enroll = async (kind, subject = "clerk_client") => {
+    const body = kind === "supplier" ? {
+      profile: {
+        shopName: "Davao Prints", contactName: "Client", phone: "+639171234567",
+        location: { lat: 7.0731, lng: 125.6128, label: "Bajada, Davao City" },
+      },
+      serviceCategories: ["marketing_collateral"],
+    } : { profile: { phone: "+639171234567", vehicleType: "motorcycle", plateNumber: "NEW 1234" } };
+    const result = await request(api, `/auth/clerk/enroll/${kind}`, {
+      method: "POST", subject, body, headers: { "Idempotency-Key": crypto.randomUUID() },
+    });
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    return result.body.approvalCase;
+  };
+  const decide = (body, subject = "clerk_super", userId = "user_client") =>
+    request(api, `/users/${userId}/verification`, { method: "POST", subject, body });
+  return { database, api, enroll, decide };
+}
+
+for (const kind of ["supplier", "rider"]) {
+  test(`dashboard verification decides an existing client's ${kind} application`, { skip: !DATABASE_URL }, async t => {
+    const { database, api, enroll, decide } = await verificationFixture(t);
+    const application = await enroll(kind);
+    if (kind === "rider") {
+      const premature = await decide({ status: "approved" });
+      assert.equal(premature.status, 409);
+      assert.equal(premature.body.error, "rider_documents_incomplete");
+      await database.transaction(async () => {
+        const store = await loadStore(database);
+        completeRiderDocuments(store, "user_client");
+        await saveStore(database, store);
+      });
+      const submitted = await request(api, "/me/approval-cases/rider/submit", {
+        method: "POST", subject: "clerk_client", headers: { "Idempotency-Key": crypto.randomUUID() },
+        body: { expectedVersion: application.version, consent: { accepted: true, version: 1 } },
+      });
+      assert.equal(submitted.status, 200, JSON.stringify(submitted.body));
+    }
+    const client = () => request(api, "/auth/me/client", { subject: "clerk_client" });
+    const before = await client();
+    assert.equal(before.status, 200);
+    const original = await loadStore(database);
+    assert.equal(applicantRecord(original, "user_client").role, "client");
+    assert.equal((await decide({ status: "approved" }, "clerk_ops")).status, 403);
+    assert.equal((await decide({ status: "approved" }, "clerk_client")).status, 403);
+    const other = kind === "supplier" ? "rider" : "supplier";
+    const absent = await decide({ kind: other, status: "approved" });
+    assert.equal(absent.status, 400);
+    assert.equal(absent.body.error, "not_verifiable_role");
+
+    const approved = await decide({ status: "approved" });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(approved.body.user.role, kind);
+    assert.equal(approved.body.user.verificationStatus, "approved");
+    assert.equal(approved.body.approvalCase.id, application.id);
+    assert.equal(approved.body.approvalCase.version, application.version + 1);
+    const projection = await request(api, `/auth/me/${kind}`, { subject: "clerk_client" });
+    assert.equal(projection.status, 200);
+    assert.equal(projection.body.approvalCase.status, "approved");
+    const approvedRow = await verificationDirectoryRow(api, kind, "user_client");
+    assert.equal(approvedRow.verifiedAt, approved.body.approvalCase.decidedAt);
+    assert.equal(approvedRow.verifiedBy, "user_super");
+    assert.equal(approvedRow.verificationNote, null);
+    if (kind === "supplier") {
+      assert.deepEqual(approved.body.verificationDocuments, []);
+      assert.equal(projection.body.verification.verified, true);
+    } else {
+      assert.equal(projection.body.capabilities.acceptAssignments, true);
+    }
+    assert.deepEqual(await client(), before);
+
+    const reason = "Please correct the application";
+    const stale = await decide({ status: "rejected", reason, expectedVersion: application.version });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, "approval_case_stale");
+    const refused = await decide({ status: "rejected", reason, note: reason });
+    assert.equal(refused.status, 200, JSON.stringify(refused.body));
+    assert.equal(refused.body.approvalCase.rejectionReason, reason);
+    const refusedRow = await verificationDirectoryRow(api, kind, "user_client");
+    assert.equal(refusedRow.verificationNote, reason);
+    assert.equal(refusedRow.verifiedAt, refused.body.approvalCase.decidedAt);
+    const queued = await decide({ status: "pending", note: "Review corrections", expectedVersion: application.version + 2 });
+    assert.equal(queued.status, 200, JSON.stringify(queued.body));
+    assert.equal(queued.body.approvalCase.status, "pending");
+    assert.equal(queued.body.approvalCase.decidedAt, null);
+    assert.equal(queued.body.approvalCase.version, application.version + 3);
+    if (kind === "rider") {
+      const changes = await request(api, `/approval-cases/${application.id}/needs-reupload`, {
+        method: "POST", subject: "clerk_super", body: {
+          expectedVersion: queued.body.approvalCase.version, requestId: "request-clear-copy",
+          documents: [{ kind: "drivers_license", reason: "Upload a clearer copy" }],
+        },
+      });
+      assert.equal(changes.status, 200, JSON.stringify(changes.body));
+      assert.equal((await decide({ status: "approved" })).body.error, "rider_documents_incomplete");
+    }
+    assert.deepEqual(await client(), before);
+    const saved = await loadStore(database);
+    assert.deepEqual(applicantRecord(saved, "user_client"), applicantRecord(original, "user_client"));
+    assert.deepEqual(saved.clientProfiles, original.clientProfiles);
+    assert.deepEqual(saved.userRoleMemberships, original.userRoleMemberships);
+    assert.equal(saved.approvalCases.some(c => c.userId === "user_client" && c.kind === other), false);
+    const decisions = saved.auditLog.filter(a => a.action === "user.verification" && a.entityId === "user_client");
+    assert.equal(decisions.length, 3);
+    assert.ok(decisions.every(a => a.actorId === "user_super" && a.detail.approvalCaseId === application.id));
+    assert.equal(decisions.find(a => a.detail.to === "approved").detail.from, "pending");
+    assert.equal(decisions.find(a => a.detail.to === "rejected").reason, reason);
+    const events = saved.approvalCaseEvents.filter(e => e.approvalCaseId === application.id && e.actorKind === "approver");
+    assert.ok(events.some(e => e.toStatus === "rejected" && e.reason === reason && e.actorUserId === "user_super"));
+    const notices = saved.notifications.filter(n => n.type === "rider_approved" && n.approvalCaseId === application.id);
+    assert.deepEqual(notices.map(n => n.appRole).sort(), kind === "rider" ? ["ops_admin", "rider", "super_admin"] : []);
+  });
+}
+
+test("dashboard verification requires a choice between open applications", { skip: !DATABASE_URL }, async t => {
+  const { database, enroll, decide } = await verificationFixture(t);
+  const noApplication = await decide({ status: "approved", kind: "supplier" });
+  assert.deepEqual(noApplication, { status: 400, body: { error: "not_verifiable_role", role: "client" } });
+  // A secondary membership alone cannot be used to manufacture an application.
+  await database.query("INSERT INTO user_role_memberships (user_id, role, created_at) VALUES ('user_promote', 'supplier', now())");
+  const missingCase = await decide({ status: "approved", kind: "supplier" }, "clerk_super", "user_promote");
+  assert.equal(missingCase.status, 400);
+  assert.equal(missingCase.body.error, "not_verifiable_role");
+  const supplier = await enroll("supplier");
+  const rider = await enroll("rider");
+  const before = await loadStore(database);
+  const ambiguous = await decide({ status: "approved" });
+  assert.equal(ambiguous.status, 409);
+  assert.equal(ambiguous.body.error, "verification_kind_required");
+  assert.deepEqual(ambiguous.body.kinds, ["supplier", "rider"]);
+  assert.equal((await decide({ kind: "business_client", status: "approved" })).status, 400);
+  assert.equal((await decide({ kind: "supplier", status: "approved", expectedVersion: 0 })).body.error, "expected_version_required");
+  assert.equal((await decide({ kind: "rider", status: "approved" })).body.error, "rider_documents_incomplete");
+  const unchanged = await loadStore(database);
+  assert.deepEqual(unchanged.approvalCases, before.approvalCases);
+  assert.deepEqual(unchanged.approvalCaseEvents, before.approvalCaseEvents);
+  assert.deepEqual(unchanged.notifications, before.notifications);
+  assert.equal(unchanged.auditLog.some(a => a.action === "user.verification"), false);
+
+  const approved = await decide({ kind: "supplier", status: "approved", expectedVersion: supplier.version });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.approvalCase.id, supplier.id);
+  const saved = await loadStore(database);
+  assert.deepEqual(saved.approvalCases.find(c => c.id === rider.id), before.approvalCases.find(c => c.id === rider.id));
+});
+
+for (const [primary, status, pending] of [
+  ["rider", "rejected", "supplier"],
+  ["rider", "suspended", "supplier"],
+  ["rider", "unverified", "supplier"],
+  ["supplier", "rejected", "rider"],
+]) {
+  test(`dashboard verification requires kind for ${status} ${primary} and pending ${pending}`, { skip: !DATABASE_URL }, async t => {
+    const { database, api, enroll, decide } = await verificationFixture(t);
+    const account = status === "unverified" ? "promote" : primary;
+    const userId = `user_${account}`;
+    if (status === "unverified") {
+      const assigned = await request(api, `/users/${userId}/role`, {
+        method: "PATCH", subject: "clerk_super", body: { role: primary },
+      });
+      assert.equal(assigned.status, 200, JSON.stringify(assigned.body));
+      assert.equal(assigned.body.user.verificationStatus, "unverified");
+    } else {
+      const initial = await decide({ status, reason: "Check details" }, "clerk_super", userId);
+      assert.equal(initial.status, 200, JSON.stringify(initial.body));
+    }
+    const application = await enroll(pending, `clerk_${account}`);
+    assert.equal(application.status, "pending");
+    const before = await loadStore(database);
+    if (status === "unverified") assert.ok(!before.approvalCases.some(c => c.userId === userId && c.kind === primary));
+    for (const action of ["approved", "rejected"]) {
+      const ambiguous = await decide({ status: action, reason: "Review decision" }, "clerk_super", userId);
+      assert.equal(ambiguous.status, 409, JSON.stringify(ambiguous.body));
+      assert.equal(ambiguous.body.error, "verification_kind_required");
+      assert.deepEqual(ambiguous.body.kinds, ["supplier", "rider"]);
+    }
+    const after = await loadStore(database);
+    assert.deepEqual(applicantRecord(after, userId), applicantRecord(before, userId));
+    assert.deepEqual(after.approvalCases, before.approvalCases);
+    assert.deepEqual(after.approvalCaseEvents, before.approvalCaseEvents);
+    assert.deepEqual(after.notifications, before.notifications);
+    assert.deepEqual(after.auditLog.filter(a => a.action === "user.verification"), before.auditLog.filter(a => a.action === "user.verification"));
+  });
+}
+
+test("dashboard verification notifies riders only when the persisted case status changes", { skip: !DATABASE_URL }, async t => {
+  const { database, enroll, decide } = await verificationFixture(t);
+  const rider = await enroll("rider");
+  const notices = store => store.notifications.filter(n => n.approvalCaseId === rider.id && n.type.startsWith("rider_"));
+  const before = await loadStore(database);
+  for (const status of ["unverified", "unverified", "pending"]) {
+    const unchanged = await decide({ status });
+    assert.equal(unchanged.status, 200);
+    assert.equal(unchanged.body.approvalCase.version, rider.version);
+  }
+  const unchanged = await loadStore(database);
+  assert.deepEqual(unchanged.approvalCaseEvents, before.approvalCaseEvents);
+  assert.deepEqual(notices(unchanged), notices(before));
+  for (const status of ["rejected", "unverified", "unverified"]) {
+    assert.equal((await decide({ status, reason: "Check documents" })).status, 200);
+  }
+  const saved = await loadStore(database);
+  const types = notices(saved).filter(n => n.userId === "user_client").map(n => n.type).sort();
+  assert.deepEqual(types, ["rider_pending", "rider_rejected"]);
+});
+
+async function verificationDirectoryRow(api, role, userId) {
+  const directory = await request(api, `/users?role=${role}`, { subject: "clerk_super" });
+  assert.equal(directory.status, 200, JSON.stringify(directory.body));
+  return directory.body.users.find(u => u.id === userId);
+}
+
+test("dashboard verification reloads shop decisions without exposing the business client profile", { skip: !DATABASE_URL }, async t => {
+  const { database, api, enroll, decide } = await verificationFixture(t);
+  await database.query("UPDATE users SET account_type = 'business', org_name = 'Acme Buyers' WHERE id = 'user_client'");
+  await database.query(`UPDATE client_profiles SET client_kind = 'business', business_name = 'Acme Buyers',
+    business_nature = 'Retail' WHERE user_id = 'user_client'`);
+  await enroll("supplier");
+  for (const [status, note] of [["approved", "Shop checked"], ["approved", "Reviewed again"],
+    ["suspended", "New address"], ["rejected", "Confirm shop address"]]) {
+    const result = await decide({ status, note });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const reloaded = await verificationDirectoryRow(api, "supplier", "user_client");
+    for (const row of [result.body.user, reloaded]) {
+      assert.equal(row.orgName, undefined);
+      assert.equal(row.accountType, undefined);
+      assert.equal(row.verificationStatus, status);
+      assert.equal(row.verifiedAt, result.body.approvalCase.decidedAt);
+      assert.equal(row.verifiedBy, "user_super");
+      assert.equal(row.verificationNote, note);
+    }
+  }
+  const client = await verificationDirectoryRow(api, "client", "user_client");
+  assert.equal(client.orgName, "Acme Buyers");
+  assert.equal(client.verificationNote, undefined);
+});
+
+test("dashboard verification selects the pending shop without changing an approved rider", { skip: !DATABASE_URL }, async t => {
+  const { database, api, enroll, decide } = await verificationFixture(t);
+  await database.query(`UPDATE users SET data = data || $1::jsonb WHERE id = 'user_rider'`,
+    [JSON.stringify({ verifiedAt: AT, verifiedBy: "user_ops", verificationNote: "Rider checked" })]);
+  const supplier = await enroll("supplier", "clerk_rider");
+  const pending = await verificationDirectoryRow(api, "supplier", "user_rider");
+  assert.equal(pending.verificationNote, undefined);
+  assert.equal(pending.verifiedAt, undefined);
+  assert.equal(pending.verifiedBy, undefined);
+  const before = await loadStore(database);
+  const refused = await decide({ status: "rejected", reason: "Check shop details" }, "clerk_super", "user_rider");
+  assert.equal(refused.status, 200, JSON.stringify(refused.body));
+  assert.equal(refused.body.approvalCase.id, supplier.id);
+  const shop = await verificationDirectoryRow(api, "supplier", "user_rider");
+  assert.equal(shop.verifiedAt, refused.body.approvalCase.decidedAt);
+  assert.equal(shop.verifiedBy, "user_super");
+  assert.equal(shop.verificationNote, "Check shop details");
+  const rider = await verificationDirectoryRow(api, "rider", "user_rider");
+  assert.equal(rider.verifiedAt, AT);
+  assert.equal(rider.verifiedBy, "user_ops");
+  assert.equal(rider.verificationNote, "Rider checked");
+  const saved = await loadStore(database);
+  assert.deepEqual(applicantRecord(saved, "user_rider"), applicantRecord(before, "user_rider"));
+  assert.deepEqual(saved.approvalCases.find(c => c.id === "case_rider"), before.approvalCases.find(c => c.id === "case_rider"));
+});
+
 test("legacy verification decisions keep approval cases and fixed projections consistent", { skip: !DATABASE_URL }, async () => {
   const database = createDatabase({ DATABASE_URL });
   await clearAndFixture(database);
@@ -810,6 +1088,12 @@ test("legacy sync bumps case versions and demoted applicants get an explicit 409
       method: "PATCH", subject: "clerk_super", body: { role: "client" },
     });
     assert.equal(demoted.status, 200, JSON.stringify(demoted.body));
+
+    const staleMembership = await request(instance.api, "/users/user_supplier/verification", {
+      method: "POST", subject: "clerk_super", body: { kind: "supplier", status: "approved" },
+    });
+    assert.equal(staleMembership.status, 400);
+    assert.equal(staleMembership.body.error, "not_verifiable_role");
 
     const suspendDemoted = await request(instance.api, "/approval-cases/case_supplier/suspend", {
       method: "POST", subject: "clerk_super",
@@ -2513,6 +2797,58 @@ test("Clerk activation provisions only a client through the live API and Postgre
     await new Promise((resolve) => clerk.server.close(resolve));
     await database.close();
   }
+});
+
+test("only first client activation can bind an invite, and a retry cannot replace it", { skip: !DATABASE_URL }, async t => {
+  const database = createDatabase({ DATABASE_URL });
+  t.after(() => database.close());
+  await clearAndFixture(database);
+  const subjects = ["clerk_invited", "clerk_plain", "clerk_invalid"];
+  const clerk = await startMockClerkApi(Object.fromEntries(subjects.map(subject =>
+    [subject, clerkUserJson(subject, [subject, "example.invalid"].join("@"))])));
+  t.after(() => new Promise(resolve => clerk.server.close(resolve)));
+  const { api, child } = await startApi({ CLERK_API_URL: clerk.url });
+  t.after(() => { child.kill("SIGTERM"); return new Promise(resolve => child.once("exit", resolve)); });
+  const post = (subject, path, body) => request(api, path, { subject, method: "POST", body });
+  const activate = (subject, inviteCode) => post(subject, "/auth/clerk/activate", { inviteCode });
+  const claim = (subject, code) => post(subject, "/me/invite-friend/claim", {
+    code, installationId: "00000000-0000-4000-8000-00000000000b",
+  });
+  const settings = await request(api, "/settings", { subject: "clerk_super" });
+  const patch = await request(api, "/settings", { method: "PATCH", subject: "clerk_super", body: {
+    reason: "Test signup attribution", expectedVersion: settings.body.version,
+    inviteFriend: { enabled: true }, inviteFriendSignupOnly: { enabled: true },
+    inviteLinkBaseUrl: "https://gridgo.talasora.com/invite",
+  } });
+  assert.equal(patch.status, 200, JSON.stringify(patch.body));
+  const { code, link } = (await post("clerk_client", "/me/invite-friend/code", {})).body;
+  assert.match(code, /^[0-9A-F]{24}$/);
+  assert.equal(link, `https://gridgo.talasora.com/invite?code=${code}`);
+  const second = (await post("clerk_promote", "/me/invite-friend/code", {})).body.code;
+
+  // Both accounts are minutes old and newer than the code, but neither
+  // presented a valid code at signup. Adding a client role is not signup.
+  assert.equal((await activate("clerk_plain")).status, 200);
+  assert.equal((await activate("clerk_invalid", "invalid")).status, 200);
+  for (const subject of ["clerk_plain", "clerk_invalid", "clerk_ops"]) {
+    assert.equal((await activate(subject, code)).status, 200);
+    assert.equal((await claim(subject, code)).body.error, "referral_account_not_new");
+  }
+  const friend = await activate("clerk_invited", ` ${code.toLowerCase()} `);
+  assert.equal(friend.status, 200);
+  assert.equal((await activate("clerk_invited", second)).status, 200);
+  const me = await request(api, "/auth/me/client", { subject: "clerk_invited" });
+  assert.equal(me.status, 200);
+  assert.doesNotMatch(JSON.stringify([friend.body, me.body]), /signupInviterId|user_client/);
+  assert.equal((await claim("clerk_invited", second)).body.error, "referral_already_claimed");
+  assert.equal((await database.query("SELECT 1 FROM client_referrals")).rowCount, 0);
+  const result = await claim("clerk_invited", code);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.invitedBy.status, "counted");
+  assert.equal((await claim("clerk_invited", code)).status, 200);
+  assert.equal((await database.query("SELECT 1 FROM notifications WHERE type='invite_friend_joined'")).rowCount, 1);
+  assert.equal((await database.query("SELECT 1 FROM client_referrals r JOIN users u ON u.id=r.client_id WHERE u.created_at=r.created_at")).rowCount, 1);
+  await assert.rejects(database.query("UPDATE client_profiles SET signup_inviter_id=NULL WHERE user_id=$1", [friend.body.user.id]), /signup inviter is immutable/);
 });
 
 test("fixed enrollment and reapplication persist exact role-safe workflows in PostgreSQL", { skip: !DATABASE_URL }, async () => {

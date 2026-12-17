@@ -52,7 +52,7 @@ For the hosted pilot, `MINIO_ENDPOINT` is the single-label MinIO container origi
 ## Base conventions
 
 - API example base: `http://127.0.0.1:18787`
-- Auth header on every route below: `Authorization: Bearer <Clerk session JWT>`
+- Auth header except on public catalogue media: `Authorization: Bearer <Clerk session JWT>`
 - Errors: JSON `{ "error": "snake_case", "message": "concrete problem and recovery" }`, with only the documented additive detail fields
 - Upload field names: exactly one binary `file`, one text `purpose`, and optional text `saveToMyFiles` (`"true" | "false"`)
 - Upload, target-resolution, and attach role labels mean PostgreSQL memberships, not the legacy `users.role`; an identity that adds supplier membership can upload and attach its own supplier evidence and service images.
@@ -139,6 +139,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 
 | Purpose | Upload role | Allowed detected types | Maximum |
 |---|---|---|---|
+| `organization_logo` | live partner officer | square JPEG, PNG or WebP, [review required](ORGANIZATION_MEMBERS_API.md#logo-and-partnership) | 5 MiB |
 | `artwork` | client | JPEG, PNG, WebP, PDF, DOCX, Photoshop (`image/vnd.adobe.photoshop`, magic `8BPS`) | 100 MB (`99000000` bytes), DOCX 16 MiB (`16777216` bytes) |
 | `mockup` | client | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `payment_proof` | client | JPEG, PNG, WebP | 15 MiB (`15728640`) |
@@ -328,7 +329,7 @@ Body: `{ "saved": true }` or `{ "saved": false }`. The caller must own a ready `
 
 ### DELETE /me/files/:fileId
 
-Deletes an own saved artwork/mockup (also available through `DELETE /files/:fileId`). An unattached saved upload can be deleted. Every related order must already be `completed` or `payout_released`, and no draft cart may still use it (`409 file_in_use`). An open case or unresolved relationship returns `409 file_retention_hold`; a refusal leaves the file saved. This deletes the original and any cached thumbnail, not merely the library choice. Use PATCH to unmark instead.
+Deletes an own saved artwork/mockup (also available through `DELETE /files/:fileId`). An unattached saved upload can be deleted. Every related order must already be `completed` or `payout_released`, and no draft cart, open Express group or live category request may still use it (`409 file_in_use`). An open case or unresolved relationship returns `409 file_retention_hold`; a refusal leaves the file saved. This deletes the original and any cached thumbnail, not merely the library choice. Use PATCH to unmark instead.
 
 Successful deletion returns `200 { file: File, usage: { usedBytes, limitBytes } }` and frees space when its state is `deleted`. It uses the same durable intent, audit and locked storage deletion as ordinary early deletion. A later case can defer a pending deletion, and storage errors leave a retryable intent. Bytes still pending deletion count toward quota. Repeat deletion is safe. Super Admin early-deletion requests cannot erase saved artwork; only the owning client's explicit deletion or account closure can end the saved retention choice.
 
@@ -488,7 +489,134 @@ curl -fsS -X DELETE "$API/files/$FILE_ID" -H "Authorization: Bearer $SUPER_ADMIN
   -H 'Content-Type: application/json' --data '{"reason":"Duplicate upload confirmed during review"}'
 ```
 
+## Small photo copies
+
+Listing photos (`catalog_item_photo`) and shop images (`supplier_shop_image`:
+logo and cover) carry two small WebP copies next to the original object, made
+by `src/photo-variants.js` with `sharp` (EXIF auto-oriented and stripped,
+`fit: "inside"`, never enlarged, 120 MP input pixel cap, 15 s render timeout):
+
+| Copy | Longest edge | WebP quality | Object key | Client cache key |
+| --- | --- | --- | --- | --- |
+| `thumb` | 400 px | 78 | `<objectKey>.thumb-v1.webp` | `<fileId>:thumb-v1` |
+| `medium` | 1200 px | 82 | `<objectKey>.medium-v1.webp` | `<fileId>:medium-v1` |
+
+The descriptor lives in `files.data.photoVariants` (no migration). Object keys
+stay private. Clients receive photo links and cache keys.
+
+- **On upload.** `POST /files` makes both copies for every JPEG, PNG or WebP
+  upload of those two purposes, whatever the `shopProfile` switch says. At most
+  two renders run at once per API process. A failed render never fails the
+  upload: the file becomes `ready` without copies and the backfill retries it.
+  The upload response is unchanged.
+- **Cleanup.** Failed-upload compensation and file retention delete both copy
+  keys with the original.
+
+### Photo fields on catalogue reads
+
+Every response that runs through the shared catalogue photo decorator
+(`decorateCatalogPhotoUrls`, `src/catalog-photo-urls.js`) adds these fields to
+each linked photo, next to the existing `fileId`, `url`, `downloadUrl` and
+`downloadUrlExpiresAt`:
+
+| Field | Meaning |
+| --- | --- |
+| `thumbUrl` | Link to the 400 px copy. Use it for tiles, cards, thumbnails and logos. |
+| `thumbCacheKey` | Stable key for the bytes behind `thumbUrl`. |
+| `mediumUrl` | Link to the 1200 px copy. Use it for the listing gallery and full-width photos. |
+| `mediumCacheKey` | Stable key for the bytes behind `mediumUrl`. |
+| `hasSmallCopy` | `true` when the copies exist. |
+
+`downloadUrl` stays the original, for full-screen zoom. By default all three links are
+signed together and expire at `downloadUrlExpiresAt`. For revalidated public
+photos the same field is a five-minute refresh hint.
+
+Until a photo has copies (not backfilled yet, or permanently skipped for its
+pixel count), `thumbUrl` and `mediumUrl` are the original's link and both cache
+keys are the bare `fileId`, the key clients already use for the original. A
+cache key therefore always names exactly the bytes its link returns, and it
+never changes while those bytes stay the same: a file id names one object that
+is never rewritten, and a new copy recipe bumps the `-v1` suffix. GRIDGO stock
+photos (no stored file) get the same links with `hasSmallCopy: false` and
+`null` cache keys. A signing failure leaves the photo stub without any link.
+
+The decorator covers category walls and shop boards (`GET /catalog/shops`,
+`GET /catalog/shops/:id`), catalogue listing and item reads, match
+(`listings`, `otherListings`), carts and quotes (`cart.lines[].listing`), Home
+Featured prints, Express printer cards (`shop.logo`, `shops[].logo`) and the
+client order `logo`. `GET /shops/:supplierId/profile` links its work photos and
+logo with the same fields (`docs/SHOP_PROFILE_API.md`). Order progress and
+packing photos are order evidence, not listing photos, and get no copies.
+
+### Revalidated public catalogue photos
+
+Set `GRIDGO_CATALOG_MEDIA_ORIGIN` to the phone-visible API origin to enable
+stable image links. Leaving it unset keeps the signed URLs and disables the
+new byte route. The existing `GET /catalog/media/:fileId` always returns
+metadata. Private listing editors and file download routes keep signing.
+
+The public route accepts GET and HEAD at `/catalog/media/:fileId/:name`.
+The name is `original.jpeg`, `original.png` or `original.webp` according to the
+detected type, or the current copy recipe (`thumb-v1.webp`, `medium-v1.webp`).
+Shop boards also include the photo fields on public `media[]` logos and covers.
+Only a ready, current photo on an anonymously visible approved listing or a
+visible shop's logo or cover qualifies. The approved snapshot stays public
+during draft review. Replacing a photo issues a new file ID and URL. Reads
+without sufficient publication facts retain their existing signed links.
+
+Every request checks the anonymous catalogue in a fresh database snapshot,
+including conditional requests. A matching `If-None-Match` returns `304`
+without reading MinIO. A successful GET streams the requested image. Both
+responses carry `Cache-Control: public, no-cache, max-age=0, must-revalidate`.
+Caches can store the bytes and must validate before reuse. Revoked, unknown
+and ineligible URLs return `404 catalog_media_not_found` with
+`private, no-store, max-age=0`. Existing signed URLs remain valid until
+their original expiry. Copies already downloaded by a device cannot be recalled.
+
+### Backfill
+
+`npm run backfill:photo-variants` makes copies for ready rows of both purposes
+that lack them. It is safe on production:
+
+- **Dry run by default.** `--dry-run` reads PostgreSQL only and prints JSON
+  counts, including `eligible` and `eligibleBytes`. `--execute` writes.
+- **Batched.** It reads `files` in keyset pages (`--batch-size N`, default
+  100, oldest first), so memory stays flat whatever the photo count. Each page
+  prints a progress line on stderr.
+- **Resumable.** Each photo commits on its own. Stopping the command (or
+  `--limit N`, which stops after N eligible rows) loses nothing; the next run
+  skips rows that already have copies and continues. Re-running a finished
+  backfill processes nothing.
+- **Pixel-limit rows.** A photo over the 120 MP cap is marked
+  `skipped_pixel_limit` and never retried; reads keep its original link.
+- **Bounded CPU.** One photo at a time, one libvips thread, no libvips cache,
+  lowest scheduling priority (nice 19), and a pause between photos
+  (`--pause-ms N`, default 50).
+- **No domain lock.** Each row update is guarded by its `object_key` and
+  `ready` state, so a file deleted or replaced mid-run is left alone (its new
+  copies are removed), and concurrent domain saves keep `photoVariants`.
+
+It exits non-zero only when a photo failed for a reason that can be retried
+(for example a missing object); `errors` lists those file ids. The report
+carries `elapsedMs` and `msPerProcessedPhoto` for planning.
+
+Measured on the development host (one thread, private MinIO, 60 photos: ten
+13 MP phone photos, forty 1080 × 1440 photos, ten logos): 52 processed in
+9.8 s, about 140 ms per photo, at 85% of one core. At that rate 100 photos
+take about 15 s and 1,000 about 2.5 minutes; allow up to 1 s per photo on a
+slower production core (1,000 photos in under 17 minutes). Run
+`--dry-run` first for the exact count, then `--execute --limit 20` as a pilot
+and read its `msPerProcessedPhoto`.
+
+After any roll-forward that follows a rollback to an older binary, re-run
+`--execute` to restore descriptors the older binary may have overwritten.
+
 ## Retention and daily cleanup
+
+A live [category request](ORDER_FLOW_API.md) protects its artwork from early
+deletion, retries and cleanup until expiry, decline, replacement or checkout.
+A historical `order_flow_request` reference alone does not keep the bytes.
+The order created at checkout carries its own artwork references.
 
 An active member's file selection in an `open` or `checkout_open` Express group
 protects their artwork from owner deletion (`409 file_in_use`) and unused-file
@@ -584,7 +712,7 @@ The retired states `supplier_proof_review`, `supplier_proof_changes_requested`, 
 | 409 | `file_already_attached` | File already has a parent reference; upload a new file for another record. |
 | 409 | `file_state_conflict` | Requested lifecycle operation is invalid for current state; refresh metadata. |
 | 409 | `file_metadata_invalid` | Purpose/media/key/size metadata is internally inconsistent; upload again. |
-| 409 | `file_in_use` | Client artwork is not exclusively tied to completed orders, or remains in an active cart. |
+| 409 | `file_in_use` | Client artwork is not exclusively tied to completed orders, or remains in an active cart, Express group or category request. |
 | 409 | `file_retention_hold` | An open case or unresolved reference prevents deletion, including for Super Admin. |
 | 409 | `proof_limit_reached` | The payout stage already lists 50 distinct proof pictures (`details.milestoneCode`, `details.maxProofs`); ask GRIDGO Team if more evidence is needed. A picture the stage already lists is never refused. |
 | 409 | `delivery_photo_upload_not_allowed` | Delivery is not in an allowed active/post-delivery state; refresh order state. |

@@ -1,5 +1,7 @@
 # GRIDGO API
 
+Order payment status, client release, shop failure refunds and Express price modes are documented in [Held payments and fixed-price Express](docs/HELD_PAYMENTS_API.md).
+
 Express order chat, agreed shop extras and the shared team inbox: [Order conversations](docs/ORDER_CLIENT_SHOP_CHAT_API.md#express-order-chat-and-shared-shop-inbox).
 
 Gated shop onboarding, own tier prices, required payout QR and finish-to-live:

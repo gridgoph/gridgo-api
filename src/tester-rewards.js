@@ -3,8 +3,8 @@ import { privilegedAdminMemberships, queueInvalidate } from './notifications.js'
 import { TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
 
 const CAMPAIGNS = {
-  mission: { name: 'Thank you, Founding Tester', purpose: 'founding_tester' },
-  referral: { name: 'Founding Tester invite reward', purpose: 'tester_referral' },
+  mission: { name: 'Thank you, Founding User', purpose: 'founding_tester' },
+  referral: { name: 'Founding User invite reward', purpose: 'tester_referral' },
   bug_report: { name: 'Thank you for reporting a bug', purpose: 'tester_bug_report' },
 };
 export function testerBudget(store, at) {

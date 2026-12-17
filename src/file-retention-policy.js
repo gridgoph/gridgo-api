@@ -1,3 +1,4 @@
+import { activeOrderFlowRequest } from './order-flow-status.js';
 import { isOpenGroup } from './express-groups.js';
 
 // Retention operates on domain relationships, never object-key naming conventions.
@@ -32,7 +33,7 @@ function latest(values) {
   return valid.length ? valid.sort((a, b) => Date.parse(b) - Date.parse(a))[0] : null;
 }
 
-export function fileRelationships(store, file) {
+export function fileRelationships(store, file, at = new Date().toISOString()) {
   const orderIds = new Set();
   let unresolved = false;
   for (const ref of file.references || []) {
@@ -65,6 +66,13 @@ export function fileRelationships(store, file) {
   const activeGroup = (store.expressGroupMembers || []).some(member => member.active
     && member.files?.some(input => input.fileId === file.fileId)
     && store.expressGroups?.some(group => group.id === member.groupId && isOpenGroup(group)));
+  // Request references remain for history. Once the last request ends,
+  // ordinary saved-file, order and case rules govern the bytes again.
+  const activeRequest = (file.references || []).some(ref => {
+    if (ref.type !== 'order_flow_request') return false;
+    const request = store.orderFlowRequests?.find(row => row.id === ref.id);
+    return !request || activeOrderFlowRequest(request, at);
+  });
   const held = unresolved || orders.some((order) => order?.payoutHold || order?.disputeStatus === 'open')
     || orders.some(order=>order?.cashProgress?.incident?.status==='outstanding')
     || orders.some(order => order?.cashProgress && (['reserved','unknown'].includes(order.cashProgress.remedy?.status)
@@ -76,7 +84,7 @@ export function fileRelationships(store, file) {
     || Object.entries(CASE_TERMINALS).some(([collection, terminal]) =>
       (store[collection] || []).some((row) => !terminal.includes(row.status) && (store.orders || []).some((order) =>
         order.id === row.orderId && [order.clientId, order.supplierId, order.riderId].includes(file.ownerId)))));
-  return { orders: orders.filter(Boolean), unresolved, held: held || ownerHold, activeCart, activeGroup };
+  return { orders: orders.filter(Boolean), unresolved, held: held || ownerHold, activeCart, activeGroup, activeRequest };
 }
 
 function closedAt(order, artwork) {
@@ -92,8 +100,9 @@ export function retentionDecision(store, file, at) {
   if (file.purpose === 'client_shop_chat_attachment' && (file.references || []).length) return keep('order_chat_evidence');
   if (!['ready', 'pending_upload', 'delete_pending'].includes(file.state)) return keep('not_live');
   if (isSavedArtwork(file)) return keep('saved_file');
-  const links = fileRelationships(store, file);
+  const links = fileRelationships(store, file, at);
   if (links.held) return keep('open_case');
+  if (links.activeRequest) return keep('active_order_flow_request');
   if (file.state === 'delete_pending' && file.deletionSource === 'early') {
     return { eligible: true, reason: 'retry' };
   }
@@ -125,7 +134,7 @@ export function retentionDecision(store, file, at) {
     if (!endedAt) return keep('account_active');
     due = deadline(endedAt, 1); reason = 'verification_expired';
   } else {
-    if ((file.references || []).length) return keep('in_use');
+    if ((file.references || []).some(ref => ref.type !== 'order_flow_request')) return keep('in_use');
     // Include live metadata that does not populate file_references (e.g. carts).
     const linked = ['catalogItemPhotos', 'supplierShopMedia', 'supplierServices', 'supplierPayoutAccounts', 'approvalCases', 'users']
       .some((key) => (store[key] || []).some((row) => contains(row, file.fileId))) || contains(store.settings, file.fileId);
@@ -136,7 +145,7 @@ export function retentionDecision(store, file, at) {
   return { eligible: Boolean(due && Date.parse(due) <= Date.parse(at)), reason, dueAt: due };
 }
 
-export function assertEarlyFileDeletion(store, file, user, reason) {
+export function assertEarlyFileDeletion(store, file, user, reason, at = new Date().toISOString()) {
   if (!user) fail(401, 'unauthorized');
   if (!file) fail(404, 'file_not_found');
   if (file.purpose === 'legal_document' || (file.purpose === 'client_shop_chat_attachment' && (file.references || []).length)) fail(409, 'file_retention_hold');
@@ -145,11 +154,13 @@ export function assertEarlyFileDeletion(store, file, user, reason) {
     if (typeof reason !== 'string' || !reason.trim()) fail(400, 'reason_required');
     if (reason.trim().length > 2000) fail(400, 'reason_too_long');
   } else if (file.ownerId !== user.id || !ARTWORK.has(file.purpose)) fail(403, 'forbidden');
+  if (file.purpose === 'organization_logo' && file.references?.length) fail(409, 'file_in_use');
   if ((file.references || []).some(ref => ref.type === 'home_promotion')) fail(409, 'file_in_use');
   if ((file.references || []).some(ref => ref.type === 'rider_payout')) fail(409, 'file_in_use');
   if (isSavedArtwork(file) && user.role !== 'client') fail(409, 'file_retention_hold');
-  const links = fileRelationships(store, file);
+  const links = fileRelationships(store, file, at);
   if (links.held) fail(409, 'file_retention_hold');
+  if (links.activeRequest) fail(409, 'file_in_use');
   if (user.role === 'client' && ((!links.orders.length && !isSavedArtwork(file)) || links.activeCart || links.activeGroup
     || links.orders.some((order) => order.clientId !== user.id || !['completed', 'payout_released'].includes(order.state)))) fail(409, 'file_in_use');
 }

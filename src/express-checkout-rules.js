@@ -90,12 +90,33 @@ export function expressCheckoutFeeSchedule(settings) {
   return expressFeeSchedule({ minimumMinor: rules.feeMinimumMinor, rateBps: rules.feeRateBps, roundTotalUpToMinor: rules.roundTotalUpTo50Centavos ? 50 : 1 });
 }
 
-/** Asia/Manila has no daylight saving: UTC+8 all year. */
-export function manualReviewOpen(settings, at) {
-  const rules = expressCheckoutSettings(settings);
-  const local = new Date(Date.parse(at) + 8 * 3600000);
+export function publicExpressFeeRule(schedule) {
+  return { minimumMinor: schedule.minimumMinor, rateBasisPoints: schedule.rateBps, roundTotalUpToMinor: schedule.roundTotalUpToMinor };
+}
+
+// Manual QR review has its own daily Manila window, independent of
+// shop and artwork-review calendars. Manila is UTC+8 year round.
+function nextManualReview(rules, at) {
+  const offset = 8 * 3600000;
+  const local = new Date(Date.parse(at) + offset);
   const minute = local.getUTCHours() * 60 + local.getUTCMinutes();
-  return minute >= minutesOf(rules.manualQrReviewOpens) && minute < minutesOf(rules.manualQrReviewCloses);
+  const opens = minutesOf(rules.manualQrReviewOpens);
+  const closes = minutesOf(rules.manualQrReviewCloses);
+  if (minute >= opens && minute < closes) return null;
+  if (minute >= closes) local.setUTCDate(local.getUTCDate() + 1);
+  local.setUTCHours(0, opens, 0, 0);
+  return new Date(local.getTime() - offset).toISOString();
+}
+
+export function manualReviewOpen(settings, at) {
+  return nextManualReview(expressCheckoutSettings(settings), at) === null;
+}
+
+export function expressQrTiming(settings, amountMinor, at, home = false) {
+  const rules = expressCheckoutSettings(settings);
+  const instant = rules.paymentConfirmation === 'gateway' || amountMinor <= rules.manualQrInstantMaxMinor;
+  // A home printer cannot take an above-limit job even during review hours.
+  return { instant, qrOpensAt: instant || home ? null : nextManualReview(rules, at) };
 }
 
 export const isAcceptFirst = order => order?.orderType === 'express' && order.expressOrder?.acceptFlow === 2;
@@ -133,11 +154,10 @@ export function expressPaymentOptions(store, order, client, at) {
           : client?.accountType !== 'individual' ? 'cash_individual_only'
             : !(amountMinor < cash.limitMinor) ? 'cash_limit_exceeded'
               : amountMinor <= 0 ? 'cash_payment_not_required' : null;
-  const instant = rules.paymentConfirmation === 'gateway' || amountMinor <= rules.manualQrInstantMaxMinor;
-  const reviewOpen = manualReviewOpen(store.settings, at);
+  const { instant, qrOpensAt } = expressQrTiming(store.settings, amountMinor, at, home);
   const qrReason = amountMinor <= 0 ? 'payment_not_required'
-    : !instant && !reviewOpen ? 'manual_review_closed'
-      : home && rules.paymentConfirmation === 'manual' && amountMinor > rules.manualQrInstantMaxMinor ? 'home_printer_order_limit' : null;
+    : home && !instant ? 'home_printer_order_limit'
+      : qrOpensAt ? 'manual_review_closed' : null;
   const methods = [
     { method: 'cash_at_pickup', available: cashReason === null, reason: cashReason },
     { method: 'qr_ph', available: qrReason === null, reason: qrReason, confirmation: rules.paymentConfirmation,
@@ -158,7 +178,9 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
   for (const order of store.orders || []) {
     const offer = order.shopAcceptance;
     if (!isAcceptFirst(order) || order.reviewData === true || order.removedAt || offer?.supplierId !== supplierId) continue;
-    if (['agreed', 'lowered'].includes(order.expressOrder.priceDiscussion?.status)) continue;
+    // A pre-agreed checkout sent no order offer. Counting only requests
+    // that reached checkout would add successes without the refusals.
+    if (order.expressOrder.agreementSource || ['agreed', 'lowered'].includes(order.expressOrder.priceDiscussion?.status)) continue;
     const assigned = Date.parse(offer.assignedAt);
     if (!(assigned >= since && assigned < until && assigned <= cutoff)) continue;
     let status = offer.status;
@@ -167,6 +189,8 @@ export function expressOfferOutcomes(store, supplierId, at, { since = Date.parse
     if (status === 'pending' && order.state === 'supplier_assigned' && Date.parse(offer.deadlineAt) <= cutoff) status = 'timed_out';
     if (status === 'timed_out') answerAt = offer.deadlineAt;
     if (!['accepted', 'declined', 'timed_out'].includes(status)) continue;
+    // CEO Q11: an unanswered knock to a closed shop never counts as a missed job or triggers the missed-job pause.
+    if (order.expressOrder?.knock && status === 'timed_out') continue;
     // Historical legacy rows sometimes have no answer timestamp. They still
     // count in acceptance; missing timing evidence earns no speed credit.
     if (answerAt && Date.parse(answerAt) > cutoff) continue;

@@ -353,3 +353,30 @@ test("HTTP: a regular table stays sellable on every route after Operations makes
   assert.equal((await db.query("SELECT data->>'express' AS e FROM add_products_services WHERE id = 'ap_flyers'")).rows[0].e, "documents");
   await check("after the service became Express");
 });
+
+test("HTTP: the /me/catalog-items list carries an Add products table, so it asks for no photo; a listing without photos still does", { skip: !DATABASE_URL }, async (t) => {
+  const { api } = await seeded(t, { mutate: (s) => { s.catalogItemPhotos = s.catalogItemPhotos.filter((p) => p.catalogItemId !== "item_supplier"); } });
+  const created = await api("supplier", "POST", "/me/template-products", flyers);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = created.body.item.id;
+  const check = async (stage) => {
+    const list = await api("supplier", "GET", "/me/catalog-items");
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    const listed = list.body.items.find((i) => i.id === id);
+    const single = (await api("supplier", "GET", `/me/catalog-items/${id}`)).body.item;
+    assert.equal(listed.blockers.includes("photo"), false, `${stage}: ${JSON.stringify(listed.blockers)}`);
+    assert.deepEqual([listed.blockers, listed.complete], [single.blockers, single.complete], `${stage}: list and single read agree`);
+    assert.equal(listed.template?.addProductsServiceId, "ap_flyers", stage);
+    assert.deepEqual(listed.template, single.template, stage);
+    assert.deepEqual(listed.table, single.table, stage);
+    assert.notEqual(listed.table, null, stage);
+    const plain = list.body.items.find((i) => i.id === "item_supplier");
+    assert.equal(plain.blockers.includes("photo"), true, `${stage}: an ordinary listing without photos still needs one`);
+    assert.equal(Object.hasOwn(plain, "template"), false, stage);
+    assert.deepEqual(plain.blockers, (await api("supplier", "GET", "/me/catalog-items/item_supplier")).body.item.blockers, stage);
+  };
+  await check("pending");
+  const approved = await api("ops", "POST", `/ops/catalog-reviews/${id}/decision`, { expectedVersion: created.body.item.version, status: "approved" });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  await check("live");
+});

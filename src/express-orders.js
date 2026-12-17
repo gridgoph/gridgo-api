@@ -1,3 +1,4 @@
+import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
 import { priceDiscussion, publicPriceChanges, publicPriceDiscussion } from './express-price-discussion.js';
@@ -16,7 +17,7 @@ import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
 import { approvedCatalogView } from './catalog-review-state.js';
 import { expressOrderProduct, expressPriceSettings, expressProductForOrder, listingExpress } from './express.js';
-import { publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
+import { catalogItemBlockers, itemTurnaroundHours, publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { publicShopRating, shopJobsAhead } from './shop-rating.js';
 import { distanceMetersBetween, distanceZoneForDistance, deliveryFeeForDistance } from './operational-model.js';
@@ -37,7 +38,9 @@ export const EXPRESS_ACCEPT_MS = 5 * 60_000;
  * to keep this module free of an import cycle with checkout. */
 let acceptFirstRefusal = null;
 export function onAcceptFirstRefusal(handler) { acceptFirstRefusal = handler; }
-export function expressFail(status, code, message = code) { throw Object.assign(new Error(message), {status, code}); }
+export function expressFail(status, code, message = code, details = undefined) {
+  throw Object.assign(new Error(message), { status, code, details });
+}
 export function expressRates(settings) { return settings?.expressRates ?? {bwMinor:300,colourMinor:500}; }
 export function validateExpressRates(rates) {
   if (!rates || typeof rates !== 'object' || Array.isArray(rates) || Object.keys(rates).some(k=>!['bwMinor','colourMinor'].includes(k))
@@ -82,23 +85,27 @@ export function assertExpressNightJob(source, supplierId, lines, fulfillmentMode
   if(availability.nightWindow && fulfillmentMode==='delivery' && !isOpenAt(operatingHours(store.settings).schedule,projection.promiseBy))expressFail(409,'express_shop_unavailable');
 }
 /** Called inside an open night window. A delivery must finish while riders can work. */
-export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at) {
+export function expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at, capacityBlocked = null) {
   if (!expressPriceSettings(productType)?.nightAllowed) return null;
   try {
     const { projection } = projectExpressNightFinish(store, supplierId, hours, at);
     if (fulfillmentMode === 'delivery' && !isOpenAt(operatingHours(store.settings).schedule, projection.promiseBy)) return null;
     return projection;
   } catch (error) {
-    if (error.code === 'express_night_capacity') return null;
+    if (error.code === 'express_night_capacity') {
+      capacityBlocked?.add(supplierId);
+      return null;
+    }
     throw error;
   }
 }
 
-export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false,acceptFirst=false}={},at) {
+export function expressShopList(source,user,{location,sort='nearest',fulfillmentMode='pickup',includeClosed=false,productType='documents',forMap=false,acceptFirst=false,capacityBlocked=null}={},at) {
   location=expressPoint(location);
   if(!['pickup','delivery'].includes(fulfillmentMode)) expressFail(400,'invalid_fulfillment_mode');
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
+  const services = new Map((store.supplierServices || []).map(service => [service.id, service]));
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
     if(forMap && !shopVisibleTo(profile,user))continue;
@@ -112,15 +119,16 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
       ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
     // Table first (option A): the shop's Add products table prices every box it filled.
+    // Use the public listing's eligibility and turnaround without rebuilding
+    // the complete catalogue card (photos, options, hours) for each map pass.
     const listings=tableFirstExpressListings(store.settings,(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item,store.settings)
-      && expressProductListing(item,productType) && publicCatalogItem(listingStore,item,{at,express:true})));
+      && expressProductListing(item,productType) && !catalogItemBlockers(listingStore,item,{publicOnly:true,at,express:true}).length));
     if(!listings.length) continue;
-    const jobsAhead=shopJobsAhead(store,supplierId);
+    const jobsAhead=shopJobsAhead(store,supplierId,supplier);
     // The card's ready time is the table's Express ready time when the shop has one.
     const isTable=item=>expressTableListing(store.settings,item);
     const timed=listings.some(isTable)?listings.filter(isTable):listings;
-    const hoursOf=items=>Math.min(...items.map(item=>publicCatalogItem(listingStore,item,{at,express:true}).turnaroundHours||1));
-    const hours=hoursOf(timed);
+    const hoursOf=items=>Math.min(...items.map(item=>itemTurnaroundHours(item,services.get(item.supplierServiceId))||1));
     // Same day (until close) on a table: only while its two-hour finish fits
     // before the shop closes today; otherwise the shop's other listings decide.
     const byClose=item=>readyByCloseListing(store.settings,item);
@@ -129,8 +137,11 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
     if (availability?.nightWindow) {
       // The shop stays while any listing could finish in the window; a file's
       // own listing is checked by the draft (assertExpressNightJob).
-      projection = (timed.some(byClose) ? null : expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hours, at))
-        ?? (timed === listings || !others.length ? null : expressNightShopProjection(store, supplierId, productType, fulfillmentMode, hoursOf(others), at));
+      const night = duration => expressNightShopProjection(store, supplierId, productType, fulfillmentMode, duration, at,
+        availability.nightWindow.temporary ? capacityBlocked : null);
+      projection = (timed.some(byClose) ? null : night(hoursOf(timed)))
+        ?? (timed === listings || !others.length ? null : night(hoursOf(others)));
+      if (projection) capacityBlocked?.delete(supplierId);
       if (!projection) continue;
     } else if (availability) {
       const day=items=>{
@@ -179,6 +190,7 @@ export function publicExpress(order,user) {
   const own=user?.role==='client'&&user.id===order.clientId, staff=['ops_admin','super_admin'].includes(user?.role), shop=user?.role==='supplier'&&user.id===order.supplierId;
   if(!own&&!staff&&!shop&&user?.id!==order.riderId)return null;
   const result = {status:expressStatus(order),paymentTiming:e.paymentTiming||'checkout',originalSupplierId:e.originalSupplierId,currentSupplierId:order.supplierId,declineCount:e.declines,
+    ...(e.priceMode && (own || staff || shop) ? { priceMode: e.priceMode } : {}),
     acceptBy:order.shopAcceptance?.status==='pending'?order.shopAcceptance.deadlineAt:null,
     events:structuredClone(e.events||[]),refundRequired:e.refundRequired===true,repickRequired:e.repickRequired===true,payBy:e.payBy||null,
     ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))?{pickupCode:e.pickupCode}:{}),
@@ -198,6 +210,10 @@ export function publicExpress(order,user) {
   if (e.acceptFlow === 2 && (own || staff || shop)) {
     result.product = expressProductForOrder(order);
     if (e.askPrice) result.askPrice = true;
+    if (e.knock) {
+      result.fromKnock = true;
+      if (own || staff) result.knockId = e.knock.id;
+    }
     if (priceDiscussion(order)) result.priceDiscussion = publicPriceDiscussion(order);
     if (e.priceChanges?.length) result.priceChanges = publicPriceChanges(order, { staff });
     // Work-only disposition: this offer is the same shop's re-send of an unpaid replacement file.
@@ -296,6 +312,11 @@ export function expressEvent(store,order,state,{at,id,actorId=null,actorRole=act
   order.updatedAt=at;
   (order.expressOrder.events||=[]).push({state,at,supplierId:order.supplierId});
   (store.auditLog||=[]).push({id:id('aud'),at,actorId,actorRole,action:`express.${state}`,entityType:'order',entityId:order.id,orderId:order.id,reason,detail:{supplierId:order.supplierId,declines:order.expressOrder.declines}});
+  // The parties already received the request agreement when Pay opened.
+  if (state === 'accepted' && order.expressOrder.agreementSource) {
+    queueOrderInvalidate(store,order,['orders','jobs']);
+    return;
+  }
   for(const recipient of [{userId:order.clientId,role:'client'},{userId:order.supplierId,role:'supplier'},...privilegedAdminMemberships(store)].filter(r=>!order.groupOrder||r.userId!==order.clientId)) {
     (store.notifications||=[]).push({id:id('ntf'),at,userId:recipient.userId,appRole:recipient.role,type:'express_order',orderId:order.id,title:'Express order update',body:`Your Express order is ${state.replaceAll('_',' ')}.`,read:false});
   }
@@ -309,8 +330,15 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
   if(e.acceptFlow!==2)recordHomeOffer(store,previous,kind,at);
   e.declines++;e.declinedSupplierIds=[...new Set([...(e.declinedSupplierIds||[]),previous])];
   order.shopAcceptance.status=kind;
-  if(kind==='timed_out' && !e.askPrice)recordMissedOffer(store,order,{at,id});
+  if(kind==='timed_out' && !e.askPrice && !e.knock)recordMissedOffer(store,order,{at,id});
   e.events.push({state:kind,at,supplierId:previous,reason:kind==='timed_out'?(e.acceptFlow===2?`No response within ${order.shopAcceptance.windowSeconds||60} seconds.`:'No response within five minutes.'):reason});
+  // A paid refusal ends this shop's work. Unpaid accept-first requests
+  // retain their existing reroute and price-choice timers.
+  if (shouldRefundShopFailure(store, order, kind)) {
+    e.refundRequired = true;
+    requestShopFailureRefund(store, order, { at, id, kind, actor: { id: actorId, role: 'supplier' } });
+    return;
+  }
   // Declines affect acceptance only; missed offers also drive availability.
   if(e.acceptFlow===2&&['declined','timed_out'].includes(kind)) {
     if(!acceptFirstRefusal)throw new Error('accept-first routing is not loaded');

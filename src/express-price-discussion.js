@@ -1,10 +1,11 @@
 import { appendAudit } from './audit.js';
 import { maskOrderChat } from './chat-contact-masking.js';
 import { applyExpressPrice, assertExpressPriceUnpaid, extraPrice } from './express-chat-extras.js';
-import { expressPaymentOptions, homePrinterLimitMinor, isAcceptFirst } from './express-checkout-rules.js';
+import { EXPRESS_PAY_WINDOW_MS, expressPaymentOptions, homePrinterLimitMinor, isAcceptFirst } from './express-checkout-rules.js';
 import { privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 import { chatSender } from './shop-chat.js';
 import { expressProductForOrder } from './express.js';
+import { manilaTimeLabel } from './shop-money-settings.js';
 import { actorUserId } from './shop-team.js';
 
 // Defined with the other accept-first timers, which the ready-time allowance sums.
@@ -18,7 +19,7 @@ const fail = (status, code, message = code, details) => {
 
 export const priceDiscussion = order => order.expressOrder?.priceDiscussion;
 export const discussionActive = order => ['discussing', 'price_sent'].includes(priceDiscussion(order)?.status);
-const historicalStatus = new Set(['disagreed', 'timed_out', 'declined', 'cancelled']);
+const historicalStatus = new Set(['disagreed', 'timed_out', 'declined', 'pending_review', 'cancelled']);
 
 export function priceDiscussionHistory(order, user) {
   const discussion = priceDiscussion(order);
@@ -190,12 +191,21 @@ export async function lowerPrice(database, store, order, user, body, ctx, { befo
   applyExpressPrice(store, order, money, ctx.at, { source: 'shop_lowered', offerId: message.id, product,
     oldPrintingMinor: listedPrintingMinor, newPrintingMinor: money.printingMinor, increaseMinor: money.printingMinor - listedPrintingMinor });
   const note = body.note?.trim();
+  // In the Pay window the client gets the full window again to pay the new amount. Payment has not
+  // started (checked above), so no paymentStart lock carries the old deadline.
+  const previousPayBy = stage === 'payment' ? e.payBy : null;
+  if (stage === 'payment') e.payBy = new Date(Date.parse(ctx.at) + EXPRESS_PAY_WINDOW_MS).toISOString();
   (e.priceChanges ||= []).push({ id: message.id, at: ctx.at, direction: 'lowered', oldPrintingMinor, newPrintingMinor: money.printingMinor,
     perUnitMinor: perUnit(money.printingMinor, product.unitCount), gridgoFeeMinor: money.grossServiceFeeMinor, extrasMinor: money.extrasMinor,
     oldTotalMinor, newTotalMinor: money.totalMinor, reason: body.reason ?? null, note: note ? maskOrderChat(note, order).text : null,
-    changedBy: { userId: actorUserId(user), firstName: message.sender.firstName ?? null, shop: message.sender.shop ?? null }, approvedBy: null });
+    changedBy: { userId: actorUserId(user), firstName: message.sender.firstName ?? null, shop: message.sender.shop ?? null }, approvedBy: null,
+    ...(previousPayBy ? { previousPayBy, payBy: e.payBy } : {}) });
   order.timeline.push({ at: ctx.at, state: order.state, by: actorUserId(user),
     note: `Shop lowered the printing price from PHP ${(oldPrintingMinor / 100).toFixed(2)} to PHP ${(money.printingMinor / 100).toFixed(2)}.` });
+  if (previousPayBy) {
+    order.timeline.push({ at: ctx.at, state: order.state, by: 'system',
+      note: `Pay window restarted for the lower price: the client now has until ${manilaTimeLabel(e.payBy)} to pay.` });
+  }
   if (stage === 'discussion') {
     const discussion = priceDiscussion(order);
     discussion.status = 'lowered';
@@ -208,11 +218,11 @@ export async function lowerPrice(database, store, order, user, body, ctx, { befo
   appendAudit(store, { actor: user, action: 'express.price_lowered', entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { supplierId: order.supplierId, requestId: e.requestId ?? order.id, changeId: message.id, stage,
       oldPrintingMinor, newPrintingMinor: money.printingMinor, oldTotalMinor, newTotalMinor: money.totalMinor,
-      gridgoFeeMinor: money.grossServiceFeeMinor, productCode: product.code } }, ctx);
+      gridgoFeeMinor: money.grossServiceFeeMinor, productCode: product.code, ...(previousPayBy ? { previousPayBy, payBy: e.payBy } : {}) } }, ctx);
   const total = `PHP ${(money.totalMinor / 100).toFixed(2)}`;
   for (const { userId, role } of [{ userId: order.clientId, role: 'client' }, ...privilegedAdminMemberships(store)]) {
     (store.notifications ||= []).push({ id: ctx.id('ntf'), userId, appRole: role, at: ctx.at, orderId: order.id, type: 'express_price_lowered',
-      title: 'Shop lowered the price', body: `Your new total is ${total}. No need to agree.`, read: false });
+      title: 'Shop lowered the price', body: `Your new total is ${total}. No need to agree.${previousPayBy ? ` Pay by ${manilaTimeLabel(e.payBy)}.` : ''}`, read: false });
   }
   order.updatedAt = ctx.at;
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'chat', 'notifications']);
@@ -259,6 +269,7 @@ async function postMessage(database, store, order, user, { at }, event, text) {
 }
 
 export async function startPriceDiscussion(database, store, order, user, ctx) {
+  if (order.expressOrder?.priceMode === 'fixed') fail(409, 'express_fixed_price');
   if (order.expressOrder?.askPrice || priceDiscussion(order)) fail(409, 'express_price_discussion_used');
   if (!isAcceptFirst(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'pending'
     || order.shopAcceptance.supplierId !== order.supplierId || order.basketId || order.groupOrder || order.cash) {
@@ -276,6 +287,7 @@ export async function startPriceDiscussion(database, store, order, user, ctx) {
 }
 
 export function assertDiscussionOpen(order, at) {
+  if (order.expressOrder?.priceMode === 'fixed') fail(409, 'express_fixed_price');
   if (!discussionActive(order) || order.state !== 'supplier_assigned' || order.shopAcceptance?.status !== 'discussing') {
     fail(409, 'express_price_discussion_closed');
   }
@@ -380,7 +392,7 @@ export function resolvePriceDiscussion(store, order, status, ctx) {
     cancelled: { title: 'Price discussion closed', body: 'The client cancelled without paying.', shop: true },
   };
   if (discussion.source === 'ask_price' && !discussion.offer && status !== 'cancelled') {
-    const title = ctx.pricesInReview === true ? 'The shop’s prices are awaiting review'
+    const title = status === 'pending_review' ? 'The shop’s prices are awaiting review'
       : ctx.pricesUnpublished === true ? 'The shop can’t send a price yet' : 'The shop did not send a price';
     recordEvent(store, order, status, ctx, { title,
       body: 'You can choose another shop. Nothing was charged.', client: true });
