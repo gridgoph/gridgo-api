@@ -14,7 +14,7 @@ import { deliverySplit, deliveryFeeForDistance, distanceMetersBetween } from './
 import { gridgoOfficePoint } from './gridgo-office.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { claimBlocksHandover } from './shop-handover.js';
-import { restoreVoucherForRefund } from './vouchers.js';
+import { restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
 import { assertReviewMoneyAllowed } from './review-data.js';
 import { manageCashIncident, cashIncidentOpen, publicCashIncident } from './cash-incidents.js';
 
@@ -227,6 +227,8 @@ export async function routeCash({req,url,db,store,user,readBody,id,now,audit,sto
       Object.assign(order,{state:'cancelled',cancelledAt:at,cancelledBy:user.id,cancellationReason:'The order could not be produced. No cash was advanced or collected.',paymentStatus:'cancelled_unpaid',unpaidBalanceCancelled:true});
       for(const stage of order.payoutMilestones) if(stage.status!=='released') stage.status='superseded';
       order.timeline.push({at,state:'cancelled',by:user.id,note:order.cancellationReason});
+      // Staff closed it, even when the same person is the client: a reserved voucher returns too.
+      releaseVoucherReservations(store,{id,at},r=>r.data?.orderIds?.includes(order.id));
       restoreVoucherForRefund(store,order,{id,at,actorId:user.id,clientCaused:false,reason:order.cancellationReason});
       updateCashBasket(store,order);
     } else if (action.startsWith('incident-')) {

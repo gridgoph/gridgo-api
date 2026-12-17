@@ -253,6 +253,28 @@ test('a voucher that pays part of the shop price closes cash, keeps QR, and stop
   assert.deepEqual(check(await api('supplier', 'GET', '/me/shop-failures'), 200).events, []);
 });
 
+test('an older counter-code order that cannot be paid in cash shows the client no pickup code', { skip }, async t => {
+  const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true });
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  check(await api('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
+  await o.edit((store, row) => {
+    row.paymentMethod = 'counter_cash'; row.paymentStatus = 'cash_due'; row.state = 'ready_for_dispatch';
+    Object.assign(row.payments.initial, { method: 'cash', submittedAt: at(30) });
+    row.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: at(30) };
+    const reservation = store.voucherReservations.find(item => item.data.orderIds.includes(row.id));
+    reservation.status = 'consumed'; store.vouchers.find(item => item.id === row.voucher.id).status = 'used';
+    store.voucherRedemptions.push({ id: 'vrd_legacy', voucherId: row.voucher.id, reservationId: reservation.id, clientId: 'client', amountMinor: 2000,
+      status: 'consumed', createdAt: at(30), data: { orderIds: [row.id] } });
+  });
+  const { order } = await o.state();
+  assert.ok(order.expressOrder.pickupCode);
+  assert.equal(order.expressOrder.handoverVersion, undefined);
+  const client = check(await api('client', 'GET', o.path), 200).order;
+  assert.equal(client.expressOrder.pickupCode, undefined);
+  assert.equal(check(await api('supplier', 'GET', o.path), 200).order.expressOrder.counterCollection, undefined);
+  assert.equal(check(await pickup(api, o), 409).error, 'express_voucher_cash_unavailable');
+});
+
 test('a voucher that pays part of the shop price still completes with QR', { skip }, async t => {
   const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true });
   const api = await apiForTest(t, domainClockEnv(at(30)));
@@ -429,6 +451,68 @@ test('unpaid move: a voucher that expired meanwhile never moves the order at a h
   check(await staffCancel(o), 200);
   const s = await o.state();
   assert.deepEqual([s.voucher.status, s.redemptions[0].status, s.ledger.at(-1)], ['used', 'consumed', 'no_fault']);
+});
+
+/** The first shop now charges 400 a page: 12 pages 4800 + fee 1000 = 5800, or 5300 with the voucher. */
+const dearerFirstShop = o => o.edit(store => { for (const item of store.catalogItems.filter(row => row.supplierId === 'supplier')) item.basePriceMinor = 400; });
+async function assertMovedWithVoucher(o, totalMinor) {
+  const s = await o.state();
+  const next = s.store.orders.find(row => row.expressOrder?.previousOrderId === o.orderId);
+  assert.deepEqual([s.order.state, next.supplierId, next.totalMinor, next.voucherDiscountMinor, next.voucher.id], ['cancelled', 'supplier', totalMinor, 500, o.voucherId]);
+  assert.deepEqual(s.store.voucherReservations.filter(row => row.status === 'reserved').map(row => row.data.orderIds), [[next.id]]);
+}
+
+test('unpaid move: a dearer next shop is offered with the voucher, and that price is accepted', { skip }, async t => {
+  const o = await atSecondShop(t);
+  await dearerFirstShop(o);
+  const { order, next } = await declineToNextShop(o);
+  assert.equal(next, undefined);
+  const { status, candidate } = order.expressOrder.reroute;
+  assert.deepEqual([status, candidate.supplierId, candidate.totalMinor, candidate.previousTotalMinor], ['price_check', 'supplier', 5300, 3850]);
+  check(await o.api('client', 'POST', `${o.path}/express/reroute`, { action: 'accept', expectedTotalMinor: candidate.totalMinor }), 200);
+  await assertMovedWithVoucher(o, 5300);
+});
+
+test('unpaid move: a dearer shop picked from the reroute map is priced with the voucher', { skip }, async t => {
+  const o = await atSecondShop(t);
+  await dearerFirstShop(o);
+  await declineToNextShop(o);
+  await o.edit((store, order) => { Object.assign(order.expressOrder.reroute, { status: 'discussion_map', expiresAt: at(3600) }); });
+  const { shops } = check(await o.api('client', 'GET', `${o.path}/express/reroute/shops`), 200);
+  const shop = shops.find(row => row.supplierId === 'supplier');
+  assert.equal(shop.quote.totalMinor, 5300);
+  check(await o.api('client', 'POST', `${o.path}/express/reroute`, { action: 'pick', supplierId: 'supplier', expectedTotalMinor: shop.quote.totalMinor }), 200);
+  await assertMovedWithVoucher(o, 5300);
+});
+
+for (const flag of ['testerRewardVoided', 'referralCancelled']) test(`unpaid move: a voucher marked ${flag} never moves the order at a higher price without asking`, { skip }, async t => {
+  const o = await atSecondShop(t);
+  await o.edit((store, order) => { store.vouchers.find(row => row.id === order.voucher.id).data[flag] = true; });
+  const { order, next } = await declineToNextShop(o);
+  assert.equal(next, undefined);
+  assert.deepEqual([order.state, order.expressOrder.reroute.status, order.expressOrder.reroute.candidate.totalMinor], ['supplier_assigned', 'price_check', 4350]);
+});
+
+test('orders cancelled before this rule are left as they are by later saves', { skip }, async t => {
+  const o = await atSecondShop(t);
+  // Cancelled unpaid before the rule existed: the voucher stayed used and nothing was decided.
+  await o.edit((store, order) => { Object.assign(order, { state: 'cancelled', cancelledAt: at(40), cancelledBy: 'ops', cancellationReason: 'Old cancel' }); });
+  const before = await o.state();
+  // Any later full save, here an admin adding a campaign.
+  check(await o.api('admin', 'POST', '/admin/voucher-campaigns', { name: 'Later', mode: 'assigned', valueMinor: 100, totalLimit: 1, validityDays: 7 }), 201);
+  const after = await o.state();
+  assert.deepEqual([after.voucher.status, after.redemptions, after.ledger], [before.voucher.status, before.redemptions, before.ledger]);
+  assert.deepEqual([after.voucher.status, after.redemptions.map(row => row.status)], ['used', ['consumed']]);
+  assert.equal(after.store.auditLog.filter(row => row.entityId === o.voucherId).length, before.store.auditLog.filter(row => row.entityId === o.voucherId).length);
+});
+
+test('a staff member who is also the order\u2019s client cancels as staff: the voucher returns', { skip }, async t => {
+  const o = await atSecondShop(t);
+  await o.edit((store, order) => { order.clientId = 'ops'; store.vouchers.find(row => row.id === order.voucher.id).clientId = 'ops';
+    for (const row of store.voucherRedemptions.filter(r => r.voucherId === order.voucher.id)) row.clientId = 'ops'; });
+  check(await staffCancel(o), 200);
+  const s = await o.state();
+  assert.deepEqual([s.order.cancelledBy, s.voucher.status, s.redemptions.map(row => row.status), s.ledger.at(-1)], ['ops', 'available', ['restored'], 'restored']);
 });
 
 test('unpaid exit: the client refuses a deadline change and no money can be refunded', { skip }, async t => {

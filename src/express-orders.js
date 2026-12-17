@@ -28,7 +28,7 @@ import { operatingHours } from './operating-hours.js';
 import { projectExpressNightFinish, projectShopFinish, projectListingGroup, readyByCloseProjection } from './order-match.js';
 import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
-import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
+import { PICKUP_PIN_VERSION, publicPickupPin, voucherCashBlocked } from './pickup-pin.js';
 import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime, restrictPaymentOptions } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
@@ -193,7 +193,8 @@ export function publicExpress(order,user) {
     ...(e.priceMode && (own || staff || shop) ? { priceMode: e.priceMode } : {}),
     acceptBy:order.shopAcceptance?.status==='pending'?order.shopAcceptance.deadlineAt:null,
     events:structuredClone(e.events||[]),refundRequired:e.refundRequired===true,repickRequired:e.repickRequired===true,payBy:e.payBy||null,
-    ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))?{pickupCode:e.pickupCode}:{}),
+    // No code while the order cannot be handed over for cash (src/pickup-pin.js), as with the PIN.
+    ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))&&!voucherCashBlocked(order)?{pickupCode:e.pickupCode}:{}),
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};

@@ -2826,7 +2826,7 @@ The client pays with `POST /orders/:id/express/pay`:
     cash. A Pay window saved earlier is shown and enforced the same way. An order that
     already chose cash cannot be handed over: pickup returns
     `409 express_voucher_cash_unavailable` before any cash or PIN step. Nobody is asked
-    for cash: `counterCollection` and `pickupPin` are left out, `onMyWayAvailable` is
+    for cash: `counterCollection`, `pickupPin` and the older `pickupCode` are left out, `onMyWayAvailable` is
     `false`, and `on-my-way` and the client PIN reset return the same code. In
     `payment_authorized` staff may cancel the order. Once it is in `production`,
     `supplier_self_qc` or `ready_for_dispatch`, Operations starts a recovery with

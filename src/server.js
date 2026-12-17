@@ -745,7 +745,11 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
   syncSupplierInvoiceExpectations(maintenance, originalDomainStore(store), { at: now(), id, audit });
   flushMaintenanceInvalidates();
   await reconcileCalls(database, store, { createId: id, at: now(), ...(scope ? { orderIds: maintenance.orders.map(row => row.id) } : {}) });
-  cancelVoucherReservations(maintenance, { id, at: now(), partial: Boolean(scope) });
+  // Only orders cancelled in this save; a client-scoped save never cancels an order.
+  const ordersBefore = scope ? null : originalDomainStore(store)?.orders;
+  const cancelledOrderIds = new Set(ordersBefore ? (() => { const before = firstById(ordersBefore);
+    return maintenance.orders.filter(order => order.state === 'cancelled' && before.get(order.id)?.state !== 'cancelled').map(order => order.id); })() : []);
+  cancelVoucherReservations(maintenance, { id, at: now(), cancelledOrderIds });
   reconcileMemberPerks(maintenance, { id, at: now() });
   flushMaintenanceInvalidates();
   syncSurveys(maintenance, { id, at: now() });

@@ -9,7 +9,7 @@ import { createExpressDraft, createAskPriceOrder, checkoutBasket, checkedArtwork
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { manilaTimeLabel } from './shop-money-settings.js';
-import { releaseVoucherReservations, returnUnpaidVoucher, voucherCanMove, confirmVoucher } from './vouchers.js';
+import { releaseVoucherReservations, returnUnpaidVoucher, voucherCanMove, storeWithMovedVoucher, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
 import { chooseOnlinePayment, clearUnpaidCashChoice, clientPaymentSnapshot, staleCashRelease } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
@@ -156,7 +156,8 @@ function quotedCandidates(store, order, at, { forMap = false } = {}) {
   const client = clientOf(store, order);
   if (!client) return [];
   const draft = rerouteDraft(order);
-  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(store, client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
+  // Quoted with the voucher that moves with the order, so the offered price is the one the move charges.
+  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at), client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
   const { sort, nearestByDistance } = order.expressOrder.routing;
   if (sort === 'nearest' && nearestByDistance) return rows.sort(expressPrinterOrder(store, draft.dropoff ?? draft.location, sort));
