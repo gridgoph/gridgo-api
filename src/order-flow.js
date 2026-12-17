@@ -1,7 +1,7 @@
 import { approvalSnapshotSha256 as hash } from './approval-proof.js';
 import { checkArtworkLinkForUser, EXPRESS_LINK_FORMATS, resolveArtworkLinks } from './artwork-links.js';
 import { identityHasMembership, selectActorRole } from './authorization-context.js';
-import { bigOrdersEnabled } from './big-orders-settings.js';
+import { adminRequestsOnly, bigOrdersEnabled } from './big-orders-settings.js';
 import { newBigOrder } from './big-orders.js';
 import { commitExpressAcceptance, routeAcceptFirst } from './express-accept-first.js';
 import { EXPRESS_PAY_WINDOW_MS } from './express-checkout-rules.js';
@@ -19,6 +19,8 @@ import { shopMoneySettings } from './shop-money-settings.js';
 import { specialInstructions } from './special-instructions.js';
 
 const enabled = (store, one = false) => store.settings[one ? 'oneOrderFlow' : 'newOrderFlow']?.enabled === true;
+// Admin intake for the one order flow. See docs/ONE_ORDER_FLOW_API.md.
+const adminOnly = (store, one = false) => !one && adminRequestsOnly(store.settings);
 const inFlow = (row, one) => !!row.oneOrderFlow === one;
 function sameAudience(store, row) {
   return !row.oneOrderFlow || [row.clientId, row.supplierId].every(key =>
@@ -28,7 +30,7 @@ const plus = (at, ms) => new Date(Date.parse(at) + ms).toISOString();
 const day = at => plus(at, 8 * 3600000).slice(0, 10);
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
 const editable = status => ['waiting', 'discussing'].includes(status);
-const visible = (store, row) => !row.bigOrder || bigOrdersEnabled(store.settings);
+const visible = (store, row) => row.bigOrder ? bigOrdersEnabled(store.settings) : !adminOnly(store, !!row.oneOrderFlow);
 const linkProof = Symbol('order-flow-links');
 
 function date(value, at) {
@@ -49,8 +51,10 @@ function message(value) {
 // immutable revision, owner and exact links before using the probe.
 export async function prepareFlowLinks(req, pathname, body, store, user, checker) {
   const one = pathname.startsWith('/me/one-order-flow/');
-  if (!enabled(store, one) || !identityHasMembership(user, 'client')) return;
+  const handoff = adminOnly(store, one);
+  if ((!enabled(store, one) && !handoff) || !identityHasMembership(user, 'client')) return;
   const submit = pathname.endsWith('/requests');
+  if (handoff && submit && body?.target !== 'admin') return;
   const row = !submit && store.orderFlowRequests.find(r => inFlow(r, one) && r.id === pathname.split('/')[4] && r.clientId === user.id);
   if (!submit && (!row || row.orderId || !visible(store, row) || row.version !== body?.expectedVersion)) return;
   const raw = submit ? body?.artworkLinks : row.input.artworkLinks;
@@ -141,8 +145,9 @@ function changed(ctx, row, action) {
 // state with its notices under the same mutation lock as replies and checkout.
 export async function orderFlowExpiryDue(db, at) {
   const result = await db.query(`SELECT 1 FROM order_flow_requests r, platform_settings p
-    WHERE p.singleton AND (CASE WHEN r.data->>'oneOrderFlow' = 'true'
+    WHERE p.singleton AND ((CASE WHEN r.data->>'oneOrderFlow' = 'true'
         THEN p.settings#>>'{oneOrderFlow,enabled}' ELSE p.settings#>>'{newOrderFlow,enabled}' END) = 'true'
+        OR (r.supplier_id IS NULL AND p.settings#>>'{oneOrderFlow,enabled}' = 'true'))
       AND (r.supplier_id IS NOT NULL OR p.settings#>>'{bigOrders,enabled}' = 'true')
       AND r.status IN ('waiting', 'discussing', 'agreed')
       AND ((r.data->>'expiresAt')::timestamptz <= $1
@@ -156,7 +161,7 @@ export async function orderFlowExpiryDue(db, at) {
 export function expireOrderFlowRequests(store, { at, id, audit }) {
   let mutated = false;
   for (const row of store.orderFlowRequests) {
-    if (!enabled(store, row.oneOrderFlow) || !visible(store, row) || row.status === 'expired') continue;
+    if ((!enabled(store, row.oneOrderFlow) && !adminOnly(store, !!row.oneOrderFlow)) || !visible(store, row) || row.status === 'expired') continue;
     const status = statusOf(row, at);
     if (row.oneOrderFlow && row.mode === 'dated' && editable(status) && !row.openingNotifiedAt
         && Date.parse(row.acceptStartsAt) > Date.parse(row.createdAt) && Date.parse(at) >= Date.parse(row.acceptStartsAt)) {
@@ -404,6 +409,12 @@ function acceptCounter(ctx, row) {
   Object.assign(row, terms, { status: 'agreed', payment });
 }
 
+function decline(row, at) {
+  row.status = 'declined';
+  supersede(row);
+  if (row.bigOrder) Object.assign(row.bigOrder, { status: 'closed', updatedAt: at, version: row.bigOrder.version + 1 });
+}
+
 function reply(ctx, row) {
   const { body, side, at, id } = ctx;
   const action = body.action;
@@ -411,6 +422,8 @@ function reply(ctx, row) {
     row.status = 'declined';
     row.cancelled = true;
     supersede(row);
+  } else if (ctx.handoff && side === 'client' && action === 'cancel') {
+    decline(row, at);
   } else if (action === 'message' && (!row.fixed || row.oneOrderFlow)) {
     row.events.push({ id: id('msg'), kind: 'message', text: message(body.text), sentAt: at, from: side });
   } else if (!editable(row.status)) fail('request_closed');
@@ -426,11 +439,8 @@ function reply(ctx, row) {
     } else if (action === 'counter') counter(ctx, row);
     else fail('invalid_reply', 400);
   } else if (side === 'supplier' && action === 'accept_counter') acceptCounter(ctx, row);
-  else if (action === 'decline') {
-    row.status = 'declined';
-    supersede(row);
-    if (row.bigOrder) Object.assign(row.bigOrder, { status: 'closed', updatedAt: at, version: row.bigOrder.version + 1 });
-  } else if (action === 'check') {
+  else if (action === 'decline') decline(row, at);
+  else if (action === 'check') {
     recheck(ctx, row);
     row.fileChecked = true;
   } else if (action === 'accept' && (row.fixed || row.oneOrderFlow)) offer(ctx, row);
@@ -591,7 +601,8 @@ export async function routeOrderFlow(args) {
   const one = flow === 'one-order-flow';
   const previewOffer = isOrderFlowOfferPreview(req.method, url.pathname);
   if (action === 'offer-preview' && !previewOffer) fail('not_found', 404);
-  if (!enabled(store, one) || (!one && route === 'calendar') || (one && scope === 'ops') || (!one && action === 'quote')
+  const handoff = adminOnly(store, one) && route === 'requests' && scope !== 'supplier';
+  if ((!enabled(store, one) && !handoff) || (!one && route === 'calendar') || (one && scope === 'ops') || (!one && action === 'quote')
       || (requestId && route !== 'requests')) fail('not_found', 404);
   const side = scope === 'me' ? 'client' : scope;
   if (!user) fail('unauthorized', 401);
@@ -599,8 +610,10 @@ export async function routeOrderFlow(args) {
   if (!role || !identityHasMembership(user, role)) fail('forbidden', 403);
   if (side === 'ops' && !bigOrdersEnabled(store.settings)) fail('not_found', 404);
   const at = now();
-  const ctx = { ...args, at, side, one, user: selectActorRole(store, user, role, { restrictMemberships: true }) };
+  const ctx = { ...args, at, side, one, handoff, user: selectActorRole(store, user, role, { restrictMemberships: true }) };
   const read = req.method === 'GET';
+  // Ordinary shop requests stay off, whatever else is in the body.
+  if (handoff && !requestId && req.method === 'POST' && (await readBody(req))?.target !== 'admin') fail('not_found', 404);
   const row = requestId && scoped(ctx, requestId);
   if (read && route === 'requests' && !action) {
     if (!row) {

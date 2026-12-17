@@ -1859,3 +1859,23 @@ test("release-track migration keys existing store notices by their old track and
     assert.equal((await client.query("SELECT to_regclass('release_store_tracks') AS name")).rows[0].name, null);
   });
 });
+
+test("client browser push migration keeps shop rows, the previous image's default and rollback", { skip: !DATABASE_URL }, async t => {
+  await withMigrationSchema(t, async ({ schema, client }) => {
+    await runner({ ...migrationOptions(schema, "up", 1797503399999, client), timestamp: true });
+    await client.query("INSERT INTO users(id,clerk_user_id,email,name,role,verification_status,created_at,position,data) VALUES('u','u','u@test.invalid','T','supplier','pending',now(),0,'{}')");
+    const add = (id, role) => client.query(`INSERT INTO web_push_subscriptions(id,endpoint,p256dh,auth,user_id${role ? ",app_role" : ""}) VALUES('${id}','https://web.push.apple.com/${id}','p','a','u'${role ? `,'${role}'` : ""})`);
+    const roles = async () => (await client.query("SELECT id, app_role FROM web_push_subscriptions ORDER BY id")).rows.map(row => `${row.id}:${row.app_role}`);
+    await add("a_shop");
+    await assert.rejects(add("early", "client"), { code: "23514" });
+    await runner(migrationOptions(schema, "up", 1, client));
+    await add("b_client", "client");
+    // The previous API image names no role.
+    await add("c_previous_image");
+    await assert.rejects(add("rider", "rider"), { code: "23514" });
+    assert.deepEqual(await roles(), ["a_shop:supplier", "b_client:client", "c_previous_image:supplier"]);
+    await runner(migrationOptions(schema, "down", 1, client));
+    assert.deepEqual(await roles(), ["a_shop:supplier", "c_previous_image:supplier"]);
+    await assert.rejects(add("late", "client"), { code: "23514" });
+  });
+});

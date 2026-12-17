@@ -158,7 +158,7 @@ import { isEarlyAccessRoute, isStaffEarlyAccessRoute, routeEarlyAccess } from '.
 import { createEarlyAccessEmailWorker } from './early-access-email.js';
 import { createVoucherEmailWorker } from './voucher-email.js';
 import { routeLegal, validateEnrollmentConsent, recordEnrollmentConsent, recordArtworkConsent } from './legal.js';
-import { loadVapid, createWebPushDelivery, routeWebPush, unregisterWebSubscription } from "./web-push.js";
+import { loadVapid, createWebPushDelivery, routeWebPush, removeClientWebSubscriptions, unregisterWebSubscription } from "./web-push.js";
 import { operatingHours, reviewTiming, operatingClockSnapshot, tagDelayedReviews, requireOperatingHours, outsideHoursMark } from './operating-hours.js';
 import {
   FUNNEL_BURST, FUNNEL_DAILY_LIMIT, assertFunnelBody, buildFunnelEvent, insertFunnelEvent, readPricingDashboard, recentFunnelState,
@@ -971,6 +971,7 @@ async function deletionRequestEvent({ action, id: requestId, eventId, actor, det
   if (action === 'account_deletion_request_completed') {
     // Web intake never proves ownership and must not link a library by email.
     const request = (await database.query('SELECT user_id FROM account_deletion_requests WHERE id=$1', [requestId])).rows[0];
+    if (request?.user_id) await removeClientWebSubscriptions(database, request.user_id);
     if (request?.user_id && requestAccountSavedFileDeletion(latest, request.user_id, { at: now(), actor, audit })) {
       database.afterCommit(() => { void fileRetention.reconcile().catch(() => console.warn('saved file deletion deferred')); });
     }
@@ -5250,7 +5251,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (pathname.startsWith('/web-push/')) {
-      const result = await routeWebPush({ database, store, user, method: req.method, pathname,
+      const result = await routeWebPush({ database, store, user, role: eventRole, method: req.method, pathname,
         body: req.method === 'POST' ? await readBody(req) : null,
         userAgent: req.headers['user-agent'], delivery: webPushDelivery });
       return send(res, result.status, result.body);
@@ -6230,6 +6231,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         target.accountStatusAt = at;
         target.accountStatusBy = user.id;
       }
+      if (body.status === "removed") await removeClientWebSubscriptions(database, target.id);
       audit(store, {
         actor: user,
         action: body.status === "suspended"
