@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import webpush from 'web-push';
-import { hasSupplierAppAccess } from './notifications.js';
+import { hasRole, hasSupplierAppAccess } from './notifications.js';
+
+const REVIEW_DATA_PREFIX = '[Review data] '; // src/push.js
 
 // Subscription URLs are caller input. Only browser push services may receive
 // server requests; no redirects, arbitrary ports or credential-bearing URLs.
@@ -60,9 +62,27 @@ export async function unregisterWebSubscription(database, userId, endpoint) {
   return database.query('DELETE FROM web_push_subscriptions WHERE user_id=$1 AND endpoint=$2', [userId, endpoint]);
 }
 
-export async function routeWebPush({ database, store, user, method, pathname, body, userAgent, delivery }) {
+/** A closed account keeps its users row, so the foreign key never removes its browsers. */
+export async function removeClientWebSubscriptions(database, userId) {
+  return database.query("DELETE FROM web_push_subscriptions WHERE user_id=$1 AND app_role='client'", [userId]);
+}
+
+/**
+ * `role` is the role the request selected (X-GRIDGO-Role). Only an explicit
+ * `client` registers a client browser; every other caller keeps the shop
+ * contract, so a person who is both never changes role by accident.
+ */
+export async function routeWebPush({ database, store, user, role, method, pathname, body, userAgent, delivery }) {
   if (!user) return { status: 401, body: { error: 'unauthorized' } };
-  if (!hasSupplierAppAccess(store, user.id)) return { status: 403, body: { error: 'forbidden' } };
+  // Only a shop or client workspace may register. Turning alerts off works from
+  // any workspace, because the dashboard signs out of staff ones too.
+  if (role && !['client', 'supplier'].includes(role) && pathname !== '/web-push/unsubscribe') {
+    return { status: 403, body: { error: 'forbidden' } };
+  }
+  const appRole = role === 'client' ? 'client' : 'supplier';
+  if (!(appRole === 'client' ? hasRole(store, user.id, 'client') : hasSupplierAppAccess(store, user.id))) {
+    return { status: 403, body: { error: 'forbidden' } };
+  }
   if (method === 'GET' && pathname === '/web-push/public-key') {
     return delivery.configured
       ? { status: 200, body: { publicKey: delivery.publicKey } }
@@ -80,25 +100,48 @@ export async function routeWebPush({ database, store, user, method, pathname, bo
     // A new id on replacement invalidates queued work, including when a shared
     // browser switches away and then back to the same account (ABA ownership).
     const refreshed = await database.query(`UPDATE web_push_subscriptions SET user_agent=$5, updated_at=now()
-      WHERE endpoint=$1 AND user_id=$2 AND p256dh=$3 AND auth=$4 RETURNING id`,
-      [s.endpoint, user.id, s.keys.p256dh, s.keys.auth, String(userAgent || '').slice(0, 512)]);
+      WHERE endpoint=$1 AND user_id=$2 AND p256dh=$3 AND auth=$4 AND app_role=$6 RETURNING id`,
+      [s.endpoint, user.id, s.keys.p256dh, s.keys.auth, String(userAgent || '').slice(0, 512), appRole]);
     if (refreshed.rowCount) return { status: 200, body: { ok: true } };
     await database.query('DELETE FROM web_push_subscriptions WHERE endpoint=$1', [s.endpoint]);
-    await database.query(`INSERT INTO web_push_subscriptions(id, endpoint, p256dh, auth, user_id, user_agent)
-      VALUES ($1,$2,$3,$4,$5,$6)`, [crypto.randomUUID(), s.endpoint, s.keys.p256dh, s.keys.auth, user.id, String(userAgent || '').slice(0, 512)]);
+    await database.query(`INSERT INTO web_push_subscriptions(id, endpoint, p256dh, auth, user_id, user_agent, app_role)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [crypto.randomUUID(), s.endpoint, s.keys.p256dh, s.keys.auth, user.id, String(userAgent || '').slice(0, 512), appRole]);
     return { status: 200, body: { ok: true } };
   }
   return { status: 404, body: { error: 'not_found' } };
 }
 
+/** The page a click opens, from allowlisted data only, never an input URL. */
+function clickPath(appRole, { orderId, type } = {}) {
+  const order = orderId && !/^\.\.?$/.test(orderId) ? encodeURIComponent(orderId) : null;
+  // gridgo-client-web routes: `order/:id/details` and `alerts`. A group notice
+  // reaches members who may not open the host's order (notificationVisible).
+  if (appRole === 'client' && type?.startsWith('group_')) return '/alerts';
+  if (appRole === 'client') return order ? `/order/${order}/details` : '/alerts';
+  return order ? `/supplier/jobs/${order}` : '/supplier';
+}
+
+/**
+ * A browser may be shared, so a client browser never shows a name. The phone's
+ * approved knock answer names the shop; here it uses the ordinary private words.
+ */
+function clientBrowserMessage(message) {
+  if (message.data?.type !== 'express_knock_answer') return message;
+  const prefix = message.title?.startsWith(REVIEW_DATA_PREFIX) ? REVIEW_DATA_PREFIX : '';
+  return { ...message, title: `${prefix}GRIDGO update`, body: 'Open GRIDGO for the latest update.' };
+}
+
 export function createWebPushDelivery({ vapid = null, sendNotification = webpush.sendNotification.bind(webpush) } = {}) {
   return {
     configured: Boolean(vapid), publicKey: vapid?.publicKey,
-    async send(message, [subscription]) {
+    async send(source, [subscription]) {
       if (!vapid || !validSubscription(subscription)) return [{ ok: false, code: 'web_push_configuration_invalid' }];
-      // Derive navigation only from allowlisted data, never an input URL.
-      const url = message.data?.orderId
-        ? `/supplier/jobs/${encodeURIComponent(message.data.orderId)}` : '/supplier';
+      const client = subscription.appRole === 'client';
+      const message = client ? clientBrowserMessage(source) : source;
+      const url = clickPath(subscription.appRole, message.data);
+      // As on the client's phone, a ringing call is delivered now or never.
+      const ttl = client && message.transient ? 0
+        : Number.isFinite(message.ttlSeconds) ? Math.min(3600, message.ttlSeconds) : 3600;
       // Web Push accepts up to 32 URL-safe characters for replacing a
       // pending message. Keep the shop identifier out of provider headers.
       const topic = message.collapseKey && ['express_knock', 'printer_demand'].includes(message.data?.type)
@@ -110,7 +153,7 @@ export function createWebPushDelivery({ vapid = null, sendNotification = webpush
       try {
         await sendNotification({ endpoint: subscription.endpoint, keys: subscription.keys }, payload,
           { vapidDetails: vapid, ...(topic ? { topic } : {}),
-            TTL: Number.isFinite(message.ttlSeconds) ? Math.min(3600, message.ttlSeconds) : 3600, timeout: 10000, urgency: 'normal' });
+            TTL: ttl, timeout: 10000, urgency: 'normal' });
         return [{ ok: true, prune: false, code: null }];
       } catch (error) {
         const status = Number(error?.statusCode);
