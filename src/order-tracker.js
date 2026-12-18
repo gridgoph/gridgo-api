@@ -1,8 +1,20 @@
 import { actorUserId, isShopStaff } from './shop-team.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { queueOrderInvalidate } from './notifications.js';
-import { pickupPinOrder, voucherCashBlocked } from './pickup-pin.js';
+import { pickupPinOrder, voucherCashBlockedView } from './pickup-pin.js';
 import { quickMessages } from './quick-messages.js';
+
+/** Pickup facts; an order that cannot be paid in cash shows no on-the-way state (src/pickup-pin.js). */
+function pickupStatus(order, roles) {
+  const e = order.expressOrder, blocked = voucherCashBlockedView(order, roles), hide = Boolean(blocked) && !roles.staff;
+  return {
+    handover: pickupPinOrder(order) ? 'on_my_way_pin' : 'counter_code',
+    onMyWayAvailable: pickupPinOrder(order) && order.state === 'ready_for_dispatch' && !e?.pickedUpAt && roles.own && !blocked,
+    onMyWayAt: hide ? null : e?.onMyWay?.at || null,
+    walkMinutes: hide ? null : e?.onMyWay?.walkMinutes ?? null,
+    ...(blocked ? { voucherCashBlocked: blocked } : {}),
+  };
+}
 
 /**
  * Live tracker for every order, Express or not (docs/ORDER_TRACKING_API.md).
@@ -91,12 +103,7 @@ export function orderTracker(store, order, user, at = new Date().toISOString()) 
     ...estimate,
     steps,
     notifiesEveryStep: true,
-    pickup: !delivery && order.orderType === 'express' ? {
-      handover: pickupPinOrder(order) ? 'on_my_way_pin' : 'counter_code',
-      onMyWayAvailable: pickupPinOrder(order) && order.state === 'ready_for_dispatch' && !e?.pickedUpAt && own && !voucherCashBlocked(order),
-      onMyWayAt: e?.onMyWay?.at || null,
-      walkMinutes: e?.onMyWay?.walkMinutes ?? null,
-    } : null,
+    pickup: !delivery && order.orderType === 'express' ? pickupStatus(order, { own, shop, staff }) : null,
     quickMessages: own ? quickMessages(order, 'client') : shop ? quickMessages(order, 'supplier') : [],
     ratingDue: own && ratingAllowed(order) && !(store?.shopReviews || []).some(review => review.orderId === order.id),
   };

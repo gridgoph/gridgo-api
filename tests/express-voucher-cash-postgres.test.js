@@ -253,6 +253,70 @@ test('a voucher that pays part of the shop price closes cash, keeps QR, and stop
   assert.deepEqual(check(await api('supplier', 'GET', '/me/shop-failures'), 200).events, []);
 });
 
+/** A PIN order that chose cash before cash was closed for vouchers that pay part of the shop price. */
+async function blockedCashOrder(t, { pinIssued }) {
+  const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true, pin: true });
+  o.api = await apiForTest(t, domainClockEnv(at(30)));
+  check(await o.api('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
+  await o.edit((store, row) => {
+    row.paymentMethod = 'counter_cash'; row.paymentStatus = 'cash_due'; row.state = 'ready_for_dispatch';
+    Object.assign(row.payments.initial, { method: 'cash', submittedAt: at(30) });
+    row.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: at(30) };
+    if (pinIssued) {
+      row.expressOrder.onMyWay = { at: at(30), updatedAt: at(30), walkMinutes: 5, clientLabel: 'A client' };
+      // Wrong tries were made at the counter, so the client app would have said the PIN is being reset.
+      row.expressOrder.pickupPin = { code: '123456', issuedAt: at(30), failedAttempts: 2, totalFailedAttempts: 2 };
+    }
+    const reservation = store.voucherReservations.find(item => item.data.orderIds.includes(row.id));
+    reservation.status = 'consumed'; store.vouchers.find(item => item.id === row.voucher.id).status = 'used';
+    store.voucherRedemptions.push({ id: 'vrd_blocked', voucherId: row.voucher.id, reservationId: reservation.id, clientId: 'client', amountMinor: 2000,
+      status: 'consumed', createdAt: at(30), data: { orderIds: [row.id] } });
+  });
+  return o;
+}
+const blockedField = (nextStep, recovery = null) => ({ reason: 'voucher_pays_shop', code: 'express_voucher_cash_unavailable', nextStep, recovery });
+
+for (const pinIssued of [false, true]) test(`an order that cannot be paid in cash says so in every projection and asks for nothing, PIN ${pinIssued ? 'issued' : 'not issued'}`, { skip }, async t => {
+  const o = await blockedCashOrder(t, { pinIssued });
+  const read = async who => check(await o.api(who, 'GET', o.path), 200).order;
+  const [client, shop, ops] = [await read('client'), await read('supplier'), await read('ops')];
+  const field = row => { const { message, ...rest } = row; assert.ok(message.length > 20); return rest; };
+  // One explicit field, in the order and in the tracker.
+  assert.deepEqual(field(client.expressOrder.voucherCashBlocked), blockedField('wait_for_gridgo'));
+  assert.deepEqual(field(client.tracker.pickup.voucherCashBlocked), blockedField('wait_for_gridgo'));
+  assert.deepEqual(field(shop.expressOrder.voucherCashBlocked), blockedField('do_not_hand_over'));
+  assert.deepEqual(field(ops.expressOrder.voucherCashBlocked), blockedField('start_gridgo_recovery'));
+  // The client is asked for no cash, no on-the-way tap and no PIN, and is not told a PIN is being reset.
+  const e = client.expressOrder;
+  assert.deepEqual([e.payment.method, e.payment.release, e.onMyWay, e.pickupPinIssued, e.pickupPin, e.pickupPinLocked, e.pickupCode],
+    [null, null, null, false, undefined, undefined, undefined]);
+  assert.deepEqual(client.tracker.pickup, { handover: 'on_my_way_pin', onMyWayAvailable: false, onMyWayAt: null, walkMinutes: null,
+    voucherCashBlocked: client.tracker.pickup.voucherCashBlocked });
+  // The shop is shown no client on the way, no PIN state and no cash to collect.
+  const s = shop.expressOrder;
+  assert.deepEqual([s.onMyWay, s.pickupPinIssued, s.pickupPinLocked, s.pickupPinRetryAfter, s.counterCollection], [null, false, undefined, undefined, undefined]);
+  assert.deepEqual([shop.tracker.pickup.onMyWayAt, shop.tracker.pickup.walkMinutes], [null, null]);
+  // Operations still sees the facts.
+  assert.equal(ops.expressOrder.payment.method, 'cash_at_pickup');
+  assert.equal(ops.expressOrder.pickupPinIssued, pinIssued);
+  for (const [who, path] of [['client', 'on-my-way'], ...(pinIssued ? [['ops', 'pickup-pin/reset']] : [])]) {
+    assert.equal((await o.api(who, 'POST', `${o.path}/express/${path}`, who === 'ops' ? { reason: 'New PIN' } : {})).body.error, 'express_voucher_cash_unavailable');
+  }
+  assert.equal((await pickup(o.api, o)).body.error, 'express_voucher_cash_unavailable');
+  // The way out: a GRIDGO recovery, then the client closes the order.
+  check(await o.api('ops', 'POST', `${o.path}/shop-recovery/start`, { cause: 'gridgo', reason: 'The voucher cannot be paid in cash' }), 200);
+  const recoveryId = (await o.state()).order.shopRecovery.id;
+  const recovery = { id: recoveryId, status: 'awaiting_client' };
+  assert.deepEqual(field((await read('client')).expressOrder.voucherCashBlocked), blockedField('client_closes_order', recovery));
+  assert.deepEqual(field((await read('ops')).expressOrder.voucherCashBlocked), blockedField('wait_for_client', recovery));
+  // The shop no longer reads the order once GRIDGO has taken it back.
+  assert.equal((await o.api('supplier', 'GET', o.path)).status, 403);
+  check(await o.api('client', 'POST', `${o.path}/shop-recovery/refund`, { recoveryId }), 200);
+  const closed = await read('client');
+  assert.equal(closed.expressOrder.voucherCashBlocked, undefined);
+  assert.equal((await o.state()).voucher.status, 'available');
+});
+
 test('an older counter-code order that cannot be paid in cash shows the client no pickup code', { skip }, async t => {
   const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true });
   const api = await apiForTest(t, domainClockEnv(at(30)));

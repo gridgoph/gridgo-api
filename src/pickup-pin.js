@@ -58,7 +58,28 @@ function unpaidCashAtPickup(order) {
  * Cash was chosen before it was closed for vouchers that pay part of the shop's price. The client's
  * cash would not cover that price, so no cash is asked for, no PIN is given and nothing is handed over.
  */
-export const voucherCashBlocked = order => unpaidCashAtPickup(order) && voucherPaysShop(order);
+export const voucherCashBlocked = order => order?.state !== 'cancelled' && !order?.expressOrder?.pickedUpAt
+  && unpaidCashAtPickup(order) && voucherPaysShop(order);
+const RECOVERY_REFUNDABLE = ['awaiting_client', 'ops_review', 'awaiting_payment'];
+const BLOCKED_MESSAGES = {
+  wait_for_gridgo: 'This voucher pays part of the printing, so this order cannot be paid in cash. Do not go to the shop to pay. GRIDGO will contact you to close the order. Your voucher comes back if it has not expired.',
+  client_closes_order: 'This order cannot be paid in cash because the voucher pays part of the printing. Close the order to get your voucher back if it has not expired. You pay nothing.',
+  do_not_hand_over: 'Do not take cash or hand this order over: the voucher pays part of the printing. GRIDGO will close it. This does not count against your shop.',
+  start_gridgo_recovery: 'Cash cannot cover this order because the voucher pays part of the shop price. Start a shop recovery with cause gridgo; the client then closes the order.',
+  wait_for_client: 'A GRIDGO recovery is open. Only the client can close the order (shop-recovery/refund).',
+};
+/**
+ * The one field every client, shop and staff projection carries for this state (docs/EXPRESS_API.md),
+ * or null when the order is not blocked. Apps show its message and nothing that asks for cash.
+ */
+export function voucherCashBlockedView(order, { own = false, shop = false, staff = false } = {}) {
+  if (!(own || shop || staff) || !voucherCashBlocked(order)) return null;
+  const r = order.shopRecovery;
+  const recovery = r && RECOVERY_REFUNDABLE.includes(r.status) ? { id: r.id, status: r.status } : null;
+  const nextStep = own ? (recovery ? 'client_closes_order' : 'wait_for_gridgo')
+    : shop ? 'do_not_hand_over' : recovery ? 'wait_for_client' : 'start_gridgo_recovery';
+  return { reason: 'voucher_pays_shop', code: 'express_voucher_cash_unavailable', nextStep, recovery, message: BLOCKED_MESSAGES[nextStep] };
+}
 export function assertVoucherCashAllowed(order) {
   if (voucherCashBlocked(order)) throw Object.assign(
     new Error('This voucher pays part of the printing, so this order cannot be paid in cash. Do not take cash or hand it over. Contact GRIDGO.'),
@@ -200,10 +221,14 @@ export function riderPinBlocksPickup(store, order) {
 export function publicPickupPin(order, user, { own, shop, staff }) {
   const e = order.expressOrder || {};
   const out = {};
+  const blocked = voucherCashBlockedView(order, { own, shop, staff });
+  // Nothing that invites a hand-over: no on-the-way, PIN or PIN-reset state for the client or shop.
+  const hide = Boolean(blocked) && !staff;
+  if (blocked) out.voucherCashBlocked = blocked;
   if (pickupPinOrder(order)) {
-    const pin = e.pickupPin;
+    const pin = hide ? null : e.pickupPin;
     out.pickupHandover = 'on_my_way_pin';
-    out.onMyWay = e.onMyWay ? structuredClone(e.onMyWay) : null;
+    out.onMyWay = e.onMyWay && !hide ? structuredClone(e.onMyWay) : null;
     out.pickupPinIssued = Boolean(pin);
     if (pin) {
       out.pickupPinLocked = Boolean(pin.lockedAt);

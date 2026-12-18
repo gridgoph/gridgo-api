@@ -288,7 +288,9 @@ function acceptFirstProjection(order,{own,staff,shop}) {
   if (e.askPrice && e.priceDiscussion?.status !== 'agreed') {
     Object.assign(out.money, { printingMinor: null, gridgoFeeMinor: null, discountMinor: null, totalMinor: null });
   }
-  out.payment={method:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease?structuredClone(e.paymentRelease):null,
+  // A client is never told to pay cash at the counter for an order that cannot take it (voucherCashBlocked).
+  const cashHidden=own&&!staff&&voucherCashBlocked(order);
+  out.payment={method:cashHidden?null:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease&&!cashHidden?structuredClone(e.paymentRelease):null,
     review:e.paymentReview?structuredClone(e.paymentReview):null,start:e.paymentStart?structuredClone(e.paymentStart):null,lateReceipt:e.lateReceipt?structuredClone(e.lateReceipt):null,status:order.payments?.initial?.status||null,
     options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(restrictPaymentOptions(order,e.paymentOptions)||null):null};
   const point=order.homePrinter?.supplierId===order.supplierId?order.homePrinter.pickupPoint:null;

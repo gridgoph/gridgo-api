@@ -673,6 +673,47 @@ rider through `/dispatch/:id/pickup-confirm`. A shop-only tap cannot supply or
 confirm those rider-owned facts. Express skips the shop production evidence
 only; replacing rider evidence/authority needs a separate handover contract.
 
+## Voucher cash blocked
+
+An open Express pickup order that chose cash at pickup before cash was closed for
+vouchers that pay part of the shop's price (`voucherSupplierMinor` above 0) cannot be
+paid in cash or handed over. While it is open and not handed over, every projection
+for its client, its shop and Operations carries one field:
+
+```json
+"voucherCashBlocked": {
+  "reason": "voucher_pays_shop",
+  "code": "express_voucher_cash_unavailable",
+  "nextStep": "wait_for_gridgo",
+  "recovery": null,
+  "message": "This voucher pays part of the printing, so this order cannot be paid in cash. …"
+}
+```
+
+It is at `order.expressOrder.voucherCashBlocked` (order reads and the
+Express responses that return `expressOrder`) and at `tracker.pickup.voucherCashBlocked` (on the order and from `GET /orders/:id/tracker`).
+The field is absent when the order is not blocked, and goes away once the order is
+cancelled. `recovery` is `{ "id", "status" }` while a shop recovery the client can close
+is open, otherwise `null`. `message` is ready to show as it is.
+
+| Reader | `nextStep` | What the app shows |
+| --- | --- | --- |
+| Client, no recovery yet | `wait_for_gridgo` | The message. No cash, no "I'm on my way", no PIN, no counter code. |
+| Client, recovery open | `client_closes_order` | The message and the recovery's refund action (`POST /orders/:id/shop-recovery/refund` with `recovery.id`). |
+| Shop | `do_not_hand_over` | The message. No client on the way, no PIN entry, no amount to collect. |
+| Operations, no recovery | `start_gridgo_recovery` | Start `shop-recovery/start` with `cause: "gridgo"`. |
+| Operations, recovery open | `wait_for_client` | Only the client can close the order. |
+
+For the client and the shop, nothing that asks for action is sent while the field is
+present: `expressOrder.payment.method` and `payment.release` are `null` (so no "Pay at
+the counter" amount), `onMyWay` is `null`, `pickupPinIssued` is `false`,
+`pickupPin`, `pickupPinLocked`, `pickupPinRetryAfter`, `pickupCode` and `counterCollection`
+are left out, and `tracker.pickup` has `onMyWayAvailable: false`, `onMyWayAt: null` and
+`walkMinutes: null`. A PIN issued earlier is not shown and no "PIN is being reset" state
+follows from it. Operations still sees the stored facts. `on-my-way`, the PIN reset
+and pickup answer `409 express_voucher_cash_unavailable`. Once Operations starts the
+GRIDGO recovery the shop no longer reads the order.
+
 ## On my way and pickup PIN
 
 Version 2 hand-over (report 83C6494A). The live tracker every order now carries
@@ -2825,9 +2866,9 @@ The client pays with `POST /orders/:id/express/pay`:
     GRIDGO cannot pay the shop the rest. Vouchers that reduce only the GRIDGO fee keep
     cash. A Pay window saved earlier is shown and enforced the same way. An order that
     already chose cash cannot be handed over: pickup returns
-    `409 express_voucher_cash_unavailable` before any cash or PIN step. Nobody is asked
-    for cash: `counterCollection`, `pickupPin` and the older `pickupCode` are left out, `onMyWayAvailable` is
-    `false`, and `on-my-way` and the client PIN reset return the same code. In
+    `409 express_voucher_cash_unavailable` before any cash or PIN step. Such an order
+    carries `expressOrder.voucherCashBlocked`
+    ([Voucher cash blocked](#voucher-cash-blocked)), and nobody is asked for cash. In
     `payment_authorized` staff may cancel the order. Once it is in `production`,
     `supplier_self_qc` or `ready_for_dispatch`, Operations starts a recovery with
     `POST /orders/:id/shop-recovery/start` `{"cause":"gridgo","reason":"…"}`, which is not
