@@ -190,8 +190,13 @@ do not label it GCash, Maya or QR Ph without recorded evidence. `reference`,
 `amountReceivedMinor` and `changeMinor` may be null (“Not recorded”). Received
 amount/change are copied only for recorded cash, never inferred. No new cash or
 COD collection endpoint is introduced; the rider collects no payment at the
-door. The downloadable copy has blank “Collected by” and “Received by” paper
-signature lines and explicitly does not certify those signatures.
+door. The downloadable copy follows how the receipt is signed. With a digital
+signature it names the signer and time and has no paper signature lines. Unsigned
+while the handover is still open, it says the person receiving the order signs on
+the rider's phone at the door. Only a handover finished without a digital
+signature (an older rider build's paper flow) keeps blank “Collected by” and
+“Received by” paper signature lines, and that copy explicitly does not certify
+them.
 
 Always show the exact `note` in the app receipt and downloaded PDF. No tax,
 VAT, TIN or official-receipt fields are added.
