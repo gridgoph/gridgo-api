@@ -1,4 +1,5 @@
 import { staleCashRelease } from './shop-payment-method.js';
+import { voucherPaysShop } from './express-checkout-rules.js';
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { homeDistance } from './home-printers.js';
 import { isReviewData } from './review-data.js';
@@ -45,10 +46,44 @@ export function wantsPickupPin(body, { fulfillmentMode, group }) {
  * the shop confirms it with `cashReceived: true` on the same PIN hand-over.
  */
 export function counterCashDueMinor(order) {
-  const release = order?.expressOrder?.paymentRelease;
-  if (isReviewData(order) || order?.expressOrder?.acceptFlow !== 2 || release?.method !== 'cash_at_pickup' || release.receiptRejected || staleCashRelease(order)
-    || paymentSettled(order.payments?.initial)) return 0;
+  if (isReviewData(order) || !unpaidCashAtPickup(order) || voucherPaysShop(order)) return 0;
   return order.payments?.initial?.amountMinor || 0;
+}
+function unpaidCashAtPickup(order) {
+  const release = order?.expressOrder?.paymentRelease;
+  return order?.expressOrder?.acceptFlow === 2 && release?.method === 'cash_at_pickup' && !release.receiptRejected && !staleCashRelease(order)
+    && !paymentSettled(order.payments?.initial);
+}
+/**
+ * Cash was chosen before it was closed for vouchers that pay part of the shop's price. The client's
+ * cash would not cover that price, so no cash is asked for, no PIN is given and nothing is handed over.
+ */
+export const voucherCashBlocked = order => order?.state !== 'cancelled' && !order?.expressOrder?.pickedUpAt
+  && unpaidCashAtPickup(order) && voucherPaysShop(order);
+const RECOVERY_REFUNDABLE = ['awaiting_client', 'ops_review', 'awaiting_payment'];
+const BLOCKED_MESSAGES = {
+  wait_for_gridgo: 'This voucher pays part of the printing, so this order cannot be paid in cash. Do not go to the shop to pay. GRIDGO will contact you to close the order. Your voucher comes back if it has not expired.',
+  client_closes_order: 'This order cannot be paid in cash because the voucher pays part of the printing. Close the order to get your voucher back if it has not expired. You pay nothing.',
+  do_not_hand_over: 'Do not take cash or hand this order over: the voucher pays part of the printing. GRIDGO will close it. This does not count against your shop.',
+  start_gridgo_recovery: 'Cash cannot cover this order because the voucher pays part of the shop price. Start a shop recovery with cause gridgo; the client then closes the order.',
+  wait_for_client: 'A GRIDGO recovery is open. Only the client can close the order (shop-recovery/refund).',
+};
+/**
+ * The one field every client, shop and staff projection carries for this state (docs/EXPRESS_API.md),
+ * or null when the order is not blocked. Apps show its message and nothing that asks for cash.
+ */
+export function voucherCashBlockedView(order, { own = false, shop = false, staff = false } = {}) {
+  if (!(own || shop || staff) || !voucherCashBlocked(order)) return null;
+  const r = order.shopRecovery;
+  const recovery = r && RECOVERY_REFUNDABLE.includes(r.status) ? { id: r.id, status: r.status } : null;
+  const nextStep = own ? (recovery ? 'client_closes_order' : 'wait_for_gridgo')
+    : shop ? 'do_not_hand_over' : recovery ? 'wait_for_client' : 'start_gridgo_recovery';
+  return { reason: 'voucher_pays_shop', code: 'express_voucher_cash_unavailable', nextStep, recovery, message: BLOCKED_MESSAGES[nextStep] };
+}
+export function assertVoucherCashAllowed(order) {
+  if (voucherCashBlocked(order)) throw Object.assign(
+    new Error('This voucher pays part of the printing, so this order cannot be paid in cash. Do not take cash or hand it over. Contact GRIDGO.'),
+    { status: 409, code: 'express_voucher_cash_unavailable' });
 }
 
 /**
@@ -94,6 +129,7 @@ export function clientOnMyWay(store, order, body, { at, id, audit, user }) {
   if (!pickupPinOrder(order) || order.fulfillmentMode !== 'pickup') fail(409, 'express_on_my_way_unavailable');
   if (order.expressOrder.pickedUpAt) fail(409, 'express_already_picked_up');
   if (order.state !== READY_STATE) fail(409, 'express_not_ready');
+  assertVoucherCashAllowed(order);
   if (body && (typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => key !== 'location'))) fail(400, 'invalid_request');
   const e = order.expressOrder;
   const estimate = walkEstimate(order, parsePoint(body?.location) || e.location);
@@ -162,6 +198,7 @@ export function resetPickupPin(store, order, body, { at, id, audit, user }) {
   const kind = body?.pin === 'rider' ? 'rider' : 'client';
   const pin = kind === 'rider' ? order.expressOrder.riderPin : order.expressOrder.pickupPin;
   if (!pin || (kind === 'rider' ? pin.verifiedAt : order.expressOrder.pickedUpAt)) fail(409, 'express_pickup_pin_not_active');
+  if (kind === 'client') assertVoucherCashAllowed(order);
   const before = { lockedAt: pin.lockedAt || null, totalFailedAttempts: pin.totalFailedAttempts || 0 };
   Object.assign(pin, { code: newPin(), issuedAt: at, failedAttempts: 0, totalFailedAttempts: 0, rotatedAt: at });
   delete pin.lockedAt; delete pin.retryAfter;
@@ -184,17 +221,21 @@ export function riderPinBlocksPickup(store, order) {
 export function publicPickupPin(order, user, { own, shop, staff }) {
   const e = order.expressOrder || {};
   const out = {};
+  const blocked = voucherCashBlockedView(order, { own, shop, staff });
+  // Nothing that invites a hand-over: no on-the-way, PIN or PIN-reset state for the client or shop.
+  const hide = Boolean(blocked) && !staff;
+  if (blocked) out.voucherCashBlocked = blocked;
   if (pickupPinOrder(order)) {
-    const pin = e.pickupPin;
+    const pin = hide ? null : e.pickupPin;
     out.pickupHandover = 'on_my_way_pin';
-    out.onMyWay = e.onMyWay ? structuredClone(e.onMyWay) : null;
+    out.onMyWay = e.onMyWay && !hide ? structuredClone(e.onMyWay) : null;
     out.pickupPinIssued = Boolean(pin);
     if (pin) {
       out.pickupPinLocked = Boolean(pin.lockedAt);
       if (shop || staff) out.pickupPinRetryAfter = pin.retryAfter || null;
     }
-    if (own && pin && !e.pickedUpAt && !pin.lockedAt) out.pickupPin = pin.code;
-    if ((shop || staff) && e.onMyWay && !e.pickedUpAt) out.counterCollection = { amountMinor: counterCashDueMinor(order) };
+    if (own && pin && !e.pickedUpAt && !pin.lockedAt && !voucherCashBlocked(order)) out.pickupPin = pin.code;
+    if ((shop || staff) && e.onMyWay && !e.pickedUpAt && !voucherCashBlocked(order)) out.counterCollection = { amountMinor: counterCashDueMinor(order) };
   } else if (order.fulfillmentMode === 'pickup') out.pickupHandover = 'counter_code';
   if (e.pickupHandover && (own || shop || staff)) {
     out.handedOver = { at: e.pickupHandover.at, method: e.pickupHandover.method, cashReceived: e.pickupHandover.cashReceived === true };

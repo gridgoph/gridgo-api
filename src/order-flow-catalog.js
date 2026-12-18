@@ -364,7 +364,10 @@ export function priceJob(store, ctx, selection, id) {
     price: { totalMinor, printedPages: print.perPage ? units : 0, perPageMinor: 0, perPageMixed: false },
   };
   const { fulfillmentMode, dropoff } = destination;
-  const methods = express ? expressPaymentOptions(store, { supplierId, fulfillmentMode, totalMinor,
+  // The client quote hides how much of the shop's share a voucher pays; counter cash depends on it.
+  const voucherSupplierMinor = express && quote.voucher
+    ? cartVoucherPlan(pricingStore, cart, lines, at)?.groups[0].voucherSupplierMinor || 0 : 0;
+  const methods = express ? expressPaymentOptions(store, { supplierId, fulfillmentMode, totalMinor, voucherSupplierMinor,
     reviewData: client.reviewData, homePrinter: home ? { supplierId } : null }, client, at).methods
     .filter(m => m.available).map(m => m.method === 'qr_ph' ? 'qr' : 'cash')
     : expressPaymentMethods(store, client, { home, verified: supplierVerified(store, supplierId), fulfillmentMode,

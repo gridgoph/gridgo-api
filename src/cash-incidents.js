@@ -1,6 +1,6 @@
 import { cashAmounts, cashFail as fail } from './cash-policy.js';
 import { postCash, releaseCash } from './cash-ledger.js';
-import { restoreVoucherForRefund } from './vouchers.js';
+import { restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
 
 export const cashIncidentOpen = order => order?.cashProgress?.incident?.status==='outstanding';
 export const publicCashIncident = row => ({id:row.id,orderId:row.order_id,shopId:row.supplier_id,riderId:row.rider_id,
@@ -46,6 +46,7 @@ export async function manageCashIncident({db,store,order,user,body,action,at,id,
     Object.assign(order,{state:'cancelled',cancelledAt:at,cancelledBy:user.id,cancellationReason:'Shop could not complete the order; the rider recovered the shop cash.',
       unpaidBalanceCancelled:true,paymentStatus:'cancelled_unpaid'});
     order.timeline.push({at,state:'cancelled',by:user.id,note:order.cancellationReason});
+    releaseVoucherReservations(store,{id,at},r=>r.data?.orderIds?.includes(order.id));
     restoreVoucherForRefund(store,order,{id,at,actorId:user.id,clientCaused:false,reason:order.cancellationReason});
   }
   return p.incident;

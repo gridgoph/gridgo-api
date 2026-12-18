@@ -28,8 +28,8 @@ import { operatingHours } from './operating-hours.js';
 import { projectExpressNightFinish, projectShopFinish, projectListingGroup, readyByCloseProjection } from './order-match.js';
 import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
-import { PICKUP_PIN_VERSION, publicPickupPin } from './pickup-pin.js';
-import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime, restrictReviewPaymentOptions } from './express-checkout-rules.js';
+import { PICKUP_PIN_VERSION, publicPickupPin, voucherCashBlocked } from './pickup-pin.js';
+import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime, restrictPaymentOptions } from './express-checkout-rules.js';
 import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 
@@ -193,7 +193,8 @@ export function publicExpress(order,user) {
     ...(e.priceMode && (own || staff || shop) ? { priceMode: e.priceMode } : {}),
     acceptBy:order.shopAcceptance?.status==='pending'?order.shopAcceptance.deadlineAt:null,
     events:structuredClone(e.events||[]),refundRequired:e.refundRequired===true,repickRequired:e.repickRequired===true,payBy:e.payBy||null,
-    ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))?{pickupCode:e.pickupCode}:{}),
+    // No code while the order cannot be handed over for cash (src/pickup-pin.js), as with the PIN.
+    ...(own&&order.fulfillmentMode==='pickup'&&e.pickupCode&&['ready','picked_up'].includes(expressStatus(order))&&!voucherCashBlocked(order)?{pickupCode:e.pickupCode}:{}),
     ...(e.pickedUpAt&&(own||staff||shop)?{pickedUpAt:e.pickedUpAt}:{}),
     ...publicPickupPin(order,user,{own,shop,staff}),
     ...(own||staff||shop?{printSettings:structuredClone(e.printSettings||[])}:{})};
@@ -287,9 +288,11 @@ function acceptFirstProjection(order,{own,staff,shop}) {
   if (e.askPrice && e.priceDiscussion?.status !== 'agreed') {
     Object.assign(out.money, { printingMinor: null, gridgoFeeMinor: null, discountMinor: null, totalMinor: null });
   }
-  out.payment={method:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease?structuredClone(e.paymentRelease):null,
+  // A client is never told to pay cash at the counter for an order that cannot take it (voucherCashBlocked).
+  const cashHidden=own&&!staff&&voucherCashBlocked(order);
+  out.payment={method:cashHidden?null:e.paymentRelease?.method||(order.payments?.initial?.status==='pending_confirmation'?'qr_ph':null),release:e.paymentRelease&&!cashHidden?structuredClone(e.paymentRelease):null,
     review:e.paymentReview?structuredClone(e.paymentReview):null,start:e.paymentStart?structuredClone(e.paymentStart):null,lateReceipt:e.lateReceipt?structuredClone(e.lateReceipt):null,status:order.payments?.initial?.status||null,
-    options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(restrictReviewPaymentOptions(order,e.paymentOptions)||null):null};
+    options:own&&status==='accepted'&&order.state==='awaiting_initial_payment'&&order.payments?.initial?.status==='not_submitted'?structuredClone(restrictPaymentOptions(order,e.paymentOptions)||null):null};
   const point=order.homePrinter?.supplierId===order.supplierId?order.homePrinter.pickupPoint:null;
   out.pickupPoint=null;
   if(own&&point&&order.fulfillmentMode==='pickup'&&['accepted','printing','ready'].includes(status)&&order.shopAcceptance?.status==='accepted') {
