@@ -691,7 +691,7 @@ for its client, its shop and Operations carries one field:
 ```
 
 It is at `order.expressOrder.voucherCashBlocked` (order reads and the
-Express responses that return `expressOrder`) and at `tracker.pickup.voucherCashBlocked` (on the order and from `GET /orders/:id/tracker`).
+Express responses that return `expressOrder`) and at `tracker.pickup.voucherCashBlocked` (`order.tracker` on order reads, and the tracker in the production-progress response). While it is present, `tracker.quickMessages` is empty.
 The field is absent when the order is not blocked, and goes away once the order is
 cancelled. `recovery` is `{ "id", "status" }` while a shop recovery the client can close
 is open, otherwise `null`. `message` is ready to show as it is.

@@ -269,6 +269,8 @@ async function blockedCashOrder(t, { pinIssued }) {
     }
     const reservation = store.voucherReservations.find(item => item.data.orderIds.includes(row.id));
     reservation.status = 'consumed'; store.vouchers.find(item => item.id === row.voucher.id).status = 'used';
+    // A counter teammate of the shop reads it as staff.
+    store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
     store.voucherRedemptions.push({ id: 'vrd_blocked', voucherId: row.voucher.id, reservationId: reservation.id, clientId: 'client', amountMinor: 2000,
       status: 'consumed', createdAt: at(30), data: { orderIds: [row.id] } });
   });
@@ -286,6 +288,12 @@ for (const pinIssued of [false, true]) test(`an order that cannot be paid in cas
   assert.deepEqual(field(client.tracker.pickup.voucherCashBlocked), blockedField('wait_for_gridgo'));
   assert.deepEqual(field(shop.expressOrder.voucherCashBlocked), blockedField('do_not_hand_over'));
   assert.deepEqual(field(ops.expressOrder.voucherCashBlocked), blockedField('start_gridgo_recovery'));
+  const teammate = check(await o.api('other', 'GET', o.path, null, { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } }), 200).order;
+  assert.deepEqual(field(teammate.expressOrder.voucherCashBlocked), blockedField('do_not_hand_over'));
+  assert.deepEqual(field(teammate.tracker.pickup.voucherCashBlocked), blockedField('do_not_hand_over'));
+  assert.deepEqual([teammate.expressOrder.onMyWay, teammate.expressOrder.pickupPinIssued, teammate.expressOrder.counterCollection], [null, false, undefined]);
+  // No pickup talk is offered either.
+  assert.deepEqual([client.tracker.quickMessages, shop.tracker.quickMessages, teammate.tracker.quickMessages], [[], [], []]);
   // The client is asked for no cash, no on-the-way tap and no PIN, and is not told a PIN is being reset.
   const e = client.expressOrder;
   assert.deepEqual([e.payment.method, e.payment.release, e.onMyWay, e.pickupPinIssued, e.pickupPin, e.pickupPinLocked, e.pickupCode],

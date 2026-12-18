@@ -1,3 +1,4 @@
+import { voucherCashBlocked } from './pickup-pin.js';
 /**
  * One-tap messages around pickup (docs/ORDER_TRACKING_API.md#quick-messages).
  * They are ordinary order-chat messages with fixed text, so chat history,
@@ -31,6 +32,8 @@ const ready = order => order.state === READY || order.state === 'awaiting_collec
 
 /** Codes this party may send now. Pickup-only: deliveries talk through the rider chat. */
 export function quickMessageCodes(order, party) {
+  // An order that cannot be paid in cash invites no pickup talk (docs/EXPRESS_API.md#voucher-cash-blocked).
+  if (voucherCashBlocked(order)) return [];
   if (order?.orderType === 'express' && order.expressOrder?.acceptFlow === 2 && !pickedUp(order)) {
     return party === 'client' ? ['staple', 'colour_cover', 'is_ready', ...(ready(order) ? (order.expressOrder?.onMyWay ? ['im_here', 'running_late', 'thank_you'] : ['there_in_10', 'keep_until']) : [])]
       : party === 'supplier' ? ['ready_now', 'printing_now', 'almost_done'] : [];
