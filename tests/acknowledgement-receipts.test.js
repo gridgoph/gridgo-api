@@ -123,7 +123,7 @@ test('legacy aggregate quotes retain quantity and total without inventing a unit
 test('download has the disclaimer, exact money, signatures and nonzero adjustment only', () => {
   const { store, order } = fixture();
   const receipt = { ...acknowledgementSnapshot(store, order, at), arNumber: 'AR-0000000001' };
-  const pdf = acknowledgementPdf(receipt).toString();
+  const pdf = acknowledgementPdf(receipt, null, { handedOver: true }).toString();
   assert.ok(pdf.startsWith('%PDF-1.4'));
   assert.match(pdf, /Rounding adjustment: PHP -0.01/);
   assert.match(pdf, /Grand total: PHP 160.11/);
@@ -133,6 +133,27 @@ test('download has the disclaimer, exact money, signatures and nonzero adjustmen
   assert.match(pdf, /Official Receipt or final invoice/);
   receipt.roundingAdjustmentMinor = 0;
   assert.doesNotMatch(acknowledgementPdf(receipt).toString(), /Rounding adjustment/);
+});
+
+// Astra QA, 18 Dec: the receipt is signed on the rider's phone, but the download still
+// asked for paper signatures. Paper lines belong only to a handover finished without one.
+test('download asks for paper signatures only when the handover ended without a digital one', () => {
+  const { store, order } = fixture();
+  const receipt = { ...acknowledgementSnapshot(store, order, at), arNumber: 'AR-0000000001' };
+  const signature = { fileId: 'fil_sig', signerName: 'Ana Cruz', signedAt: at };
+
+  const signed = acknowledgementPdf(receipt, signature, { handedOver: true }).toString();
+  assert.match(signed, /Received by: Ana Cruz/);
+  assert.match(signed, /digital signature image is available privately/);
+  assert.doesNotMatch(signed, /paper/i);
+
+  const atDoor = acknowledgementPdf(receipt).toString();
+  assert.match(atDoor, /Not signed yet\. The person receiving the order signs it on the rider\\?'s phone at the door\./);
+  assert.doesNotMatch(atDoor, /paper/i);
+
+  const olderBuild = acknowledgementPdf(receipt, null, { handedOver: true }).toString();
+  assert.match(olderBuild, /Collected by \\?\(paper signature\\?\)/);
+  assert.match(olderBuild, /Signatures remain on the paper copy/);
 });
 
 test('receipt PDF extracts accented Filipino names and punctuation with safe literal/control escaping', t => {
