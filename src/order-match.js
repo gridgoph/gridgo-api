@@ -10,7 +10,8 @@ import { acceptFirstAcceptAndPayAllowanceMs } from './express-checkout-rules.js'
 import { addOpeningMilliseconds, closingTimeToday } from './availability.js';
 import { shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { cartGroups, earliestDate } from "./cart-groups.js";
-import { approvedCatalogView } from "./catalog-review-state.js";
+import { approvedCatalogView, isReadOnlyApprovedCatalogView } from "./catalog-review-state.js";
+import { isReadOnlyStore } from "./read-only-stores.js";
 import { riderPackingFlow } from './shop-handover.js';
 import { recentLapseQualityPenalty, productionTiming } from './production-penalties.js';
 import { distanceMetersBetween, distanceZoneForDistance } from "./operational-model.js";
@@ -169,30 +170,92 @@ function productionQueueEligible(order, supplierId) {
     || (recovery.status === 'accepted' && order.supplierId === supplierId);
 }
 
-function queueMinutesFor(store, supplierId, fallbackHours) {
-  const supplier = store.users?.find(user => user.id === supplierId);
-  const ordersById = new Map((store.orders || []).map(order => [order.id, order]));
+const cachedUsersById = new WeakMap();
+const cachedProfilesById = new WeakMap();
+const cachedOrdersIndex = new WeakMap();
+const cachedJobsBySupplier = new WeakMap();
+const cachedLiveCapacity = new WeakMap();
+
+function matchIndexFor(store) {
+  if (!isReadOnlyStore(store) && !isReadOnlyApprovedCatalogView(store)) return null;
+  let usersById = store.users ? cachedUsersById.get(store.users) : null;
+  if (!usersById && store.users) {
+    usersById = new Map(store.users.map(user => [user.id, user]));
+    cachedUsersById.set(store.users, usersById);
+  }
+  let profilesById = store.supplierProfiles ? cachedProfilesById.get(store.supplierProfiles) : null;
+  if (!profilesById && store.supplierProfiles) {
+    profilesById = new Map(store.supplierProfiles.map(profile => [profile.userId, profile]));
+    cachedProfilesById.set(store.supplierProfiles, profilesById);
+  }
+  let ordersIdx = store.orders ? cachedOrdersIndex.get(store.orders) : null;
+  if (!ordersIdx && store.orders) {
+    const ordersById = new Map();
+    const activeOrdersBySupplier = new Map();
+    for (const order of store.orders) {
+      ordersById.set(order.id, order);
+      if (order.supplierId && (ACTIVE_JOB_STATES.has(order.state)
+        || (order.state === 'supplier_assigned' && order.shopRecovery?.status === 'accepted'))) {
+        let list = activeOrdersBySupplier.get(order.supplierId);
+        if (!list) activeOrdersBySupplier.set(order.supplierId, (list = []));
+        list.push(order);
+      }
+    }
+    ordersIdx = { ordersById, activeOrdersBySupplier };
+    cachedOrdersIndex.set(store.orders, ordersIdx);
+  }
+  let jobsBySupplier = store.orderJobs ? cachedJobsBySupplier.get(store.orderJobs) : null;
+  if (!jobsBySupplier && store.orderJobs) {
+    jobsBySupplier = new Map();
+    for (const job of store.orderJobs) {
+      if (!job.supplierId) continue;
+      let list = jobsBySupplier.get(job.supplierId);
+      if (!list) jobsBySupplier.set(job.supplierId, (list = []));
+      list.push(job);
+    }
+    cachedJobsBySupplier.set(store.orderJobs, jobsBySupplier);
+  }
+  let liveCapacity = store.supplierServices ? cachedLiveCapacity.get(store.supplierServices) : null;
+  if (!liveCapacity && store.supplierServices) {
+    liveCapacity = new Map();
+    for (const row of store.supplierServices) {
+      if (row.state !== 'live' || !Number.isSafeInteger(row.capacityDaily) || row.capacityDaily <= 0) continue;
+      const prev = liveCapacity.get(row.supplierId) || 0;
+      if (row.capacityDaily > prev) liveCapacity.set(row.supplierId, row.capacityDaily);
+    }
+    cachedLiveCapacity.set(store.supplierServices, liveCapacity);
+  }
+  return { usersById, profilesById, ordersIdx, jobsBySupplier, liveCapacity };
+}
+
+function queueMinutesFor(store, supplierId, fallbackHours, idx = matchIndexFor(store)) {
+  const supplier = idx?.usersById ? idx.usersById.get(supplierId) : store.users?.find(user => user.id === supplierId);
+  const ordersById = idx?.ordersIdx ? idx.ordersIdx.ordersById : new Map((store.orders || []).map(order => [order.id, order]));
   const orderScope = orderId => sameReviewData(ordersById.get(orderId), supplier);
-  const relatedJobs = (store.orderJobs || []).filter(job => job.supplierId === supplierId && orderScope(job.orderId));
+  const supplierJobs = idx?.jobsBySupplier ? (idx.jobsBySupplier.get(supplierId) || []) : (store.orderJobs || []).filter(job => job.supplierId === supplierId);
+  const relatedJobs = supplierJobs.filter(job => orderScope(job.orderId));
+  const relatedJobOrderIds = relatedJobs.length ? new Set(relatedJobs.map(job => job.orderId)) : null;
   const jobs = relatedJobs.filter(
     (job) => ACTIVE_JOB_STATES.has(job.state)
       // Parent state is authoritative even when an older transition left a stale job.
       // Synthetic draft jobs have no parent yet and still reserve queue capacity.
       && productionQueueEligible(ordersById.get(job.orderId), supplierId),
   );
-  const orders = (store.orders || []).filter(
-    (order) => orderScope(order.id) && order.supplierId === supplierId
-      && (ACTIVE_JOB_STATES.has(order.state)
-        || (order.state === 'supplier_assigned' && order.shopRecovery?.status === 'accepted'))
+  const candidateOrders = idx?.ordersIdx
+    ? (idx.ordersIdx.activeOrdersBySupplier.get(supplierId) || [])
+    : (store.orders || []).filter(
+      (order) => order.supplierId === supplierId
+        && (ACTIVE_JOB_STATES.has(order.state)
+          || (order.state === 'supplier_assigned' && order.shopRecovery?.status === 'accepted')),
+    );
+  const orders = candidateOrders.filter(
+    (order) => orderScope(order.id)
       && productionQueueEligible(order, supplierId)
-      && !relatedJobs.some((job) => job.orderId === order.id),
+      && (!relatedJobOrderIds || !relatedJobOrderIds.has(order.id)),
   );
-  const hours = [...jobs, ...orders].reduce((total, row) => {
-    const estimate = Number.isFinite(row.estimatedHours) && row.estimatedHours > 0
-      ? row.estimatedHours
-      : fallbackHours;
-    return total + estimate;
-  }, 0);
+  let hours = 0;
+  for (const row of jobs) hours += Number.isFinite(row.estimatedHours) && row.estimatedHours > 0 ? row.estimatedHours : fallbackHours;
+  for (const row of orders) hours += Number.isFinite(row.estimatedHours) && row.estimatedHours > 0 ? row.estimatedHours : fallbackHours;
   return { jobsAhead: jobs.length + orders.length, minutes: hours * 60 };
 }
 
@@ -262,10 +325,13 @@ export function shopFinishProjector(store, { supplierId, turnaroundHours, turnar
     : Number.isSafeInteger(turnaroundMinutes) && turnaroundMinutes > 0 ? turnaroundMinutes / 60
     : Number.isFinite(turnaroundHours) && turnaroundHours > 0 ? turnaroundHours : 24;
   const shortest = minimumTurnaroundHours > 0 ? Math.min(hours, minimumTurnaroundHours) : hours;
-  const profile = (store.supplierProfiles || []).find(row => row.userId === supplierId);
-  const queue = queueMinutesFor(store, supplierId, hours);
-  const capacityDaily = (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live')
-    .reduce((best, row) => Number.isSafeInteger(row.capacityDaily) ? Math.max(best, row.capacityDaily) : best, 0);
+  const idx = matchIndexFor(store);
+  const profile = idx?.profilesById ? idx.profilesById.get(supplierId) : (store.supplierProfiles || []).find(row => row.userId === supplierId);
+  const queue = queueMinutesFor(store, supplierId, hours, idx);
+  const capacityDaily = idx?.liveCapacity
+    ? (idx.liveCapacity.get(supplierId) || 0)
+    : (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live')
+      .reduce((best, row) => Number.isSafeInteger(row.capacityDaily) ? Math.max(best, row.capacityDaily) : best, 0);
   const dayMinutes = displayProductionDayMinutes(store, supplierId) ?? 600;
   const schedule = scheduleFor(profile);
   const policy = operatingHours(store.settings);
@@ -351,7 +417,8 @@ export function listingTiming(store, item, line = {}) {
 }
 
 export function projectExpressNightFinish(store, supplierId, hours, now, units = 1) {
-  const profile = store.supplierProfiles.find(p => p.userId === supplierId);
+  const idx = matchIndexFor(store);
+  const profile = idx?.profilesById ? idx.profilesById.get(supplierId) : store.supplierProfiles.find(p => p.userId === supplierId);
   const window = profile?.homePrinter ? {startsAt:now,endsAt:new Date(Date.parse(now)+86400000).toISOString(),home:true} : nightWindow(profile, now);
   if (!window) return null;
   return projectExpressWindowFinish(store, supplierId, hours, now, window, units);
@@ -359,10 +426,13 @@ export function projectExpressNightFinish(store, supplierId, hours, now, units =
 
 /** The same queue and capacity apply to an actual opening and a proposed one. */
 export function projectExpressWindowFinish(store, supplierId, hours, now, window, units = 1) {
-  const queue = queueMinutesFor(store, supplierId, hours);
+  const idx = matchIndexFor(store);
+  const queue = queueMinutesFor(store, supplierId, hours, idx);
   const readyBy = new Date(Date.parse(now) + (queue.minutes + hours * 60) * 60000).toISOString();
-  const capacity = (store.supplierServices || []).filter(s => s.supplierId === supplierId && s.state === 'live' && s.capacityDaily > 0)
-    .reduce((max, s) => Math.max(max, s.capacityDaily), 0);
+  const capacity = idx?.liveCapacity
+    ? (idx.liveCapacity.get(supplierId) || 0)
+    : (store.supplierServices || []).filter(s => s.supplierId === supplierId && s.state === 'live' && s.capacityDaily > 0)
+      .reduce((max, s) => Math.max(max, s.capacityDaily), 0);
   if (Date.parse(readyBy) > Date.parse(window.endsAt) || (capacity && units > capacity)) {
     throw new MatchError(409, 'express_night_capacity', 'This document job cannot finish in the remaining night window.');
   }
@@ -381,7 +451,8 @@ export function projectExpressWindowFinish(store, supplierId, hours, now, window
  * closed, or closed all day.
  */
 export function readyByCloseProjection(store, supplierId, projection, now) {
-  const profile = (store.supplierProfiles || []).find(row => row.userId === supplierId);
+  const idx = matchIndexFor(store);
+  const profile = idx?.profilesById ? idx.profilesById.get(supplierId) : (store.supplierProfiles || []).find(row => row.userId === supplierId);
   const closesAt = closingTimeToday(scheduleFor(profile), now);
   if (!closesAt || Date.parse(projection.readyBy) > Date.parse(closesAt)) return null;
   return { ...projection, readyBy: closesAt, promiseBy: closesAt, scheduling: { ...projection.scheduling, status: 'secured', reason: null,

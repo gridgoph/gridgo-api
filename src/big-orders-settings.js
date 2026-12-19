@@ -9,6 +9,14 @@ export const bigOrdersSettings = (settings) => ({ enabled: false, ...settings?.b
 
 export const bigOrdersEnabled = (settings) => bigOrdersSettings(settings).enabled === true;
 
+/**
+ * Large-order requests run on the `order-flow` routes. `newOrderFlow` opens all
+ * of those routes. Without it, the one order flow still hands large orders to
+ * Admin there, and only those requests are open.
+ */
+export const adminRequestsOnly = (settings) => settings?.newOrderFlow?.enabled !== true
+  && settings?.oneOrderFlow?.enabled === true && bigOrdersEnabled(settings);
+
 export function validateBigOrdersSettings(settings) {
   const value = settings?.bigOrders;
   if (value === undefined) return;

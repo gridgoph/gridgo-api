@@ -11,7 +11,8 @@ import { canonicalColourPricing } from './colour-pricing.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
-import { approvedCatalogView } from "./catalog-review-state.js";
+import { approvedCatalogView, isReadOnlyApprovedCatalogView } from "./catalog-review-state.js";
+import { isReadOnlyStore } from "./read-only-stores.js";
 import { clientBaseShiftMinor, savedBoxKey } from "./add-products-orphans.js";
 import { listingPrintLayouts } from "./print-layout.js";
 import { documentExpressNeedsLayout, listingExpress } from "./express.js";
@@ -313,18 +314,54 @@ export function prepStepsForItem(store, itemId) {
     }));
 }
 
+const groupsCache = new WeakMap();
+function cachedItemGroups(store) {
+  const groupsRef = store.catalogOptionGroups;
+  const optionsRef = store.catalogOptions;
+  let entry = groupsRef ? groupsCache.get(groupsRef) : null;
+  if (entry && entry.optionsRef === optionsRef) return entry;
+  const optionsByGroup = new Map();
+  for (const option of optionsRef || []) {
+    let list = optionsByGroup.get(option.optionGroupId);
+    if (!list) optionsByGroup.set(option.optionGroupId, (list = []));
+    list.push(option);
+  }
+  for (const list of optionsByGroup.values()) list.sort(compareSortOrder);
+  const groupsByItem = new Map();
+  for (const group of groupsRef || []) {
+    let list = groupsByItem.get(group.catalogItemId);
+    if (!list) groupsByItem.set(group.catalogItemId, (list = []));
+    list.push(group);
+  }
+  for (const list of groupsByItem.values()) list.sort(compareSortOrder);
+  entry = { optionsRef, groupsByItem, optionsByGroup };
+  if (groupsRef) groupsCache.set(groupsRef, entry);
+  return entry;
+}
+
 export function catalogGroupsForItem(store, itemId, { includeInactiveOptions = true } = {}) {
-  return (store.catalogOptionGroups || [])
-    .filter((group) => group.catalogItemId === itemId)
-    .sort(compareSortOrder)
-    .map((group) => ({
+  if (!isReadOnlyStore(store) && !isReadOnlyApprovedCatalogView(store)) {
+    return (store.catalogOptionGroups || [])
+      .filter((group) => group.catalogItemId === itemId)
+      .sort(compareSortOrder)
+      .map((group) => ({
+        ...group,
+        kind: group.kind || "spec",
+        options: (store.catalogOptions || [])
+          .filter((option) => option.optionGroupId === group.id)
+          .filter((option) => includeInactiveOptions || option.active !== false)
+          .sort(compareSortOrder),
+      }));
+  }
+  const { groupsByItem, optionsByGroup } = cachedItemGroups(store);
+  return (groupsByItem.get(itemId) || []).map((group) => {
+    const all = optionsByGroup.get(group.id) || [];
+    return {
       ...group,
       kind: group.kind || "spec",
-      options: (store.catalogOptions || [])
-        .filter((option) => option.optionGroupId === group.id)
-        .filter((option) => includeInactiveOptions || option.active !== false)
-        .sort(compareSortOrder),
-    }));
+      options: includeInactiveOptions ? [...all] : all.filter((option) => option.active !== false),
+    };
+  });
 }
 
 export function validateSpecBinding(store, service, specBinding) {

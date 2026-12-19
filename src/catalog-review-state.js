@@ -72,6 +72,7 @@ export function retainApprovedPhotos(store, item) {
 }
 
 const APPROVED_VIEW = Symbol("approvedCatalogView");
+const READ_ONLY_APPROVED_VIEW = Symbol("readOnlyApprovedCatalogView");
 
 // A read-only store cannot change, so its orphaned boxes are found once: the
 // many nested view calls of one read stop rescanning every option.
@@ -103,10 +104,27 @@ export function withSettledCatalogView(store, read) {
   }
 }
 function catalogView(store) {
-  const view = inheritQuoteViewer(store, { ...store, [APPROVED_VIEW]: true });
+  const readOnly = isReadOnlyStore(store) || Boolean(store[READ_ONLY_APPROVED_VIEW]);
+  const view = inheritQuoteViewer(store, { ...store, [APPROVED_VIEW]: true, [READ_ONLY_APPROVED_VIEW]: readOnly });
   inheritShopMoneyDeadlines(store, view);
   for (const key of CATALOG_REVIEW_TABLES) view[key] = [...(store[key] || [])];
   return view;
+}
+
+export const isApprovedCatalogView = store => Boolean(store?.[APPROVED_VIEW]);
+export const isReadOnlyApprovedCatalogView = store => Boolean(store?.[READ_ONLY_APPROVED_VIEW]);
+
+/**
+ * Shallow-clone an already-approved catalog view with transient overrides
+ * (such as empty draft cart arrays or an open-hours copy of one profile),
+ * preserving `[APPROVED_VIEW]` (and `[READ_ONLY_APPROVED_VIEW]` only when
+ * derived from a read-only store) so per-shop quotes never rebuild snapshots
+ * or rescan orphaned boxes on every shop.
+ */
+export function cloneApprovedCatalogView(store, patch = {}) {
+  const view = approvedCatalogView(store);
+  const readOnly = isReadOnlyStore(store) || Boolean(view[READ_ONLY_APPROVED_VIEW]);
+  return { ...view, ...patch, [APPROVED_VIEW]: true, [READ_ONLY_APPROVED_VIEW]: readOnly };
 }
 
 /**

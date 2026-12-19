@@ -301,6 +301,7 @@ Bound QR revisions, evidence and receipts remain referenced/pinned, including af
 | `refund_payment_reserved` / `refund_payer_required` | Another operator owns the attempt; do not transfer again. |
 | `refund_duplicate_transfer` / `refund_payment_mismatch` | Reconcile the original transfer, not a second payment. |
 | `payout_held` | Claims/issues/pending refund review still hold the shop payment. |
+| `shop_paid_in_cash` | The shop keeps its share in cash. Do not send the settlement remainder; the client's refund is not affected. A remainder fully covered by extras the client paid online is payable, see [Shop balances](SHOP_MONEY_API.md#extras-the-client-paid-online). |
 | `refund_supplier_payout_amount_mismatch` | Pay exactly the settlement item. |
 | `refund_supplier_destination_verification_required` | Reload and verify the current shop QR/version. |
 

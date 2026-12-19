@@ -14,6 +14,7 @@ import { releaseSwitches, validateReleaseSwitches } from './release-switches.js'
 import { validInviteLinkBaseUrl } from './invite-link.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
 import { verificationSettings, validateVerificationSettings, prepareVerificationPayout, completeVerificationPayout } from "./supplier-verification.js";
+import { assertShopNotPaidInCash, shopPaidInCash } from './shop-payment-method.js';
 import {shopMoneySettings,validateShopMoneySettings} from './shop-money-settings.js';
 import { publicShopFileAccesses } from './shop-file-access.js';
 import { expressRates, validateExpressRates, publicExpress, expressClientProjection } from './express-orders.js';
@@ -184,6 +185,38 @@ export function isContainedPickup(order) {
 /** A collected order: it travels to the office, and waits there to be claimed. */
 export function carriedToOffice(order) {
   return order?.fulfillmentMode === "pickup" && order?.orderType !== "express" && !isContainedPickup(order);
+}
+
+/**
+ * The client collects at the shop that printed it: an Express pickup (one
+ * client, a group host, or a home printer), or the older contained pickup.
+ * No rider is called and nothing goes to GRIDGO Office.
+ */
+export function collectedAtShop(order) {
+  return order?.fulfillmentMode === "pickup" && !carriedToOffice(order);
+}
+
+/*
+ The client's history, worded for where the job goes next.
+
+ The plain projection names each step in GRIDGO's fixed words. Two steps depend
+ on the route: on the newer handover a rider checks and packs a ready job, and an
+ Express pickup is never given to a rider at all, so its client walks to the
+ shop's counter (QA dev-voucherhistory-20261218). The words are chosen at read
+ time, so every stored order, old or new, reads the same way.
+*/
+const SHOP_PICKUP_NOTES = Object.freeze({ ready_for_dispatch: "Ready for pickup at the shop" });
+const RIDER_PACKING_NOTES = Object.freeze({
+  supplier_self_qc: "Checking your finished order",
+  ready_for_dispatch: "Ready for rider pickup",
+});
+
+export function clientProgressTimeline(order) {
+  const timeline = publicProgressTimeline(order?.timeline);
+  const packing = riderPackingFlow(order) ? RIDER_PACKING_NOTES : {};
+  const notes = collectedAtShop(order) ? { ...packing, ...SHOP_PICKUP_NOTES } : packing;
+  for (const entry of timeline) if (notes[entry.state]) entry.note = notes[entry.state];
+  return timeline;
 }
 
 /*
@@ -1105,6 +1138,7 @@ export function releaseMilestone(order, code, actor, at, store = null) {
     fail(404, "milestone_not_found", "That payout milestone does not exist. Refresh the order and try again.");
   }
   if (milestone.status === "released") return milestone;
+  assertShopNotPaidInCash(order);
   assertSupplierPayoutAllowed(store,order.supplierId,at);
   if (refundSettlementFor(store, order)) {
     fail(409, "refund_settlement_payout_hold", "The refund settlement replaces the remaining payout entitlement. Operations must reconcile the settlement before a shop payment.");
@@ -1719,11 +1753,7 @@ export function publicOrderFor(order, user, store = null) {
     publicRecord.productionProgress = productionProgressFor(store, order);
   }
   if (!ops && !assignedSupplier) {
-    publicRecord.timeline = publicProgressTimeline(order.timeline);
-    if (riderPackingFlow(order)) for (const entry of publicRecord.timeline) {
-      if (entry.state === 'supplier_self_qc') entry.note = 'Checking your finished order';
-      if (entry.state === 'ready_for_dispatch') entry.note = 'Ready for rider pickup';
-    }
+    publicRecord.timeline = clientProgressTimeline(order);
     if (publicRecord.state === "payout_released") publicRecord.state = "completed";
     for (const field of ["shopLaunchBonus", "payoutMilestones", "payoutPlanVersion", "payoutHold", "fulfilmentProofFileIds", "productionPhotoFileIds"]) {
       delete publicRecord[field];
@@ -2026,6 +2056,8 @@ function closeIssueWindow(store, order, at, { by, note }) {
       after: { state: order.state } }, { at });
   }
   if (isReviewData(order) || payoutPlanVersionOf(order) !== LEGACY_PAYOUT_PLAN_VERSION || supplementTotals(store, order).totalMinor > 0) return;
+  // Completion never waits for a share the shop already has in cash.
+  if (shopPaidInCash(order)) return;
   const retention = (order.payoutMilestones || []).find((item) => item.code === "retention");
   if (retention?.pofFileIds?.length && !supplierPayoutStatus(store,order.supplierId,at).held) {
     releaseMilestone(order, "retention", { id: "system", role: "system" }, at, store);

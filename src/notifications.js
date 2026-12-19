@@ -132,7 +132,9 @@ export function publicNotification(notification, order) {
   if (notification.announcementId) item.announcementId = notification.announcementId;
   if (notification.releaseChannel) {
     item.releaseChannel = notification.releaseChannel;
+    if (notification.releaseTrack) item.releaseTrack = notification.releaseTrack;
     item.storeTarget = notification.storeTarget;
+    if (notification.releaseBuild) item.releaseBuild = notification.releaseBuild;
   }
   if (notification.approvalCaseId) item.approvalCaseId = notification.approvalCaseId;
   if (notification.quoteRequestId) item.quoteRequestId = notification.quoteRequestId;

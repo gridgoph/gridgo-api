@@ -7,22 +7,71 @@ export const EXPRESS_SERVICES = ['stapling', 'binding', 'lamination', 'rush'];
 export const EXPRESS_PAYMENT_METHODS = ['cash', 'qr_ph'];
 const PRICE_BUCKETS = 10;
 
+/** Precomputed lookup index so per-shop Express card building is O(1) per shop. */
+export function buildExpressShopFactIndex(store, user) {
+  const filesById = new Map((store.files || []).map(row => [row.fileId, row]));
+  const logoBySupplier = new Map();
+  for (const media of store.supplierShopMedia || []) {
+    if (media.slot === 'logo' && !logoBySupplier.has(media.supplierId)) {
+      const file = filesById.get(media.fileId);
+      if (file?.state === 'ready' && !file.deleteRequestedAt && !file.deletedAt && file.objectKey) {
+        logoBySupplier.set(media.supplierId, { fileId: file.fileId, url: `/catalog/media/${file.fileId}` });
+      }
+    }
+  }
+  const liveServicesBySupplier = new Map();
+  for (const row of store.supplierServices || []) {
+    if (row.state !== 'live') continue;
+    let list = liveServicesBySupplier.get(row.supplierId);
+    if (!list) liveServicesBySupplier.set(row.supplierId, (list = []));
+    list.push(row);
+  }
+  const activeItemsBySupplier = new Map();
+  for (const item of store.catalogItems || []) {
+    if (item.active === false) continue;
+    let list = activeItemsBySupplier.get(item.supplierId);
+    if (!list) activeItemsBySupplier.set(item.supplierId, (list = []));
+    list.push(item);
+  }
+  const laminationGroups = new Set();
+  for (const option of store.catalogOptions || []) {
+    if (option.active !== false && option.specBinding?.fieldCode === 'finish'
+      && (option.specBinding.valueCode ?? option.specBinding.value) === 'lamination') {
+      laminationGroups.add(option.optionGroupId);
+    }
+  }
+  const laminationItems = new Set();
+  if (laminationGroups.size) {
+    for (const group of store.catalogOptionGroups || []) {
+      if (laminationGroups.has(group.id)) laminationItems.add(group.catalogItemId);
+    }
+  }
+  const cashBarred = Boolean(user?.id && (store.orders || []).some(o =>
+    o.clientId === user.id && o.cashProgress?.noShowApprovedAt && !o.cashProgress.repaymentConfirmedAt));
+  return { logoBySupplier, liveServicesBySupplier, activeItemsBySupplier, laminationItems, cashBarred };
+}
+
 /** Shop logo for the printer card. Home printers never expose shop media. */
-export function expressShopLogo(store, supplierId, home) {
+export function expressShopLogo(store, supplierId, home, index = null) {
   if (home) return null;
+  if (index) return index.logoBySupplier.get(supplierId) ?? null;
   const media = (store.supplierShopMedia || []).find(row => row.supplierId === supplierId && row.slot === 'logo');
   const file = media && (store.files || []).find(row => row.fileId === media.fileId);
   return file?.state === 'ready' && !file.deleteRequestedAt && !file.deletedAt && file.objectKey ? { fileId: file.fileId, url: `/catalog/media/${file.fileId}` } : null;
 }
 
 /** Extra services a printer offers, from its live capabilities and public listings. */
-export function expressShopServices(store, supplierId, at) {
-  const services = (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live');
-  const own = (store.catalogItems || []).filter(item => item.supplierId === supplierId && item.active !== false);
-  const laminationGroups = new Set((store.catalogOptions || []).filter(option => option.active !== false
-    && option.specBinding?.fieldCode === 'finish' && (option.specBinding.valueCode ?? option.specBinding.value) === 'lamination')
-    .map(option => option.optionGroupId));
-  const laminationItems = new Set((store.catalogOptionGroups || []).filter(group => laminationGroups.has(group.id)).map(group => group.catalogItemId));
+export function expressShopServices(store, supplierId, at, index = null) {
+  const services = index ? (index.liveServicesBySupplier.get(supplierId) || [])
+    : (store.supplierServices || []).filter(row => row.supplierId === supplierId && row.state === 'live');
+  const own = index ? (index.activeItemsBySupplier.get(supplierId) || [])
+    : (store.catalogItems || []).filter(item => item.supplierId === supplierId && item.active !== false);
+  const laminationItems = index ? index.laminationItems : (() => {
+    const groups = new Set((store.catalogOptions || []).filter(option => option.active !== false
+      && option.specBinding?.fieldCode === 'finish' && (option.specBinding.valueCode ?? option.specBinding.value) === 'lamination')
+      .map(option => option.optionGroupId));
+    return new Set((store.catalogOptionGroups || []).filter(group => groups.has(group.id)).map(group => group.catalogItemId));
+  })();
   const isLamination = item => item.templateData?.templateId === 'tpl_lamination' || laminationItems.has(item.id);
   const isBinding = item => item.subcategoryCode === 'binding_hardbound' && item.templateData?.templateId !== 'tpl_lamination'
     && !/stapl|laminat/i.test(item.name || '');
@@ -43,9 +92,10 @@ export function expressShopServices(store, supplierId, at) {
  * (switch on, individual client, delivery, verified shop, under the limit);
  * home printers take QR only.
  */
-export function expressPaymentMethods(store, user, { home, verified, fulfillmentMode, printAndFeeMinor = null }) {
+export function expressPaymentMethods(store, user, { home, verified, fulfillmentMode, printAndFeeMinor = null, cashBarred = null }) {
   const cash = cashSettings(store.settings);
-  const barred = (store.orders || []).some(o => o.clientId === user?.id && o.cashProgress?.noShowApprovedAt && !o.cashProgress.repaymentConfirmedAt);
+  const barred = cashBarred != null ? cashBarred
+    : (store.orders || []).some(o => o.clientId === user?.id && o.cashProgress?.noShowApprovedAt && !o.cashProgress.repaymentConfirmedAt);
   const cashAllowed = !home && verified && cash.enabled === true && fulfillmentMode === 'delivery'
     && user?.role === 'client' && user.accountType === 'individual' && !isReviewData(user) && !barred
     && (printAndFeeMinor == null || (Number.isSafeInteger(printAndFeeMinor) && printAndFeeMinor < cash.limitMinor));

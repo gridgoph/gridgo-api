@@ -128,11 +128,17 @@ export function homePrinterLimitMinor(settings) {
   return rules.paymentConfirmation === 'manual' ? rules.manualQrInstantMaxMinor : null;
 }
 
-// Use the order mark for both newly computed and previously saved payment windows.
-export function restrictReviewPaymentOptions(order, options) {
-  if (!isReviewData(order) || !options) return options;
-  const methods = options.methods.map(option => option.method === 'cash_at_pickup'
-    ? { ...option, available: false, reason: 'review_data_money_forbidden' } : option);
+/** The voucher pays part of the shop's own share. Counter cash would hand the shop too little, and
+ * GRIDGO has no way to pay it the rest, so this order is paid by QR only. */
+export const voucherPaysShop = order => (order?.voucherSupplierMinor || 0) > 0;
+
+// Use the order's own facts for both newly computed and previously saved payment windows.
+export function restrictPaymentOptions(order, options) {
+  const reason = isReviewData(order) ? 'review_data_money_forbidden' : voucherPaysShop(order) ? 'voucher_qr_only' : null;
+  if (!reason || !options) return options;
+  // A shop or platform rule that already closed cash keeps its own reason; review orders always show theirs.
+  const methods = options.methods.map(option => option.method === 'cash_at_pickup' && (option.available || isReviewData(order))
+    ? { ...option, available: false, reason } : option);
   return { ...options, methods, defaultMethod: methods.find(option => option.available)?.method ?? null };
 }
 
@@ -166,7 +172,7 @@ export function expressPaymentOptions(store, order, client, at) {
       reviewHours: { opens: rules.manualQrReviewOpens, closes: rules.manualQrReviewCloses, timeZone: 'Asia/Manila' } },
   ];
   const preferred = methods.find(row => row.available)?.method ?? null;
-  return restrictReviewPaymentOptions(order, { amountMinor, payBy: order.expressOrder?.payBy ?? null, defaultMethod: preferred, methods });
+  return restrictPaymentOptions(order, { amountMinor, payBy: order.expressOrder?.payBy ?? null, defaultMethod: preferred, methods });
 }
 
 /** Canonical resolved accept-first offers shared by rankings and performance.

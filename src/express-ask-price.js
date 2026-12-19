@@ -64,7 +64,7 @@ function hasLivePrice(store, supplierId, config, files, at, clientId) {
     try {
       if (isExpressPrintV2(print)) {
         const file = (store.files || []).find(row => row.fileId === print.fileId && row.ownerId === clientId && row.state === 'ready');
-        return Boolean(file && expressV2Selection(store, item, print, config.type, file, at));
+        return Boolean(file && expressV2Selection(store, item, print, config.type, file, at, { allowPendingOutput: true }));
       }
       return positive(expressCatalogOptions(store, item, { ...print, productType: config.type }, { ownPrice: true }).rateMinor);
     } catch (error) {
@@ -171,15 +171,16 @@ export function askPriceStatus(store, supplierId, at) {
 // lines and no stop stays askable.
 
 // One gate for the pin list, the client's send and the shop's answer.
-function eligibleProfile(store, profile, client, config, files, mode, at, blockers) {
+function eligibleProfile(store, profile, client, config, files, mode, at, blockers, index = null) {
   if (!profile || profile.homePrinter || profile.supplierType === 'home' || profile.expressEnabled === false
     || !Number.isFinite(profile.shop?.lat) || !Number.isFinite(profile.shop?.lng)
-    || !store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved')
+    || !(index ? index.approvedSuppliers.has(profile.userId)
+      : store.approvalCases.some(row => row.userId === profile.userId && row.kind === 'supplier' && row.status === 'approved'))
     || blockers(profile.userId, profile).length || !shopVisibleTo(profile, client)
     || shopStopped(store, profile.userId)) return false;
-  const owner = store.users.find(user => user.id === profile.userId);
+  const owner = index ? index.usersById.get(profile.userId) : store.users.find(user => user.id === profile.userId);
   if (!owner || !sameReviewData(owner, client)) return false;
-  if (!store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false)) return false;
+  if (!(index ? index.subcategoryActive : store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false))) return false;
   const availability = expressAvailability(profile, store.settings, at, mode);
   if (!availability || availability.nightWindow && !config.nightAllowed) return false;
   if (config.subcategoryCode === 'document_printing' && files?.some(file =>
@@ -189,16 +190,23 @@ function eligibleProfile(store, profile, client, config, files, mode, at, blocke
   return true;
 }
 
-export function askPriceShops(source, client, options, at) {
+export function askPriceShops(source, client, options, at, { excludeSupplierIds = null } = {}) {
   if (options.acceptFirst !== true || !(source.settings.expressAskPriceVisible === true || isReviewData(client))) return [];
   const { location, fulfillmentMode: mode = 'pickup', productType = 'documents', files, paper, verifiedOnly, sort } = options;
   const config = productForFiles(productType, files, paper);
   if (!config) return [];
   const store = approvedCatalogView(source);
   const blockers = supplierMatchBlockersFor(store, at);
+  const index = {
+    approvedSuppliers: new Set(store.approvalCases.filter(row => row.kind === 'supplier' && row.status === 'approved').map(row => row.userId)),
+    usersById: new Map(store.users.map(user => [user.id, user])),
+    subcategoryActive: store.taxonomy.subcategories.some(row => row.code === config.subcategoryCode && row.active !== false),
+  };
+  if (!index.subcategoryActive) return [];
   return store.supplierProfiles.flatMap(profile => {
     const supplierId = profile.userId;
-    if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers)
+    if (excludeSupplierIds?.has(supplierId)) return [];
+    if (!eligibleProfile(store, profile, client, config, files, mode, at, blockers, index)
       || !requestOpen(store, source, supplierId, config, files, productType, client.id, at)) return [];
     const verified = supplierVerified(store, supplierId);
     if (verifiedOnly && !verified) return [];

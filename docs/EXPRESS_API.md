@@ -673,6 +673,47 @@ rider through `/dispatch/:id/pickup-confirm`. A shop-only tap cannot supply or
 confirm those rider-owned facts. Express skips the shop production evidence
 only; replacing rider evidence/authority needs a separate handover contract.
 
+## Voucher cash blocked
+
+An open Express pickup order that chose cash at pickup before cash was closed for
+vouchers that pay part of the shop's price (`voucherSupplierMinor` above 0) cannot be
+paid in cash or handed over. While it is open and not handed over, every projection
+for its client, its shop and Operations carries one field:
+
+```json
+"voucherCashBlocked": {
+  "reason": "voucher_pays_shop",
+  "code": "express_voucher_cash_unavailable",
+  "nextStep": "wait_for_gridgo",
+  "recovery": null,
+  "message": "This voucher pays part of the printing, so this order cannot be paid in cash. …"
+}
+```
+
+It is at `order.expressOrder.voucherCashBlocked` (order reads and the
+Express responses that return `expressOrder`) and at `tracker.pickup.voucherCashBlocked` (`order.tracker` on order reads, and the tracker in the production-progress response). While it is present, `tracker.quickMessages` is empty.
+The field is absent when the order is not blocked, and goes away once the order is
+cancelled. `recovery` is `{ "id", "status" }` while a shop recovery the client can close
+is open, otherwise `null`. `message` is ready to show as it is.
+
+| Reader | `nextStep` | What the app shows |
+| --- | --- | --- |
+| Client, no recovery yet | `wait_for_gridgo` | The message. No cash, no "I'm on my way", no PIN, no counter code. |
+| Client, recovery open | `client_closes_order` | The message and the recovery's refund action (`POST /orders/:id/shop-recovery/refund` with `recovery.id`). |
+| Shop | `do_not_hand_over` | The message. No client on the way, no PIN entry, no amount to collect. |
+| Operations, no recovery | `start_gridgo_recovery` | Start `shop-recovery/start` with `cause: "gridgo"`. |
+| Operations, recovery open | `wait_for_client` | Only the client can close the order. |
+
+For the client and the shop, nothing that asks for action is sent while the field is
+present: `expressOrder.payment.method` and `payment.release` are `null` (so no "Pay at
+the counter" amount), `onMyWay` is `null`, `pickupPinIssued` is `false`,
+`pickupPin`, `pickupPinLocked`, `pickupPinRetryAfter`, `pickupCode` and `counterCollection`
+are left out, and `tracker.pickup` has `onMyWayAvailable: false`, `onMyWayAt: null` and
+`walkMinutes: null`. A PIN issued earlier is not shown and no "PIN is being reset" state
+follows from it. Operations still sees the stored facts. `on-my-way`, the PIN reset
+and pickup answer `409 express_voucher_cash_unavailable`. Once Operations starts the
+GRIDGO recovery the shop no longer reads the order.
+
 ## On my way and pickup PIN
 
 Version 2 hand-over (report 83C6494A). The live tracker every order now carries
@@ -746,7 +787,8 @@ and Operations.
 
 With `cashReceived: true` the hand-over does exactly what the accept-first
 counter-code hand-over does: the payment is confirmed
-(`confirmationSource: "counter_cash"`), a reserved voucher is used, and the
+(`confirmationSource: "counter_cash"`), a voucher that is still only reserved is used
+(choosing cash normally used it already), and the
 shop's counter debt for GRIDGO's fee is recorded once in
 [Shop money](SHOP_MONEY_API.md). No second cash field or record exists.
 
@@ -1610,6 +1652,17 @@ so a stream of previews cannot starve uploads. A poll that queues nothing, and
 the file-aware printer read `POST /express/shops`, read one database snapshot
 without waiting for the domain lock or running request-time upkeep; a poll that
 must queue runs again as a mutation.
+Preparation runs in two stages: Stage 1 measures the selected pages at their
+exact print measurement resolution (300 DPI for document pages, full resolution
+for images, and the 1200 px colour-analysis grid for oversized Plans, reusing
+upload-time 1200 px rasters for Plans when warm) and records `status: "ready"`,
+page colour measurements, and the reserved `outputFileId` so `POST /express/shops`
+and `POST /me/(one-)order-flow/shops` price immediately without waiting on
+zlib level-6 PDF encoding and upload. Stage 2 builds and uploads the immutable
+300 DPI private `outputFileId` asynchronously after Stage 1, and transparently
+materializes it on demand before drafts (`POST /express/drafts`), Ask price
+(`POST /express/ask-price`), Knock (`POST /express/knocks`), Order-flow
+requests, checkout, downloads, or page-image previews need the PDF bytes.
 Plans previously refused at the document raster limit are requeued on the
 next preview request after that cooldown.
 
@@ -1915,6 +1968,32 @@ At most 32 immutable analysis/render variants are retained per upload.
 Pending preparation returns `409 express_preview_pending` from draft/map quoting;
 clients poll preview before choosing a shop. On render failure, unsupported input
 or exhausted variant capacity, preview exposes an explicit original-file fallback.
+If deferred production-PDF materialization fails permanently after measurement
+already reported `ready` (for example, an encoded output exceeding 64 MiB),
+non-quote writes return `409 express_preview_required` so the client re-polls
+preview and displays the fallback notice before sending. Transient storage or
+download errors during materialization leave the output pending for retry rather
+than failing the analysis.
+
+Document page measurements are reused, never repeated. When an artwork PDF of
+up to 40 document-sized pages is accepted by `POST /files`, the API starts
+Stage 1's page reads at once for the paper the apps choose first (the file's
+own paper, else A4; Auto; fit to paper), from the bytes it already holds. The
+numbers stay in the measuring worker's memory, keyed by the owner, the upload's
+SHA-256 and size, the paper placement and the colour thresholds; nothing is
+written to PostgreSQL or storage and no output file is reserved. A later
+preview reads only pages not yet measured at that placement, so a first
+preview, a changed colour mode, colour pages, page range, sides or copies, and
+the same bytes uploaded again by the same account settle without reading a
+page twice. A different paper, layout, orientation or threshold set is measured
+afresh. `EXPRESS_MEASURE_PREWARM=0` switches the upload-time start off.
+
+`POST /express/preview` answers as soon as the preparation settles. A request
+that finds a preparation still running waits for it for up to 3 seconds
+(`EXPRESS_PREVIEW_HOLD_MS`, `0` to switch off, at most 6000), outside any
+database transaction or connection, and then answers `200` with the settled
+files; when the wait runs out it answers `202` exactly as before. Apps keep
+polling on `202` unchanged; no request or response field changed.
 A draft can proceed using one whole-file colour mode: B&W for All B&W, colour for
 Auto/Choose, or the selected plan ink. It retains the selected page range and
 charges the shop's whole-file B&W/Full or plan rate for every selected page.
@@ -2130,7 +2209,9 @@ production-penalty or performance warning events.
 
 The client may cancel at any time before paying with
 `POST /orders/:id/express/cancel` (`{}`). Nothing is charged, a reserved voucher
-returns without forfeit, and a member perk returns on save.
+returns without forfeit, and a member perk returns on save. A voucher that cash at
+pickup already used is forfeited when the client cancels
+([vouchers](VOUCHERS_API.md#confirmation-expiry-and-cancellation)).
 
 ### Reroute in the client's sort order
 
@@ -2812,10 +2893,25 @@ The client pays with `POST /orders/:id/express/pay`:
   shop's counter-cash policy. It also needs pickup, an individual client, a total
   under the cash limit, and a shop that is not a home printer. Otherwise the reason
   is one of `cash_disabled`, `shop_cash_disabled`, `cash_pickup_only`,
-  `cash_individual_only`, `cash_limit_exceeded` or `home_printer_qr_only`, and QR
-  is the only choice. Choosing cash lets the shop start at once
-  (`paymentRelease.kind = "cash_at_pickup"`, state `payment_authorized`) and
-  uses a reserved voucher.
+  `cash_individual_only`, `cash_limit_exceeded`, `home_printer_qr_only` or
+  `voucher_qr_only`, and QR is the only choice. Choosing cash lets the shop start at
+  once (`paymentRelease.kind = "cash_at_pickup"`, state `payment_authorized`) and
+  uses a reserved voucher. The voucher is used once per order: the handover, or the
+  payment to a replacement shop, does not use it again.
+  - `voucher_qr_only`: the voucher pays part of the shop's own price
+    (`voucherSupplierMinor` above 0). The client's cash would not cover that price and
+    GRIDGO cannot pay the shop the rest. Vouchers that reduce only the GRIDGO fee keep
+    cash. A Pay window saved earlier is shown and enforced the same way. An order that
+    already chose cash cannot be handed over: pickup returns
+    `409 express_voucher_cash_unavailable` before any cash or PIN step. Such an order
+    carries `expressOrder.voucherCashBlocked`
+    ([Voucher cash blocked](#voucher-cash-blocked)), and nobody is asked for cash. In
+    `payment_authorized` staff may cancel the order. Once it is in `production`,
+    `supplier_self_qc` or `ready_for_dispatch`, Operations starts a recovery with
+    `POST /orders/:id/shop-recovery/start` `{"cause":"gridgo","reason":"…"}`, which is not
+    recorded against the shop, and the client closes the order with
+    `shop-recovery/refund`. Only the client can do that last step; until then the order
+    stays open and the voucher stays used. The voucher then returns if it has not expired.
 - `{ "method": "qr_ph", "reference": "…", "proofFileId": "…" }`. The GRIDGO QR
   receipt, uploaded as a `payment_proof` file. With confirmation `manual`:
   - A total **at or under PHP 300** releases the shop when the receipt is sent
@@ -2848,6 +2944,11 @@ time on both the installment and `receiptRejected`; after the order closes the
 receipt goes to Operations as a late receipt (below). The shop
 is told "New payment receipt", not "Start printing" again. Handover still waits
 until Operations confirms that new receipt, which clears `receiptRejected`.
+
+A cash-at-pickup choice is valid only for the shop that accepted it. If that shop
+is replaced before the cash is paid, the choice and its `paymentRelease` are
+cleared; the client chooses again when the new shop accepts, and a QR receipt
+over the limit waits for Operations like any other.
 
 If Operations rejects a receipt over the limit, the shop was never released. The
 order returns to `awaiting_initial_payment`, `paymentReview` is cleared, and a

@@ -100,6 +100,8 @@ test('Express prepares real PDF pages at all supported plan sizes', {skip:!proce
   });
   await t.test('a dense embedded raster prepares within the PDF byte cap', async () => {
     const prepared = await prepare('raster', '20x30', 'auto');
+    const preview = await api('client', 'GET', prepared.pages[0].preview.downloadUrlPath);
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
     const pdf = objects.get(`artwork/express/${prepared.outputFileId}.pdf`);
     assert.ok(pdf.includes(Buffer.from('/DCTDecode')));
     assert.ok(pdf.length < 64*1024*1024);

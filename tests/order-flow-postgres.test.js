@@ -1015,6 +1015,22 @@ test('one flow counter cash needs an enabled Express printer and preserves the o
   assert.equal(store.orders[0].expressOrder.payBy, deal.expiresAt);
 });
 
+for (const [name, valueMinor, coversOrderTotal, methods] of [['only the fee', 100, false, ['cash', 'qr']], ['part of the shop price', 900, true, ['qr']]]) {
+  test('one flow payment choices when a voucher pays ' + name + ' of an Express pickup', { skip }, async t => {
+    const { call, db, add } = await setup(t, paymentSetup);
+    await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+    await addFlowVoucher(db, 'EXPRESSCASH', valueMinor, null, { coversOrderTotal });
+    const { path } = await agreedJob(call, { ...documentJob, mode: 'now' });
+    const store = await loadStore(db);
+    store.shopMoneyEvents = [{ id: 'policy', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+    const { body } = await routeOrderFlow({ store, req: { method: 'POST', headers: { 'idempotency-key': 'quote' } },
+      url: new URL(path + '/quote', 'http://test'), now: () => AT, user: actors.client, id: createId, audit,
+      readBody: async () => ({ expectedVersion: 2, fulfillmentMode: 'pickup' }) });
+    assert.deepEqual(body.payment.methods, methods);
+    assert.doesNotMatch(JSON.stringify(body), /voucherSupplierMinor/);
+  });
+}
+
 async function publishRush(call, db, tier) {
   const current = async () => (await loadStore(db)).catalogItems.find(i => i.templateData?.addProductsServiceId === job.serviceId);
   const item = await current();
@@ -1705,12 +1721,12 @@ for (const [kind, input, expiresAt] of [
   assert.equal(original.orders.length, 0);
 });
 
-async function addFlowVoucher(db, code, valueMinor, endsAt = null) {
+async function addFlowVoucher(db, code, valueMinor, endsAt = null, terms = {}) {
   const { issueVoucher } = await import('../src/vouchers.js');
   return db.transaction(async () => {
     const store = await loadStore(db);
     const campaign = { id: code, code, name: code, purpose: 'manual', mode: 'assigned', status: 'active',
-      valueMinor, totalLimit: 10, perAccountLimit: 1, validityDays: endsAt ? null : 7, endsAt, createdAt: AT, updatedAt: AT };
+      valueMinor, totalLimit: 10, perAccountLimit: 1, validityDays: endsAt ? null : 7, endsAt, createdAt: AT, updatedAt: AT, ...terms };
     store.voucherCampaigns.push(campaign);
     const { voucher } = issueVoucher(store, campaign, 'client', { id: createId, at: AT });
     await saveStore(db, store);
@@ -1909,4 +1925,242 @@ test('dated QR keeps the first of four receipts saved during grace and never can
   assert.equal(await datedPaymentDue(db, cancelAt), false);
   assert.equal(checkDatedPayment(saved, order, { at: cancelAt, id: createId, audit }), false);
   assert.equal(saved.auditLog.filter(e => e.action === 'order_flow.payment_expired').length, 0);
+});
+
+const handoffOn = s => { s.settings.newOrderFlow.enabled = false; enableFlow(s); };
+const largeJob = { ...job, quantity: 1000, target: 'admin', need: 'Print for an event', date: submission.date };
+
+test('one flow sends a large order to Admin and follows it to a confirmed payment with category orders off', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t, s => {
+    handoffOn(s);
+    s.addProductsServices.find(p => p.id === 'ap_tarpaulins_banners').bigOrderLimit = { quantity: 10, unit: 'pcs' };
+    s.files.find(f => f.fileId === 'art').detected = { kind: 'pdf', pageCount: 1, measureUnit: 'mm', widthMilli: 609600, heightMilli: 914400 };
+    for (const item of s.catalogItems) Object.assign(item, { name: 'Outdoor banner', subcategoryCode: 'tarpaulins_outdoor_banners',
+      pricingUnit: 'per_area', measureUnit: 'ft', printerMaxWidthFeet: 8 });
+  });
+  const { services } = await call('client', 'GET', flow + '/services?categoryCode=marketing_collateral');
+  const banner = services.find(s => s.serviceId === 'listing_tarpaulin_ft');
+  const measurement = { width: 4000, height: 6000, unit: banner.measureUnit };
+  const input = { ...datedJob, serviceId: banner.serviceId, specs: { box: banner.controls[0].options[0].id },
+    quantity: 10, measurement, sizeOverrideFileIds: ['art'] };
+  assert.equal((await call('client', 'POST', flow + '/calendar', input)).target, 'admin');
+
+  const big = { ...input, target: 'admin', need: 'Event banners' };
+  const { id } = (await client('/requests', big, 201, 'large-send')).deal;
+  assert.equal((await client('/requests', big, 201, 'large-send')).deal.id, id);
+  assert.equal((await client('/requests', { ...big, need: 'Other' }, 409, 'large-send')).error, 'idempotency_key_conflict');
+  const sent = await loadStore(db);
+  assert.deepEqual(sent.orderFlowRequests.map(r => r.id), [id]);
+  assert.equal(sent.orders.length, 0);
+  assert.deepEqual(sent.notifications.filter(n => n.orderFlowRequestId === id).map(n => n.type),
+    ['ops_big_order_queued', 'ops_big_order_queued']);
+  const [listed] = (await client('/requests')).requests;
+  assert.deepEqual([listed.id, listed.actionBy], [id, 'admin']);
+
+  const queue = '/ops/big-orders/' + id;
+  assert.deepEqual((await call('ops', 'GET', '/ops/big-orders')).items.map(i => i.requestId), [id]);
+  assert.deepEqual((await call('ops', 'GET', queue)).bigOrder.request.measurement, measurement);
+  await call('ops', 'POST', queue + '/assign', { expectedVersion: 1 });
+  await call('ops', 'POST', queue + '/notes', { expectedVersion: 2, note: 'staff only' });
+  const detail = await call('ops', 'GET', '/ops/order-flow/requests/' + id);
+  assert.match(detail.request.job.files[0].file.downloadUrl, /X-Amz-Signature=/);
+  const offer = { action: 'offer', readyAt, supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true };
+  const first = await reply('ops', id, { ...offer, expectedVersion: 1 });
+  await reply('client', id, { expectedVersion: 2, action: 'counter', offerId: first.deal.events[0].id,
+    totalMinor: first.deal.events[0].totalMinor - 100, date: submission.date });
+  const second = await reply('ops', id, { ...offer, expectedVersion: 3 });
+  const accepted = await reply('client', id, { expectedVersion: 4, action: 'accept',
+    offerId: second.deal.events.find(e => e.status === 'open').id });
+  const seen = JSON.stringify([accepted, await client('/requests/' + id + '?include=request')]);
+  assert.doesNotMatch(seen, /staff only|shopPayMinor|downloadUrl/);
+
+  const pay = { expectedVersion: 5, payment: { method: 'qr' } };
+  const { orderId } = await client('/requests/' + id + '/checkout', pay, 200, 'large-pay');
+  assert.equal((await client('/requests/' + id + '/checkout', pay, 200, 'large-pay')).orderId, orderId);
+  assert.deepEqual((await client('/requests')).requests, []);
+  const [queued] = (await call('ops', 'GET', '/ops/big-orders')).items;
+  assert.deepEqual([queued.orderId, queued.bigOrder.noteCount], [orderId, 1]);
+  const path = '/orders/' + orderId;
+  await call('client', 'POST', path + '/payments/initial/submit', { method: 'qr_manual', reference: 'LARGE-001' });
+  await call('ops', 'POST', path + '/payments/initial/confirm', {});
+  const stored = await loadStore(db);
+  assert.equal(stored.orders.length, 1);
+  const [order] = stored.orders;
+  assert.equal(order.payments.initial.status, 'confirmed');
+  assert.equal(order.state, 'needs_qa');
+  assert.equal(order.totalMinor, accepted.deal.agreedMinor);
+  assert.equal(order.promiseBy, readyAt);
+  assert.equal((await call('client', 'GET', path)).order.id, orderId);
+});
+
+test('one flow Admin intake refuses others, opens no shop route and lets the owner cancel or replace', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t, handoffOn);
+  for (const body of [submission, { ...submission, quantity: 1000 }, { ...largeJob, target: undefined }, {}]) {
+    assert.equal((await client('/requests', body, 404)).error, 'not_found');
+  }
+  await client('/requests', { ...largeJob, quantity: 900 }, 409);
+  await client('/services?categoryCode=marketing_collateral', null, 404);
+  await client('/shops', job, 404);
+  const first = (await client('/requests', largeJob, 201)).deal.id;
+  const { id } = (await client('/requests', { ...largeJob, need: 'Revised', replaces: first, expectedVersion: 1 }, 201)).deal;
+  assert.deepEqual((await client('/requests')).requests.map(r => r.id), [id]);
+
+  const path = base + '/requests/' + id;
+  await call('other', 'GET', path, null, 404);
+  await call('other', 'POST', path + '/reply', { expectedVersion: 1, action: 'cancel' }, 404);
+  await call('other', 'POST', path + '/checkout', { expectedVersion: 1, payment: { method: 'qr' } }, 404);
+  assert.deepEqual((await call('other', 'GET', base + '/requests')).requests, []);
+  await call('supplier', 'GET', path, null, 403);
+  await call('supplier', 'POST', base + '/requests', largeJob, 403);
+  for (const user of ['client', 'supplier']) {
+    await call(user, 'GET', '/ops/order-flow/requests/' + id, null, 403);
+    await call(user, 'GET', '/ops/big-orders', null, 403);
+  }
+  await call('supplier', 'GET', '/supplier/order-flow/requests', null, 404);
+  await call('supplier', 'GET', '/supplier/order-flow/requests/' + id, null, 404);
+  assert.equal((await loadStore(db)).orderFlowRequests.length, 2);
+
+  await reply('ops', id, { expectedVersion: 1, action: 'cancel' }, 400);
+  await reply('client', id, { expectedVersion: 9, action: 'cancel' }, 409);
+  assert.equal((await reply('client', id, { expectedVersion: 1, action: 'cancel' })).deal.status, 'declined');
+  assert.equal((await reply('client', id, { expectedVersion: 2, action: 'cancel' }, 409)).error, 'request_closed');
+  assert.deepEqual((await client('/requests')).requests, []);
+  assert.equal((await call('ops', 'GET', '/ops/big-orders/' + id)).bigOrder.bigOrder.status, 'closed');
+  assert.equal((await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Request cancelled').length, 2);
+});
+
+test('one flow Admin intake checks the design link on send and Pay', { skip }, async t => {
+  const { db } = await setup(t, handoffOn);
+  const store = await loadStore(db);
+  const links = [{ formatCode: 'canva_link', url: 'https://www.canva.com/design/fixture/view' }];
+  const run = async (actor, path, body, probe) => {
+    const args = { req: { method: 'POST', headers: { 'idempotency-key': createId('test') } }, url: new URL(path, 'http://test'),
+      store, user: actor, readBody: async () => body, now: () => AT, id: createId, audit: () => {}, presign: async () => 'signed' };
+    if (probe) await prepareFlowLinks(args.req, path, body, store, actor, probe);
+    return (await routeOrderFlow(args)).body;
+  };
+  const ok = async () => ({ ok: true });
+  const body = { ...largeJob, artworkLinks: links };
+  await assert.rejects(run(actors.client, base + '/requests', body), { code: 'artwork_check_required' });
+  await assert.rejects(run(actors.client, base + '/requests', body, async () => ({ ok: false })), { code: 'artwork_link_check_failed' });
+  // A shop send is refused without a network check.
+  await assert.rejects(run(actors.client, base + '/requests', { ...submission, artworkLinks: links },
+    () => assert.fail('probed a closed route')), { code: 'not_found' });
+  const { id } = (await run(actors.client, base + '/requests', body, ok)).deal;
+  store.orderFlowRequests[0].bigOrder.assignedAdminId = actors.ops.id;
+  const path = '/order-flow/requests/' + id;
+  const card = await run(actors.ops, '/ops' + path + '/reply', { expectedVersion: 1, action: 'offer', readyAt,
+    supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true });
+  await run(actors.client, '/me' + path + '/reply', { expectedVersion: 2, action: 'accept', offerId: card.deal.events[0].id });
+  const pay = { expectedVersion: 3, payment: { method: 'qr' } };
+  await assert.rejects(run(actors.client, '/me' + path + '/checkout', pay), { code: 'artwork_check_required' });
+  await run(actors.client, '/me' + path + '/checkout', pay, ok);
+  assert.deepEqual(store.orderLineItems[0].artworkLinks, links);
+});
+
+test('every switch combination opens only its own request routes', { skip }, async t => {
+  const { call, client, api, db } = await setup(t, enableFlow);
+  const large = (await client('/requests', largeJob, 201)).deal;
+  const shop = (await client('/requests', submission, 201)).deal;
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
+  const send = base + '/requests';
+  const probes = {
+    list: ['client', 'GET', send],
+    services: ['client', 'GET', base + '/services?categoryCode=marketing_collateral'],
+    shops: ['client', 'POST', base + '/shops', job],
+    sendShop: ['client', 'POST', send, submission],
+    sendLarge: ['client', 'POST', send, largeJob],
+    large: ['client', 'GET', send + '/' + large.id],
+    shop: ['client', 'GET', send + '/' + shop.id],
+    // A stale version reaches the request without changing it.
+    reply: ['client', 'POST', send + '/' + large.id + '/reply', { expectedVersion: 99, action: 'message', text: 'Hi' }],
+    checkout: ['client', 'POST', send + '/' + large.id + '/checkout', { expectedVersion: 99 }],
+    supplier: ['supplier', 'GET', '/supplier/order-flow/requests'],
+    supplierShop: ['supplier', 'GET', '/supplier/order-flow/requests/' + shop.id],
+    opsLarge: ['ops', 'GET', '/ops/order-flow/requests/' + large.id],
+    queue: ['ops', 'GET', '/ops/big-orders?status=all'],
+    queueLarge: ['ops', 'GET', '/ops/big-orders/' + large.id],
+    oneServices: ['client', 'GET', flow + '/services?categoryCode=marketing_collateral'],
+    oneCalendar: ['client', 'POST', flow + '/calendar', { ...job, quantity: 1000 }],
+    oneSendLarge: ['client', 'POST', flow + '/requests', largeJob],
+    limits: ['client', 'GET', '/me/big-order-limits'],
+  };
+  const off = Object.fromEntries(Object.keys(probes).map(key => [key, '404 not_found']));
+  const old = { ...off, list: '200 shop', services: '200', shops: '200', sendShop: '201', sendLarge: '409 order_flow_target_changed',
+    large: '404 request_not_found', shop: '200', reply: '404 request_not_found', checkout: '404 request_not_found',
+    supplier: '200', supplierShop: '200' };
+  const one = { oneServices: '200', oneCalendar: '200', oneSendLarge: '400 invalid_request' };
+  const admin = { large: '200', reply: '409 request_version_conflict', checkout: '409 request_version_conflict',
+    sendLarge: '201', opsLarge: '200', queue: '200 large', queueLarge: '200', limits: '200' };
+  const both = { ...old, ...admin, list: '200 large,shop' };
+  const bigOnly = { limits: '200', queue: '200', queueLarge: '404 big_order_not_found' };
+  const cases = [
+    ['', off, []],
+    ['bigOrders', { ...off, ...bigOnly }, []],
+    ['oneOrderFlow', { ...off, ...one }, []],
+    // An earlier shop request looks like any unknown ID.
+    ['oneOrderFlow,bigOrders', { ...off, ...admin, ...one, list: '200 large', shop: '404 request_not_found' }, ['large']],
+    ['newOrderFlow', old, ['shop']],
+    ['newOrderFlow,bigOrders', both, ['large', 'shop']],
+    ['newOrderFlow,oneOrderFlow', { ...old, ...one }, ['shop']],
+    ['newOrderFlow,oneOrderFlow,bigOrders', { ...both, ...one }, ['large', 'shop']],
+  ];
+  const named = rows => rows.map(r => r.requestId ?? r.id).flatMap(id => id === large.id ? ['large'] : id === shop.id ? ['shop'] : []).sort().join(',');
+  for (const [on, expected, expiring] of cases) await t.test('on: ' + (on || 'none'), async () => {
+    const { version } = await call('admin', 'GET', '/settings');
+    await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Switch matrix',
+      ...Object.fromEntries(['newOrderFlow', 'oneOrderFlow', 'bigOrders'].map(key => [key, { enabled: on.split(',').includes(key) }])) });
+    const actual = {};
+    for (const [name, [user, method, path, body]] of Object.entries(probes)) {
+      const res = await api(user, method, path, body);
+      const rows = name === 'list' ? res.body.requests : name === 'queue' ? res.body.items : null;
+      actual[name] = [res.status, res.body.error ?? named(rows ?? [])].filter(Boolean).join(' ');
+    }
+    assert.deepEqual(actual, expected);
+    // The preflight and the sweep must agree on which requests can end.
+    const store = await loadStore(db);
+    const at = large.expiresAt;
+    expireOrderFlowRequests(store, { at, id: createId, audit });
+    assert.equal(named(store.orderFlowRequests.filter(r => r.status === 'expired')), expiring.join(','));
+    for (const [name, { id }] of Object.entries({ large, shop })) {
+      const due = await db.transaction(async () => {
+        await db.query('CREATE TEMP TABLE kept ON COMMIT DROP AS SELECT id, status FROM order_flow_requests');
+        await db.query("UPDATE order_flow_requests SET status='declined' WHERE id<>$1", [id]);
+        const result = await orderFlowExpiryDue(db, at);
+        await db.query('UPDATE order_flow_requests r SET status=k.status FROM kept k WHERE k.id=r.id');
+        return result;
+      });
+      assert.equal(due, expiring.includes(name), name);
+    }
+  });
+});
+
+test('a large request pauses with its switches, keeps its deadline and expires once when they return', { skip }, async t => {
+  const { call, client, reply, db } = await setup(t, handoffOn);
+  const { id, expiresAt } = (await client('/requests', largeJob, 201)).deal;
+  const set = async patch => {
+    const { version } = await call('admin', 'GET', '/settings');
+    await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Pause', ...patch });
+  };
+  for (const key of ['oneOrderFlow', 'bigOrders']) {
+    await set({ [key]: { enabled: false } });
+    await client('/requests/' + id, null, 404);
+    await reply('client', id, { expectedVersion: 1, action: 'cancel' }, 404);
+    await set({ [key]: { enabled: true } });
+    const { deal } = await client('/requests/' + id);
+    assert.deepEqual([deal.status, deal.version, deal.expiresAt], ['waiting', 1, expiresAt]);
+  }
+  const { expireOrderFlowRequests, orderFlowExpiryDue } = await import('../src/order-flow.js');
+  const store = await loadStore(db);
+  const sweep = at => expireOrderFlowRequests(store, { at, id: createId, audit });
+  store.settings.oneOrderFlow.enabled = false;
+  assert.equal(sweep(expiresAt), false);
+  store.settings.oneOrderFlow.enabled = true;
+  assert.equal(sweep(AT), false);
+  assert.equal(sweep(expiresAt), true);
+  assert.equal(sweep(expiresAt), false);
+  await db.transaction(() => saveStore(db, store));
+  assert.equal(await orderFlowExpiryDue(db, expiresAt), false);
+  const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Print request expired');
+  assert.deepEqual(notices.map(n => n.appRole).sort(), ['client', 'ops_admin', 'super_admin']);
 });

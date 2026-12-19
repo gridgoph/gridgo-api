@@ -159,6 +159,16 @@ export function payoutStageFor(order, code) {
   return payoutPlanFor(order).stages.find((stage) => stage.code === code) || null;
 }
 
+/**
+ * When an extra the client paid online may go to a shop that took the order
+ * itself in cash: with the plan's last share. A cash delivery pays its only
+ * stage before the trip, so its extra waits for the handover instead.
+ */
+export function cashExtraReleaseRule(order) {
+  const stage = payoutPlanFor(order).stages.at(-1);
+  return stage.code === 'cash_shop' ? { states: HANDED_TO_CLIENT, refusal: DELIVERY_REFUSAL } : stage;
+}
+
 /** Every stage code any plan has used, for words that outlive a plan. */
 export function payoutStageLabel(code) {
   for (const plan of Object.values(PAYOUT_PLANS)) {
