@@ -10,7 +10,7 @@ parentPort.on('message', async message => {
       parentPort.postMessage({ id, pages });
     } else if (mode === 'measure') {
       const result = await measureExpressPrint(source, file, request);
-      parentPort.postMessage({ id, pages: result.pages });
+      parentPort.postMessage({ id, pages: result.pages, read: result.read ?? null, reused: result.reused ?? null });
     } else {
       const result = await renderExpressPrint(source, file, request, { measuredPages });
       parentPort.postMessage({ id, pages: result.pages, bytes: result.bytes }, [result.bytes.buffer]);

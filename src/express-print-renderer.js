@@ -18,6 +18,7 @@ import {
 } from './colour-renderer.js';
 import { measurePrintedColour, printedPlacement } from './colour-pricing.js';
 import { getCachedSourceRasters, setCachedSourceRasters, MAX_CACHE_BYTES } from './colour-raster-cache.js';
+import { knownPageMeasures, rememberPageMeasures, measureGeometryKey } from './express-measure-cache.js';
 import { selectedPageNumbers, expressDocumentTier, TABLE_PLAN_SIZES } from './express-print.js';
 import { parsePaperSize } from './print-layout.js';
 
@@ -55,15 +56,43 @@ function validatePdfPageGeometry(widthMilli, heightMilli, request) {
   return { placement, dpi, width, height, planCanvas };
 }
 
-function pageResultFromRaster(page, outputPage, widthMilli, heightMilli, raster, request, colourPages) {
+/** The raw numbers of one page: decided by its pixels, its placement on the paper and the thresholds. */
+function measureRaster(raster, widthMilli, heightMilli, request) {
+  return measurePrintedColour({ ...raster, widthMilli, heightMilli }, request.paper, request.layout, request.thresholds, request.orientation);
+}
+
+/** One preview page from its measured numbers and the client's colour choices. */
+function pageResult(page, outputPage, widthMilli, heightMilli, measured, request, colourPages) {
   const isPlan = request.express.productType === 'plans';
-  const measured = measurePrintedColour({ ...raster, widthMilli, heightMilli }, request.paper, request.layout, request.thresholds, request.orientation);
   const tier = expressDocumentTier(measured.strongColourBps, request.express.lightMaxBps);
   const printColour = isPlan
     ? request.express.ink
     : request.express.colourMode === 'all_bw' || (request.express.colourMode === 'choose' && !colourPages.has(page)) || tier === 'bw'
       ? 'bw' : 'colour';
-  return { page, widthMilli: widthMilli || null, heightMilli: heightMilli || null, ...measured, printColour, outputPage };
+  return {
+    page, widthMilli: widthMilli || null, heightMilli: heightMilli || null,
+    strongColourBps: measured.strongColourBps, strongPixels: measured.strongPixels, sampledPixels: measured.sampledPixels,
+    printColour, outputPage,
+  };
+}
+
+function pageResultFromRaster(page, outputPage, widthMilli, heightMilli, raster, request, colourPages) {
+  return pageResult(page, outputPage, widthMilli, heightMilli, measureRaster(raster, widthMilli, heightMilli, request), request, colourPages);
+}
+
+/** The printed pages of a PDF with their validated geometry, in output order. */
+function documentPageSpecs(total, boxes, request) {
+  const numbers = selectedPageNumbers(total, request.express.pageRange);
+  const colourPages = new Set(request.express.colourMode === 'choose' && request.express.colourPages
+    ? selectedPageNumbers(total, request.express.colourPages) : []);
+  if ([...colourPages].some(page => !numbers.includes(page))) fail('colour_page_selection_invalid');
+  const specs = numbers.map((page, idx) => {
+    const box = boxes.get(page);
+    if (!box) fail('colour_page_size_unknown');
+    const geom = validatePdfPageGeometry(box.widthMilli, box.heightMilli, request);
+    return { page, outputPage: idx + 1, widthMilli: box.widthMilli, heightMilli: box.heightMilli, ...geom };
+  });
+  return { numbers, colourPages, specs };
 }
 
 /**
@@ -98,6 +127,23 @@ export async function measureExpressPrint(source, file, request) {
       }
     }
   }
+  // Pages already read at this placement (the upload-time head start, an
+  // earlier preview, or the same bytes uploaded before) are never read again:
+  // the stored numbers are the ones this exact read produced.
+  const geometryKey = pdf ? measureGeometryKey(request) : null;
+  if (pdf) {
+    const known = knownPageMeasures(file, geometryKey);
+    if (known) {
+      const { colourPages, specs } = documentPageSpecs(known.total, known.boxes, request);
+      if (!specs.every(spec => spec.planCanvas != null) && specs.every(spec => known.measured.has(spec.page))) {
+        return {
+          pages: specs.map(spec => pageResult(spec.page, spec.outputPage, spec.widthMilli, spec.heightMilli,
+            known.measured.get(spec.page), request, colourPages)),
+          read: 0, reused: specs.length,
+        };
+      }
+    }
+  }
   if (!source) {
     const err = Object.assign(new Error('cache_miss'), { code: 'colour_cache_miss' });
     throw err;
@@ -112,16 +158,7 @@ export async function measureExpressPrint(source, file, request) {
     await fs.link(source, input).catch(() => fs.copyFile(source, input));
     if (pdf) {
       const { total, boxes } = await inspectPdfBoxes(input, directory);
-      const numbers = selectedPageNumbers(total, request.express.pageRange);
-      const colourPages = new Set(request.express.colourMode === 'choose' && request.express.colourPages
-        ? selectedPageNumbers(total, request.express.colourPages) : []);
-      if ([...colourPages].some(page => !numbers.includes(page))) fail('colour_page_selection_invalid');
-      const specs = numbers.map((page, idx) => {
-        const box = boxes.get(page);
-        if (!box) fail('colour_page_size_unknown');
-        const geom = validatePdfPageGeometry(box.widthMilli, box.heightMilli, request);
-        return { page, outputPage: idx + 1, widthMilli: box.widthMilli, heightMilli: box.heightMilli, ...geom };
-      });
+      const { numbers, colourPages, specs } = documentPageSpecs(total, boxes, request);
       if (specs.every(spec => spec.planCanvas != null)) {
         const keepRasters = numbers.length === total && estimateRasters1200Bytes(numbers, boxes) <= MAX_CACHE_BYTES;
         const { results, retained } = await processPdfRasters1200(
@@ -135,60 +172,77 @@ export async function measureExpressPrint(source, file, request) {
       // Measure document pages on their exact 300-DPI placement raster using
       // chunked streaming pdftoppm frames: fewer spawns, parallel across workers,
       // and at most 1 raster buffer per worker (so 200-page RSS stays bounded, B1+B4).
-      const concurrency = specs.length > 12 ? Math.min(2, RENDER_CONCURRENCY) : RENDER_CONCURRENCY;
-      const runs = [];
-      for (const spec of specs) {
-        const last = runs[runs.length - 1];
-        if (last && !spec.planCanvas && !last[0].planCanvas
-          && spec.page === last[last.length - 1].page + 1
-          && spec.dpi === last[0].dpi) {
-          last.push(spec);
-        } else {
-          runs.push([spec]);
+      // Only pages not measured before at this placement are read.
+      const known = knownPageMeasures(file, geometryKey);
+      const measuredByPage = new Map();
+      if (known && known.total === total) {
+        for (const spec of specs) {
+          const row = known.measured.get(spec.page);
+          if (row) measuredByPage.set(spec.page, row);
         }
       }
-      const maxChunk = specs.length > 12 ? 6 : Math.max(1, Math.min(6, Math.ceil(specs.length / concurrency)));
-      const chunks = [];
-      for (const runSpecs of runs) {
-        for (let at = 0; at < runSpecs.length; at += maxChunk) {
-          chunks.push(runSpecs.slice(at, at + maxChunk));
+      const todo = specs.filter(spec => !measuredByPage.has(spec.page));
+      const fresh = new Map();
+      if (todo.length) {
+        const concurrency = todo.length > 12 ? Math.min(2, RENDER_CONCURRENCY) : RENDER_CONCURRENCY;
+        const runs = [];
+        for (const spec of todo) {
+          const last = runs[runs.length - 1];
+          if (last && !spec.planCanvas && !last[0].planCanvas
+            && spec.page === last[last.length - 1].page + 1
+            && spec.dpi === last[0].dpi) {
+            last.push(spec);
+          } else {
+            runs.push([spec]);
+          }
         }
-      }
-      const workerCount = Math.min(concurrency, chunks.length);
-      const maxExpectedRaster = Math.min(MAX_RASTER, specs.reduce((max, s) =>
-        Math.max(max, s.planCanvas ? MEASURE_MAX_OUTPUT : Math.min(MAX_RASTER, s.width * s.height * 3 + 128)), 0));
-      const scratches = Array.from({ length: workerCount }, () => Buffer.allocUnsafe(maxExpectedRaster));
-      const pages = new Array(specs.length);
-      await mapBounded(chunks, concurrency, async (chunkSpecs, _idx, workerId) => {
-        checkTime();
-        const first = chunkSpecs[0], last = chunkSpecs[chunkSpecs.length - 1];
-        if (first.planCanvas) {
-          const ppm = await runColourStdout('pdftoppm',
-            ['-f', String(first.page), '-l', String(first.page), '-singlefile', '-cropbox', '-scale-to', '1200', input],
-            directory, { maxOutput: MEASURE_MAX_OUTPUT, scratch: scratches[workerId] });
-          const raster = readPpm(ppm, 1200);
-          pages[first.outputPage - 1] = pageResultFromRaster(first.page, first.outputPage, first.widthMilli, first.heightMilli, raster, request, colourPages);
-          return;
+        const maxChunk = todo.length > 12 ? 6 : Math.max(1, Math.min(6, Math.ceil(todo.length / concurrency)));
+        const chunks = [];
+        for (const runSpecs of runs) {
+          for (let at = 0; at < runSpecs.length; at += maxChunk) {
+            chunks.push(runSpecs.slice(at, at + maxChunk));
+          }
         }
-        await streamPpmFrames(
-          'pdftoppm',
-          ['-f', String(first.page), '-l', String(last.page), '-cropbox', '-r', String(first.dpi), input],
-          directory,
-          {
-            expectedCount: chunkSpecs.length,
-            maxDimension: MAX_RASTER_SIDE,
-            maxFrameBytes: MAX_RASTER,
-            scratch: scratches[workerId],
-            onFrame: (frameIdx, raster) => {
-              const spec = chunkSpecs[frameIdx];
-              pages[spec.outputPage - 1] = pageResultFromRaster(
-                spec.page, spec.outputPage, spec.widthMilli, spec.heightMilli, raster, request, colourPages,
-              );
+        const workerCount = Math.min(concurrency, chunks.length);
+        const maxExpectedRaster = Math.min(MAX_RASTER, todo.reduce((max, s) =>
+          Math.max(max, s.planCanvas ? MEASURE_MAX_OUTPUT : Math.min(MAX_RASTER, s.width * s.height * 3 + 128)), 0));
+        const scratches = Array.from({ length: workerCount }, () => Buffer.allocUnsafe(maxExpectedRaster));
+        await mapBounded(chunks, concurrency, async (chunkSpecs, _idx, workerId) => {
+          checkTime();
+          const first = chunkSpecs[0], last = chunkSpecs[chunkSpecs.length - 1];
+          if (first.planCanvas) {
+            const ppm = await runColourStdout('pdftoppm',
+              ['-f', String(first.page), '-l', String(first.page), '-singlefile', '-cropbox', '-scale-to', '1200', input],
+              directory, { maxOutput: MEASURE_MAX_OUTPUT, scratch: scratches[workerId] });
+            const raster = readPpm(ppm, 1200);
+            fresh.set(first.page, measureRaster(raster, first.widthMilli, first.heightMilli, request));
+            return;
+          }
+          await streamPpmFrames(
+            'pdftoppm',
+            ['-f', String(first.page), '-l', String(last.page), '-cropbox', '-r', String(first.dpi), input],
+            directory,
+            {
+              expectedCount: chunkSpecs.length,
+              maxDimension: MAX_RASTER_SIDE,
+              maxFrameBytes: MAX_RASTER,
+              scratch: scratches[workerId],
+              onFrame: (frameIdx, raster) => {
+                const spec = chunkSpecs[frameIdx];
+                fresh.set(spec.page, measureRaster(raster, spec.widthMilli, spec.heightMilli, request));
+              },
             },
-          },
-        );
-      });
-      return { pages };
+          );
+        });
+        // Remember only after every read of this job succeeded: a failed or
+        // cut-short job leaves nothing behind.
+        rememberPageMeasures(file, { total, boxes }, geometryKey, fresh);
+      }
+      return {
+        pages: specs.map(spec => pageResult(spec.page, spec.outputPage, spec.widthMilli, spec.heightMilli,
+          measuredByPage.get(spec.page) || fresh.get(spec.page), request, colourPages)),
+        read: todo.length, reused: specs.length - todo.length,
+      };
     }
     const coder = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' }[file.detectedContentType];
     if (!coder) fail('colour_file_unsupported');

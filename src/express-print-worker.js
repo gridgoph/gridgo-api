@@ -67,7 +67,7 @@ function createWorkerSlot() {
       } else if (!Array.isArray(result.pages)) {
         job.reject(Object.assign(new Error('colour_print_worker_failed'), { code: 'colour_print_worker_failed', status: 422 }));
       } else {
-        job.resolve(job.mode === 'colour' ? result.pages : { pages: result.pages });
+        job.resolve(job.mode === 'colour' ? result.pages : { pages: result.pages, read: result.read ?? null, reused: result.reused ?? null });
       }
       pump();
     });
@@ -102,16 +102,20 @@ function createWorkerSlot() {
     });
   }
 
-  return function run(mode, source, file, request, { measuredPages = null } = {}) {
+  return function run(mode, source, file, request, { measuredPages = null, background = false } = {}) {
     return new Promise((resolve, reject) => {
-      queue.push({
+      const job = {
         id: nextId++,
         mode,
         source,
+        background,
         file: {
           fileId: file.fileId,
           objectKey: file.objectKey,
           size: file.size,
+          // Names the uploaded bytes for the per-page measurement store.
+          ownerId: file.ownerId ?? null,
+          contentSha256: file.contentSha256 ?? null,
           detectedContentType: file.detectedContentType,
           detected: file.detected ? { widthMilli: file.detected.widthMilli, heightMilli: file.detected.heightMilli } : null,
         },
@@ -119,7 +123,12 @@ function createWorkerSlot() {
         measuredPages,
         resolve,
         reject,
-      });
+      };
+      // A client waiting on a preview never queues behind a head-start read:
+      // background jobs wait for every interactive job already queued.
+      const firstBackground = background ? -1 : queue.findIndex(row => row.background);
+      if (firstBackground === -1) queue.push(job);
+      else queue.splice(firstBackground, 0, job);
       pump();
     });
   };
@@ -142,4 +151,26 @@ export function measureExpressPrintInWorker(source, file, request) {
 
 export function renderColourAnalysisInWorker(source, file, request) {
   return runFast('colour', source, file, request);
+}
+
+/** Pages one head-start job reads before it yields the worker to waiting previews. */
+export const PREWARM_SLICE_PAGES = 8;
+
+/**
+ * Upload-time head start: reads the pages of a document at the placement its
+ * first preview will ask for and leaves the numbers in the measuring worker's
+ * per-page store. It writes nothing to PostgreSQL or storage and shares the
+ * measuring worker, so it adds no parallel page readers and no memory beyond
+ * one Stage-1 measurement. It runs in slices behind interactive previews.
+ */
+export async function prewarmExpressMeasureInWorker(source, file, request, pageCount) {
+  if (!Number.isSafeInteger(pageCount) || pageCount < 1) return 0;
+  let measured = 0;
+  for (let from = 1; from <= pageCount; from += PREWARM_SLICE_PAGES) {
+    const to = Math.min(pageCount, from + PREWARM_SLICE_PAGES - 1);
+    const slice = { ...request, express: { ...request.express, pageRange: from === to ? String(from) : `${from}-${to}` } };
+    const result = await runFast('measure', source, file, slice, { background: true });
+    measured += result.pages.length;
+  }
+  return measured;
 }

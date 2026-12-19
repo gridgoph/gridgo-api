@@ -45,7 +45,7 @@ async function downloadSourceToTemp(storage, file, directory) {
 export function createColourWorker({
   database, load, loadSource, loadForSave, save, storage,
   render = renderColourAnalysis, renderExpress = renderExpressPrintInWorker,
-  measureExpress = null, onProductionPending = null, saveDirect = null,
+  measureExpress = null, onProductionPending = null, saveDirect = null, onJobSettled = null, onMeasured = null,
   now = () => new Date().toISOString(), id = () => crypto.randomUUID(), maxJobs = COLOUR_DRAIN_MAX_JOBS,
 }) {
   let running = null, wake = false, expressStreak = 0;
@@ -54,6 +54,7 @@ export function createColourWorker({
     let done = false;
     let pendingOutputFileId = null;
     let nextFileId = null;
+    let settledFileId = null;
     const expressFirst = expressStreak < COLOUR_EXPRESS_STREAK;
     await database.transaction(async () => {
       if (!(await database.query("SELECT pg_try_advisory_xact_lock(hashtext('gridgo-colour-renderer')) AS locked")).rows[0].locked) return;
@@ -73,12 +74,19 @@ export function createColourWorker({
       if (!job) return;
       const twoStage = Boolean(job.request.express && measureExpress);
       let pages, errorCode, production;
+      const measureStarted = performance.now();
+      // How a Stage-1 measurement was served: pages read now and pages reused.
+      const noteMeasured = measured => {
+        if (!onMeasured || measured?.read == null) return;
+        try { onMeasured({ pages: measured.pages.length, read: measured.read, reused: measured.reused, ms: Math.round(performance.now() - measureStarted) }); } catch {}
+      };
       try {
         if (twoStage && file.detectedContentType === 'application/pdf') {
           if (file.size > COLOUR_MAX_SOURCE) throw Object.assign(new Error(), { code: 'colour_source_too_large' });
           try {
             const measured = await measureExpress(null, file, job.request);
             pages = measured.pages;
+            noteMeasured(measured);
           } catch (cacheErr) {
             if (cacheErr?.code !== 'colour_cache_miss') throw cacheErr;
           }
@@ -90,6 +98,7 @@ export function createColourWorker({
             if (twoStage) {
               const measured = await measureExpress(input, file, job.request);
               pages = measured.pages;
+              noteMeasured(measured);
             } else if (job.request.express) {
               production = await renderExpress(input, file, job.request);
               pages = production.pages;
@@ -104,6 +113,7 @@ export function createColourWorker({
         errorCode = /^colour_[a-z_]+$/.test(error.code || '') ? error.code : 'colour_detection_failed';
       }
       done = true;
+      settledFileId = file.fileId;
       expressStreak = job.request.express ? expressStreak + 1 : 0;
       await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
       if (saveDirect && (twoStage || !job.request.express)) {
@@ -182,6 +192,10 @@ export function createColourWorker({
       }
       await save(latest);
     }, { lockKey: 'gridgo-colour-drain' });
+    // After the commit: a preview request waiting on this file reads it again.
+    if (settledFileId && onJobSettled) {
+      try { onJobSettled(settledFileId); } catch {}
+    }
     if (pendingOutputFileId && onProductionPending) {
       try { onProductionPending(pendingOutputFileId); } catch {}
     }
