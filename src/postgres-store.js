@@ -2941,7 +2941,13 @@ export async function finishExpressOutputUpload(database, {
     const nextData = structuredClone(srcRow.data || {});
     const job = nextData.colourAnalyses?.find(row => row.key === analysisKey && row.outputFileId === outputFileId);
     if (job) {
-      Object.assign(job, { status: 'failed', error: errorCode || 'colour_detection_failed', outputFileId: null, completedAt });
+      Object.assign(job, {
+        status: 'failed',
+        error: errorCode || 'colour_detection_failed',
+        outputFileId: null,
+        completedAt,
+        stage2FailureUnseen: true,
+      });
       await database.query(`UPDATE files SET data = $2 WHERE file_id = $1`, [sourceFileId, nextData]);
     }
   }

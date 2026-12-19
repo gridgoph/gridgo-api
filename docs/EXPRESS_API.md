@@ -1968,6 +1968,12 @@ At most 32 immutable analysis/render variants are retained per upload.
 Pending preparation returns `409 express_preview_pending` from draft/map quoting;
 clients poll preview before choosing a shop. On render failure, unsupported input
 or exhausted variant capacity, preview exposes an explicit original-file fallback.
+If deferred production-PDF materialization fails permanently after measurement
+already reported `ready` (for example, an encoded output exceeding 64 MiB),
+non-quote writes return `409 express_preview_required` so the client re-polls
+preview and displays the fallback notice before sending. Transient storage or
+download errors during materialization leave the output pending for retry rather
+than failing the analysis.
 A draft can proceed using one whole-file colour mode: B&W for All B&W, colour for
 Auto/Choose, or the selected plan ink. It retains the selected page range and
 charges the shop's whole-file B&W/Full or plan rate for every selected page.

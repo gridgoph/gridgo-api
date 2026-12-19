@@ -10008,7 +10008,7 @@ function dispatchDomainMutation(req, res, pathname) {
           }
         } else {
           const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
-          if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId);
+          if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
         }
         if (/^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)
           && (body?.artworkLinks?.length || pathname.endsWith('/checkout'))) {
@@ -10019,7 +10019,7 @@ function dispatchDomainMutation(req, res, pathname) {
       }
       if (req.method === 'POST' && /^\/supplier\/(?:one-)?order-flow\/requests\/[^/]+\/(?:reply|offer-preview)$/.test(pathname)) {
         const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
-        if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId);
+        if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
       }
       if (isArtworkCheckout(req.method, pathname)) {
         const cartId = (() => { try { return decodeURIComponent(pathname.split("/")[3] || ""); } catch { return ""; } })();

@@ -236,9 +236,9 @@ function submit(ctx) {
   }
   if (!ctx.one && !admin && body.target !== 'shop') fail('invalid_target', 400);
   if (admin !== job.limit.isBigOrder) fail('order_flow_target_changed');
-  if (admin) prepareFlowPreview(store, job);
+  if (admin) prepareFlowPreview(store, job, { acknowledgeFallback: false });
   const excluded = ctx.one && previousShops(ctx);
-  const map = ctx.one && printerMap(store, job, body, id, excluded);
+  const map = ctx.one && printerMap(store, job, body, id, excluded, { allowPendingOutput: false });
   const selected = map && map.candidates.get(body.supplierId);
   if (ctx.one && (!selected || selected.card.selectionToken !== body.selectionToken)) fail('order_flow_changed');
   const proposal = ctx.one ? map.date : date(body.date, at);

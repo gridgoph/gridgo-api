@@ -30,14 +30,16 @@ import { previewPdf, planPdf } from './helpers/preview-fixtures.mjs';
 const skip = !process.env.DATABASE_URL;
 const location = { lat: 7.06, lng: 125.6 };
 
-function memoryStorageServer(objects) {
+function memoryStorageServer(objects, { onPut = null } = {}) {
   return (req, res) => {
     const key = decodeURIComponent((req.url || '/').split('?')[0].replace(/^\/[^/]+\//, ''));
     if (req.method === 'PUT') {
       const chunks = [];
       req.on('data', chunk => chunks.push(chunk));
       req.on('end', () => {
-        objects.set(key, Buffer.concat(chunks));
+        const body = Buffer.concat(chunks);
+        if (onPut && onPut(key, body, res) === false) return;
+        objects.set(key, body);
         res.writeHead(200, { ETag: '"etag"' });
         res.end();
       });
@@ -674,4 +676,335 @@ test('B5: concurrent Stage-2 materializations never hold DB connections or block
   const { rows } = await db.query('SELECT file_id, state, size_bytes FROM files WHERE file_id = ANY($1::text[])', [outputIds]);
   assert.equal(rows.length, 6);
   assert.ok(rows.every(r => r.state === 'ready' && r.size_bytes > 0), 'all 6 outputs materialized cleanly');
+});
+
+/**
+ * Builds a small valid multi-page A4 PDF (~6.1 MiB source) reusing one
+ * 1200x1700 pseudo-random RGB Image XObject across `pages` pages.
+ * Stage 1 measures all pages cleanly, while Stage 2 300-DPI zlib encoding
+ * exceeds the 64 MiB output cap and fails with `colour_output_too_large`.
+ */
+function oversizeStage2NoisePdf(pages = 16) {
+  const imgW = 1200, imgH = 1700;
+  // Deterministic PRNG bytes (fast, incompressible) so tests are reproducible.
+  const imgBytes = Buffer.allocUnsafe(imgW * imgH * 3);
+  let state = 0x9e3779b9;
+  for (let i = 0; i < imgBytes.length; i += 4) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    const rem = imgBytes.length - i;
+    if (rem >= 4) imgBytes.writeUInt32LE(state >>> 0, i);
+    else for (let j = 0; j < rem; j++) imgBytes[i + j] = (state >>> (j * 8)) & 0xff;
+  }
+  const contentStream = Buffer.from('q 595.28 0 0 841.89 0 0 cm /Im0 Do Q\n', 'ascii');
+  const objects = [];
+  // 1: Catalog, 2: Pages, 3: Image XObject, 4: Content stream, 5..4+pages: Page objects
+  const pageRefs = Array.from({ length: pages }, (_, i) => `${5 + i} 0 R`).join(' ');
+  objects.push(Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'ascii'));
+  objects.push(Buffer.from(`<< /Type /Pages /Kids [${pageRefs}] /Count ${pages} >>`, 'ascii'));
+  objects.push(Buffer.concat([
+    Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${imgBytes.length} >>\nstream\n`, 'ascii'),
+    imgBytes,
+    Buffer.from('\nendstream', 'ascii'),
+  ]));
+  objects.push(Buffer.concat([
+    Buffer.from(`<< /Length ${contentStream.length} >>\nstream\n`, 'ascii'),
+    contentStream,
+    Buffer.from('\nendstream', 'ascii'),
+  ]));
+  for (let i = 0; i < pages; i++) {
+    objects.push(Buffer.from(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 3 0 R >> >> /Contents 4 0 R >>`,
+      'ascii',
+    ));
+  }
+  const parts = [Buffer.from('%PDF-1.4\n%\xff\xff\xff\xff\n', 'latin1')];
+  const offsets = [0];
+  let pos = parts[0].length;
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pos);
+    const hdr = Buffer.from(`${i + 1} 0 obj\n`, 'ascii');
+    const ftr = Buffer.from('\nendobj\n', 'ascii');
+    parts.push(hdr, objects[i], ftr);
+    pos += hdr.length + objects[i].length + ftr.length;
+  }
+  const xrefPos = pos;
+  const xref = [`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`];
+  for (let i = 1; i <= objects.length; i++) xref.push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  xref.push(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`);
+  parts.push(Buffer.from(xref.join(''), 'ascii'));
+  return Buffer.concat(parts);
+}
+
+test('N1: One order flow /shops and /calendar price shops and dates while Stage 2 is pending_upload, and /requests materializes Stage 2', { skip }, async t => {
+  const db = createDatabase(process.env);
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  Object.assign(store, {
+    orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [],
+    acceptedFileFormats: defaultAcceptedFileFormats(),
+    productTemplates: defaultProductTemplates(),
+    addProductsServices: defaultAddProductsServices(),
+  });
+  seedMixedMarketplace(store);
+  for (const c of store.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  Object.assign(store.settings, {
+    serviceFeeSchedule: DEFAULT_SERVICE_FEE_SCHEDULE,
+    addProducts: { enabled: true, autoApprove: true },
+    hubPickupEnabled: true,
+    oneOrderFlow: { enabled: true },
+    bigOrders: { enabled: true },
+  });
+
+  const docBytes = previewPdf();
+  const objects = new Map([['private/one_flow_stage2.pdf', docBytes]]);
+  store.files.push({
+    fileId: 'file_one_flow', ownerId: 'client', purpose: 'artwork', state: 'ready',
+    objectKey: 'private/one_flow_stage2.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+    originalFilename: 'one_flow.pdf', size: docBytes.length, createdAt: AT, readyAt: AT,
+    detected: { pageCount: 2 }, artworkCheck: { status: 'passed' }, references: [],
+  });
+  await db.transaction(() => saveStore(db, store));
+
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+
+  const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
+    addProductsServiceId: 'ap_document_printing',
+    readyTime: 60,
+    prices: [
+      { optionKey: 'bw.a4', priceMinor: 200 },
+      { optionKey: 'light.a4', priceMinor: 400 },
+      { optionKey: 'full.a4', priceMinor: 600 },
+    ],
+  });
+  assert.equal(tbl.status, 201, JSON.stringify(tbl.body));
+
+  // Queue and run Stage 1 ONLY so the Express output stays in state='pending_upload'.
+  const flowSpec = { fileId: 'file_one_flow', copies: 1, colour: 'colour', colourMode: 'auto', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  const preStage1 = await loadStore(db);
+  const { key: flowKey } = ensureExpressPreview(preStage1, preStage1.files.find(f => f.fileId === 'file_one_flow'), flowSpec, 'documents', AT);
+  await db.transaction(() => saveStore(db, preStage1));
+
+  const stage1Worker = createColourWorker({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file),
+    saveDirect: saveColourAnalysisDirect,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    measureExpress: measureExpressPrint, renderExpress: renderExpressPrint, now: () => AT, id,
+  });
+  await stage1Worker();
+
+  const afterStage1 = await loadStore(db);
+  const outId = afterStage1.files.find(f => f.fileId === 'file_one_flow').colourAnalyses.find(a => a.key === flowKey).outputFileId;
+  assert.equal(afterStage1.files.find(f => f.fileId === outId).state, 'pending_upload');
+
+  const jobBase = {
+    serviceId: 'ap_document_printing',
+    quantity: 1,
+    specs: { box: 'light.a4', sides: 'one', layout: 'fit_to_paper' },
+    fileIds: ['file_one_flow'],
+    artworkLinks: [],
+  };
+
+  // 1. POST /me/one-order-flow/shops during Stage 2 must price shop_open_1 (never specs_unavailable).
+  const mapRes = await api('client', 'POST', '/me/one-order-flow/shops', { ...jobBase, mode: 'now', origin: location });
+  assert.equal(mapRes.status, 200, JSON.stringify(mapRes.body));
+  const shopCard = mapRes.body.shops?.find(s => s.supplierId === 'shop_open_1');
+  assert.ok(shopCard, `shop_open_1 missing from map: ${JSON.stringify(mapRes.body)}`);
+  assert.equal(shopCard.selectable, true, `shop_open_1 must be selectable during Stage 2: ${JSON.stringify(shopCard)}`);
+  assert.equal(shopCard.unavailabilityReason, null);
+  assert.ok(shopCard.price?.totalMinor > 0, `shop_open_1 must have a price: ${JSON.stringify(shopCard)}`);
+  assert.ok(shopCard.selectionToken, 'selectionToken must be returned');
+  assert.equal(mapRes.body.pick?.supplierId, 'shop_open_1', 'map pick must select shop_open_1 during Stage 2');
+  assert.ok(mapRes.body.earliestDay, 'map earliestDay must not be null during Stage 2');
+
+  // 2. POST /me/one-order-flow/calendar during Stage 2 must return real dates and prices.
+  const calRes = await api('client', 'POST', '/me/one-order-flow/calendar', { ...jobBase, days: 7 });
+  assert.equal(calRes.status, 200, JSON.stringify(calRes.body));
+  assert.ok(calRes.body.earliestDay, `calendar earliestDay must not be null: ${JSON.stringify(calRes.body)}`);
+  assert.equal(calRes.body.expressAvailable, true, 'calendar expressAvailable must be true during Stage 2');
+  assert.ok(calRes.body.days?.some(d => d.status === 'secured' && d.priceMinor > 0), `calendar must have priced days: ${JSON.stringify(calRes.body.days)}`);
+
+  // Both read-only routes must leave Stage 2 pending_upload.
+  assert.equal((await db.query('SELECT state FROM files WHERE file_id = $1', [outId])).rows[0].state, 'pending_upload');
+
+  // 3. POST /me/one-order-flow/requests materializes Stage 2 and creates the request.
+  const reqRes = await api('client', 'POST', '/me/one-order-flow/requests', {
+    ...jobBase, mode: 'now', origin: location, supplierId: 'shop_open_1', selectionToken: shopCard.selectionToken,
+  });
+  assert.equal(reqRes.status, 201, JSON.stringify(reqRes.body));
+  const outRow = (await db.query('SELECT state, size_bytes FROM files WHERE file_id = $1', [outId])).rows[0];
+  assert.equal(outRow.state, 'ready', 'One order flow request must materialize Stage 2');
+  assert.ok(outRow.size_bytes > 0);
+});
+
+test('N2a: Stage-2 > 64 MiB failure after Stage-1 ready returns 409 express_preview_required instead of a silent 201 fallback draft until preview is re-polled', { skip }, async t => {
+  const db = createDatabase(process.env);
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  seedMixedMarketplace(store);
+  const noisePdf = oversizeStage2NoisePdf(16);
+  const objects = new Map([['private/noise_oversize.pdf', noisePdf]]);
+  store.files.push({
+    fileId: 'file_noise_big', ownerId: 'client', purpose: 'artwork', state: 'ready',
+    objectKey: 'private/noise_oversize.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+    originalFilename: 'noise_oversize.pdf', size: noisePdf.length, createdAt: AT, readyAt: AT,
+    detected: { pageCount: 16 }, artworkCheck: { status: 'passed' }, references: [],
+  });
+  await db.transaction(() => saveStore(db, store));
+
+  const spec = { fileId: 'file_noise_big', copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+
+  // Queue and run Stage 1 ONLY so the analysis is 'ready' and output is 'pending_upload'.
+  const preStage1 = await loadStore(db);
+  const { key: previewKey } = ensureExpressPreview(preStage1, preStage1.files.find(f => f.fileId === 'file_noise_big'), spec, 'documents', AT);
+  await db.transaction(() => saveStore(db, preStage1));
+
+  const stage1Worker = createColourWorker({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file),
+    saveDirect: saveColourAnalysisDirect,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    measureExpress: measureExpressPrint, renderExpress: renderExpressPrint, now: () => AT, id,
+  });
+  await stage1Worker();
+
+  const afterStage1 = await loadStore(db);
+  const analysis1 = afterStage1.files.find(f => f.fileId === 'file_noise_big').colourAnalyses.find(a => a.key === previewKey);
+  assert.equal(analysis1.status, 'ready');
+  const outId = analysis1.outputFileId;
+  assert.equal(afterStage1.files.find(f => f.fileId === outId).state, 'pending_upload');
+
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+
+  // 1. Draft while Stage 2 is pending_upload triggers on-demand Stage 2 -> fails with > 64 MiB -> MUST return 409 (never 201 fallback).
+  const draft1 = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', acceptFirst: true,
+    files: [{ ...spec, previewKey }],
+  });
+  assert.equal(draft1.status, 409, `Expected 409 on Stage-2 oversize failure, got ${draft1.status}: ${JSON.stringify(draft1.body)}`);
+  assert.equal(draft1.body.error, 'express_preview_required');
+
+  const outRow = (await db.query('SELECT state FROM files WHERE file_id = $1', [outId])).rows[0];
+  assert.equal(outRow.state, 'deleted', 'failed Stage-2 output must be marked deleted');
+
+  // 2. A second draft attempt BEFORE re-polling preview (background-failed race) MUST ALSO return 409.
+  const draft2 = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', acceptFirst: true,
+    files: [{ ...spec, previewKey }],
+  });
+  assert.equal(draft2.status, 409, `Expected 409 before preview refresh, got ${draft2.status}: ${JSON.stringify(draft2.body)}`);
+  assert.equal(draft2.body.error, 'express_preview_required');
+
+  // 3. Re-poll POST /express/preview -> exposes the failed status and fallback notice to the client.
+  const prev = await api('client', 'POST', '/express/preview', { productType: 'documents', files: [spec] });
+  assert.equal(prev.status, 200, JSON.stringify(prev.body));
+  assert.equal(prev.body.files[0].status, 'failed');
+  assert.equal(prev.body.files[0].fallback?.originalFile, true);
+  assert.equal(prev.body.files[0].fallback?.reason, 'colour_output_too_large');
+
+  // 4. After the client has seen the fallback preview, an explicit fallback draft succeeds with renderStatus='fallback'.
+  const draft3 = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', acceptFirst: true,
+    files: [{ ...spec, previewKey }],
+  });
+  assert.equal(draft3.status, 201, JSON.stringify(draft3.body));
+  assert.equal(draft3.body.printPreview?.[0]?.renderStatus, 'fallback');
+  assert.equal(draft3.body.printPreview?.[0]?.fallback?.reason, 'colour_output_too_large');
+});
+
+test('N2b: transient storage PUT error during Stage 2 returns 409 and leaves output pending_upload so retry succeeds', { skip }, async t => {
+  const db = createDatabase(process.env);
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  seedMixedMarketplace(store);
+  const docBytes = previewPdf();
+  const objects = new Map([['private/put_retry.pdf', docBytes]]);
+  store.files.push({
+    fileId: 'file_put_retry', ownerId: 'client', purpose: 'artwork', state: 'ready',
+    objectKey: 'private/put_retry.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+    originalFilename: 'put_retry.pdf', size: docBytes.length, createdAt: AT, readyAt: AT,
+    detected: { pageCount: 2 }, artworkCheck: { status: 'passed' }, references: [],
+  });
+  await db.transaction(() => saveStore(db, store));
+
+  const spec = { fileId: 'file_put_retry', copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+
+  // Queue and run Stage 1 ONLY so the output sits in state='pending_upload'.
+  const preStage1 = await loadStore(db);
+  const { key: previewKey } = ensureExpressPreview(preStage1, preStage1.files.find(f => f.fileId === 'file_put_retry'), spec, 'documents', AT);
+  await db.transaction(() => saveStore(db, preStage1));
+
+  const stage1Worker = createColourWorker({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file),
+    saveDirect: saveColourAnalysisDirect,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    measureExpress: measureExpressPrint, renderExpress: renderExpressPrint, now: () => AT, id,
+  });
+  await stage1Worker();
+
+  const afterStage1 = await loadStore(db);
+  const outId = afterStage1.files.find(f => f.fileId === 'file_put_retry').colourAnalyses.find(a => a.key === previewKey).outputFileId;
+  assert.equal(afterStage1.files.find(f => f.fileId === outId).state, 'pending_upload');
+
+  let failExpressPut = true;
+  let failedPutCount = 0;
+  const api = await apiForTest(t, domainClockEnv(AT), {
+    storageHandler: memoryStorageServer(objects, {
+      onPut(key, _body, res) {
+        if (failExpressPut && key.startsWith('artwork/express/')) {
+          failedPutCount++;
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('simulated transient storage outage');
+          return false;
+        }
+        return true;
+      },
+    }),
+  });
+
+  // 1. Draft while storage PUT is returning 500 -> MUST return 409 (never 201 fallback),
+  //    output MUST stay pending_upload, and analysis MUST stay ready.
+  const draftFail = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', acceptFirst: true,
+    files: [{ ...spec, previewKey }],
+  });
+  assert.equal(draftFail.status, 409, `Expected 409 on transient storage PUT failure, got ${draftFail.status}: ${JSON.stringify(draftFail.body)}`);
+  assert.equal(draftFail.body.error, 'express_preview_required');
+  assert.ok(failedPutCount >= 1, 'storage PUT must have been attempted and failed');
+
+  const outAfterFail = (await db.query('SELECT state FROM files WHERE file_id = $1', [outId])).rows[0];
+  assert.equal(outAfterFail.state, 'pending_upload', 'transient PUT error must leave output pending_upload');
+  const srcAfterFail = (await db.query('SELECT data FROM files WHERE file_id = $1', ['file_put_retry'])).rows[0].data;
+  assert.equal(srcAfterFail.colourAnalyses.find(a => a.key === previewKey).status, 'ready', 'transient PUT error must NOT mark analysis failed');
+
+  // 2. Storage recovers -> retry POST /express/drafts -> succeeds with 201 and ready 300-DPI PDF!
+  failExpressPut = false;
+  const draftOk = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', acceptFirst: true,
+    files: [{ ...spec, previewKey }],
+  });
+  assert.equal(draftOk.status, 201, JSON.stringify(draftOk.body));
+  assert.equal(draftOk.body.printPreview?.[0]?.renderStatus, 'ready');
+  const outAfterRetry = (await db.query('SELECT state, size_bytes, object_key FROM files WHERE file_id = $1', [outId])).rows[0];
+  assert.equal(outAfterRetry.state, 'ready', 'retry after storage recovery must materialize output to ready');
+  assert.ok(outAfterRetry.size_bytes > 0);
+  assert.equal(objects.get(outAfterRetry.object_key)?.subarray(0, 5).toString('ascii'), '%PDF-');
 });

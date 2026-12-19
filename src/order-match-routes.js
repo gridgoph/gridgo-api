@@ -2282,6 +2282,10 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       const file=fileFor(store,user,input.fileId,'artwork','fileId');
       const result=ensureExpressPreview(store,file,input,body.productType||'documents',now(),{retry:body.retry===true});
       mutated ||= result.queued;
+      if (result.analysis?.status === 'failed' && result.analysis.stage2FailureUnseen) {
+        delete result.analysis.stage2FailureUnseen;
+        mutated = true;
+      }
       const analysis=result.analysis||{status:'failed',error:'colour_analysis_limit'};
       const pageMix=analysis?.status==='ready'&&result.request.express.productType==='documents'
         ?priceExpressPages(analysis.pages,{...result.request.express,copies:1},{bw:0,light:0,full:0},result.request.express.lightMaxBps):null;

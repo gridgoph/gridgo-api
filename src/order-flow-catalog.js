@@ -172,7 +172,7 @@ function expressFiles(job, box) {
 
 // Plans and measured colour use the existing upload analysis worker. A pending
 // preview never falls back to a guessed rate or a different table box.
-export function prepareFlowPreview(store, ctx) {
+export function prepareFlowPreview(store, ctx, { acknowledgeFallback = true } = {}) {
   if (!ctx.print.express) return null;
   const box = ctx.listings.find(r => r.options.has(ctx.job.specs.box))?.item.templateData.expressBoxes?.[ctx.job.specs.box];
   if (!box || (!box.planType && !box.tiers.includes('light'))) return null;
@@ -180,6 +180,10 @@ export function prepareFlowPreview(store, ctx) {
   for (const input of expressFiles(ctx.job, box)) {
     const file = store.files.find(f => f.fileId === input.fileId);
     const preview = ensureExpressPreview(store, file, input, ctx.print.express, ctx.at);
+    if (acknowledgeFallback && preview.analysis?.status === 'failed' && preview.analysis.stage2FailureUnseen) {
+      delete preview.analysis.stage2FailureUnseen;
+      mutated = true;
+    }
     mutated ||= preview.queued;
     pending ||= preview.analysis?.status === 'pending';
   }

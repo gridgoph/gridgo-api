@@ -16,6 +16,9 @@ export function expressPreviewState(store,file,input,productType,{allowPendingOu
  validateExpressPageSelection(file,request.express);
  const analysis=file.colourAnalyses?.find(row=>row.key===key) || (file.colourAnalyses?.length>=32?{status:'failed',error:'colour_analysis_limit'}:null);
  if(!analysis||analysis.status==='pending')expressFail(409,'express_preview_pending');
+ if(!allowPendingOutput&&analysis.status==='failed'&&analysis.stage2FailureUnseen) {
+  expressFail(409,'express_preview_required','Print preparation changed. Refresh the preview and review the fallback before sending.');
+ }
  const output=store.files.find(f=>f.fileId===analysis.outputFileId&&(f.state==='ready'||allowPendingOutput&&f.state==='pending_upload')&&!f.deleteRequestedAt&&!f.deletedAt);
  const ready=analysis.status==='ready'&&output?.expressRendering?.key===key;
  if(analysis.status==='ready'&&!ready)expressFail(409,'express_preview_required');
