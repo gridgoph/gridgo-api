@@ -66,6 +66,7 @@ export function createExpressPreviewHold({
         set.add(wake);
       }
       timer = setTimeout(() => wake('timeout'), ms);
+      timer.unref?.();
       const scheduleProbe = () => {
         if (!stillPending || finished) return;
         probe = setTimeout(async () => {
@@ -74,6 +75,7 @@ export function createExpressPreviewHold({
           if (!pending) wake('probe');
           else scheduleProbe();
         }, probeMs);
+        probe.unref?.();
       };
       scheduleProbe();
       if (signal?.aborted) onAbort();
