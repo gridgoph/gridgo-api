@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import { measureExpressPrint, renderExpressPrint } from '../src/express-print-renderer.js';
 import { expressPrintRequest, priceExpressPages } from '../src/express-print.js';
 import { clearPageMeasures, measureGeometryKey, knownPageMeasures, rememberPageMeasures, pageMeasureCacheSize } from '../src/express-measure-cache.js';
@@ -291,4 +295,14 @@ test('a held preview request wakes on the worker, the backstop read, a disconnec
   assert.equal(createExpressPreviewHold({ env: { EXPRESS_PREVIEW_HOLD_MS: '99999' } }).holdMs, 6000);
   const budget = hold.budget();
   assert.ok(budget.remaining() > 300 && budget.remaining() <= 400);
+
+  // Even in an isolated process with no other ref'd handles, a held wait must
+  // resolve on its timeout rather than letting the event loop exit pending.
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', `
+    import { createExpressPreviewHold } from './src/express-preview-hold.js';
+    const hold = createExpressPreviewHold({ env: { EXPRESS_PREVIEW_HOLD_MS: '120', EXPRESS_PREVIEW_HOLD_PROBE_MS: '50' }, stillPending: async () => true });
+    const reason = await hold.wait(['file_a'], 120);
+    console.log(JSON.stringify({ reason, held: hold.held() }));
+  `], { cwd: process.cwd(), timeout: 10_000 });
+  assert.deepEqual(JSON.parse(stdout.trim()), { reason: 'timeout', held: 0 });
 });

@@ -62,95 +62,148 @@ export function runColourStdout(command,args,directory,{timeout=25000,maxOutput=
   });
 }
 
-export function streamPpmFrames(command, args, directory, {
-  expectedCount, maxDimension = 1200, maxFrameBytes = MAX_OUTPUT, timeout = 25000, scratch = null, onFrame,
+function createPpmFrameParser({ expectedCount, maxDimension = 1200, maxFrameBytes = MAX_OUTPUT, scratch = null, onFrame }) {
+  let invalid = false, frameCount = 0;
+  // Header state machine: reads "P6 <width> <height> 255<ws>" without allocating per frame.
+  let mode = 'header';
+  let headerTokens = [], tokenBuf = '', inComment = false, waitingLf = false;
+  let width = 0, height = 0, frameBytes = 0, pixelOffset = 0;
+  let frameBuf = scratch;
+
+  function feed(chunk, length = chunk.length) {
+    if (invalid) return false;
+    let i = 0;
+    while (i < length) {
+      if (mode === 'header') {
+        const byte = chunk[i++];
+        if (waitingLf) {
+          waitingLf = false;
+          if (byte === 10) { mode = 'pixels'; continue; }
+          // Previous byte was CR not followed by LF: this byte is pixel 0!
+          i--;
+          mode = 'pixels';
+          continue;
+        }
+        if (inComment) {
+          if (byte === 10) inComment = false;
+          continue;
+        }
+        if (byte === 35 && tokenBuf === '') {
+          inComment = true;
+          continue;
+        }
+        if (byte === 9 || byte === 10 || byte === 13 || byte === 32) {
+          if (tokenBuf.length > 0) {
+            headerTokens.push(tokenBuf);
+            tokenBuf = '';
+            if (headerTokens.length === 4) {
+              const [magic, wStr, hStr, maxStr] = headerTokens;
+              headerTokens = [];
+              width = Number(wStr);
+              height = Number(hStr);
+              const max = Number(maxStr);
+              if (magic !== 'P6' || !Number.isInteger(width) || !Number.isInteger(height)
+                || width < 1 || height < 1 || width > maxDimension || height > maxDimension || max !== 255) {
+                invalid = true;
+                return false;
+              }
+              frameBytes = width * height * 3;
+              if (frameBytes > maxFrameBytes || frameCount >= expectedCount) {
+                invalid = true;
+                return false;
+              }
+              if (!frameBuf || frameBuf.length < frameBytes) frameBuf = Buffer.allocUnsafe(frameBytes);
+              pixelOffset = 0;
+              if (byte === 13) waitingLf = true;
+              else mode = 'pixels';
+            }
+          }
+        } else {
+          if (tokenBuf.length >= 32) { invalid = true; return false; }
+          tokenBuf += String.fromCharCode(byte);
+        }
+      } else {
+        const need = frameBytes - pixelOffset;
+        const avail = length - i;
+        const take = avail < need ? avail : need;
+        chunk.copy(frameBuf, pixelOffset, i, i + take);
+        pixelOffset += take;
+        i += take;
+        if (pixelOffset === frameBytes) {
+          try {
+            onFrame(frameCount++, { width, height, pixels: frameBuf.subarray(0, frameBytes) });
+          } catch {
+            invalid = true;
+            return false;
+          }
+          mode = 'header';
+          pixelOffset = 0;
+        }
+      }
+    }
+    return true;
+  }
+
+  function complete() {
+    return !invalid && frameCount === expectedCount && mode === 'header' && tokenBuf.length === 0 && headerTokens.length === 0;
+  }
+
+  return { feed, complete, isInvalid: () => invalid };
+}
+
+export async function streamPpmFrames(command, args, directory, {
+  expectedCount, maxDimension = 1200, maxFrameBytes = MAX_OUTPUT, timeout = 25000, scratch = null, tempFile = null, readBuf = null, onFrame,
 }) {
+  const parser = createPpmFrameParser({ expectedCount, maxDimension, maxFrameBytes, scratch, onFrame });
+  if (tempFile) {
+    // File-backed streaming avoids hundreds of megabytes of unpooled pipe
+    // ArrayBuffer churn on 200-page PDFs by reading through one reused buffer.
+    const maxFileBytes = (maxFrameBytes + 128) * expectedCount;
+    const fh = await fs.open(tempFile, 'w+', 0o600);
+    try {
+      await new Promise((resolve, reject) => {
+        const child = spawn('prlimit', ['--as=1073741824', '--cpu=20', `--fsize=${maxFileBytes}`, '--nofile=128', '--', command, ...args], {
+          cwd: directory, detached: true, stdio: ['ignore', fh.fd, 'ignore'],
+          env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: directory, TMPDIR: directory, LANG: 'C.UTF-8', MAGICK_CONFIGURE_PATH: directory },
+        });
+        let timedOut = false;
+        const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+        const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+        child.once('error', () => { clearTimeout(timer); reject(failure('colour_renderer_unavailable')); });
+        child.once('close', code => {
+          clearTimeout(timer);
+          if (timedOut) reject(failure('colour_render_timeout'));
+          else if (code !== 0) reject(failure('colour_render_failed'));
+          else resolve();
+        });
+      });
+      const buf = readBuf || Buffer.allocUnsafe(256 * 1024);
+      let pos = 0;
+      while (true) {
+        const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+        if (!bytesRead) break;
+        pos += bytesRead;
+        if (!parser.feed(buf, bytesRead)) throw failure('colour_raster_invalid');
+      }
+      if (!parser.complete()) throw failure('colour_raster_invalid');
+    } finally {
+      await fh.close().catch(() => {});
+      await fs.unlink(tempFile).catch(() => {});
+    }
+    return;
+  }
   return new Promise((resolve, reject) => {
     const child = spawn('prlimit', ['--as=1073741824', '--cpu=20', '--nofile=128', '--', command, ...args], {
       cwd: directory, detached: true, stdio: ['ignore', 'pipe', 'ignore'],
       env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: directory, TMPDIR: directory, LANG: 'C.UTF-8', MAGICK_CONFIGURE_PATH: directory },
     });
-    let timedOut = false, invalid = false, frameCount = 0;
-    // Header state machine: reads "P6 <width> <height> 255<ws>" without allocating per frame.
-    let mode = 'header';
-    let headerTokens = [], tokenBuf = '', inComment = false, waitingLf = false;
-    let width = 0, height = 0, frameBytes = 0, pixelOffset = 0;
-    let frameBuf = scratch;
+    let timedOut = false, invalid = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
     const abortInvalid = () => { if (!invalid) { invalid = true; kill(); } };
 
     child.stdout.on('data', chunk => {
       if (invalid || timedOut) return;
-      let i = 0;
-      const len = chunk.length;
-      while (i < len) {
-        if (mode === 'header') {
-          const byte = chunk[i++];
-          if (waitingLf) {
-            waitingLf = false;
-            if (byte === 10) { mode = 'pixels'; continue; }
-            // Previous byte was CR not followed by LF: this byte is pixel 0!
-            i--;
-            mode = 'pixels';
-            continue;
-          }
-          if (inComment) {
-            if (byte === 10) inComment = false;
-            continue;
-          }
-          if (byte === 35 && tokenBuf === '') {
-            inComment = true;
-            continue;
-          }
-          if (byte === 9 || byte === 10 || byte === 13 || byte === 32) {
-            if (tokenBuf.length > 0) {
-              headerTokens.push(tokenBuf);
-              tokenBuf = '';
-              if (headerTokens.length === 4) {
-                const [magic, wStr, hStr, maxStr] = headerTokens;
-                headerTokens = [];
-                width = Number(wStr);
-                height = Number(hStr);
-                const max = Number(maxStr);
-                if (magic !== 'P6' || !Number.isInteger(width) || !Number.isInteger(height)
-                  || width < 1 || height < 1 || width > maxDimension || height > maxDimension || max !== 255) {
-                  abortInvalid();
-                  return;
-                }
-                frameBytes = width * height * 3;
-                if (frameBytes > maxFrameBytes || frameCount >= expectedCount) {
-                  abortInvalid();
-                  return;
-                }
-                if (!frameBuf || frameBuf.length < frameBytes) frameBuf = Buffer.allocUnsafe(frameBytes);
-                pixelOffset = 0;
-                if (byte === 13) waitingLf = true;
-                else mode = 'pixels';
-              }
-            }
-          } else {
-            if (tokenBuf.length >= 32) { abortInvalid(); return; }
-            tokenBuf += String.fromCharCode(byte);
-          }
-        } else {
-          const need = frameBytes - pixelOffset;
-          const avail = len - i;
-          const take = avail < need ? avail : need;
-          chunk.copy(frameBuf, pixelOffset, i, i + take);
-          pixelOffset += take;
-          i += take;
-          if (pixelOffset === frameBytes) {
-            try {
-              onFrame(frameCount++, { width, height, pixels: frameBuf.subarray(0, frameBytes) });
-            } catch {
-              abortInvalid();
-              return;
-            }
-            mode = 'header';
-            pixelOffset = 0;
-          }
-        }
-      }
+      if (!parser.feed(chunk, chunk.length)) abortInvalid();
     });
 
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
@@ -158,9 +211,9 @@ export function streamPpmFrames(command, args, directory, {
     child.once('close', code => {
       clearTimeout(timer);
       if (timedOut) reject(failure('colour_render_timeout'));
-      else if (invalid) reject(failure('colour_raster_invalid'));
+      else if (invalid || parser.isInvalid()) reject(failure('colour_raster_invalid'));
       else if (code !== 0) reject(failure('colour_render_failed'));
-      else if (frameCount !== expectedCount || mode !== 'header' || tokenBuf.length > 0 || headerTokens.length > 0) reject(failure('colour_raster_invalid'));
+      else if (!parser.complete()) reject(failure('colour_raster_invalid'));
       else resolve();
     });
   });
@@ -263,8 +316,11 @@ export async function processPdfRasters1200(input, directory, pageNumbers, boxes
   const results = new Array(pageNumbers.length);
   const retained = keepRasters ? new Array(pageNumbers.length) : null;
   // When rasters are not retained, stream frame-by-frame into one 6 MiB scratch
-  // buffer per worker so peak memory stays bounded even on 200-page PDFs (B4).
-  const scratches = !keepRasters ? Array.from({ length: Math.min(concurrency, chunks.length) }, () => Buffer.allocUnsafe(MAX_OUTPUT)) : null;
+  // buffer + one 256 KiB file read buffer per worker so peak memory stays
+  // tightly bounded even on 200-page PDFs (B4) across Node 22 and 24.
+  const workerCount = Math.min(concurrency, chunks.length);
+  const scratches = !keepRasters ? Array.from({ length: workerCount }, () => Buffer.allocUnsafe(MAX_OUTPUT)) : null;
+  const readBufs = !keepRasters ? Array.from({ length: workerCount }, () => Buffer.allocUnsafe(256 * 1024)) : null;
   await mapBounded(chunks, concurrency, async ([from, to], _idx, workerId) => {
     if (Date.now() - started > 90000) throw failure('colour_render_timeout');
     const count = to - from + 1;
@@ -278,6 +334,8 @@ export async function processPdfRasters1200(input, directory, pageNumbers, boxes
           maxDimension: 1200,
           maxFrameBytes: MAX_OUTPUT,
           scratch: scratches[workerId],
+          tempFile: path.join(directory, `chunk-1200-${workerId}.ppm`),
+          readBuf: readBufs[workerId],
           onFrame: (i, frame) => {
             const page = from + i;
             const idx = pageIndexByNumber.get(page);

@@ -65,8 +65,9 @@ export function createExpressPreviewHold({
         if (!set) waiters.set(id, set = new Set());
         set.add(wake);
       }
+      // Keep the bounded hold timer ref'd until wake() clears it so awaiting
+      // wait() never leaves a pending promise when no other handle is ref'd.
       timer = setTimeout(() => wake('timeout'), ms);
-      timer.unref?.();
       const scheduleProbe = () => {
         if (!stillPending || finished) return;
         probe = setTimeout(async () => {
