@@ -5000,6 +5000,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const [, orderId, fileId, action] = scopedExpressArtwork;
       const initialArtwork = findFile(store, fileId);
       if (initialArtwork?.state === 'pending_upload' && initialArtwork.expressRendering) {
+        // Authorize caller before triggering Stage-2 materialization.
+        const order = store.orders.find(row => row.id === orderId);
+        if (user?.role !== 'supplier' || order?.supplierId !== user.id || !supplierCanWork(store, user.id)
+          || !expressScopedArtworkReads(order).some(read => read.fileId === fileId)
+          || !canReadOrderArtwork(user, store, order, fileId, 'artwork', initialArtwork)) {
+          throw new AttachmentError(403, 'forbidden', 'This artwork is unavailable on this Express order.');
+        }
+        authorizeFileRead(user, store, initialArtwork);
         await expressPdfMaterializer.ensureReady(fileId);
         store = hotRead ? await loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : await loadStore(database);
       }
@@ -9954,7 +9962,7 @@ function dispatchDomainMutation(req, res, pathname) {
       if (isExpressDraftWrite(req.method, pathname)) {
         const body = await readBody(req);
         if (Array.isArray(body?.files) && body.files.length) {
-          await expressPdfMaterializer.ensureReadyForSources(body.files.map(file => file?.fileId), verified.claims.sub);
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
         }
         if (Array.isArray(body?.files) && body.files.some(file => hasShortArtworkLinks(file?.artworkLinks))) {
           const store = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified.claims.sub));
@@ -9964,6 +9972,12 @@ function dispatchDomainMutation(req, res, pathname) {
             const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
             await prepareExpressDraftLinks({ req, pathname, user, body });
           }
+        }
+      }
+      if (req.method === "POST" && pathname === "/express/ask-price") {
+        const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.length) {
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
         }
       }
       if (req.method === "POST" && /^\/orders\/[^/]+\/express\/file-replacement(?:\/preview)?$/.test(pathname)) {
@@ -9986,13 +10000,26 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
-      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/(?:checkout|reply|quote))?$/.test(pathname)) {
         const body = await readBody(req);
-        if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
+        if (pathname.endsWith('/requests')) {
+          if (Array.isArray(body?.fileIds) && body.fileIds.length) {
+            await expressPdfMaterializer.ensureReadyForSources(body.fileIds, verified.claims.sub);
+          }
+        } else {
+          const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+          if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId);
+        }
+        if (/^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)
+          && (body?.artworkLinks?.length || pathname.endsWith('/checkout'))) {
           const store = await loadReadOnlyStore(database);
           const auth = await authenticateRequest(req, store, { recordSignIn: false });
           if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
         }
+      }
+      if (req.method === 'POST' && /^\/supplier\/(?:one-)?order-flow\/requests\/[^/]+\/(?:reply|offer-preview)$/.test(pathname)) {
+        const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+        if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId);
       }
       if (isArtworkCheckout(req.method, pathname)) {
         const cartId = (() => { try { return decodeURIComponent(pathname.split("/")[3] || ""); } catch { return ""; } })();

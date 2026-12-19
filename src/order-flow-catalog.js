@@ -192,7 +192,7 @@ function regularCart(client, { fulfillmentMode, dropoff }, id, at) {
     createdAt: at, updatedAt: at };
 }
 
-function draft(store, ctx, row, destination, id, dated) {
+function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = false } = {}) {
   const { client, job, print, at } = ctx;
   const { item, options } = row;
   const { fulfillmentMode, dropoff } = destination;
@@ -216,12 +216,12 @@ function draft(store, ctx, row, destination, id, dated) {
       if (row.profile.homePrinter || row.profile.supplierType === 'home') fail('shop_ineligible');
       const cart = regularCart(client, destination, id, at);
       const lines = expressDraftLines(store, client, { supplierId: item.supplierId, catalogItemIds: [item.id] },
-        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft' });
+        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft', allowPendingOutput });
       for (const line of lines) line.expressPrint.dated = true;
       lockCartFeeSchedules({ ...store, cartLines: lines }, cart, at);
       return { cart, lines };
     }
-    const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft' });
+    const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft', allowPendingOutput });
     // A measured document's line uses its dearest printed tier. The Express
     // engine has checked every measured tier on this exact approved listing.
     if (scratch.cartLines.some(line => line.catalogItemId !== item.id ||
@@ -252,7 +252,7 @@ function listingBase(store, item, selection, quantity) {
   return Number(baseRateMinor({ basePriceMinor: item.basePriceMinor, volumeTiers, speedTier, quantity }));
 }
 
-export function priceJob(store, ctx, selection, id) {
+export function priceJob(store, ctx, selection, id, { allowPendingOutput = false } = {}) {
   const { client, print, at, units } = ctx;
   const { supplierId, addressId, unitMinor, readyAt } = selection;
   // Pay must price the agreed voucher (including an explicit absence) on
@@ -271,7 +271,7 @@ export function priceJob(store, ctx, selection, id) {
     : selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
-  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated);
+  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated, { allowPendingOutput });
   if (ctx.job.specialInstructions) lines[0].specialInstructions = ctx.job.specialInstructions;
   if (selection.deferFulfillment) {
     // Check delivery-only printers against Express using the map location.
@@ -429,7 +429,7 @@ export function shopQuotes(store, ctx, origin, id) {
       : store.settings.hubPickupEnabled;
     const addressId = canCollect ? null : undefined;
     try {
-      return [priceJob(store, ctx, { supplierId: item.supplierId, origin, addressId }, id).card];
+      return [priceJob(store, ctx, { supplierId: item.supplierId, origin, addressId }, id, { allowPendingOutput: true }).card];
     } catch (error) {
       if (error.status === 409 || error.status === 400) return [];
       throw error;

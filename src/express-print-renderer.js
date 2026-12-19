@@ -6,16 +6,18 @@ import { deflate as deflateCb } from 'node:zlib';
 import {
   runColourCommand as run,
   runColourStdout,
+  streamPpmFrames,
   readPpm,
   readPgm,
   inspectPdfBoxes,
-  renderPdfRasters1200,
+  estimateRasters1200Bytes,
+  processPdfRasters1200,
   mapBounded,
   RENDER_CONCURRENCY,
   COLOUR_MAX_SOURCE,
 } from './colour-renderer.js';
 import { measurePrintedColour, printedPlacement } from './colour-pricing.js';
-import { getCachedSourceRasters, setCachedSourceRasters } from './colour-raster-cache.js';
+import { getCachedSourceRasters, setCachedSourceRasters, MAX_CACHE_BYTES } from './colour-raster-cache.js';
 import { selectedPageNumbers, expressDocumentTier, TABLE_PLAN_SIZES } from './express-print.js';
 import { parsePaperSize } from './print-layout.js';
 
@@ -66,9 +68,11 @@ function pageResultFromRaster(page, outputPage, widthMilli, heightMilli, raster,
 
 /**
  * Fast Stage-1 measurement for Express pricing and per-page colour badges.
- * Uses the same 1200px sampling grid as colour-renderer and large Plans,
- * enforces every page/size/resolution bound up front, and reuses the bounded
- * 1200px raster cache when available.
+ * Uses the exact same raster resolution as `renderExpressPrint` (300 DPI for
+ * document pages, full resolution for images, 1200 px for oversized Plans) so
+ * `strongColourBps`, `printColour` and shop prices are bit-for-bit identical,
+ * while deferring zlib level-6 encoding, PDF assembly and MinIO upload to Stage 2.
+ * Each page raster is measured and dropped immediately to keep memory bounded.
  */
 export async function measureExpressPrint(source, file, request) {
   const pdf = file.detectedContentType === 'application/pdf';
@@ -80,13 +84,18 @@ export async function measureExpressPrint(source, file, request) {
         ? selectedPageNumbers(cached.total, request.express.colourPages) : []);
       if ([...colourPages].some(page => !numbers.includes(page))) fail('colour_page_selection_invalid');
       const byPage = new Map(cached.pages.map(row => [row.page, row]));
-      const pages = numbers.map((page, index) => {
+      // Only oversized Plan pages (planCanvas != null) use the 1200px raster grid.
+      // Document pages must be measured at their exact 300-DPI placement raster (B1).
+      const geoms = numbers.map(page => {
         const raster = byPage.get(page);
         if (!raster) fail('colour_page_size_unknown');
-        validatePdfPageGeometry(raster.widthMilli, raster.heightMilli, request);
-        return pageResultFromRaster(page, index + 1, raster.widthMilli, raster.heightMilli, raster, request, colourPages);
+        return { page, raster, geom: validatePdfPageGeometry(raster.widthMilli, raster.heightMilli, request) };
       });
-      return { pages };
+      if (geoms.every(entry => entry.geom.planCanvas != null)) {
+        const pages = geoms.map(({ page, raster }, index) =>
+          pageResultFromRaster(page, index + 1, raster.widthMilli, raster.heightMilli, raster, request, colourPages));
+        return { pages };
+      }
     }
   }
   if (!source) {
@@ -107,23 +116,88 @@ export async function measureExpressPrint(source, file, request) {
       const colourPages = new Set(request.express.colourMode === 'choose' && request.express.colourPages
         ? selectedPageNumbers(total, request.express.colourPages) : []);
       if ([...colourPages].some(page => !numbers.includes(page))) fail('colour_page_selection_invalid');
-      for (const page of numbers) {
+      const specs = numbers.map((page, idx) => {
         const box = boxes.get(page);
         if (!box) fail('colour_page_size_unknown');
-        validatePdfPageGeometry(box.widthMilli, box.heightMilli, request);
+        const geom = validatePdfPageGeometry(box.widthMilli, box.heightMilli, request);
+        return { page, outputPage: idx + 1, widthMilli: box.widthMilli, heightMilli: box.heightMilli, ...geom };
+      });
+      if (specs.every(spec => spec.planCanvas != null)) {
+        const keepRasters = numbers.length === total && estimateRasters1200Bytes(numbers, boxes) <= MAX_CACHE_BYTES;
+        const { results, retained } = await processPdfRasters1200(
+          input, directory, numbers, boxes, started,
+          (raster, idx) => pageResultFromRaster(raster.page, idx + 1, raster.widthMilli, raster.heightMilli, raster, request, colourPages),
+          { keepRasters },
+        );
+        if (retained) setCachedSourceRasters(file, { total, pages: retained });
+        return { pages: results };
       }
-      const rasters = await renderPdfRasters1200(input, directory, numbers, boxes, started);
-      if (numbers.length === total) setCachedSourceRasters(file, { total, pages: rasters });
-      const pages = rasters.map((raster, index) =>
-        pageResultFromRaster(raster.page, index + 1, raster.widthMilli, raster.heightMilli, raster, request, colourPages));
+      // Measure document pages on their exact 300-DPI placement raster using
+      // chunked streaming pdftoppm frames: fewer spawns, parallel across workers,
+      // and at most 1 raster buffer per worker (so 200-page RSS stays bounded, B1+B4).
+      const concurrency = specs.length > 12 ? Math.min(2, RENDER_CONCURRENCY) : RENDER_CONCURRENCY;
+      const runs = [];
+      for (const spec of specs) {
+        const last = runs[runs.length - 1];
+        if (last && !spec.planCanvas && !last[0].planCanvas
+          && spec.page === last[last.length - 1].page + 1
+          && spec.dpi === last[0].dpi) {
+          last.push(spec);
+        } else {
+          runs.push([spec]);
+        }
+      }
+      const maxChunk = specs.length > 12 ? 6 : Math.max(1, Math.min(6, Math.ceil(specs.length / concurrency)));
+      const chunks = [];
+      for (const runSpecs of runs) {
+        for (let at = 0; at < runSpecs.length; at += maxChunk) {
+          chunks.push(runSpecs.slice(at, at + maxChunk));
+        }
+      }
+      const workerCount = Math.min(concurrency, chunks.length);
+      const maxExpectedRaster = Math.min(MAX_RASTER, specs.reduce((max, s) =>
+        Math.max(max, s.planCanvas ? MEASURE_MAX_OUTPUT : Math.min(MAX_RASTER, s.width * s.height * 3 + 128)), 0));
+      const scratches = Array.from({ length: workerCount }, () => Buffer.allocUnsafe(maxExpectedRaster));
+      const pages = new Array(specs.length);
+      await mapBounded(chunks, concurrency, async (chunkSpecs, _idx, workerId) => {
+        checkTime();
+        const first = chunkSpecs[0], last = chunkSpecs[chunkSpecs.length - 1];
+        if (first.planCanvas) {
+          const ppm = await runColourStdout('pdftoppm',
+            ['-f', String(first.page), '-l', String(first.page), '-singlefile', '-cropbox', '-scale-to', '1200', input],
+            directory, { maxOutput: MEASURE_MAX_OUTPUT, scratch: scratches[workerId] });
+          const raster = readPpm(ppm, 1200);
+          pages[first.outputPage - 1] = pageResultFromRaster(first.page, first.outputPage, first.widthMilli, first.heightMilli, raster, request, colourPages);
+          return;
+        }
+        await streamPpmFrames(
+          'pdftoppm',
+          ['-f', String(first.page), '-l', String(last.page), '-cropbox', '-r', String(first.dpi), input],
+          directory,
+          {
+            expectedCount: chunkSpecs.length,
+            maxDimension: MAX_RASTER_SIDE,
+            maxFrameBytes: MAX_RASTER,
+            scratch: scratches[workerId],
+            onFrame: (frameIdx, raster) => {
+              const spec = chunkSpecs[frameIdx];
+              pages[spec.outputPage - 1] = pageResultFromRaster(
+                spec.page, spec.outputPage, spec.widthMilli, spec.heightMilli, raster, request, colourPages,
+              );
+            },
+          },
+        );
+      });
       return { pages };
     }
     const coder = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' }[file.detectedContentType];
     if (!coder) fail('colour_file_unsupported');
     await fs.writeFile(path.join(directory, 'policy.xml'), IMAGEMAGICK_POLICY, { mode: 0o600 });
     const output = path.join(directory, 'page.ppm');
-    await run('convert', ['-limit', 'memory', '128MiB', '-limit', 'map', '128MiB', '-limit', 'disk', '0', '-limit', 'thread', '1', `${coder}:${input}[0]`, '-auto-orient', '-background', 'white', '-alpha', 'remove', '-alpha', 'off', '-resize', '1200x1200>', '-depth', '8', `ppm:${output}`], directory, { maxOutput: MEASURE_MAX_OUTPUT });
-    const raster = readPpm(await fs.readFile(output), 1200);
+    await run('convert', ['-limit', 'memory', '128MiB', '-limit', 'map', '128MiB', '-limit', 'disk', '0', '-limit', 'thread', '1', `${coder}:${input}[0]`, '-auto-orient', '-background', 'white', '-alpha', 'remove', '-alpha', 'off', '-depth', '8', `ppm:${output}`], directory, { maxOutput: MAX_RASTER });
+    const outStat = await fs.stat(output);
+    if (outStat.size > MAX_RASTER) fail('colour_raster_invalid');
+    const raster = readPpm(await fs.readFile(output), MAX_RASTER_SIDE);
     let widthMilli = file.detected?.widthMilli, heightMilli = file.detected?.heightMilli;
     if (widthMilli && heightMilli && (raster.width > raster.height) !== (widthMilli > heightMilli)) [widthMilli, heightMilli] = [heightMilli, widthMilli];
     const colourPages = new Set(request.express.colourMode === 'choose' && request.express.colourPages
@@ -178,7 +252,23 @@ export async function renderExpressPrint(source, file, request, { measuredPages 
       await fs.writeFile(path.join(directory, 'policy.xml'), IMAGEMAGICK_POLICY, { mode: 0o600 });
     };
 
-    const pageWork = await mapBounded(specs, pdf && !specs.some(s => s.planCanvas) ? RENDER_CONCURRENCY : 1, async spec => {
+    const docConcurrency = specs.length > 12 ? Math.min(2, RENDER_CONCURRENCY) : Math.min(3, RENDER_CONCURRENCY);
+    const hasPlans = specs.some(s => s.planCanvas);
+    const docWorkerCount = pdf && !hasPlans ? Math.min(docConcurrency, specs.length) : 0;
+    const maxDocRaster = docWorkerCount ? Math.min(MAX_RASTER, specs.reduce((max, s) => Math.max(max, Math.min(MAX_RASTER, s.width * s.height * 3 + 128)), 0)) : 0;
+    const docScratches = docWorkerCount ? Array.from({ length: docWorkerCount }, () => Buffer.allocUnsafe(maxDocRaster)) : null;
+    let encodedTotalBytes = 0;
+    let aborted = false;
+    const trackEncodedBytes = encoded => {
+      encodedTotalBytes += (encoded.compressed?.length || 0) + (encoded.mask?.length || 0);
+      if (encodedTotalBytes > MAX_PDF) {
+        aborted = true;
+        fail('colour_output_too_large');
+      }
+    };
+
+    const pageWork = await mapBounded(specs, pdf && !hasPlans ? docConcurrency : 1, async (spec, _idx, workerId) => {
+      if (aborted) fail('colour_output_too_large');
       checkTime();
       const { page, outputPage } = spec;
       const pre = preMeasuredByPage?.get(page) || null;
@@ -226,6 +316,7 @@ export async function renderExpressPrint(source, file, request, { measuredPages 
             const strip = grayDirect ? readPgm(raw, stripMaxDim) : readPpm(raw, stripMaxDim);
             if (strip.width !== s.w || strip.height !== s.h) fail('colour_raster_invalid');
             const encoded = await encodePlanStrip(strip, planPrintColour, grayDirect, directory, `strip_${page}_${s.index}`, ensurePolicy);
+            trackEncodedBytes(encoded);
             return { ...s, encoded };
           }),
         ]);
@@ -240,7 +331,7 @@ export async function renderExpressPrint(source, file, request, { measuredPages 
         if (pdf) {
           const ppm = await runColourStdout('pdftoppm',
             ['-f', String(page), '-l', String(page), '-singlefile', '-cropbox', '-r', String(spec.dpi), input],
-            directory, { maxOutput: MAX_RASTER });
+            directory, { maxOutput: MAX_RASTER, scratch: docScratches ? docScratches[workerId] : null });
           raster = readPpm(ppm, MAX_RASTER_SIDE);
         } else {
           const coder = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' }[file.detectedContentType];
@@ -270,7 +361,9 @@ export async function renderExpressPrint(source, file, request, { measuredPages 
             : request.express.colourMode === 'all_bw' || (request.express.colourMode === 'choose' && !colourPages.has(page)) || tier === 'bw'
               ? 'bw' : 'colour';
         }
-        const encoded = await encodePrintImage(raster, printColour, { level: 1 });
+        // Keep default zlib level 6 for document pages so output sizes match dev (B3).
+        const encoded = await encodePrintImage(raster, printColour, { level: 6 });
+        trackEncodedBytes(encoded);
         imageSpecs = { kind: 'single', encoded };
       }
 

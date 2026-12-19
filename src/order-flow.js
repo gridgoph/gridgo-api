@@ -313,7 +313,7 @@ function offerTerms(ctx, row, { preview = false } = {}) {
   const readyAt = body.readyAt;
   if (!fixed && !direct && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
   const deadline = fixed ? null : direct ? datedPromise(store.settings, row.date) : new Date(readyAt).toISOString();
-  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: deadline }, id);
+  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: deadline }, id, { allowPendingOutput: preview });
   const promise = deadline ?? (direct ? priced.projection.scheduling.securedReadyBy : priced.card.readyAt);
   if (row.oneOrderFlow && (!priced.card.selectable || day(promise) > row.date
       || (direct && !fixed && priced.projection.scheduling.tightDeadline))) fail('deadline_not_met');

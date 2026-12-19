@@ -226,48 +226,55 @@ export function createExpressPdfMaterializer({
   let draining = null, wake = false, deferredTimer = null;
 
   async function runMaterialize(outputFileId) {
-    let didWork = false;
+    // 1. Short read outside any open transaction so pooled DB connections are
+    // never held while waiting in the PDF worker queue or rendering (B5).
+    const outRow = (await database.query(
+      `SELECT file_id, owner_id, state, object_key, data FROM files WHERE file_id = $1`,
+      [outputFileId],
+    )).rows[0];
+    const rendering = outRow?.data?.expressRendering;
+    if (!outRow || outRow.state !== 'pending_upload' || outRow.data?.deleteRequestedAt || outRow.data?.deletedAt
+      || !rendering?.sourceFileId || !rendering?.key || !rendering?.request) return false;
+    const sourceStore = await (loadSource ? loadSource(rendering.sourceFileId) : load());
+    const sourceFile = sourceStore.files.find(row => row.fileId === rendering.sourceFileId);
+    const analysis = sourceFile?.colourAnalyses?.find(row => row.key === rendering.key && row.outputFileId === outputFileId);
+
+    // 2. Download, render 300-DPI PDF, and upload completely outside any DB
+    // transaction or advisory lock.
+    let production, errorCode;
+    if (!sourceFile || sourceFile.state !== 'ready' || sourceFile.deleteRequestedAt || sourceFile.deletedAt || !analysis) {
+      errorCode = 'colour_source_mismatch';
+    } else {
+      const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gridgo-express-pdf-'));
+      try {
+        const input = await downloadSourceToTemp(storage, sourceFile, directory);
+        production = await renderExpress(input, sourceFile, rendering.request, { measuredPages: analysis.pages || null });
+      } catch (error) {
+        errorCode = /^colour_[a-z_]+$/.test(error.code || '') ? error.code : 'colour_detection_failed';
+      } finally {
+        await fs.promises.rm(directory, { recursive: true, force: true });
+      }
+    }
+    let uploaded = false;
+    if (production && !errorCode) {
+      try {
+        await storage.putObject({
+          key: outRow.object_key, body: production.bytes, size: production.bytes.length,
+          contentType: 'application/pdf', privateFinancial: true,
+        });
+        uploaded = true;
+      } catch {
+        errorCode = 'colour_print_storage_failed';
+      }
+    }
+
+    // 3. Short commit transaction: re-check liveness under DOMAIN_MUTATION_LOCK
+    // and transition pending_upload -> ready (or deleted on failure/deletion).
+    let deleteObject = false;
     await database.transaction(async () => {
-      const outRow = (await database.query(
-        `SELECT file_id, owner_id, state, object_key, data FROM files WHERE file_id = $1`,
-        [outputFileId],
-      )).rows[0];
-      const rendering = outRow?.data?.expressRendering;
-      if (!outRow || outRow.state !== 'pending_upload' || outRow.data?.deleteRequestedAt || outRow.data?.deletedAt
-        || !rendering?.sourceFileId || !rendering?.key || !rendering?.request) return;
-      const sourceStore = await (loadSource ? loadSource(rendering.sourceFileId) : load());
-      const sourceFile = sourceStore.files.find(row => row.fileId === rendering.sourceFileId);
-      const analysis = sourceFile?.colourAnalyses?.find(row => row.key === rendering.key && row.outputFileId === outputFileId);
-      let production, errorCode;
-      if (!sourceFile || sourceFile.state !== 'ready' || sourceFile.deleteRequestedAt || sourceFile.deletedAt || !analysis) {
-        errorCode = 'colour_source_mismatch';
-      } else {
-        const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gridgo-express-pdf-'));
-        try {
-          const input = await downloadSourceToTemp(storage, sourceFile, directory);
-          production = await renderExpress(input, sourceFile, rendering.request, { measuredPages: analysis.pages || null });
-        } catch (error) {
-          errorCode = /^colour_[a-z_]+$/.test(error.code || '') ? error.code : 'colour_detection_failed';
-        } finally {
-          await fs.promises.rm(directory, { recursive: true, force: true });
-        }
-      }
-      didWork = true;
-      let uploaded = false;
-      if (production && !errorCode) {
-        try {
-          await storage.putObject({
-            key: outRow.object_key, body: production.bytes, size: production.bytes.length,
-            contentType: 'application/pdf', privateFinancial: true,
-          });
-          uploaded = true;
-        } catch {
-          errorCode = 'colour_print_storage_failed';
-        }
-      }
       await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [DOMAIN_MUTATION_LOCK]);
       if (finishDirect) {
-        const committed = await finishDirect(database, {
+        const outcome = await finishDirect(database, {
           outputFileId,
           size: production?.bytes?.length || 0,
           readyAt: now(),
@@ -278,17 +285,18 @@ export function createExpressPdfMaterializer({
           analysisKey: rendering.key,
           completedAt: now(),
         });
-        if (!committed && uploaded) await storage.deleteObject(outRow.object_key).catch(() => {});
+        deleteObject = Boolean(outcome?.deleteObject);
         return;
       }
       const latest = await (loadForSave && sourceFile ? loadForSave(sourceFile, outputFileId) : load());
       const latestOutput = latest.files.find(row => row.fileId === outputFileId);
+      if (latestOutput?.state === 'ready') return;
       const latestSource = latest.files.find(row => row.fileId === rendering.sourceFileId);
       const latestAnalysis = latestSource?.colourAnalyses?.find(row => row.key === rendering.key && row.outputFileId === outputFileId);
       if (!latestOutput || latestOutput.state !== 'pending_upload' || latestOutput.deleteRequestedAt || latestOutput.deletedAt
         || !latestSource || latestSource.state !== 'ready' || latestSource.deleteRequestedAt || latestSource.deletedAt
         || (sourceFile && latestSource.objectKey !== sourceFile.objectKey)) {
-        if (uploaded) await storage.deleteObject(outRow.object_key).catch(() => {});
+        deleteObject = true;
         if (latestOutput && latestOutput.state === 'pending_upload') {
           latestOutput.state = 'deleted';
           latestOutput.objectKey = null;
@@ -302,6 +310,7 @@ export function createExpressPdfMaterializer({
         latestOutput.size = production.bytes.length;
         latestOutput.readyAt = now();
       } else {
+        deleteObject = true;
         latestOutput.state = 'deleted';
         latestOutput.objectKey = null;
         latestOutput.deletedAt = now();
@@ -310,8 +319,12 @@ export function createExpressPdfMaterializer({
         }
       }
       await save(latest);
-    }, { lockKey: `gridgo-express-pdf:${outputFileId}` });
-    return didWork;
+    });
+    // Best-effort cleanup of any uploaded/stale object when commit rejected or failed (F4).
+    if (deleteObject && outRow.object_key && typeof storage.deleteObject === 'function') {
+      await storage.deleteObject(outRow.object_key).catch(() => {});
+    }
+    return true;
   }
 
   function materialize(outputFileId) {
@@ -336,15 +349,57 @@ export function createExpressPdfMaterializer({
     await materialize(outputFileId);
   }
 
-  async function ensureReadyForSources(sourceFileIds, clerkSubject) {
-    const ids = [...new Set((sourceFileIds || []).filter(id => typeof id === 'string' && id && !id.includes('\0')))];
-    if (!ids.length || !clerkSubject) return;
+  async function ensureReadyForSources(sources, clerkSubject) {
+    if (!Array.isArray(sources) || !sources.length || !clerkSubject) return;
+    const clean = v => typeof v === 'string' && v && !v.includes('\0') ? v : null;
+    const keyedPairs = [];
+    const unkeyedIds = new Set();
+    for (const entry of sources) {
+      if (typeof entry === 'string') {
+        const id = clean(entry);
+        if (id) unkeyedIds.add(id);
+      } else if (entry && typeof entry === 'object') {
+        const fileId = clean(entry.fileId);
+        if (!fileId) continue;
+        const previewKey = clean(entry.previewKey);
+        if (previewKey) keyedPairs.push([fileId, previewKey]);
+        else unkeyedIds.add(fileId);
+      }
+    }
+    const targets = new Set();
+    if (keyedPairs.length) {
+      const { rows } = await database.query(
+        `SELECT f.file_id FROM files f JOIN users u ON u.id = f.owner_id
+         WHERE u.clerk_user_id = $1 AND f.state = 'pending_upload'
+           AND f.data ? 'expressRendering'
+           AND (f.data->'expressRendering'->>'sourceFileId', f.data->'expressRendering'->>'key')
+             IN (SELECT s, k FROM unnest($2::text[], $3::text[]) AS t(s, k))`,
+        [clerkSubject, keyedPairs.map(p => p[0]), keyedPairs.map(p => p[1])],
+      );
+      for (const row of rows) targets.add(row.file_id);
+    }
+    if (unkeyedIds.size) {
+      const { rows } = await database.query(
+        `SELECT f.file_id FROM files f JOIN users u ON u.id = f.owner_id
+         WHERE u.clerk_user_id = $1 AND f.state = 'pending_upload'
+           AND f.data ? 'expressRendering'
+           AND f.data->'expressRendering'->>'sourceFileId' = ANY($2::text[])`,
+        [clerkSubject, [...unkeyedIds]],
+      );
+      for (const row of rows) targets.add(row.file_id);
+    }
+    for (const fileId of targets) await materialize(fileId);
+  }
+
+  async function ensureReadyForOrderFlowRequest(requestId) {
+    if (!requestId || typeof requestId !== 'string' || requestId.includes('\0')) return;
     const { rows } = await database.query(
-      `SELECT f.file_id FROM files f JOIN users u ON u.id = f.owner_id
-       WHERE u.clerk_user_id = $1 AND f.state = 'pending_upload'
-         AND f.data ? 'expressRendering'
-         AND f.data->'expressRendering'->>'sourceFileId' = ANY($2::text[])`,
-      [clerkSubject, ids],
+      `SELECT DISTINCT f.file_id FROM order_flow_requests r
+       CROSS JOIN LATERAL jsonb_array_elements(COALESCE(r.data->'job'->'files', '[]'::jsonb)) elem
+       JOIN files f ON f.owner_id = r.client_id AND f.state = 'pending_upload' AND f.data ? 'expressRendering'
+         AND f.data->'expressRendering'->>'sourceFileId' = elem->'file'->>'fileId'
+       WHERE r.id = $1`,
+      [requestId],
     );
     for (const row of rows) await materialize(row.file_id);
   }
@@ -399,5 +454,5 @@ export function createExpressPdfMaterializer({
     deferredTimer.unref();
   }
 
-  return { materialize, ensureReady, ensureReadyForSources, ensureReadyForCart, drain, scheduleDrain };
+  return { materialize, ensureReady, ensureReadyForSources, ensureReadyForCart, ensureReadyForOrderFlowRequest, drain, scheduleDrain };
 }

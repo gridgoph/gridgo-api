@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { measurePrintedColour } from './colour-pricing.js';
-import { getCachedSourceRasters, setCachedSourceRasters } from './colour-raster-cache.js';
+import { getCachedSourceRasters, setCachedSourceRasters, MAX_CACHE_BYTES } from './colour-raster-cache.js';
 
 export const COLOUR_MAX_SOURCE = 64*1024*1024;
 export const COLOUR_MAX_PAGES = 200;
@@ -26,18 +26,28 @@ export function runColourCommand(command,args,directory,{capture=false,timeout=2
   });
 }
 
-export function runColourStdout(command,args,directory,{timeout=25000,maxOutput=MAX_OUTPUT}={}) {
+export function runColourStdout(command,args,directory,{timeout=25000,maxOutput=MAX_OUTPUT,scratch=null}={}) {
   return new Promise((resolve,reject) => {
     const child = spawn('prlimit',['--as=1073741824','--cpu=20','--nofile=128','--',command,...args],{
       cwd:directory,detached:true,stdio:['ignore','pipe','ignore'],
       env:{PATH:'/usr/local/bin:/usr/bin:/bin',HOME:directory,TMPDIR:directory,LANG:'C.UTF-8',MAGICK_CONFIGURE_PATH:directory},
     });
-    const chunks = [];
+    let chunks = scratch ? null : [];
     let total = 0, timedOut = false, overflow = false;
     const kill = () => { try {process.kill(-child.pid,'SIGKILL');} catch {} };
     child.stdout.on('data',chunk => {
+      if (total + chunk.length > maxOutput) { overflow = true; kill(); return; }
+      if (chunks === null) {
+        if (total + chunk.length <= scratch.length) {
+          chunk.copy(scratch, total);
+          total += chunk.length;
+          return;
+        }
+        chunks = [Buffer.from(scratch.subarray(0, total)), chunk];
+        total += chunk.length;
+        return;
+      }
       total += chunk.length;
-      if (total > maxOutput) { overflow = true; kill(); return; }
       chunks.push(chunk);
     });
     const timer = setTimeout(() => {timedOut = true; kill();},timeout);
@@ -47,7 +57,111 @@ export function runColourStdout(command,args,directory,{timeout=25000,maxOutput=
       if (timedOut) reject(failure('colour_render_timeout'));
       else if (overflow) reject(failure('colour_raster_invalid'));
       else if (code !== 0) reject(failure('colour_render_failed'));
-      else resolve(Buffer.concat(chunks, total));
+      else resolve(chunks === null ? scratch.subarray(0, total) : Buffer.concat(chunks, total));
+    });
+  });
+}
+
+export function streamPpmFrames(command, args, directory, {
+  expectedCount, maxDimension = 1200, maxFrameBytes = MAX_OUTPUT, timeout = 25000, scratch = null, onFrame,
+}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('prlimit', ['--as=1073741824', '--cpu=20', '--nofile=128', '--', command, ...args], {
+      cwd: directory, detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: directory, TMPDIR: directory, LANG: 'C.UTF-8', MAGICK_CONFIGURE_PATH: directory },
+    });
+    let timedOut = false, invalid = false, frameCount = 0;
+    // Header state machine: reads "P6 <width> <height> 255<ws>" without allocating per frame.
+    let mode = 'header';
+    let headerTokens = [], tokenBuf = '', inComment = false, waitingLf = false;
+    let width = 0, height = 0, frameBytes = 0, pixelOffset = 0;
+    let frameBuf = scratch;
+    const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
+    const abortInvalid = () => { if (!invalid) { invalid = true; kill(); } };
+
+    child.stdout.on('data', chunk => {
+      if (invalid || timedOut) return;
+      let i = 0;
+      const len = chunk.length;
+      while (i < len) {
+        if (mode === 'header') {
+          const byte = chunk[i++];
+          if (waitingLf) {
+            waitingLf = false;
+            if (byte === 10) { mode = 'pixels'; continue; }
+            // Previous byte was CR not followed by LF: this byte is pixel 0!
+            i--;
+            mode = 'pixels';
+            continue;
+          }
+          if (inComment) {
+            if (byte === 10) inComment = false;
+            continue;
+          }
+          if (byte === 35 && tokenBuf === '') {
+            inComment = true;
+            continue;
+          }
+          if (byte === 9 || byte === 10 || byte === 13 || byte === 32) {
+            if (tokenBuf.length > 0) {
+              headerTokens.push(tokenBuf);
+              tokenBuf = '';
+              if (headerTokens.length === 4) {
+                const [magic, wStr, hStr, maxStr] = headerTokens;
+                headerTokens = [];
+                width = Number(wStr);
+                height = Number(hStr);
+                const max = Number(maxStr);
+                if (magic !== 'P6' || !Number.isInteger(width) || !Number.isInteger(height)
+                  || width < 1 || height < 1 || width > maxDimension || height > maxDimension || max !== 255) {
+                  abortInvalid();
+                  return;
+                }
+                frameBytes = width * height * 3;
+                if (frameBytes > maxFrameBytes || frameCount >= expectedCount) {
+                  abortInvalid();
+                  return;
+                }
+                if (!frameBuf || frameBuf.length < frameBytes) frameBuf = Buffer.allocUnsafe(frameBytes);
+                pixelOffset = 0;
+                if (byte === 13) waitingLf = true;
+                else mode = 'pixels';
+              }
+            }
+          } else {
+            if (tokenBuf.length >= 32) { abortInvalid(); return; }
+            tokenBuf += String.fromCharCode(byte);
+          }
+        } else {
+          const need = frameBytes - pixelOffset;
+          const avail = len - i;
+          const take = avail < need ? avail : need;
+          chunk.copy(frameBuf, pixelOffset, i, i + take);
+          pixelOffset += take;
+          i += take;
+          if (pixelOffset === frameBytes) {
+            try {
+              onFrame(frameCount++, { width, height, pixels: frameBuf.subarray(0, frameBytes) });
+            } catch {
+              abortInvalid();
+              return;
+            }
+            mode = 'header';
+            pixelOffset = 0;
+          }
+        }
+      }
+    });
+
+    const timer = setTimeout(() => { timedOut = true; kill(); }, timeout);
+    child.once('error', () => { clearTimeout(timer); reject(failure('colour_renderer_unavailable')); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (timedOut) reject(failure('colour_render_timeout'));
+      else if (invalid) reject(failure('colour_raster_invalid'));
+      else if (code !== 0) reject(failure('colour_render_failed'));
+      else if (frameCount !== expectedCount || mode !== 'header' || tokenBuf.length > 0 || headerTokens.length > 0) reject(failure('colour_raster_invalid'));
+      else resolve();
     });
   });
 }
@@ -121,11 +235,59 @@ export function splitContiguousPageChunks(pageNumbers, maxChunkPages = 8, minChu
   return chunks;
 }
 
-export async function renderPdfRasters1200(input, directory, pageNumbers, boxes, started) {
-  const chunks = splitContiguousPageChunks(pageNumbers);
-  const chunkResults = await mapBounded(chunks, RENDER_CONCURRENCY, async ([from, to]) => {
+export function estimateRasters1200Bytes(pageNumbers, boxes) {
+  let total = 0;
+  for (const page of pageNumbers) {
+    const box = boxes.get(page);
+    if (!box || !(box.widthMilli > 0 && box.heightMilli > 0)) return Infinity;
+    const scale = 1200 / Math.max(box.widthMilli, box.heightMilli);
+    const w = Math.max(1, Math.ceil(box.widthMilli * scale));
+    const h = Math.max(1, Math.ceil(box.heightMilli * scale));
+    total += w * h * 3;
+  }
+  return total;
+}
+
+/**
+ * Render PDF pages at 1200px in bounded contiguous chunks, invoking `onPage`
+ * immediately per chunk and discarding rasters right away unless `keepRasters`
+ * is true (only when total estimated bytes fit within MAX_CACHE_BYTES).
+ */
+export async function processPdfRasters1200(input, directory, pageNumbers, boxes, started, onPage, { keepRasters = false } = {}) {
+  const largeDoc = pageNumbers.length > 24;
+  const chunks = largeDoc
+    ? splitContiguousPageChunks(pageNumbers, 6, 4)
+    : splitContiguousPageChunks(pageNumbers, 8, 6);
+  const concurrency = largeDoc ? Math.min(2, RENDER_CONCURRENCY) : RENDER_CONCURRENCY;
+  const pageIndexByNumber = new Map(pageNumbers.map((page, index) => [page, index]));
+  const results = new Array(pageNumbers.length);
+  const retained = keepRasters ? new Array(pageNumbers.length) : null;
+  // When rasters are not retained, stream frame-by-frame into one 6 MiB scratch
+  // buffer per worker so peak memory stays bounded even on 200-page PDFs (B4).
+  const scratches = !keepRasters ? Array.from({ length: Math.min(concurrency, chunks.length) }, () => Buffer.allocUnsafe(MAX_OUTPUT)) : null;
+  await mapBounded(chunks, concurrency, async ([from, to], _idx, workerId) => {
     if (Date.now() - started > 90000) throw failure('colour_render_timeout');
     const count = to - from + 1;
+    if (!keepRasters) {
+      await streamPpmFrames(
+        'pdftoppm',
+        ['-f', String(from), '-l', String(to), '-cropbox', '-scale-to', '1200', input],
+        directory,
+        {
+          expectedCount: count,
+          maxDimension: 1200,
+          maxFrameBytes: MAX_OUTPUT,
+          scratch: scratches[workerId],
+          onFrame: (i, frame) => {
+            const page = from + i;
+            const idx = pageIndexByNumber.get(page);
+            const { widthMilli, heightMilli } = boxes.get(page);
+            results[idx] = onPage({ page, widthMilli, heightMilli, ...frame }, idx);
+          },
+        },
+      );
+      return;
+    }
     const ppmBytes = await runColourStdout(
       'pdftoppm',
       ['-f', String(from), '-l', String(to), '-cropbox', '-scale-to', '1200', input],
@@ -133,13 +295,16 @@ export async function renderPdfRasters1200(input, directory, pageNumbers, boxes,
       { maxOutput: MAX_OUTPUT * count },
     );
     const frames = readPpmSequence(ppmBytes, count, 1200);
-    return frames.map((raster, idx) => {
-      const page = from + idx;
+    for (let i = 0; i < frames.length; i++) {
+      const page = from + i;
+      const idx = pageIndexByNumber.get(page);
       const { widthMilli, heightMilli } = boxes.get(page);
-      return { page, widthMilli, heightMilli, ...raster };
-    });
+      const raster = { page, widthMilli, heightMilli, ...frames[i] };
+      results[idx] = onPage(raster, idx);
+      retained[idx] = raster;
+    }
   });
-  return chunkResults.flat();
+  return { results, retained };
 }
 
 export async function inspectPdfBoxes(input, directory) {
@@ -163,10 +328,10 @@ export async function inspectPdfBoxes(input, directory) {
 export async function mapBounded(items, concurrency, fn) {
   const results = new Array(items.length);
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async (_, workerId) => {
     while (next < items.length) {
       const idx = next++;
-      results[idx] = await fn(items[idx], idx);
+      results[idx] = await fn(items[idx], idx, workerId);
     }
   }));
   return results;
@@ -196,12 +361,17 @@ export async function renderColourAnalysis(source,file,request) {
       for (const page of pageNumbers) {
         if (!boxes.has(page)) throw failure('colour_page_size_unknown');
       }
-      const rasters = await renderPdfRasters1200(input, directory, pageNumbers, boxes, started);
-      setCachedSourceRasters(file, { total, pages: rasters });
-      return rasters.map(raster => ({
-        page: raster.page, widthMilli: raster.widthMilli || null, heightMilli: raster.heightMilli || null,
-        ...measurePrintedColour(raster, request.paper, request.layout, request.thresholds),
-      }));
+      const keepRasters = estimateRasters1200Bytes(pageNumbers, boxes) <= MAX_CACHE_BYTES;
+      const { results, retained } = await processPdfRasters1200(
+        input, directory, pageNumbers, boxes, started,
+        raster => ({
+          page: raster.page, widthMilli: raster.widthMilli || null, heightMilli: raster.heightMilli || null,
+          ...measurePrintedColour(raster, request.paper, request.layout, request.thresholds),
+        }),
+        { keepRasters },
+      );
+      if (retained) setCachedSourceRasters(file, { total, pages: retained });
+      return results;
     }
     await fs.writeFile(path.join(directory,'policy.xml'), '<policymap><policy domain="delegate" rights="none" pattern="*"/><policy domain="path" rights="none" pattern="@*"/><policy domain="coder" rights="none" pattern="*"/><policy domain="coder" rights="read" pattern="{PNG,JPEG,WEBP}"/><policy domain="coder" rights="write" pattern="PPM"/></policymap>', {mode:0o600});
     const output = path.join(directory,'page.ppm');

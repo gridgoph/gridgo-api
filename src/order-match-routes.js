@@ -3158,7 +3158,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    return line;
  });
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null,designLinks=null,previewStates=null}={}) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,allowPendingOutput=quoteOnly,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null,designLinks=null,previewStates=null}={}) {
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
@@ -3186,7 +3186,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
- const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop,designLinks,allowPendingOutput:quoteOnly,previewStates});
+ const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop,designLinks,allowPendingOutput,previewStates});
  if(allowClosedKnock&&Number.isSafeInteger(knockListPriceMinor)) {
   if(!Array.isArray(knockPricingSnapshot)||knockPricingSnapshot.length!==lines.length)fail(409,'knock_price_changed');
   const current=lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0);

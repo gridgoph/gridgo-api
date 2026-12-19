@@ -2912,6 +2912,7 @@ export async function finishExpressOutputUpload(database, {
   sourceFileId = null, sourceObjectKey = null, analysisKey = null, completedAt = null,
 }) {
   const outRow = (await database.query(`SELECT file_id, state, data FROM files WHERE file_id = $1`, [outputFileId])).rows[0];
+  if (outRow?.state === 'ready') return { committed: false, alreadyReady: true, deleteObject: false };
   const srcRow = sourceFileId ? (await database.query(`SELECT file_id, state, object_key, data FROM files WHERE file_id = $1`, [sourceFileId])).rows[0] : null;
   const stillLive = outRow && outRow.state === 'pending_upload' && !outRow.data?.deleteRequestedAt && !outRow.data?.deletedAt
     && (!sourceFileId || (srcRow && srcRow.state === 'ready' && !srcRow.data?.deleteRequestedAt && !srcRow.data?.deletedAt
@@ -2921,7 +2922,7 @@ export async function finishExpressOutputUpload(database, {
       await database.query(`UPDATE files SET state = 'deleted', object_key = NULL, data = jsonb_set(data, '{deletedAt}', to_jsonb($2::text)) WHERE file_id = $1 AND state = 'pending_upload'`,
         [outputFileId, completedAt || readyAt || new Date().toISOString()]);
     }
-    return false;
+    return { committed: false, alreadyReady: false, deleteObject: true };
   }
   if (!failed) {
     await database.query(
@@ -2929,7 +2930,7 @@ export async function finishExpressOutputUpload(database, {
        WHERE file_id = $1 AND state = 'pending_upload'`,
       [outputFileId, size, readyAt],
     );
-    return true;
+    return { committed: true, alreadyReady: false, deleteObject: false };
   }
   await database.query(
     `UPDATE files SET state = 'deleted', object_key = NULL, data = jsonb_set(data, '{deletedAt}', to_jsonb($2::text))
@@ -2944,7 +2945,7 @@ export async function finishExpressOutputUpload(database, {
       await database.query(`UPDATE files SET data = $2 WHERE file_id = $1`, [sourceFileId, nextData]);
     }
   }
-  return false;
+  return { committed: false, alreadyReady: false, deleteObject: true };
 }
 
 export async function appendUploadAudit(database, store, previousFile) {

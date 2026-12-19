@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import http from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { createDatabase } from '../src/database.js';
 import {
@@ -13,6 +14,10 @@ import {
   finishExpressOutputUpload,
 } from '../src/postgres-store.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
+import { defaultAcceptedFileFormats } from '../src/reference-data.js';
+import { defaultProductTemplates } from '../src/product-template-data.js';
+import { defaultAddProductsServices, defaultCategoryAddProducts } from '../src/add-products.js';
+import { DEFAULT_SERVICE_FEE_SCHEDULE } from '../src/service-fee.js';
 import { createColourWorker, createExpressPdfMaterializer } from '../src/colour-worker.js';
 import { measureExpressPrint, renderExpressPrint } from '../src/express-print-renderer.js';
 import { ensureExpressPreview } from '../src/express-print.js';
@@ -78,7 +83,7 @@ function directMemoryStorage(objects) {
     putObject: async ({ key, body }) => {
       objects.set(key, Buffer.isBuffer(body) ? Buffer.from(body) : Buffer.from(body));
     },
-    removeObject: async key => {
+    deleteObject: async key => {
       objects.delete(key);
     },
   };
@@ -482,4 +487,191 @@ test('two-stage Express preparation materializes Stage 2 transparently on demand
   const delOutRow = (await db.query('SELECT state, size_bytes FROM files WHERE file_id = $1', [delOutId])).rows[0];
   assert.notEqual(delOutRow.state, 'ready', 'deleted source must never produce a ready output');
   assert.equal(objects.has(delOutKey), false, 'deleted source must leave no orphan bytes in storage');
+});
+
+test('B2: Ask price send and Order-flow Express succeed while Stage 2 is still pending_upload', { skip }, async t => {
+  const db = createDatabase(process.env);
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  Object.assign(store, {
+    orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [],
+    acceptedFileFormats: defaultAcceptedFileFormats(),
+    productTemplates: defaultProductTemplates(),
+    addProductsServices: defaultAddProductsServices(),
+  });
+  seedMixedMarketplace(store);
+  for (const c of store.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  Object.assign(store.settings, {
+    serviceFeeSchedule: DEFAULT_SERVICE_FEE_SCHEDULE,
+    addProducts: { enabled: true, autoApprove: true },
+    hubPickupEnabled: true,
+    newOrderFlow: { enabled: true },
+    bigOrders: { enabled: true },
+  });
+
+  const docBytes = previewPdf();
+  const objects = new Map([
+    ['private/ask_stage2.pdf', docBytes],
+    ['private/oflow_stage2.pdf', docBytes],
+  ]);
+  const makeArt = (fileId, objectKey) => ({
+    fileId, ownerId: 'client', purpose: 'artwork', state: 'ready',
+    objectKey, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+    originalFilename: `${fileId}.pdf`, size: docBytes.length, createdAt: AT, readyAt: AT,
+    detected: { pageCount: 2 }, artworkCheck: { status: 'passed' }, references: [],
+  });
+  const askFile = makeArt('file_ask_stage2', 'private/ask_stage2.pdf');
+  const flowFile = makeArt('file_oflow_stage2', 'private/oflow_stage2.pdf');
+  store.files.push(askFile, flowFile);
+
+  const askSpec = { fileId: 'file_ask_stage2', copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  const flowSpec = { fileId: 'file_oflow_stage2', copies: 1, colour: 'colour', colourMode: 'auto', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+  await db.transaction(() => saveStore(db, store));
+
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+
+  // Create approved ap_document_printing table for shop_open_1 before seeding Stage-1 pending_upload outputs.
+  const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
+    addProductsServiceId: 'ap_document_printing',
+    readyTime: 60,
+    prices: [
+      { optionKey: 'bw.a4', priceMinor: 200 },
+      { optionKey: 'light.a4', priceMinor: 400 },
+      { optionKey: 'full.a4', priceMinor: 600 },
+    ],
+  });
+  assert.equal(tbl.status, 201, JSON.stringify(tbl.body));
+
+  // Queue and run Stage 1 ONLY so both outputs sit in state='pending_upload' right before the HTTP calls.
+  const preStage1 = await loadStore(db);
+  const { key: askKey } = ensureExpressPreview(preStage1, preStage1.files.find(f => f.fileId === 'file_ask_stage2'), askSpec, 'documents', AT);
+  const { key: flowKey } = ensureExpressPreview(preStage1, preStage1.files.find(f => f.fileId === 'file_oflow_stage2'), flowSpec, 'documents', AT);
+  await db.transaction(() => saveStore(db, preStage1));
+
+  const stage1Worker = createColourWorker({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file),
+    saveDirect: saveColourAnalysisDirect,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    measureExpress: measureExpressPrint, renderExpress: renderExpressPrint, now: () => AT, id,
+  });
+  await stage1Worker();
+
+  const afterStage1 = await loadStore(db);
+  const askOutId = afterStage1.files.find(f => f.fileId === 'file_ask_stage2').colourAnalyses.find(a => a.key === askKey).outputFileId;
+  const flowOutId = afterStage1.files.find(f => f.fileId === 'file_oflow_stage2').colourAnalyses.find(a => a.key === flowKey).outputFileId;
+  assert.equal(afterStage1.files.find(f => f.fileId === askOutId).state, 'pending_upload');
+  assert.equal(afterStage1.files.find(f => f.fileId === flowOutId).state, 'pending_upload');
+
+  // 1. POST /express/ask-price while output is still pending_upload must materialize Stage 2 and return 201 (not 409).
+  const askRes = await api('client', 'POST', '/express/ask-price', {
+    location, fulfillmentMode: 'pickup', acceptFirst: true, looksRight: true,
+    productType: 'documents', supplierId: 'shop_ask',
+    files: [{ ...askSpec, previewKey: askKey }],
+  });
+  assert.equal(askRes.status, 201, JSON.stringify(askRes.body));
+  const askOutRow = (await db.query('SELECT state, size_bytes FROM files WHERE file_id = $1', [askOutId])).rows[0];
+  assert.equal(askOutRow.state, 'ready', 'Ask price send must materialize Stage 2 output');
+  assert.ok(askOutRow.size_bytes > 0);
+
+  // 2. Order-flow /shops must return quoted shops while output is still pending_upload,
+  //    and /requests must materialize Stage 2 and return 201.
+  assert.equal((await db.query('SELECT state FROM files WHERE file_id = $1', [flowOutId])).rows[0].state, 'pending_upload');
+
+  const flowJob = { serviceId: 'ap_document_printing', quantity: 1, specs: { box: 'light.a4', sides: 'one', layout: 'fit_to_paper' }, fileIds: ['file_oflow_stage2'], artworkLinks: [] };
+  const flowShops = await api('client', 'POST', '/me/order-flow/shops', { ...flowJob, origin: location });
+  assert.equal(flowShops.status, 200, JSON.stringify(flowShops.body));
+  assert.ok(flowShops.body.shops.some(s => s.supplierId === 'shop_open_1'), `Order-flow /shops must not return empty during Stage 2: ${JSON.stringify(flowShops.body)}`);
+  assert.equal((await db.query('SELECT state FROM files WHERE file_id = $1', [flowOutId])).rows[0].state, 'pending_upload', 'read-only /shops must not block on Stage 2');
+
+  const flowReq = await api('client', 'POST', '/me/order-flow/requests', {
+    ...flowJob, target: 'shop', supplierId: 'shop_open_1', addressId: null, origin: location, date: '2026-10-05',
+  });
+  assert.equal(flowReq.status, 201, JSON.stringify(flowReq.body));
+  const flowOutRow = (await db.query('SELECT state, size_bytes FROM files WHERE file_id = $1', [flowOutId])).rows[0];
+  assert.equal(flowOutRow.state, 'ready', 'Order-flow request creation must materialize Stage 2 output');
+  assert.ok(flowOutRow.size_bytes > 0);
+});
+
+test('B5: concurrent Stage-2 materializations never hold DB connections or block unrelated queries', { skip }, async t => {
+  const db = createDatabase({ ...process.env, DATABASE_POOL_MAX: '4' });
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  store.taxonomy = defaultTaxonomy();
+  const docBytes = previewPdf();
+  const objects = new Map();
+  const outputIds = [];
+
+  for (let i = 1; i <= 6; i++) {
+    const srcId = `src_pool_${i}`;
+    const outId = `out_pool_${i}`;
+    const srcKey = `private/${srcId}.pdf`;
+    objects.set(srcKey, docBytes);
+    const spec = { fileId: srcId, copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
+    const srcFile = {
+      fileId: srcId, ownerId: 'client', purpose: 'artwork', state: 'ready',
+      objectKey: srcKey, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+      originalFilename: `p${i}.pdf`, size: docBytes.length, createdAt: AT, readyAt: AT,
+      detected: { pageCount: 2 }, artworkCheck: { status: 'passed' }, references: [],
+    };
+    const { analysis, key, request } = ensureExpressPreview(store, srcFile, spec, 'documents', AT);
+    Object.assign(analysis, { status: 'ready', completedAt: AT, outputFileId: outId, pages: [{ page: 1, strongColourBps: 0, printColour: 'bw', outputPage: 1 }] });
+    const outFile = {
+      fileId: outId, objectKey: `artwork/express/${outId}.pdf`, ownerId: 'client', purpose: 'artwork',
+      originalFilename: 'print-ready.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+      state: 'pending_upload', size: 0, detected: { pageCount: 1 }, artworkCheck: { status: 'passed', checkedAt: AT },
+      createdAt: AT, references: [],
+      expressRendering: { key, request: structuredClone(request), sourceFileId: srcId },
+    };
+    store.files.push(srcFile, outFile);
+    outputIds.push(outId);
+  }
+  await db.transaction(() => saveStore(db, store));
+
+  // Serialize mock renders (mimicking the single PDF worker FIFO queue, 250ms each).
+  let queueTail = Promise.resolve();
+  const serializedRender = () => {
+    const next = queueTail.then(async () => {
+      await delay(250);
+      return { pages: [{ page: 1, strongColourBps: 0, printColour: 'bw', outputPage: 1 }], bytes: Buffer.from('%PDF-1.4\n%%EOF\n') };
+    });
+    queueTail = next.catch(() => {});
+    return next;
+  };
+
+  const materializer = createExpressPdfMaterializer({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: (file, outId) => loadColourSaveStore(db, file, outId),
+    finishDirect: finishExpressOutputUpload,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    renderExpress: serializedRender,
+    backgroundDelayMs: 0,
+    now: () => AT,
+  });
+
+  // Launch 6 concurrent materializations against a pool of max 4 connections.
+  const allDone = Promise.all(outputIds.map(outId => materializer.ensureReady(outId)));
+  await delay(60);
+
+  // While all 6 are rendering/queued, an unrelated DB query must return immediately.
+  const t0 = performance.now();
+  const probe = await db.query('SELECT 1 AS ok');
+  const probeMs = performance.now() - t0;
+  assert.equal(probe.rows[0].ok, 1);
+  assert.ok(probeMs < 200, `unrelated query waited ${Math.round(probeMs)} ms while 6 Stage-2 materializations ran on a pool of 4`);
+
+  await allDone;
+  const { rows } = await db.query('SELECT file_id, state, size_bytes FROM files WHERE file_id = ANY($1::text[])', [outputIds]);
+  assert.equal(rows.length, 6);
+  assert.ok(rows.every(r => r.state === 'ready' && r.size_bytes > 0), 'all 6 outputs materialized cleanly');
 });

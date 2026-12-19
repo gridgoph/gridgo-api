@@ -10,7 +10,7 @@ import { acceptFirstAcceptAndPayAllowanceMs } from './express-checkout-rules.js'
 import { addOpeningMilliseconds, closingTimeToday } from './availability.js';
 import { shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { cartGroups, earliestDate } from "./cart-groups.js";
-import { approvedCatalogView, isApprovedCatalogView } from "./catalog-review-state.js";
+import { approvedCatalogView, isReadOnlyApprovedCatalogView } from "./catalog-review-state.js";
 import { isReadOnlyStore } from "./read-only-stores.js";
 import { riderPackingFlow } from './shop-handover.js';
 import { recentLapseQualityPenalty, productionTiming } from './production-penalties.js';
@@ -177,7 +177,7 @@ const cachedJobsBySupplier = new WeakMap();
 const cachedLiveCapacity = new WeakMap();
 
 function matchIndexFor(store) {
-  if (!isReadOnlyStore(store) && !isApprovedCatalogView(store)) return null;
+  if (!isReadOnlyStore(store) && !isReadOnlyApprovedCatalogView(store)) return null;
   let usersById = store.users ? cachedUsersById.get(store.users) : null;
   if (!usersById && store.users) {
     usersById = new Map(store.users.map(user => [user.id, user]));

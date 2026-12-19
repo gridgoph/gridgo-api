@@ -11,7 +11,7 @@ import { canonicalColourPricing } from './colour-pricing.js';
 import { shopHoursStatus } from './shop-hours.js';
 import { feeSchedule, serviceFeeMoney } from './service-fee.js';
 import { productionProjection, displayProductionDayMinutes } from "./production-days.js";
-import { approvedCatalogView, isApprovedCatalogView } from "./catalog-review-state.js";
+import { approvedCatalogView, isReadOnlyApprovedCatalogView } from "./catalog-review-state.js";
 import { isReadOnlyStore } from "./read-only-stores.js";
 import { clientBaseShiftMinor, savedBoxKey } from "./add-products-orphans.js";
 import { listingPrintLayouts } from "./print-layout.js";
@@ -340,7 +340,7 @@ function cachedItemGroups(store) {
 }
 
 export function catalogGroupsForItem(store, itemId, { includeInactiveOptions = true } = {}) {
-  if (!isReadOnlyStore(store) && !isApprovedCatalogView(store)) {
+  if (!isReadOnlyStore(store) && !isReadOnlyApprovedCatalogView(store)) {
     return (store.catalogOptionGroups || [])
       .filter((group) => group.catalogItemId === itemId)
       .sort(compareSortOrder)

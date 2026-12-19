@@ -3,7 +3,7 @@
 // interactive Express preview/setting tweaks share decoded PDF pages without
 // re-rasterizing the same file twice.
 
-const MAX_CACHE_BYTES = 48 * 1024 * 1024;
+export const MAX_CACHE_BYTES = 48 * 1024 * 1024;
 const MAX_ENTRIES = 8;
 const TTL_MS = 30_000;
 
