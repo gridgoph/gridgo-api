@@ -3120,17 +3120,17 @@ export function expressConfirmation(cart,lines) {
 }
 /** The draft's lines, one file each, priced on `shop`'s listings. A knock
  * (src/express-knocks.js) prices a closed shop's list price with it. */
-export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType,acceptFirst,routing,minimum,selectionPolicy=null,groupOwners=null,askPriceShop=null,designLinks=null,allowPendingOutput=false,previewStates=null}) {
+export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType,acceptFirst,routing,minimum,selectionPolicy=null,groupOwners=null,askPriceShop=null,designLinks=null,allowPendingOutput=false,allowUnseenStage2Failure=false,previewStates=null}) {
  return body.files.map((input,index)=>{
    record(input,'file');
    const source=fileFor(store,groupOwners?.get(input.fileId)||user,input.fileId,'artwork','fileId');
    const v2=isExpressPrintV2(input);
-   const previewState=v2?(previewStates?.get(input)??expressPreviewState(store,source,input,productType,{allowPendingOutput})):null;
+   const previewState=v2?(previewStates?.get(input)??expressPreviewState(store,source,input,productType,{allowPendingOutput,allowUnseenStage2Failure})):null;
    const selections=new Map();
    const prices=i=>{
      try{
        const res=v2
-         ? expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,previewState})
+         ? expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
          : expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});
        selections.set(i.id,res);
        return true;
@@ -3144,7 +3144,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    if(!v2&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
    if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
    if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
-   const standard=selections.get(item.id) ?? (v2?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,previewState}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)}));
+   const standard=selections.get(item.id) ?? (v2?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)}));
    const line={id:id('line'),cartId,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
      optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,
      specialInstructions:specialInstructions(input.note),
@@ -3162,7 +3162,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    return line;
  });
 }
-export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,allowPendingOutput=quoteOnly,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null,designLinks=null,previewStates=null}={}) {
+export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,groupOwners=null,{quoteOnly=false,allowPendingOutput=quoteOnly,allowUnseenStage2Failure=false,askPriceShop=null,shopRows=null,allowClosedKnock=false,knockPricingSnapshot=null,knockListPriceMinor=null,designLinks=null,previewStates=null}={}) {
  const minimum=body[EXPRESS_DELIVERY_MINIMUM]??expressDeliveryMinimumMinor(store.settings);
  const location=expressPoint(body.location);
  const matchingPoint=body.fulfillmentMode==='delivery'&&body.dropoff?expressPoint(body.dropoff):location;
@@ -3190,7 +3190,7 @@ export function createExpressDraft(store,user,body,id,at,selectionPolicy=null,gr
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>(groupOwners?300:20))fail(400,'invalid_express_files','Send one to twenty files.');
  const cart={id:id('cart'),clientId:user.id,state:'draft',version:1,orderType:'express',expressLocation:location,
    serviceLevel:'standard',fulfillmentMode:body.fulfillmentMode,defaultDropoff:body.fulfillmentMode==='delivery'?point(body.dropoff,'dropoff',{required:true,requireLabel:true}):null,createdAt:at,updatedAt:at};
- const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop,designLinks,allowPendingOutput,previewStates});
+ const lines=expressDraftLines(store,user,shop,body,{cartId:cart.id,id,at,productType,acceptFirst,routing,minimum,selectionPolicy,groupOwners,askPriceShop,designLinks,allowPendingOutput,allowUnseenStage2Failure,previewStates});
  if(allowClosedKnock&&Number.isSafeInteger(knockListPriceMinor)) {
   if(!Array.isArray(knockPricingSnapshot)||knockPricingSnapshot.length!==lines.length)fail(409,'knock_price_changed');
   const current=lines.reduce((sum,line)=>sum+expressLinePrice(line).lineSubtotalMinor,0);

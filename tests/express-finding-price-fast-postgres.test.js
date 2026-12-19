@@ -1008,3 +1008,141 @@ test('N2b: transient storage PUT error during Stage 2 returns 409 and leaves out
   assert.ok(outAfterRetry.size_bytes > 0);
   assert.equal(objects.get(outAfterRetry.object_key)?.subarray(0, 5).toString('ascii'), '%PDF-');
 });
+
+test('B-1: Operations offer on a big-order Express Plans request succeeds even when Stage 2 fails with stage2FailureUnseen set', { skip }, async t => {
+  const db = createDatabase(process.env);
+  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
+  t.after(async () => { await reset(); await db.close(); });
+  await reset();
+
+  const store = fixture();
+  Object.assign(store, {
+    orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [],
+    acceptedFileFormats: defaultAcceptedFileFormats(),
+    productTemplates: defaultProductTemplates(),
+    addProductsServices: defaultAddProductsServices(),
+  });
+  seedMixedMarketplace(store);
+  for (const c of store.taxonomy.categories) Object.assign(c, defaultCategoryAddProducts()[c.code]);
+  Object.assign(store.settings, {
+    serviceFeeSchedule: DEFAULT_SERVICE_FEE_SCHEDULE,
+    addProducts: { enabled: true, autoApprove: true },
+    hubPickupEnabled: true,
+    newOrderFlow: { enabled: true },
+    bigOrders: { enabled: true },
+  });
+
+  const planBytes = planPdf(1440, 2160);
+  const objects = new Map([['private/big_plan_stage2.pdf', planBytes]]);
+  store.files.push({
+    fileId: 'file_big_plan', ownerId: 'client', purpose: 'artwork', state: 'ready',
+    objectKey: 'private/big_plan_stage2.pdf', declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
+    originalFilename: 'big_plan.pdf', size: planBytes.length, createdAt: AT, readyAt: AT,
+    detected: { pageCount: 1 }, artworkCheck: { status: 'passed' }, references: [],
+  });
+  await db.transaction(() => saveStore(db, store));
+
+  const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+
+  // Publish an approved Plans table for shop_open_1.
+  const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
+    addProductsServiceId: 'ap_plans',
+    readyTime: 60,
+    prices: [{ optionKey: 'whiteprint_bw.a2_20x30', priceMinor: 2000 }],
+  });
+  assert.equal(tbl.status, 201, JSON.stringify(tbl.body));
+
+  // 1. Client sends a big-order Plans request to Admin (150 copies).
+  const reqBody = {
+    serviceId: 'ap_plans',
+    quantity: 150,
+    specs: { box: 'whiteprint_bw.a2_20x30', layout: 'fit_to_paper' },
+    fileIds: ['file_big_plan'],
+    artworkLinks: [],
+    target: 'admin',
+    need: 'Large plan set for site review',
+    date: '2026-10-05',
+  };
+  const created = await api('client', 'POST', '/me/order-flow/requests', reqBody);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const requestId = created.body.deal.id;
+
+  // 2. Wait for Stage 1 (or run it directly) so analysis is 'ready' with pending_upload output,
+  //    then fail Stage 2 permanently with colour_output_too_large so stage2FailureUnseen=true is set.
+  const stage1Worker = createColourWorker({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: file => loadColourSaveStore(db, file),
+    saveDirect: saveColourAnalysisDirect,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    measureExpress: measureExpressPrint, renderExpress: renderExpressPrint, now: () => AT, id,
+  });
+  await stage1Worker();
+
+  const afterStage1 = await loadStore(db);
+  const src1 = afterStage1.files.find(f => f.fileId === 'file_big_plan');
+  const planAnalysis = src1.colourAnalyses.find(a => a.request?.express?.productType === 'plans');
+  assert.equal(planAnalysis?.status, 'ready');
+  const outId = planAnalysis.outputFileId;
+
+  // Ensure the output is pending_upload (in case background drain already ran on apiForTest, reset for deterministic failure injection).
+  await db.query(`UPDATE files SET state = 'pending_upload', size_bytes = 0 WHERE file_id = $1`, [outId]);
+
+  const failingMaterializer = createExpressPdfMaterializer({
+    database: db, load: () => loadStore(db),
+    loadSource: fileId => loadColourSourceStore(db, fileId),
+    loadForSave: (file, idArg) => loadColourSaveStore(db, file, idArg),
+    finishDirect: finishExpressOutputUpload,
+    save: value => saveStore(db, value),
+    storage: directMemoryStorage(objects),
+    renderExpress: async () => { throw Object.assign(new Error('oversize'), { code: 'colour_output_too_large' }); },
+    backgroundDelayMs: 0,
+    now: () => AT,
+  });
+  const matOutcome = await failingMaterializer.materialize(outId);
+  assert.equal(matOutcome.status, 'failed');
+
+  const srcAfterFail = (await db.query('SELECT data FROM files WHERE file_id = $1', ['file_big_plan'])).rows[0].data;
+  const failedEntry = srcAfterFail.colourAnalyses.find(a => a.key === planAnalysis.key);
+  assert.equal(failedEntry.status, 'failed');
+  assert.equal(failedEntry.error, 'colour_output_too_large');
+  assert.equal(failedEntry.stage2FailureUnseen, true);
+
+  // 3. Operations assigns the big order and sends an offer -> MUST succeed with 200 (never 409 express_preview_required).
+  const assign = await api('ops', 'POST', `/ops/big-orders/${requestId}/assign`, { expectedVersion: 1 });
+  assert.equal(assign.status, 200, JSON.stringify(assign.body));
+
+  const offer = await api('ops', 'POST', `/ops/order-flow/requests/${requestId}/reply`, {
+    expectedVersion: 1,
+    action: 'offer',
+    readyAt: '2026-10-05T08:00:00.000Z',
+    supplierId: 'shop_open_1',
+    addressId: null,
+    fileChecked: true,
+    shopConfirmed: true,
+  });
+  assert.equal(offer.status, 200, `Operations offer must not be blocked by stage2FailureUnseen: ${JSON.stringify(offer.body)}`);
+  assert.equal(offer.body.deal.status, 'discussing');
+  assert.ok(offer.body.deal.events?.[0]?.totalMinor > 0, `expected positive offer totalMinor: ${JSON.stringify(offer.body.deal)}`);
+
+  // 4. Client accepts the Operations offer on the already-sent request -> MUST also succeed with 200.
+  const accept = await api('client', 'POST', `/me/order-flow/requests/${requestId}/reply`, {
+    expectedVersion: offer.body.deal.version,
+    action: 'accept',
+    offerId: offer.body.deal.events[0].id,
+  });
+  assert.equal(accept.status, 200, `Client accept on offered big order must succeed: ${JSON.stringify(accept.body)}`);
+  assert.equal(accept.body.deal.status, 'agreed');
+
+  // 5. Client's own direct Express draft on that same unseen-failed variant is STILL refused with 409 express_preview_required.
+  const directDraft = await api('client', 'POST', '/express/drafts', {
+    supplierId: 'shop_open_1', location, fulfillmentMode: 'pickup', productType: 'plans', acceptFirst: true,
+    files: [{
+      fileId: 'file_big_plan', copies: 1, printVersion: 2, paper: 'a2', planType: 'whiteprint', colour: 'bw',
+      orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [], previewKey: planAnalysis.key,
+    }],
+  });
+  assert.equal(directDraft.status, 409, `Direct client draft must still be gated by stage2FailureUnseen: ${JSON.stringify(directDraft.body)}`);
+  assert.equal(directDraft.body.error, 'express_preview_required');
+});
