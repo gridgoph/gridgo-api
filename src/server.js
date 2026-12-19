@@ -123,6 +123,8 @@ import { colourSettings } from './colour-pricing.js';
 import { sourceColourRequest, queueColourRequest, colourPriceChecks } from './colour-analysis.js';
 import { createColourWorker, createExpressPdfMaterializer } from './colour-worker.js';
 import { measureExpressPrintInWorker, renderColourAnalysisInWorker } from './express-print-worker.js';
+import { createExpressMeasurePrewarm } from './express-measure-prewarm.js';
+import { createExpressPreviewHold } from './express-preview-hold.js';
 import { signArtworkAttachments } from './artwork-attachments.js';
 import { routeOrderChanges, releaseChangePayouts, closeUnavailableChanges } from './order-changes.js';
 import { changePaymentPending, changeWindowOpen, supplementTotals, assertSupplementCollectionsUnique, changesFor } from './order-change-policy.js';
@@ -512,6 +514,17 @@ const drainColourAnalyses = createColourWorker({
   render: renderColourAnalysisInWorker,
   measureExpress: measureExpressPrintInWorker,
   onProductionPending: () => { expressPdfMaterializer.scheduleDrain(); },
+  onJobSettled: fileId => { expressPreviewHold.settled(fileId); },
+  // Counts only: shows in the log how often a preview reused the head start.
+  onMeasured: ({ pages, read, reused, ms }) => { console.log(`[gridgo-api] express_measure pages=${pages} read=${read} reused=${reused} ${ms}ms`); },
+});
+const expressMeasurePrewarm = createExpressMeasurePrewarm({ env: process.env });
+const expressPreviewHold = createExpressPreviewHold({
+  env: process.env,
+  // One keyed read on the pool, never inside a transaction.
+  stillPending: async fileIds => (await database.query(
+    `SELECT 1 FROM files WHERE file_id = ANY($1::text[]) AND state = 'ready'
+       AND data @? '$.colourAnalyses[*] ? (@.status == "pending")' LIMIT 1`, [fileIds])).rowCount > 0,
 });
 const artworkPreviews = createArtworkPreviews({
   database, storage: objectStorage, now,
@@ -4604,6 +4617,23 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // reloads and saves the complete graph under the lock: surveys, vouchers,
       // member perks, verification holds and notifications commit with the job.
       if (orderMatchResponse.mutated) await save(store);
+      // A preparation still running: rather than answer 202 for the app to ask
+      // again on its timer, wait for the worker (bounded) and read once more.
+      // The wait starts only after this transaction has committed and released
+      // its connection, or outside any transaction on the lock-free read.
+      if (pathname === '/express/preview' && orderMatchResponse.status === 202 && req.gridgoPreviewHold?.remaining() > 0
+          && expressPreviewHold.canHold() && !res.destroyed) {
+        const pendingFileIds = orderMatchResponse.body.files.filter(row => row.status === 'pending').map(row => row.fileId);
+        const resume = () => { void resumeHeldExpressPreview(req, res, pathname, pendingFileIds); };
+        if (database.inWriteTransaction()) {
+          database.afterCommit(resume);
+          return;
+        }
+        if (!database.inTransaction()) {
+          resume();
+          return;
+        }
+      }
       if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
@@ -4934,6 +4964,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
           return null;
         });
         if (replay) return send(res, 200, projectUpload(replay));
+
+        // The upload is accepted: start reading a document's pages now, from
+        // the bytes already on this disk, while storage and metadata finish.
+        // It holds no database connection and fills only worker memory.
+        await expressMeasurePrewarm.start(store.settings, pending, file.tempPath);
 
         try {
           await timeRequestPhase('store', () => objectStorage.putObject({
@@ -9693,6 +9728,37 @@ const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) =
 });
 server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
 
+function runLockFreeExpressRead(req, res, pathname) {
+  req.gridgoLockFreeRead = true;
+  void handleRequest(req, res).catch((error) => {
+    if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+    req.gridgoLockFreeRead = false;
+    dispatchDomainMutation(req, res, pathname);
+  });
+}
+
+/**
+ * Finishes a preview request whose preparation was still running. It runs
+ * after the request's own transaction, holding no connection or lock while it
+ * waits; then the request is read again, whole, exactly as a new poll would
+ * be. Once the budget is spent that read answers pending, as before.
+ */
+async function resumeHeldExpressPreview(req, res, pathname, pendingFileIds) {
+  const gone = new AbortController();
+  const onClose = () => gone.abort();
+  res.once('close', onClose);
+  let reason;
+  try {
+    reason = await expressPreviewHold.wait(pendingFileIds, req.gridgoPreviewHold.remaining(), { signal: gone.signal });
+  } finally {
+    res.removeListener('close', onClose);
+  }
+  if (reason === 'aborted' || res.destroyed || res.writableEnded) return;
+  // Out of time: the same read answers, pending or not, without waiting again.
+  if (reason === 'timeout') req.gridgoPreviewHold = null;
+  runLockFreeExpressRead(req, res, pathname);
+}
+
 function dispatchRequest(req, res, expectContinue = false) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
@@ -9727,12 +9793,8 @@ function dispatchRequest(req, res, expectContinue = false) {
   // of waiting behind the domain lock (each poll held it for a whole-store
   // load). A read that must write after all runs again, whole, as a mutation.
   if (req.method === "POST" && LOCK_FREE_EXPRESS_READS.has(pathname)) {
-    req.gridgoLockFreeRead = true;
-    void handleRequest(req, res).catch((error) => {
-      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
-      req.gridgoLockFreeRead = false;
-      dispatchDomainMutation(req, res, pathname);
-    });
+    if (pathname === '/express/preview' && expressPreviewHold.holdMs > 0) req.gridgoPreviewHold = expressPreviewHold.budget();
+    runLockFreeExpressRead(req, res, pathname);
     return;
   }
   // A call list poll answers from one snapshot without the domain lock; one

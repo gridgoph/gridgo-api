@@ -1974,6 +1974,26 @@ non-quote writes return `409 express_preview_required` so the client re-polls
 preview and displays the fallback notice before sending. Transient storage or
 download errors during materialization leave the output pending for retry rather
 than failing the analysis.
+
+Document page measurements are reused, never repeated. When an artwork PDF of
+up to 40 document-sized pages is accepted by `POST /files`, the API starts
+Stage 1's page reads at once for the paper the apps choose first (the file's
+own paper, else A4; Auto; fit to paper), from the bytes it already holds. The
+numbers stay in the measuring worker's memory, keyed by the owner, the upload's
+SHA-256 and size, the paper placement and the colour thresholds; nothing is
+written to PostgreSQL or storage and no output file is reserved. A later
+preview reads only pages not yet measured at that placement, so a first
+preview, a changed colour mode, colour pages, page range, sides or copies, and
+the same bytes uploaded again by the same account settle without reading a
+page twice. A different paper, layout, orientation or threshold set is measured
+afresh. `EXPRESS_MEASURE_PREWARM=0` switches the upload-time start off.
+
+`POST /express/preview` answers as soon as the preparation settles. A request
+that finds a preparation still running waits for it for up to 3 seconds
+(`EXPRESS_PREVIEW_HOLD_MS`, `0` to switch off, at most 6000), outside any
+database transaction or connection, and then answers `200` with the settled
+files; when the wait runs out it answers `202` exactly as before. Apps keep
+polling on `202` unchanged; no request or response field changed.
 A draft can proceed using one whole-file colour mode: B&W for All B&W, colour for
 Auto/Choose, or the selected plan ink. It retains the selected page range and
 charges the shop's whole-file B&W/Full or plan rate for every selected page.
