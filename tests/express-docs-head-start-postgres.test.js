@@ -321,8 +321,19 @@ test('held previews keep no database connection or transaction, answer 202 when 
     specs.push(printOf(up.body.file.fileId));
   }
   const pendingJobs = async () => (await db.query(`SELECT count(*)::int AS c FROM files WHERE state = 'ready' AND data @? '$.colourAnalyses[*] ? (@.status == "pending")'`)).rows[0].c;
-  for (let n = 0; n < 400 && await pendingJobs(); n++) await delay(25);
-  assert.equal(await pendingJobs(), 0);
+  // The upload preview renderer draws inside a transaction of its own, as it does on dev.
+  // Let it and the page reader finish, so any transaction seen later belongs to a request.
+  const openTransactions = async () => (await db.query(`SELECT pid || ' ' || xact_start AS id, left(query, 160) AS query FROM pg_stat_activity
+    WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'`)).rows;
+  const workersIdle = async () => {
+    for (let n = 0, calm = 0; n < 600; n++) {
+      calm = await pendingJobs() || (await openTransactions()).length ? 0 : calm + 1;
+      if (calm >= 4) return true;
+      await delay(50);
+    }
+    return false;
+  };
+  assert.ok(await workersIdle(), 'background workers finished the uploads');
 
   const ask = spec => api('client', 'POST', '/express/preview', { productType: 'documents', files: [spec] });
   let held;
@@ -333,13 +344,23 @@ test('held previews keep no database connection or transaction, answer 202 when 
     for (let n = 0; n < 400 && await pendingJobs() < specs.length; n++) await delay(25);
     assert.equal(await pendingJobs(), specs.length);
     // Five requests wait on a pool of two connections: none of them may be holding one.
-    for (let sample = 0; sample < 5; sample++) {
-      const { rows: [activity] } = await db.query(`SELECT count(*)::int AS c FROM pg_stat_activity
-        WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'`);
-      assert.equal(activity.c, 0, 'no transaction is open while previews wait');
-      const other = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a4');
-      assert.equal(other.status, 200);
-      await delay(100);
+    // A request that kept its transaction while it waits would show in every sample. One seen
+    // in a single sample is some other request caught between two of its statements.
+    let open = null;
+    try {
+      for (let sample = 0; sample < 6; sample++) {
+        const rows = await openTransactions();
+        if (rows.length) t.diagnostic(`open transaction in sample ${sample}: ${JSON.stringify(rows)}`);
+        const seen = new Map(rows.map(row => [row.id, row.query]));
+        open = open ? new Map([...open].filter(([id]) => seen.has(id))) : seen;
+        const other = await api('client', 'GET', '/express/shops/locations?productType=documents&paper=a4');
+        assert.equal(other.status, 200);
+        await delay(100);
+      }
+      assert.deepEqual([...open], [], 'no transaction stays open while previews wait');
+    } finally {
+      // Never leave a request in flight behind a failed check.
+      await Promise.allSettled(held);
     }
     const answers = await Promise.all(held);
     for (const { res, ms } of answers) {
@@ -360,4 +381,6 @@ test('held previews keep no database connection or transaction, answer 202 when 
   assert.equal(res.body.files[0].status, 'ready');
   assert.ok(ms < 2400, `answered after ${Math.round(ms)}ms`);
   for (const spec of specs.slice(1)) assert.equal((await preview(api, spec)).res.body.files[0].status, 'ready');
+  // Leave the workers idle before the tables are emptied.
+  assert.ok(await workersIdle());
 });
