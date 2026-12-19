@@ -196,7 +196,7 @@ function regularCart(client, { fulfillmentMode, dropoff }, id, at) {
     createdAt: at, updatedAt: at };
 }
 
-function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = false } = {}) {
+function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = false, allowUnseenStage2Failure = false } = {}) {
   const { client, job, print, at } = ctx;
   const { item, options } = row;
   const { fulfillmentMode, dropoff } = destination;
@@ -220,12 +220,12 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
       if (row.profile.homePrinter || row.profile.supplierType === 'home') fail('shop_ineligible');
       const cart = regularCart(client, destination, id, at);
       const lines = expressDraftLines(store, client, { supplierId: item.supplierId, catalogItemIds: [item.id] },
-        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft', allowPendingOutput });
+        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft', allowPendingOutput, allowUnseenStage2Failure });
       for (const line of lines) line.expressPrint.dated = true;
       lockCartFeeSchedules({ ...store, cartLines: lines }, cart, at);
       return { cart, lines };
     }
-    const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft', allowPendingOutput });
+    const result = createExpressDraft(scratch, client, body, id, at, null, null, { designLinks: 'draft', allowPendingOutput, allowUnseenStage2Failure });
     // A measured document's line uses its dearest printed tier. The Express
     // engine has checked every measured tier on this exact approved listing.
     if (scratch.cartLines.some(line => line.catalogItemId !== item.id ||
@@ -256,7 +256,7 @@ function listingBase(store, item, selection, quantity) {
   return Number(baseRateMinor({ basePriceMinor: item.basePriceMinor, volumeTiers, speedTier, quantity }));
 }
 
-export function priceJob(store, ctx, selection, id, { allowPendingOutput = false } = {}) {
+export function priceJob(store, ctx, selection, id, { allowPendingOutput = false, allowUnseenStage2Failure = false } = {}) {
   const { client, print, at, units } = ctx;
   const { supplierId, addressId, unitMinor, readyAt } = selection;
   // Pay must price the agreed voucher (including an explicit absence) on
@@ -275,7 +275,7 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
     : selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
-  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated, { allowPendingOutput });
+  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated, { allowPendingOutput, allowUnseenStage2Failure });
   if (ctx.job.specialInstructions) lines[0].specialInstructions = ctx.job.specialInstructions;
   if (selection.deferFulfillment) {
     // Check delivery-only printers against Express using the map location.
@@ -391,7 +391,7 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
 // centavos per unit against checkout's group total, including delivery and
 // client discounts. Only the private option copy changes between probes.
 export function counterPrice(store, job, selection, ceiling, id) {
-  const { cart, lines, itemId } = priceJob(store, job, selection, id);
+  const { cart, lines, itemId } = priceJob(store, job, selection, id, { allowUnseenStage2Failure: true });
   const { item, custom } = job.listings.find(r => r.item.id === itemId);
   const option = { ...store.catalogOptions.find(o => o.id === lines[0].optionIds[0]) };
   const scratch = { ...store, catalogOptions: store.catalogOptions.map(o => o.id === option.id ? option : o) };
@@ -407,7 +407,7 @@ export function counterPrice(store, job, selection, ceiling, id) {
     let total;
     try {
       total = custom || (job.print.express && selection.dated)
-        ? priceJob(store, job, { ...selection, unitMinor: Number(mid) }, id).payment.totalMinor
+        ? priceJob(store, job, { ...selection, unitMinor: Number(mid) }, id, { allowUnseenStage2Failure: true }).payment.totalMinor
         : cartVoucherPlan(scratch, cart, lines, job.at)?.groups[0].totalMinor;
     } catch (error) {
       // An oversized probe can overflow the group charge before discount.
@@ -419,7 +419,7 @@ export function counterPrice(store, job, selection, ceiling, id) {
     } else high = mid - 1n;
   }
   if (best == null) return null;
-  const priced = priceJob(store, job, { ...selection, unitMinor: best }, id);
+  const priced = priceJob(store, job, { ...selection, unitMinor: best }, id, { allowUnseenStage2Failure: true });
   if (priced.payment.totalMinor > ceiling || !priced.payment.methods.length) return null;
   return { unitMinor: best, priced };
 }
