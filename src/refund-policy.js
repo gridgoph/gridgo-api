@@ -52,7 +52,7 @@ export function deliveryCompleted(order) {
  * Reserved credits that adjust a price without stopping work: a lower delivery
  * pin and a cheaper substitute shop. Neither is a work hold or a terminal settlement.
  */
-export const ADJUSTMENT_REFUND_KINDS = Object.freeze(['delivery_pin', 'shop_move']);
+export const ADJUSTMENT_REFUND_KINDS = Object.freeze(['delivery_pin', 'shop_move', 'scan_copy_correction']);
 export const ADJUSTMENT_DISPOSITIONS = Object.freeze(['delivery_adjustment', 'price_adjustment']);
 export const terminalSettlement = (row) => !ADJUSTMENT_DISPOSITIONS.includes(row.disposition);
 

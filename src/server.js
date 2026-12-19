@@ -44,9 +44,18 @@ import { routeWaitingShops } from "./waiting-shops.js";
 import { supplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings } from './big-orders-settings.js';
+import { scanCopySettings, scanCopyPendingCorrection } from './scan-copy-settings.js';
 import { checkDatedPayment, datedPaymentDue } from './dated-payment-window.js';
 import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
 import { routeBigOrders } from './big-orders.js';
+import {
+  routeScanCopy,
+  onScanCopyPaymentConfirmed,
+  onScanCopyReady,
+  markScanCopyScanDeleted,
+  scanCopySweepDue,
+  sweepScanCopyLifecycle,
+} from './scan-copy.js';
 import { nextReleaseSwitches, releaseSwitches } from './release-switches.js';
 import {
   PHOTO_VARIANT_PURPOSES,
@@ -1375,6 +1384,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
     shopMoney: shopMoneySettings(settings),
     addProducts: projectedAddProductsSwitch(settings, user),
     bigOrders: bigOrdersSettings(settings),
+    scanAndCopy: scanCopySettings(settings),
     ...releaseSwitches(settings),
     riderCommissionBps: rest.riderCommissionBps ?? 8_000,
     riderCommissionFreeEnabled: riderCommissionFreeEnabled(settings),
@@ -2441,6 +2451,7 @@ async function expireElapsedIssueWindows() {
     if (!expireIssueWindows(store, at)) return;
     for (const order of store.orders || []) {
       if (order.state === "completed" && pending.has(order.id)) {
+        markScanCopyScanDeleted(store, order, { at, id, audit });
         notifyOrderParties(store, order, { createId: id, at });
       }
     }
@@ -4453,7 +4464,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
     const refundResponse = await routeRefunds({ req, url, store, user, readBody, now, id, audit });
     if (refundResponse) {
-      if (refundResponse.mutated) await save(store);
+      if (refundResponse.mutated) {
+        const settledOrderId = refundResponse.body?.refund?.orderId;
+        const settledOrder = settledOrderId && store.orders.find((o) => o.id === settledOrderId);
+        if (settledOrder?.orderType === 'scan_copy' && ['cancelled', 'completed', 'payout_released'].includes(settledOrder.state)) {
+          markScanCopyScanDeleted(store, settledOrder, { at: now(), id, actor: user, audit });
+        }
+        await save(store);
+      }
       return send(res, refundResponse.status, refundResponse.body);
     }
     // Intake and production serialize under the domain lock. A released claim
@@ -4580,6 +4598,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (bigOrdersResponse.mutated) await save(store);
       return send(res, bigOrdersResponse.status, bigOrdersResponse.body);
+    }
+    const scanCopyResponse = await routeScanCopy({ req, url, store, user, readBody, now, id, audit, publicOrder });
+    if (scanCopyResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (scanCopyResponse.mutated) await save(store);
+      return send(res, scanCopyResponse.status, scanCopyResponse.body);
     }
     const groupResponse=await routeExpressGroups({req,url,store,user,readBody,id,now,database});
     if(groupResponse){
@@ -5735,6 +5759,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
           ? (body.bigOrders && typeof body.bigOrders === "object" && !Array.isArray(body.bigOrders)
             ? { ...bigOrdersSettings(store.settings), ...body.bigOrders } : body.bigOrders)
           : bigOrdersSettings(store.settings),
+        scanAndCopy: Object.hasOwn(body, "scanAndCopy")
+          ? (body.scanAndCopy && typeof body.scanAndCopy === "object" && !Array.isArray(body.scanAndCopy)
+            ? { ...scanCopySettings(store.settings), ...body.scanAndCopy } : body.scanAndCopy)
+          : scanCopySettings(store.settings),
         // Knock, Clients waiting and shop profile switches; a partial object keeps the stored value.
         ...nextReleaseSwitches(store.settings, body),
         areaPriceGuides: Object.hasOwn(body,"areaPriceGuides") ? body.areaPriceGuides : (store.settings.areaPriceGuides||[]),
@@ -5878,6 +5906,16 @@ async function handleAuditedRequest(req, res, expectContinue) {
           entityType: "settings",
           entityId: "bigOrders",
           detail: { previous: bigOrdersSettings(previous), current: store.settings.bigOrders },
+          reason,
+        });
+      }
+      if (JSON.stringify(scanCopySettings(previous)) !== JSON.stringify(store.settings.scanAndCopy)) {
+        audit(store, {
+          actor: user,
+          action: "settings.scan_copy_update",
+          entityType: "settings",
+          entityId: "scanAndCopy",
+          detail: { previous: scanCopySettings(previous), current: store.settings.scanAndCopy },
           reason,
         });
       }
@@ -7352,6 +7390,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (!order) return send(res, 404, { error: "order_not_found" });
       if (order.clientId !== user.id) return send(res, 403, { error: "forbidden" });
       const ts = now();
+      if (order.orderType === "scan_copy" && !order.scanCopy?.originalReturnedAt) {
+        return send(res, 409, {
+          error: "scan_copy_original_return_required",
+          message: "Original returned must be confirmed before closing this paper-original order.",
+        });
+      }
       try {
         confirmIssueWindow(store, order, user, ts);
       } catch (error) {
@@ -7359,6 +7403,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
           return send(res, error.status, { error: error.code, message: error.message, ...error.details });
         }
         throw error;
+      }
+      if (order.orderType === "scan_copy" && order.state === "completed") {
+        markScanCopyScanDeleted(store, order, { at: ts, id, actor: user, audit });
       }
       notifyOrderParties(store, order, { createId: id, at: ts });
       audit(store, {
@@ -7962,9 +8009,13 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // Older orders were quoted and approved long before payment, so for
         // them a confirmed payment really is the last gate.
         // An accept-first receipt under the instant limit already let the shop start.
-        order.state = order.expressOrder?.paymentRelease ? order.state
-          : order.expressOrder?.paymentTiming==='after_acceptance'&&order.shopAcceptance?.status==='accepted'&&order.fileCheck?.status==='passed'
-          ? 'payment_authorized' : order.moneyModelVersion === 3 ? "needs_qa" : "payment_authorized";
+        if (order.orderType === "scan_copy") {
+          onScanCopyPaymentConfirmed(store, order, { at: confirmedAt, id, audit, actor: user });
+        } else {
+          order.state = order.expressOrder?.paymentRelease ? order.state
+            : order.expressOrder?.paymentTiming==='after_acceptance'&&order.shopAcceptance?.status==='accepted'&&order.fileCheck?.status==='passed'
+            ? 'payment_authorized' : order.moneyModelVersion === 3 ? "needs_qa" : "payment_authorized";
+        }
         if (staleCashRelease(order)) delete order.expressOrder.paymentRelease;
         refreshClientPayment(order);
         if (order.expressOrder?.paymentReview) order.expressOrder.paymentReview.confirmedAt = confirmedAt;
@@ -8056,7 +8107,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (req.method === "GET" && pathname === "/orders") {
-      return send(res, 200, staffPageBody(store, url, { orders: await publicOrderList(ordersFor(user, store), user, store) }));
+      const paperParam = url.searchParams.get("paperOriginal");
+      if (paperParam != null && !["true", "false"].includes(paperParam)) {
+        return send(res, 400, { error: "invalid_filter", message: "paperOriginal must be true or false." });
+      }
+      let list = ordersFor(user, store);
+      if (paperParam === "true") list = list.filter((o) => o.orderType === "scan_copy");
+      else if (paperParam === "false") list = list.filter((o) => o.orderType !== "scan_copy");
+      return send(res, 200, staffPageBody(store, url, { orders: await publicOrderList(list, user, store) }));
     }
 
     if (req.method === "GET" && pathname.startsWith("/orders/")) {
@@ -8316,6 +8374,20 @@ async function handleAuditedRequest(req, res, expectContinue) {
         && ['ready_for_dispatch','rider_assigned','picked_up','out_for_delivery','awaiting_collection','delivered','issue_window_open','completed'].includes(next))return send(res,409,{error:'payment_required'});
       if(order.orderType==='express' && order.fulfillmentMode==='pickup' && ['rider_assigned','picked_up','out_for_delivery','awaiting_collection','delivered','issue_window_open','completed'].includes(next)) {
         return send(res,409,{error:'express_pickup_code_required'});
+      }
+      if (order.orderType === 'scan_copy') {
+        if (scanCopyPendingCorrection(order) && ['production', 'supplier_self_qc', 'ready_for_dispatch', 'rider_assigned', 'picked_up', 'out_for_delivery', 'delivered', 'issue_window_open', 'completed'].includes(next)) {
+          return send(res, 409, { error: 'scan_copy_correction_pending', message: 'Wait for the client to approve the counter correction before scanning or advancing.' });
+        }
+        if (!order.scanCopy?.originalReceivedAt && ['production', 'supplier_self_qc', 'ready_for_dispatch'].includes(next)) {
+          return send(res, 409, { error: 'scan_copy_original_not_received', message: 'Enter the 4-digit drop-off code and mark Original received first.' });
+        }
+        if (!order.scanCopy?.originalReturnedAt && ['delivered', 'issue_window_open', 'completed', 'payout_released'].includes(next)) {
+          return send(res, 409, { error: 'scan_copy_original_return_required', message: 'Original returned must be confirmed before closing a paper-original order.' });
+        }
+        if (order.fulfillmentMode === 'pickup' && ['rider_assigned', 'picked_up', 'out_for_delivery', 'awaiting_collection'].includes(next)) {
+          return send(res, 409, { error: 'scan_copy_pickup_handover_required', message: 'Use the counter handover action with Original returned ticked.' });
+        }
       }
       if (isShopStaff(user) && (Object.keys(body).some(key => !['state', 'note', 'reason', 'specialInstructionsRead'].includes(key))
         || !['supplier_accepted', 'payment_authorized', 'approved_for_matching', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection'].includes(next))) {
@@ -8895,6 +8967,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       if (next === "ready_for_dispatch" || next === "rider_assigned") {
         syncJobsWithOrder(store, order, order.updatedAt);
+      }
+      if (order.orderType === "scan_copy" && next === "ready_for_dispatch") {
+        onScanCopyReady(store, order, { at: order.updatedAt, id, actor: user, audit });
+      }
+      if (order.orderType === "scan_copy" && ["completed", "payout_released", "cancelled"].includes(next)) {
+        markScanCopyScanDeleted(store, order, { at: order.updatedAt, id, actor: user, audit });
       }
       const notified = notifyOrderParties(store, order, { createId: id, at: order.updatedAt });
       if (next === "cancelled" && UNPAID_CANCEL_STATES.includes(previousState)) closeUnpaidOrder(store, order, notified, { at: order.updatedAt, id });
@@ -9513,7 +9591,21 @@ async function handleAuditedRequest(req, res, expectContinue) {
             ...(order.handover.retryAfter ? { retryAfter: order.handover.retryAfter } : {}) } : null });
         if (denied) { await save(store); return send(res, denied.status, denied.body); }
       }
+      if (!carriedToOffice(order) && order.orderType === 'scan_copy') {
+        if (body.originalReturned !== true) {
+          return send(res, 409, {
+            error: 'scan_copy_original_return_required',
+            message: 'Confirm the paper original was returned in the same package before completing delivery.',
+          });
+        }
+      }
       const deliveredAt = now();
+      if (!carriedToOffice(order) && order.orderType === 'scan_copy' && order.scanCopy) {
+        order.scanCopy.originalReturnedAt = deliveredAt;
+        order.scanCopy.originalReturnedBy = actorUserId(user);
+        order.scanCopy.originalReturnMethod = 'same_package_delivery';
+        order.scanCopy.status = 'original_returned';
+      }
       finalizeDeliveryPackagePhotos(store, order, reminder);
       order.deliveryEvidence = {
         fileId: evidenceFileId,
@@ -10305,6 +10397,13 @@ async function runLifecycleWork() {
       },
       sweepProductionInactivity,
       sweepSeasonWindows,
+      async () => {
+        if (!await scanCopySweepDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          if (sweepScanCopyLifecycle(store, { at: now(), id, audit })) await save(store);
+        });
+      },
       async () => {
         // Avoid taking the global mutation lock when there are no active hub
         // handovers. Recheck the graph under the lock if a candidate exists.
