@@ -12,7 +12,8 @@ export const EXPRESS_PRINTER_SORTS=['nearby','nearest','all_davao','fastest','re
  * decline: selectable first, then the client's sort, then nearest.
  */
 export function expressPrinterOrder(store,location,sort) {
- const distance=row=>homeDistance(location,store.supplierProfiles.find(p=>p.userId===row.supplierId)?.shop);
+ const profilesById=new Map((store.supplierProfiles||[]).map(p=>[p.userId,p]));
+ const distance=row=>homeDistance(location,profilesById.get(row.supplierId)?.shop);
  return (a,b)=>Number(b.selectable)-Number(a.selectable)
   ||(sort==='nearby'?nearestTopShopOrder(sort,a,b):0)
   ||(sort==='fastest'||sort==='ready_soonest'?Date.parse(a.readyAt||'9999-01-01')-Date.parse(b.readyAt||'9999-01-01')

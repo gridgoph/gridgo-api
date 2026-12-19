@@ -121,7 +121,8 @@ import { approvalPolicy, recordApprovalProof, assertApprovalBeforeProceeding, ap
 import { routeAcknowledgement, issueAcknowledgement, recordAcknowledgementSignature } from './acknowledgement-receipts.js';
 import { colourSettings } from './colour-pricing.js';
 import { sourceColourRequest, queueColourRequest, colourPriceChecks } from './colour-analysis.js';
-import { createColourWorker } from './colour-worker.js';
+import { createColourWorker, createExpressPdfMaterializer } from './colour-worker.js';
+import { measureExpressPrintInWorker, renderColourAnalysisInWorker } from './express-print-worker.js';
 import { signArtworkAttachments } from './artwork-attachments.js';
 import { routeOrderChanges, releaseChangePayouts, closeUnavailableChanges } from './order-changes.js';
 import { changePaymentPending, changeWindowOpen, supplementTotals, assertSupplementCollectionsUnique, changesFor } from './order-change-policy.js';
@@ -451,6 +452,8 @@ import {
   loadUploadIntakeStore, loadUploadMetadataStore,
   readFileRecord,
   saveArtworkPreviewPage,
+  saveColourAnalysisDirect,
+  finishExpressOutputUpload,
   readUploadReplay,
   recordUploadKey,
   savedUploadBytes,
@@ -493,8 +496,23 @@ const ALLOWED_ORIGINS = parseAllowedOrigins(process.env);
 validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
 const mediaOrigin = catalogMediaOrigin(process.env);
-const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
-  loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
+const expressPdfMaterializer = createExpressPdfMaterializer({
+  database, storage: objectStorage, load: () => load(),
+  loadSource: fileId => loadColourSourceStore(database, fileId),
+  loadForSave: (file, outputFileId) => loadColourSaveStore(database, file, outputFileId),
+  finishDirect: finishExpressOutputUpload,
+  save: store => save(store), now,
+});
+const drainColourAnalyses = createColourWorker({
+  database, storage: objectStorage, load: () => load(),
+  loadSource: fileId => loadColourSourceStore(database, fileId),
+  loadForSave: file => loadColourSaveStore(database, file),
+  saveDirect: saveColourAnalysisDirect,
+  save: store => save(store), now, id,
+  render: renderColourAnalysisInWorker,
+  measureExpress: measureExpressPrintInWorker,
+  onProductionPending: () => { expressPdfMaterializer.scheduleDrain(); },
+});
 const artworkPreviews = createArtworkPreviews({
   database, storage: objectStorage, now,
   readFile: (fileId, options) => readFileRecord(database, fileId, options),
@@ -1056,6 +1074,14 @@ async function compensatePendingFile(fileId, objectKey) {
 
 let previewDrainBusy = false;
 let previewRetryTimer;
+let previewDeferTimer;
+function scheduleArtworkPreviewDrain(delayMs = 300) {
+  if (previewDeferTimer) return;
+  previewDeferTimer = setTimeout(() => {
+    previewDeferTimer = undefined;
+    void drainArtworkPreviews();
+  }, delayMs).unref();
+}
 async function drainArtworkPreviews() {
   if (previewDrainBusy || storageInitializing) return;
   previewDrainBusy = true;
@@ -4958,7 +4984,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           });
           // A fileId is the readiness signal and is returned only after PutObject and ready metadata both persist.
           send(res, 201, projectUpload(ready));
-          if (isPreviewDocument(ready)) setImmediate(() => { void drainArtworkPreviews(); });
+          if (isPreviewDocument(ready)) scheduleArtworkPreviewDrain(300);
           return;
         } catch (error) {
           await compensatePendingFile(fileId, objectKey);
@@ -4972,6 +4998,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const scopedExpressArtwork = req.method === 'GET' && EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
     if (scopedExpressArtwork) {
       const [, orderId, fileId, action] = scopedExpressArtwork;
+      const initialArtwork = findFile(store, fileId);
+      if (initialArtwork?.state === 'pending_upload' && initialArtwork.expressRendering) {
+        // Authorize caller before triggering Stage-2 materialization.
+        const order = store.orders.find(row => row.id === orderId);
+        if (user?.role !== 'supplier' || order?.supplierId !== user.id || !supplierCanWork(store, user.id)
+          || !expressScopedArtworkReads(order).some(read => read.fileId === fileId)
+          || !canReadOrderArtwork(user, store, order, fileId, 'artwork', initialArtwork)) {
+          throw new AttachmentError(403, 'forbidden', 'This artwork is unavailable on this Express order.');
+        }
+        authorizeFileRead(user, store, initialArtwork);
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : await loadStore(database);
+      }
       const { file } = scopedShopArtwork(store, user, orderId, fileId);
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
@@ -5009,6 +5048,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const pageSelected = url.searchParams.has('page');
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       try {
+        const maybePending = findFile(store, fileId);
+        if (maybePending?.state === 'pending_upload' && maybePending.expressRendering && user
+            && (maybePending.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+          await expressPdfMaterializer.ensureReady(fileId);
+          store = hotRead ? await readHotStore() : await loadStore(database);
+        }
         const authorize = async (current, file) => {
           const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
           authorizeFileRead(actor, current, file);
@@ -5035,7 +5080,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (req.method === "GET" && /^\/files\/[^/]+$/.test(pathname)) {
-      const file = findFile(store, pathname.split("/")[2]);
+      const fileId = pathname.split("/")[2];
+      let file = findFile(store, fileId);
+      if (file?.state === 'pending_upload' && file.expressRendering && user
+          && (file.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await readHotStore() : await loadStore(database);
+        file = findFile(store, fileId);
+      }
       authorizeFileRead(user, store, file);
       if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
           || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
@@ -5045,7 +5097,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === "GET" && /^\/files\/[^/]+\/(download-url|content)$/.test(pathname)) {
       const serveContent = pathname.endsWith("/content");
       if (serveContent) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      const file = findFile(store, pathname.split("/")[2]);
+      const fileId = pathname.split("/")[2];
+      let file = findFile(store, fileId);
+      if (file?.state === 'pending_upload' && file.expressRendering && user
+          && (file.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await readHotStore() : await loadStore(database);
+        file = findFile(store, fileId);
+      }
       authorizeFileRead(user, store, file);
       if (file.purpose === 'organization_logo') res.setHeader('Cache-Control', 'private, no-store');
       if (serveContent && !["payment_proof", "payout_receipt", "refund_receipt"].includes(file.purpose)) {
@@ -9902,6 +9961,9 @@ function dispatchDomainMutation(req, res, pathname) {
       }
       if (isExpressDraftWrite(req.method, pathname)) {
         const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.length) {
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
+        }
         if (Array.isArray(body?.files) && body.files.some(file => hasShortArtworkLinks(file?.artworkLinks))) {
           const store = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified.claims.sub));
           const auth = await authenticateRequest(req, store);
@@ -9912,9 +9974,22 @@ function dispatchDomainMutation(req, res, pathname) {
           }
         }
       }
+      if (req.method === "POST" && pathname === "/express/ask-price") {
+        const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.length) {
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
+        }
+      }
+      if (req.method === "POST" && /^\/orders\/[^/]+\/express\/file-replacement(?:\/preview)?$/.test(pathname)) {
+        const body = await readBody(req);
+        if (typeof body?.fileId === "string") {
+          await expressPdfMaterializer.ensureReadyForSources([body.fileId], verified.claims.sub);
+        }
+      }
       if (req.gridgoKnockSettings && req.method === "POST" && pathname === "/express/knocks") {
         const cartId = (await readBody(req))?.cartId;
         if (typeof cartId === "string" && cartId && !cartId.includes("/")) {
+          await expressPdfMaterializer.ensureReadyForCart(cartId, verified.claims.sub);
           const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, `/me/carts/${encodeURIComponent(cartId)}/checkout`));
           const auth = await authenticateRequest(req, store);
           let client = null;
@@ -9925,15 +10000,30 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
-      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/(?:checkout|reply|quote))?$/.test(pathname)) {
         const body = await readBody(req);
-        if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
+        if (pathname.endsWith('/requests')) {
+          if (Array.isArray(body?.fileIds) && body.fileIds.length) {
+            await expressPdfMaterializer.ensureReadyForSources(body.fileIds, verified.claims.sub);
+          }
+        } else {
+          const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+          if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
+        }
+        if (/^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)
+          && (body?.artworkLinks?.length || pathname.endsWith('/checkout'))) {
           const store = await loadReadOnlyStore(database);
           const auth = await authenticateRequest(req, store, { recordSignIn: false });
           if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
         }
       }
+      if (req.method === 'POST' && /^\/supplier\/(?:one-)?order-flow\/requests\/[^/]+\/(?:reply|offer-preview)$/.test(pathname)) {
+        const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+        if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
+      }
       if (isArtworkCheckout(req.method, pathname)) {
+        const cartId = (() => { try { return decodeURIComponent(pathname.split("/")[3] || ""); } catch { return ""; } })();
+        if (cartId) await expressPdfMaterializer.ensureReadyForCart(cartId, verified.claims.sub);
         const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
         const auth = await authenticateRequest(req, store);
         if (auth.user && !accountHoldDenial(auth.user)) {
@@ -10232,6 +10322,7 @@ async function runLifecycleWork() {
       },
       // A drain now runs its queue back to back; the tick only wakes it.
       () => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); },
+      () => { void expressPdfMaterializer.drain().catch(() => console.warn("express pdf worker failed")); },
       () => { void drainArtworkPreviews(); },
       async () => {
         // Term end, unanswered requests and unclaimed list contacts.

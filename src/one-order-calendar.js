@@ -38,7 +38,7 @@ export function datedPayExpiry(priced, at, readyAt, validUntil) {
 
 // Price each listing and speed once per job. Calendar length never multiplies
 // the cost of preparing a document or walking a shop's production queue.
-export function flowChoices(store, job, id, origin = null, dated = true) {
+export function flowChoices(store, job, id, origin = null, dated = true, { allowPendingOutput = true } = {}) {
   const choices = [];
   for (const { item, listing } of job.listings) {
     if (item.supplierId === job.client.id) continue;
@@ -50,7 +50,7 @@ export function flowChoices(store, job, id, origin = null, dated = true) {
       const selection = { supplierId: item.supplierId, itemId: item.id, origin,
         dated, deferFulfillment: true, speedTierId: tier?.id ?? null };
       try {
-        const priced = priceJob(store, job, selection, id);
+        const priced = priceJob(store, job, selection, id, { allowPendingOutput });
         const readyBy = priced.projection.scheduling.securedReadyBy;
         const priceMinor = priced.payment.totalMinor - priced.quote.deliveryFeeMinor;
         if (!readyBy || priceMinor <= 0) continue;

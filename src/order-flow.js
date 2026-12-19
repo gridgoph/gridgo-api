@@ -236,9 +236,9 @@ function submit(ctx) {
   }
   if (!ctx.one && !admin && body.target !== 'shop') fail('invalid_target', 400);
   if (admin !== job.limit.isBigOrder) fail('order_flow_target_changed');
-  if (admin) prepareFlowPreview(store, job);
+  if (admin) prepareFlowPreview(store, job, { acknowledgeFallback: false });
   const excluded = ctx.one && previousShops(ctx);
-  const map = ctx.one && printerMap(store, job, body, id, excluded);
+  const map = ctx.one && printerMap(store, job, body, id, excluded, { allowPendingOutput: false });
   const selected = map && map.candidates.get(body.supplierId);
   if (ctx.one && (!selected || selected.card.selectionToken !== body.selectionToken)) fail('order_flow_changed');
   const proposal = ctx.one ? map.date : date(body.date, at);
@@ -313,7 +313,7 @@ function offerTerms(ctx, row, { preview = false } = {}) {
   const readyAt = body.readyAt;
   if (!fixed && !direct && (typeof readyAt !== 'string' || !/T.*(?:Z|[+-]\d\d:\d\d)$/.test(readyAt) || !(Date.parse(readyAt) > Date.parse(at)))) fail('invalid_ready_time', 400);
   const deadline = fixed ? null : direct ? datedPromise(store.settings, row.date) : new Date(readyAt).toISOString();
-  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: deadline }, id);
+  const priced = priceJob(store, job, { ...selection, unitMinor, readyAt: deadline }, id, { allowPendingOutput: preview, allowUnseenStage2Failure: true });
   const promise = deadline ?? (direct ? priced.projection.scheduling.securedReadyBy : priced.card.readyAt);
   if (row.oneOrderFlow && (!priced.card.selectable || day(promise) > row.date
       || (direct && !fixed && priced.projection.scheduling.tightDeadline))) fail('deadline_not_met');
@@ -347,7 +347,7 @@ function offer(ctx, row) {
 
 function printTerms(ctx, row, selection = row.selection) {
   return priceJob(ctx.store, recheck(ctx, row), { ...selection, schedule: row.schedule, unitMinor: row.unitMinor,
-    readyAt: row.fixed ? null : row.readyAt }, ctx.id);
+    readyAt: row.fixed ? null : row.readyAt }, ctx.id, { allowUnseenStage2Failure: true });
 }
 
 function binding(ctx, row) {
@@ -473,7 +473,7 @@ function paymentQuote(ctx, row, input) {
     fail('fulfillment_required', 400);
   const bound = binding(ctx, row);
   const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, deferFulfillment: false,
-    addressId, schedule: row.schedule, unitMinor: row.unitMinor, readyAt: row.fixed ? null : row.readyAt }, ctx.id);
+    addressId, schedule: row.schedule, unitMinor: row.unitMinor, readyAt: row.fixed ? null : row.readyAt }, ctx.id, { allowUnseenStage2Failure: true });
   const { cart, lines, payment, quote: totals, card, destination } = priced;
   if (payment.totalMinor - totals.deliveryFeeMinor !== bound.payment.totalMinor || priced.shopPayMinor !== row.shopPayMinor
     || totals.voucher?.id !== bound.quote.voucher?.id

@@ -48,7 +48,7 @@ function unavailable(store, job, row, origin, verified, reason) {
 
 // Internal choices contain cart and supplier facts. Only the explicit body
 // crosses the route boundary. Send repeats this calculation under the lock.
-export function printerMap(store, job, body, id, excluded = new Set()) {
+export function printerMap(store, job, body, id, excluded = new Set(), { allowPendingOutput = true } = {}) {
   const { mode, verifiedOnly = false } = body;
   if (!['now', 'dated'].includes(mode) || typeof verifiedOnly !== 'boolean') fail('invalid_request', 400);
   const today = schedulingDay(job.at);
@@ -61,8 +61,8 @@ export function printerMap(store, job, body, id, excluded = new Set()) {
   const visible = job.listings.filter(({ item: { supplierId } }) => supplierId !== job.client.id
     && !excluded.has(supplierId) && (!verifiedOnly || supplierVerified(store, supplierId)));
   const filteredJob = { ...job, listings: visible };
-  const dated = flowChoices(store, filteredJob, id, origin);
-  const choices = mode === 'now' && job.print.express ? flowChoices(store, filteredJob, id, origin, false) : dated;
+  const dated = flowChoices(store, filteredJob, id, origin, true, { allowPendingOutput });
+  const choices = mode === 'now' && job.print.express ? flowChoices(store, filteredJob, id, origin, false, { allowPendingOutput }) : dated;
   const candidates = new Map(), disabled = new Map();
   function difference(a, b) {
     return ranking.find(key => a[key] !== b[key]);

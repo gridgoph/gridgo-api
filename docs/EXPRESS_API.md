@@ -1652,6 +1652,17 @@ so a stream of previews cannot starve uploads. A poll that queues nothing, and
 the file-aware printer read `POST /express/shops`, read one database snapshot
 without waiting for the domain lock or running request-time upkeep; a poll that
 must queue runs again as a mutation.
+Preparation runs in two stages: Stage 1 measures the selected pages at their
+exact print measurement resolution (300 DPI for document pages, full resolution
+for images, and the 1200 px colour-analysis grid for oversized Plans, reusing
+upload-time 1200 px rasters for Plans when warm) and records `status: "ready"`,
+page colour measurements, and the reserved `outputFileId` so `POST /express/shops`
+and `POST /me/(one-)order-flow/shops` price immediately without waiting on
+zlib level-6 PDF encoding and upload. Stage 2 builds and uploads the immutable
+300 DPI private `outputFileId` asynchronously after Stage 1, and transparently
+materializes it on demand before drafts (`POST /express/drafts`), Ask price
+(`POST /express/ask-price`), Knock (`POST /express/knocks`), Order-flow
+requests, checkout, downloads, or page-image previews need the PDF bytes.
 Plans previously refused at the document raster limit are requeued on the
 next preview request after that cooldown.
 
@@ -1957,6 +1968,12 @@ At most 32 immutable analysis/render variants are retained per upload.
 Pending preparation returns `409 express_preview_pending` from draft/map quoting;
 clients poll preview before choosing a shop. On render failure, unsupported input
 or exhausted variant capacity, preview exposes an explicit original-file fallback.
+If deferred production-PDF materialization fails permanently after measurement
+already reported `ready` (for example, an encoded output exceeding 64 MiB),
+non-quote writes return `409 express_preview_required` so the client re-polls
+preview and displays the fallback notice before sending. Transient storage or
+download errors during materialization leave the output pending for retry rather
+than failing the analysis.
 A draft can proceed using one whole-file colour mode: B&W for All B&W, colour for
 Auto/Choose, or the selected plan ink. It retains the selected page range and
 charges the shop's whole-file B&W/Full or plan rate for every selected page.
