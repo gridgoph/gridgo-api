@@ -109,6 +109,19 @@ function catalogView(store) {
   return view;
 }
 
+export const isApprovedCatalogView = store => Boolean(store?.[APPROVED_VIEW]);
+
+/**
+ * Shallow-clone an already-approved catalog view with transient overrides
+ * (such as empty draft cart arrays or an open-hours copy of one profile),
+ * preserving `[APPROVED_VIEW]` so per-shop quotes never rebuild snapshots
+ * or rescan orphaned boxes on every shop.
+ */
+export function cloneApprovedCatalogView(store, patch = {}) {
+  const view = approvedCatalogView(store);
+  return { ...view, ...patch, [APPROVED_VIEW]: true };
+}
+
 /**
  * What clients see: approved versions of listings under review, without the
  * Add products prices the current table can no longer show

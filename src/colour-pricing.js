@@ -97,13 +97,34 @@ export function measurePrintedColour(page, paper, layout, settings, orientation 
   const {sourceW,sourceH,targetW,targetH,scale,offsetX,offsetY} = printedPlacement(page,paper,layout,orientation);
   const width = Math.max(1,Math.round(800*targetW/Math.max(targetW,targetH)));
   const height = Math.max(1,Math.round(800*targetH/Math.max(targetW,targetH)));
+  const pw = page.width, ph = page.height, pixels = page.pixels;
+  const xOffsets = new Int32Array(width);
+  let validCount = 0;
+  for (let x = 0; x < width; x++) {
+    const sx = ((x + 0.5) * targetW / width - offsetX) / scale;
+    if (sx < 0 || sx >= sourceW) continue;
+    xOffsets[validCount++] = Math.min(pw - 1, Math.floor(sx / sourceW * pw)) * 3;
+  }
+  const minSat = settings.minSaturationBps;
+  const minLight = settings.minLightnessBps * 510;
+  const maxLight = settings.maxLightnessBps * 510;
+  const rowStride = pw * 3;
   let strong = 0;
-  for (let y=0;y<height;y++) for (let x=0;x<width;x++) {
-    const sx = ((x+0.5)*targetW/width-offsetX)/scale;
-    const sy = ((y+0.5)*targetH/height-offsetY)/scale;
-    if (sx < 0 || sx >= sourceW || sy < 0 || sy >= sourceH) continue;
-    const at = (Math.min(page.height-1,Math.floor(sy/sourceH*page.height))*page.width + Math.min(page.width-1,Math.floor(sx/sourceW*page.width)))*3;
-    if (strongPixel(page.pixels[at],page.pixels[at+1],page.pixels[at+2],settings)) strong++;
+  for (let y = 0; y < height; y++) {
+    const sy = ((y + 0.5) * targetH / height - offsetY) / scale;
+    if (sy < 0 || sy >= sourceH) continue;
+    const rowBase = Math.min(ph - 1, Math.floor(sy / sourceH * ph)) * rowStride;
+    for (let i = 0; i < validCount; i++) {
+      const at = rowBase + xOffsets[i];
+      const r = pixels[at], g = pixels[at + 1], b = pixels[at + 2];
+      const high = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      if (high === 0) continue;
+      const low = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      if ((high - low) * 10000 >= minSat * high) {
+        const sum = (high + low) * 10000;
+        if (sum >= minLight && sum <= maxLight) strong++;
+      }
+    }
   }
   // Round upwards so a real non-zero area never silently falls into 'none'.
   return {strongColourBps:Math.ceil(strong*10000/(width*height)), strongPixels:strong, sampledPixels:width*height};

@@ -15,7 +15,7 @@ import { assertDocumentRequest } from './document-capabilities.js';
 import { expressPricingOf, expressTableListing, readyByCloseListing, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
-import { approvedCatalogView } from './catalog-review-state.js';
+import { approvedCatalogView, cloneApprovedCatalogView } from './catalog-review-state.js';
 import { expressOrderProduct, expressPriceSettings, expressProductForOrder, listingExpress } from './express.js';
 import { catalogItemBlockers, itemTurnaroundHours, publicCatalogItem, catalogGroupsForItem, selectedCatalogPrice } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
@@ -30,7 +30,7 @@ import { testerProgress } from './founding-testers.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { PICKUP_PIN_VERSION, publicPickupPin, voucherCashBlocked } from './pickup-pin.js';
 import { EXPRESS_ACCEPT_FIRST_MS, expressRoutingRules, expressAnswerTime, restrictPaymentOptions } from './express-checkout-rules.js';
-import { expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
+import { buildExpressShopFactIndex, expressShopLogo, expressShopServices, expressPaymentMethods } from './express-shop-facts.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 
 export const EXPRESS_ACCEPT_MS = 5 * 60_000;
@@ -106,22 +106,35 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
   if(!['nearest','top_rated','fewest_jobs'].includes(sort)) expressFail(400,'invalid_express_sort');
   const store=approvedCatalogView(source), blockers=supplierMatchBlockersFor(store,at);
   const services = new Map((store.supplierServices || []).map(service => [service.id, service]));
+  const usersById = new Map((store.users || []).map(u => [u.id, u]));
+  const profilesById = new Map((store.supplierProfiles || []).map(p => [p.userId, p]));
+  const itemsBySupplier = new Map();
+  for (const item of store.catalogItems || []) {
+    let list = itemsBySupplier.get(item.supplierId);
+    if (!list) itemsBySupplier.set(item.supplierId, (list = []));
+    list.push(item);
+  }
+  const approvedAtByUser = new Map();
+  for (const c of store.approvalCases || []) {
+    if (c.kind === 'supplier' && c.status === 'approved' && !approvedAtByUser.has(c.userId)) approvedAtByUser.set(c.userId, c.decidedAt);
+  }
+  const factIndex = buildExpressShopFactIndex(store, user);
   const rows=[];
   for(const profile of store.supplierProfiles||[]) {
     if(forMap && !shopVisibleTo(profile,user))continue;
-    const supplierId=profile.userId, supplier=store.users.find(u=>u.id===supplierId);
+    const supplierId=profile.userId, supplier=usersById.get(supplierId);
     if(profile.homePrinter&&(productType!=='documents'||homePrinterStatus(store,profile,at).newOrdersPaused
       ||fulfillmentMode==='pickup'&&!homePrinterStatus(store,profile,at).allowHomePickup))continue;
     const availability=expressAvailability(profile,store.settings,at,fulfillmentMode);
     const shopAvailability=profile.homePrinter?availability:expressAvailability(profile,store.settings,at,'pickup');
     if((!availability&&!includeClosed) || !supplier || !sameReviewData(user,supplier)
       || blockers(supplierId,profile).some(code=>!includeClosed||code!=='shop_closed') || profile.expressEnabled===false) continue;
-    const listingStore=includeClosed&&!shopAvailability?{...store,supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
-      ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}:store;
+    const listingStore=includeClosed&&!shopAvailability?cloneApprovedCatalogView(store,{supplierProfiles:store.supplierProfiles.map(p=>p.userId===supplierId
+      ?{...p,isClosed:false,availability:{...p.availability,pausedUntil:null}}:p)}):store;
     // Table first (option A): the shop's Add products table prices every box it filled.
     // Use the public listing's eligibility and turnaround without rebuilding
     // the complete catalogue card (photos, options, hours) for each map pass.
-    const listings=tableFirstExpressListings(store.settings,(store.catalogItems||[]).filter(item=>item.supplierId===supplierId && listingExpress(item,store.settings)
+    const listings=tableFirstExpressListings(store.settings,(itemsBySupplier.get(supplierId)||[]).filter(item=>listingExpress(item,store.settings)
       && expressProductListing(item,productType) && !catalogItemBlockers(listingStore,item,{publicOnly:true,at,express:true}).length));
     if(!listings.length) continue;
     const jobsAhead=shopJobsAhead(store,supplierId,supplier);
@@ -152,7 +165,7 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       projection = day(timed) ?? (timed === listings || !others.length ? null : day(others));
       if (!projection) continue;
     }
-    const createdAt=(store.approvalCases||[]).find(c=>c.userId===supplierId&&c.kind==='supplier'&&c.status==='approved')?.decidedAt||supplier.createdAt, age=Date.parse(at)-Date.parse(createdAt);
+    const createdAt=approvedAtByUser.get(supplierId)||supplier.createdAt, age=Date.parse(at)-Date.parse(createdAt);
     const home=profile.supplierType==='home',barangay=home?(profile.barangay||'Barangay unavailable'):null;
     const distance=distanceMetersBetween(location,profile.shop),distanceZone=distanceZoneForDistance(distance,store.settings);
     const verified=supplierVerified(store,supplierId);
@@ -164,13 +177,13 @@ export function expressShopList(source,user,{location,sort='nearest',fulfillment
       walkingTimeMinutes:fulfillmentMode==='pickup'?Math.ceil((home?Math.max(500,Math.ceil(distance/500)*500):distance)/80):null,walkingEstimateSource:fulfillmentMode==='pickup'?'straight_line_80m_per_minute':null,
       isOpenNow:!!shopAvailability,selectable:!!availability,openStatus:shopAvailability?(shopAvailability.nightWindow&&!shopAvailability.nightWindow.home?'night':'open'):'closed',
       rating:publicShopRating(store,supplierId),jobsAhead,...expressAnswerTime(store,supplierId,at),
-      logo:expressShopLogo(store,supplierId,home),services:expressShopServices(store,supplierId,at),
-      paymentMethods:expressPaymentMethods(store,user,{home,verified,fulfillmentMode}),
+      logo:expressShopLogo(store,supplierId,home,factIndex),services:expressShopServices(store,supplierId,at,factIndex),
+      paymentMethods:expressPaymentMethods(store,user,{home,verified,fulfillmentMode,cashBarred:factIndex.cashBarred}),
       readyAt:availability?projection.promiseBy:null,deliveryAvailable:availability?.deliveryAvailable||false,nightWindow:availability?.nightWindow||null,busy:jobsAhead>=3,isNew:Number.isFinite(age)&&age>=0&&age<7*86400000});
   }
   for(const row of rows){row.topShopBadge=topShopBadge(store,row.supplierId,at);row.topShop=Boolean(row.topShopBadge);}
   rows.sort((a,b)=>(sort==='top_rated'?(b.rating?.average||0)-(a.rating?.average||0):sort==='fewest_jobs'?a.jobsAhead-b.jobsAhead:0)
-    ||distanceMetersBetween(location,store.supplierProfiles.find(p=>p.userId===a.supplierId).shop)-distanceMetersBetween(location,store.supplierProfiles.find(p=>p.userId===b.supplierId).shop)||a.supplierId.localeCompare(b.supplierId));
+    ||distanceMetersBetween(location,profilesById.get(a.supplierId).shop)-distanceMetersBetween(location,profilesById.get(b.supplierId).shop)||a.supplierId.localeCompare(b.supplierId));
   if(sort!=='nearest'&&rows.length>1) {const index=rows.findIndex(r=>r.isNew);if(index>=0){const [row]=rows.splice(index,1);rows.splice(1,0,row);}}
   const ranked=rows.some(row=>row.printerType==='home')?rows:rankVerifiedWithinDistance(rows);
   if(sort==='nearest')ranked.sort((a,b)=>Number(b.selectable)-Number(a.selectable)||nearestTopShopOrder(sort,a,b));

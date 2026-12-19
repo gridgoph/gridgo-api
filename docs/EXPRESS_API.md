@@ -1652,6 +1652,14 @@ so a stream of previews cannot starve uploads. A poll that queues nothing, and
 the file-aware printer read `POST /express/shops`, read one database snapshot
 without waiting for the domain lock or running request-time upkeep; a poll that
 must queue runs again as a mutation.
+Preparation runs in two stages: Stage 1 measures the selected pages at the
+1200 px colour-analysis grid (reusing upload-time 1200 px rasters when warm)
+and records `status: "ready"`, page colour measurements, and the reserved
+`outputFileId` so `POST /express/shops` prices immediately without waiting on
+300 DPI PDF generation. Stage 2 builds and uploads the immutable 300 DPI
+private `outputFileId` asynchronously after Stage 1, and transparently
+materializes it on demand before drafts (`POST /express/drafts`), checkout,
+Ask price / Knock, downloads, or page-image previews need the PDF bytes.
 Plans previously refused at the document raster limit are requeued on the
 next preview request after that cooldown.
 

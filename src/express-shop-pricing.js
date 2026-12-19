@@ -6,7 +6,7 @@ import {priceExpressPages,resolveExpressPrintRequest,validateExpressPageSelectio
 // Internal capability: JSON requests cannot force a successful preparation to fall back.
 export const EXPRESS_ACCEPTED_ORIGINAL = Symbol('expressAcceptedOriginal');
 export const isExpressPrintV2=input=>input.printVersion===2||input.colourMode!=null||input.orientation!=null||input.planType!=null||input.colour==null;
-export function expressPreviewState(store,file,input,productType) {
+export function expressPreviewState(store,file,input,productType,{allowPendingOutput=false}={}) {
  if(input[EXPRESS_ACCEPTED_ORIGINAL]===true) {
   const {request,key}=resolveExpressPrintRequest(store.settings,file,{...input,previewKey:undefined},productType);
   validateExpressPageSelection(file,request.express);
@@ -16,13 +16,13 @@ export function expressPreviewState(store,file,input,productType) {
  validateExpressPageSelection(file,request.express);
  const analysis=file.colourAnalyses?.find(row=>row.key===key) || (file.colourAnalyses?.length>=32?{status:'failed',error:'colour_analysis_limit'}:null);
  if(!analysis||analysis.status==='pending')expressFail(409,'express_preview_pending');
- const output=store.files.find(f=>f.fileId===analysis.outputFileId&&f.state==='ready'&&!f.deleteRequestedAt&&!f.deletedAt);
+ const output=store.files.find(f=>f.fileId===analysis.outputFileId&&(f.state==='ready'||allowPendingOutput&&f.state==='pending_upload')&&!f.deleteRequestedAt&&!f.deletedAt);
  const ready=analysis.status==='ready'&&output?.expressRendering?.key===key;
  if(analysis.status==='ready'&&!ready)expressFail(409,'express_preview_required');
  return {request,key,analysis,output,ready};
 }
-export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false}={}) {
- const {request,key,analysis,output,ready}=expressPreviewState(store,file,input,productType);
+export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false,allowPendingOutput=false,previewState=null}={}) {
+ const {request,key,analysis,output,ready}=previewState ?? expressPreviewState(store,file,input,productType,{allowPendingOutput});
  const print=request.express;
  const fallbackColour=productType==='plans'?print.ink:print.colourMode==='all_bw'?'bw':'colour';
  const pages=ready?analysis.pages:null;
