@@ -170,8 +170,8 @@ test("an existing table is updated with its version, never duplicated; a stale v
   assert.deepEqual([twice.status, twice.body.error, twice.body.serviceIndex], [400, "invalid_template_request", 1]);
 });
 
-test("go live: auto services go live at once only with autoApprove on, with an audit row and an Operations notice", { skip }, async (t) => {
-  for (const autoApprove of [true, false]) {
+for (const autoApprove of [true, false]) {
+  test(`go live (autoApprove ${autoApprove}): auto services go live at once only with autoApprove on, with an audit row and an Operations notice`, { skip }, async (t) => {
     const { db, api, check } = await seeded(t, { autoApprove });
     const saved = check(await api("supplier", "POST", "/me/add-products/save", { services: [documents, flyers] }), 200).items;
     const [docs, flyer] = saved;
@@ -197,8 +197,8 @@ test("go live: auto services go live at once only with autoApprove on, with an a
     const single = check(await api("supplier", "POST", "/me/template-products",
       { addProductsServiceId: "ap_plans", readyTime: 60, prices: [{ optionKey: "blue_paper.a1_24x36", priceMinor: 6000 }] }), 201).item;
     assert.equal(single.reviewStatus, autoApprove ? "approved" : "pending");
-  }
-});
+  });
+}
 
 // Report 3.10 and firstmate's decision of 6 December: with autoApprove on a
 // table is approved at once; a hold keeps it off sale, the shop and
