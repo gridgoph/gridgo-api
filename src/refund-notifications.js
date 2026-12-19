@@ -45,7 +45,8 @@ export function notifyRefund(store, request, order, kind, createId, at) {
         : order.fileCheck?.refundRequestId === request.id && kind === 'requested'
         ? `Your order is on hold for a prohibited item. ${request.reason} Operations has opened a full refund request. No refund transfer has been recorded yet.`
         : request.kind === 'delivery_pin' ? 'The delivery-fee credit was updated. Fulfillment and shop entitlements continue unchanged.'
-        : request.kind === 'shop_move' ? 'The replacement-shop price difference refund was updated. Your order continues with the replacement shop.' : role === 'supplier' && kind === 'rejected'
+        : request.kind === 'shop_move' ? 'The replacement-shop price difference refund was updated. Your order continues with the replacement shop.'
+        : request.kind === 'scan_copy_correction' ? 'The paper-original price difference refund was updated. Your order continues with the shop.' : role === 'supplier' && kind === 'rejected'
         ? 'The refund request was rejected. Open the order for its work and payout status.' : copy[kind], read: false, at });
   }
   queueOrderInvalidate(store, order, ['orders', 'payouts', 'claims']);

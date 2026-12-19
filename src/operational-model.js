@@ -10,6 +10,7 @@ import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { supplierOnboardingSettings, validateSupplierOnboardingSettings } from './supplier-onboarding.js';
 import { addProductsSettings, validateAddProductsSettings } from './add-products-settings.js';
 import { bigOrdersSettings, validateBigOrdersSettings, publicBigOrderFor } from './big-orders-settings.js';
+import { scanCopySettings, validateScanCopySettings, publicScanCopyFor } from './scan-copy-settings.js';
 import { releaseSwitches, validateReleaseSwitches } from './release-switches.js';
 import { validInviteLinkBaseUrl } from './invite-link.js';
 import { assertSupplierPayoutAllowed, supplierPayoutStatus } from './supplier-payout-policy.js';
@@ -184,7 +185,7 @@ export function isContainedPickup(order) {
 
 /** A collected order: it travels to the office, and waits there to be claimed. */
 export function carriedToOffice(order) {
-  return order?.fulfillmentMode === "pickup" && order?.orderType !== "express" && !isContainedPickup(order);
+  return order?.fulfillmentMode === "pickup" && order?.orderType !== "express" && order?.orderType !== "scan_copy" && !isContainedPickup(order);
 }
 
 /**
@@ -328,6 +329,7 @@ export function defaultOperationalSettings() {
     supplierOnboarding: supplierOnboardingSettings(),
     addProducts: addProductsSettings(),
     bigOrders: bigOrdersSettings(),
+    scanAndCopy: scanCopySettings(),
     /** Knock, Clients waiting and shop profile release switches (api#583), all off. */
     ...releaseSwitches(),
     areaPriceGuides: [],
@@ -427,6 +429,7 @@ export function validateOperationalSettings(settings) {
   validateSupplierOnboardingSettings(settings);
   validateAddProductsSettings(settings);
   validateBigOrdersSettings(settings);
+  validateScanCopySettings(settings);
   validateReleaseSwitches(settings);
   validateShopMoneySettings(settings);
   validateVerificationSettings(settings);
@@ -1403,6 +1406,7 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.groupOrder;
   delete publicRecord.oneOrderFlow;
   delete publicRecord.bigOrder;
+  delete publicRecord.scanCopy;
   delete publicRecord.heldPaymentVersion;
   delete publicRecord.heldPaymentRelease;
   delete publicRecord.shopFailureRefund;
@@ -1414,6 +1418,8 @@ export function publicOrderFor(order, user, store = null) {
   }
   const projectedBigOrder = publicBigOrderFor(order, user);
   if (projectedBigOrder) publicRecord.bigOrder = projectedBigOrder;
+  const projectedScanCopy = publicScanCopyFor(order, user, store);
+  if (projectedScanCopy) publicRecord.scanCopy = projectedScanCopy;
   if(order.groupOrder)publicRecord.groupOrder={id:order.groupOrder.id,memberCount:order.groupOrder.memberCount,hostName:order.groupOrder.hostName};
   if(order.orderType === "express") publicRecord.expressOrder = publicExpress(order,user);
   delete publicRecord.actions;
@@ -1901,7 +1907,8 @@ export function publicOrderFor(order, user, store = null) {
     not theirs to have. Ops, the assigned supplier and riders are untouched.
   */
   if (owningClient && !ops) {
-    if (order.fulfillmentMode === "pickup") publicRecord.pickup = order.orderType === "express" ? clone(order.pickup) : gridgoOfficePoint();
+    if (order.orderType === "scan_copy") publicRecord.pickup = clone(order.pickup);
+    else if (order.fulfillmentMode === "pickup") publicRecord.pickup = order.orderType === "express" ? clone(order.pickup) : gridgoOfficePoint();
     else delete publicRecord.pickup;
   }
 

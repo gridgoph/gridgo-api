@@ -11,6 +11,7 @@ import { rescheduleHold } from './order-reschedule-policy.js';
 import { awaitedTopUp } from './shop-move-pricing.js';
 import { startShopAcceptance, notifyRecovery } from './shop-recovery.js';
 import { sweepExpressReplacement, updateReplacementPayment } from './express-file-replacement.js';
+import { applyScanCopyCorrectionTopUp } from './scan-copy.js';
 import { replacementWorkHold } from './express-replacement-policy.js';
 import { assertReviewMoneyAllowed, isReviewData, markReviewPayment } from './review-data.js';
 import { TEST_OPERATIONS_FORBIDDEN } from './test-operations.js';
@@ -196,6 +197,7 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
         }
         row.data.payment.confirmedAt = at; row.data.payment.confirmedBy = user.id;
         apply(store, order, row, at, id); kind = 'payment_confirmed';
+        if (row.data.scanCopyCorrection) applyScanCopyCorrectionTopUp(store, order, row, { at, id, audit, actor: user });
       }
     }
     row.version += 1;

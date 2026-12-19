@@ -122,6 +122,7 @@ const TABLES = [
   { name: "taxonomy_finishes", keys: ["id"], columns: ["id", "code", "name", "category_codes", "active", "position", "data"] },
   { name: "zones", keys: ["id"], columns: ["id", "code", "name", "active", "position", "data"] },
   { name: "supplier_services", keys: ["id"], columns: ["id", "supplier_id", "category_code", "state", "reference_rate_minor", "turnaround_hours", "turnaround_days", "turnaround_minutes", "pricing_basis", "standard_turnaround_hours", "standard_turnaround_days", "standard_turnaround_minutes", "rush_enabled", "rush_turnaround_hours", "rush_turnaround_days", "rush_turnaround_minutes", "rush_price_minor", "version", "created_at", "updated_at", "position", "data"] },
+  { name: "supplier_scan_copy_services", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "enabled", "max_scan_width_mm", "scan_fees_minor", "version", "created_at", "updated_at"] },
   { name: "supplier_service_stops", keys: ["supplier_id"], columns: ["supplier_id", "supplier_service_id", "stopped_at", "stopped_by", "reason", "cleared_at", "cleared_by"] },
   { name: "supplier_service_price_tiers", keys: ["id"], columns: ["id", "supplier_service_id", "tier_code", "color_tier", "min_quantity", "max_quantity", "unit_price_minor", "sort_order"] },
   { name: "accepted_file_formats", keys: ["code"], columns: ["code", "display_name", "input_kind", "extensions", "mime_types", "active"] },
@@ -245,6 +246,7 @@ export function emptyStore() {
     seasonWindows: [],
     zones: [],
     supplierServices: [],
+    supplierScanCopyServices: [],
     supplierServiceStops: [],
     supplierServicePriceTiers: [],
     acceptedFileFormats: [],
@@ -540,6 +542,19 @@ function rowsFromStore(store) {
   }
   for (const format of (store.supplierServiceFileFormats || [])) {
     rows.supplier_service_file_formats.push({ supplier_service_id: format.supplierServiceId, format_code: format.formatCode });
+  }
+  for (const scanService of (store.supplierScanCopyServices || [])) {
+    rows.supplier_scan_copy_services.push({
+      id: scanService.id,
+      supplier_id: scanService.supplierId,
+      supplier_service_id: scanService.supplierServiceId,
+      enabled: scanService.enabled === true,
+      max_scan_width_mm: scanService.maxScanWidthMm,
+      scan_fees_minor: scanService.scanFeesMinor || {},
+      version: scanService.version || 1,
+      created_at: scanService.createdAt,
+      updated_at: scanService.updatedAt,
+    });
   }
   for (const request of (store.productTypeRequests || [])) {
     rows.product_type_requests.push({ id: request.id, supplier_id: request.supplierId, category_code: request.categoryCode,
@@ -2516,6 +2531,11 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   const reviewScope = dispatch ? '' : reviewOnly ? 'AND review_data' : staff && (!detail || reportCollection) && !includeReviewData ? 'AND NOT review_data' : '';
   where += ` ${reviewScope}`;
   if (candidateIds) { values.push(candidateIds); where += ` AND id = ANY($${values.length}::text[])`; }
+  if (pathname === '/orders' && searchParams?.get('paperOriginal') === 'true') {
+    where += ` AND data->>'orderType' = 'scan_copy'`;
+  } else if (pathname === '/orders' && searchParams?.get('paperOriginal') === 'false') {
+    where += ` AND COALESCE(data->>'orderType', '') <> 'scan_copy'`;
+  }
   if (detail && !candidateIds) { values.push(pathname.split('/')[2]); where += ` AND id = $${values.length}`; }
   if (pathname === '/orders' && staffPageRequested(searchParams) && !pageAttempt) {
     // Select candidates in key order, apply the unchanged access/hold policy,
@@ -2607,7 +2627,7 @@ async function readOrderGraph(database, graph, pathname, { role, includeReviewDa
   const suppliers = [...new Set(loaded.orders.map(row => row.supplier_id).filter(Boolean))];
   await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [suppliers]);
   if (selected === 'client') await read('supplier_shop_media', "WHERE supplier_id = ANY($1::text[]) AND slot = 'logo'", [
-    loaded.orders.filter(row=>row.data?.orderType==='express').map(row=>row.supplier_id).filter(Boolean),
+    loaded.orders.filter(row=>['express','scan_copy'].includes(row.data?.orderType)).map(row=>row.supplier_id).filter(Boolean),
   ]);
   await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   const zones = loaded.orders.map(row => row.zone_code).filter(Boolean);
@@ -4972,6 +4992,17 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
   }));
   store.supplierServiceFileFormats = orderedBy(loaded.supplier_service_file_formats, "supplier_service_id", "format_code").map((row) => ({
     supplierServiceId: row.supplier_service_id, formatCode: row.format_code,
+  }));
+  store.supplierScanCopyServices = orderedBy(loaded.supplier_scan_copy_services, "supplier_id", "supplier_service_id", "id").map((row) => ({
+    id: row.id,
+    supplierId: row.supplier_id,
+    supplierServiceId: row.supplier_service_id,
+    enabled: row.enabled === true,
+    maxScanWidthMm: row.max_scan_width_mm,
+    scanFeesMinor: row.scan_fees_minor || {},
+    version: row.version || 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   }));
   store.productTypeRequests = loaded.product_type_requests.map(row => ({ id: row.id, supplierId: row.supplier_id,
     categoryCode: row.category_code, name: row.name, description: row.description, status: row.status, reason: row.reason,
