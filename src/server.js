@@ -1,5 +1,6 @@
 import { requestShopFailureRefund } from './shop-failure-refund.js';
 import { heldPaymentList, paymentDispute } from './held-payments.js';
+import { assertShopNotPaidInCash, chooseOnlinePayment, clearUnpaidCashChoice, refreshClientPayment, staleCashRelease } from './shop-payment-method.js';
 import { clearServiceStop, keepStopBeforeShopChange, recordServiceStop } from './service-stops.js';
 import { publicExpressLocation } from './express-unavailable-shops.js';
 import { EXPRESS_ARTWORK_DIRECT_URL_DRAIN_MS, EXPRESS_ARTWORK_REDIRECT_TTL_SECONDS, EXPRESS_SHOP_ARTWORK_ROUTE,
@@ -120,7 +121,10 @@ import { approvalPolicy, recordApprovalProof, assertApprovalBeforeProceeding, ap
 import { routeAcknowledgement, issueAcknowledgement, recordAcknowledgementSignature } from './acknowledgement-receipts.js';
 import { colourSettings } from './colour-pricing.js';
 import { sourceColourRequest, queueColourRequest, colourPriceChecks } from './colour-analysis.js';
-import { createColourWorker } from './colour-worker.js';
+import { createColourWorker, createExpressPdfMaterializer } from './colour-worker.js';
+import { measureExpressPrintInWorker, renderColourAnalysisInWorker } from './express-print-worker.js';
+import { createExpressMeasurePrewarm } from './express-measure-prewarm.js';
+import { createExpressPreviewHold } from './express-preview-hold.js';
 import { signArtworkAttachments } from './artwork-attachments.js';
 import { routeOrderChanges, releaseChangePayouts, closeUnavailableChanges } from './order-changes.js';
 import { changePaymentPending, changeWindowOpen, supplementTotals, assertSupplementCollectionsUnique, changesFor } from './order-change-policy.js';
@@ -148,7 +152,7 @@ import { routePromotions } from './promotion-routes.js';
 import { reconcilePromotionInvites } from './promotions.js';
 import { testerBootstrapNeedsWrite } from './client-bootstrap.js';
 import { routeVouchers } from './voucher-routes.js';
-import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, releaseVoucherReservations } from './vouchers.js';
+import { confirmVoucher, sweepVouchers, cancelVoucherReservations, restoreVoucherForRefund, returnUnpaidVoucher } from './vouchers.js';
 import { routeOrganizationMembers, needsVerifiedAddresses, sweepMembers } from './organization-members.js';
 import { memberListWorkDue } from './member-list.js';
 import { createMemberInviteWorker } from './member-invite-email.js';
@@ -167,6 +171,7 @@ import { tooManyRequests } from "./support-rate-limit.js";
 import { productionDuration, shopProductionDayMinutes, displayProductionDayMinutes } from "./production-days.js";
 import { ANNOUNCEMENT_AUDIENCES, appendAnnouncement } from "./announcements.js";
 import { isReleaseAnnouncementRoute, routeReleaseAnnouncement } from "./release-announcements.js";
+import { parseBuildNumber } from "./release-channels.js";
 import { routeHubHandover, prepareHandover, sweepHubReminders, completeHandover, checkHandoverAttempt } from './hub-handover.js';
 import { redeemStaffInvite } from './staff-access.js';
 import { routeOrganization, organizationProjection, sweepOfficerConfirmations } from "./organization-routes.js";
@@ -449,6 +454,8 @@ import {
   loadUploadIntakeStore, loadUploadMetadataStore,
   readFileRecord,
   saveArtworkPreviewPage,
+  saveColourAnalysisDirect,
+  finishExpressOutputUpload,
   readUploadReplay,
   recordUploadKey,
   savedUploadBytes,
@@ -491,8 +498,34 @@ const ALLOWED_ORIGINS = parseAllowedOrigins(process.env);
 validateProductionServerEnvironment(process.env, ALLOWED_ORIGINS);
 const objectStorage = createObjectStorage(process.env);
 const mediaOrigin = catalogMediaOrigin(process.env);
-const drainColourAnalyses = createColourWorker({ database, storage: objectStorage, load: () => load(),
-  loadSource: fileId => loadColourSourceStore(database, fileId), loadForSave: file => loadColourSaveStore(database, file), save: store => save(store), now, id });
+const expressPdfMaterializer = createExpressPdfMaterializer({
+  database, storage: objectStorage, load: () => load(),
+  loadSource: fileId => loadColourSourceStore(database, fileId),
+  loadForSave: (file, outputFileId) => loadColourSaveStore(database, file, outputFileId),
+  finishDirect: finishExpressOutputUpload,
+  save: store => save(store), now,
+});
+const drainColourAnalyses = createColourWorker({
+  database, storage: objectStorage, load: () => load(),
+  loadSource: fileId => loadColourSourceStore(database, fileId),
+  loadForSave: file => loadColourSaveStore(database, file),
+  saveDirect: saveColourAnalysisDirect,
+  save: store => save(store), now, id,
+  render: renderColourAnalysisInWorker,
+  measureExpress: measureExpressPrintInWorker,
+  onProductionPending: () => { expressPdfMaterializer.scheduleDrain(); },
+  onJobSettled: fileId => { expressPreviewHold.settled(fileId); },
+  // Counts only: shows in the log how often a preview reused the head start.
+  onMeasured: ({ pages, read, reused, ms }) => { console.log(`[gridgo-api] express_measure pages=${pages} read=${read} reused=${reused} ${ms}ms`); },
+});
+const expressMeasurePrewarm = createExpressMeasurePrewarm({ env: process.env });
+const expressPreviewHold = createExpressPreviewHold({
+  env: process.env,
+  // One keyed read on the pool, never inside a transaction.
+  stillPending: async fileIds => (await database.query(
+    `SELECT 1 FROM files WHERE file_id = ANY($1::text[]) AND state = 'ready'
+       AND data @? '$.colourAnalyses[*] ? (@.status == "pending")' LIMIT 1`, [fileIds])).rowCount > 0,
+});
 const artworkPreviews = createArtworkPreviews({
   database, storage: objectStorage, now,
   readFile: (fileId, options) => readFileRecord(database, fileId, options),
@@ -743,7 +776,11 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
   syncSupplierInvoiceExpectations(maintenance, originalDomainStore(store), { at: now(), id, audit });
   flushMaintenanceInvalidates();
   await reconcileCalls(database, store, { createId: id, at: now(), ...(scope ? { orderIds: maintenance.orders.map(row => row.id) } : {}) });
-  cancelVoucherReservations(maintenance, { id, at: now() });
+  // Only orders cancelled in this save; a client-scoped save never cancels an order.
+  const ordersBefore = scope ? null : originalDomainStore(store)?.orders;
+  const cancelledOrderIds = new Set(ordersBefore ? (() => { const before = firstById(ordersBefore);
+    return maintenance.orders.filter(order => order.state === 'cancelled' && before.get(order.id)?.state !== 'cancelled').map(order => order.id); })() : []);
+  cancelVoucherReservations(maintenance, { id, at: now(), cancelledOrderIds });
   reconcileMemberPerks(maintenance, { id, at: now() });
   flushMaintenanceInvalidates();
   syncSurveys(maintenance, { id, at: now() });
@@ -933,9 +970,9 @@ async function notifySupportParty({ thread, message }) {
  * staff announcements and release announcements, and `pushDelivery.send` refuses
  * anything but a stranger-safe message for these devices regardless.
  */
-function deliverAnnouncementPush(devices, { title, body, imageUrl, releaseChannel }) {
+function deliverAnnouncementPush(devices, { title, body, imageUrl, releaseChannel, releaseTrack }) {
   if (!pushDelivery.configured || devices.length === 0) return;
-  fanOutPush("announcement", announcementPushMessage({ title, body, imageUrl, releaseChannel }), devices);
+  fanOutPush("announcement", announcementPushMessage({ title, body, imageUrl, releaseChannel, releaseTrack }), devices);
 }
 
 async function legalEvent({ action, id: entityId, actor, detail, before, after, reason }) {
@@ -1050,6 +1087,14 @@ async function compensatePendingFile(fileId, objectKey) {
 
 let previewDrainBusy = false;
 let previewRetryTimer;
+let previewDeferTimer;
+function scheduleArtworkPreviewDrain(delayMs = 300) {
+  if (previewDeferTimer) return;
+  previewDeferTimer = setTimeout(() => {
+    previewDeferTimer = undefined;
+    void drainArtworkPreviews();
+  }, delayMs).unref();
+}
 async function drainArtworkPreviews() {
   if (previewDrainBusy || storageInitializing) return;
   previewDrainBusy = true;
@@ -3100,6 +3145,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (installChannel !== null && !INSTALL_CHANNELS.includes(installChannel)) {
         return send(res, 400, { error: "invalid_install_channel", allowed: INSTALL_CHANNELS });
       }
+      const build = parseBuildNumber(body.buildNumber);
+      if (!build.ok) return send(res, 400, { error: "invalid_build_number" });
       const result = await enqueueDeviceMutation(async () => {
         const deviceStore = await loadDeviceTokenStore(database);
         const outcome = registerUnclaimedDeviceToken(deviceStore, {
@@ -3107,6 +3154,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           tokenProvider,
           platform,
           installChannel,
+          buildNumber: build.value,
           at: now(),
           limit: MAX_UNCLAIMED_DEVICES,
         });
@@ -4438,7 +4486,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // client or Operations, or an unsettled refund is open, the client's refund waits for this decision,
         // and deciding it keeps the order's state. Never after the client chose a shop to pay more for.
         const reconcileReleasedReceipt = req.method === "POST" && /^payments\/(initial|downpayment)\/(confirm|reject)$/.test(refundGuard[2])
-          && guardedOrder && isOps(user) && guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit"
+          && guardedOrder && isOps(user) && (guardedOrder.expressOrder?.paymentRelease?.kind === "receipt_under_limit" || staleCashRelease(guardedOrder))
           && guardedOrder.payments?.initial?.status === "pending_confirmation"
           && (!recoveryHeld(guardedOrder) || RECEIPT_DECISION_RECOVERY_STATUSES.has(guardedOrder.shopRecovery.status));
         if (guardedOrder && !reconcileBalance && !reconcilePin && !reconcileSupplier && !replacementRoute) {
@@ -4569,6 +4617,23 @@ async function handleAuditedRequest(req, res, expectContinue) {
       // reloads and saves the complete graph under the lock: surveys, vouchers,
       // member perks, verification holds and notifications commit with the job.
       if (orderMatchResponse.mutated) await save(store);
+      // A preparation still running: rather than answer 202 for the app to ask
+      // again on its timer, wait for the worker (bounded) and read once more.
+      // The wait starts only after this transaction has committed and released
+      // its connection, or outside any transaction on the lock-free read.
+      if (pathname === '/express/preview' && orderMatchResponse.status === 202 && req.gridgoPreviewHold?.remaining() > 0
+          && expressPreviewHold.canHold() && !res.destroyed) {
+        const pendingFileIds = orderMatchResponse.body.files.filter(row => row.status === 'pending').map(row => row.fileId);
+        const resume = () => { void resumeHeldExpressPreview(req, res, pathname, pendingFileIds); };
+        if (database.inWriteTransaction()) {
+          database.afterCommit(resume);
+          return;
+        }
+        if (!database.inTransaction()) {
+          resume();
+          return;
+        }
+      }
       if ((isArtworkCheckout(req.method, pathname) || pathname === '/express/ask-price') && orderMatchResponse.mutated && orderMatchResponse.status < 400) {
         const body = await readBody(req);
         const result = orderMatchResponse.body;
@@ -4900,6 +4965,11 @@ async function handleAuditedRequest(req, res, expectContinue) {
         });
         if (replay) return send(res, 200, projectUpload(replay));
 
+        // The upload is accepted: start reading a document's pages now, from
+        // the bytes already on this disk, while storage and metadata finish.
+        // It holds no database connection and fills only worker memory.
+        await expressMeasurePrewarm.start(store.settings, pending, file.tempPath);
+
         try {
           await timeRequestPhase('store', () => objectStorage.putObject({
             key: objectKey,
@@ -4949,7 +5019,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           });
           // A fileId is the readiness signal and is returned only after PutObject and ready metadata both persist.
           send(res, 201, projectUpload(ready));
-          if (isPreviewDocument(ready)) setImmediate(() => { void drainArtworkPreviews(); });
+          if (isPreviewDocument(ready)) scheduleArtworkPreviewDrain(300);
           return;
         } catch (error) {
           await compensatePendingFile(fileId, objectKey);
@@ -4963,6 +5033,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
     const scopedExpressArtwork = req.method === 'GET' && EXPRESS_SHOP_ARTWORK_ROUTE.exec(pathname);
     if (scopedExpressArtwork) {
       const [, orderId, fileId, action] = scopedExpressArtwork;
+      const initialArtwork = findFile(store, fileId);
+      if (initialArtwork?.state === 'pending_upload' && initialArtwork.expressRendering) {
+        // Authorize caller before triggering Stage-2 materialization.
+        const order = store.orders.find(row => row.id === orderId);
+        if (user?.role !== 'supplier' || order?.supplierId !== user.id || !supplierCanWork(store, user.id)
+          || !expressScopedArtworkReads(order).some(read => read.fileId === fileId)
+          || !canReadOrderArtwork(user, store, order, fileId, 'artwork', initialArtwork)) {
+          throw new AttachmentError(403, 'forbidden', 'This artwork is unavailable on this Express order.');
+        }
+        authorizeFileRead(user, store, initialArtwork);
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await loadHotReadStore(database, notificationClaims?.claims?.sub || null, pathname) : await loadStore(database);
+      }
       const { file } = scopedShopArtwork(store, user, orderId, fileId);
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       if (storageInitializing) throw new AttachmentError(503, 'storage_initializing', 'File storage is still initializing. Retry shortly.');
@@ -5000,6 +5083,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
       const pageSelected = url.searchParams.has('page');
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       try {
+        const maybePending = findFile(store, fileId);
+        if (maybePending?.state === 'pending_upload' && maybePending.expressRendering && user
+            && (maybePending.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+          await expressPdfMaterializer.ensureReady(fileId);
+          store = hotRead ? await readHotStore() : await loadStore(database);
+        }
         const authorize = async (current, file) => {
           const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
           authorizeFileRead(actor, current, file);
@@ -5026,7 +5115,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     }
 
     if (req.method === "GET" && /^\/files\/[^/]+$/.test(pathname)) {
-      const file = findFile(store, pathname.split("/")[2]);
+      const fileId = pathname.split("/")[2];
+      let file = findFile(store, fileId);
+      if (file?.state === 'pending_upload' && file.expressRendering && user
+          && (file.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await readHotStore() : await loadStore(database);
+        file = findFile(store, fileId);
+      }
       authorizeFileRead(user, store, file);
       if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
           || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
@@ -5036,7 +5132,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === "GET" && /^\/files\/[^/]+\/(download-url|content)$/.test(pathname)) {
       const serveContent = pathname.endsWith("/content");
       if (serveContent) res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      const file = findFile(store, pathname.split("/")[2]);
+      const fileId = pathname.split("/")[2];
+      let file = findFile(store, fileId);
+      if (file?.state === 'pending_upload' && file.expressRendering && user
+          && (file.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role))) {
+        await expressPdfMaterializer.ensureReady(fileId);
+        store = hotRead ? await readHotStore() : await loadStore(database);
+        file = findFile(store, fileId);
+      }
       authorizeFileRead(user, store, file);
       if (file.purpose === 'organization_logo') res.setHeader('Cache-Control', 'private, no-store');
       if (serveContent && !["payment_proof", "payout_receipt", "refund_receipt"].includes(file.purpose)) {
@@ -5298,6 +5401,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (installChannel !== null && !INSTALL_CHANNELS.includes(installChannel)) {
         return send(res, 400, { error: "invalid_install_channel", allowed: INSTALL_CHANNELS });
       }
+      // The installed store build (versionCode / CFBundleVersion); absent on builds that predate it.
+      const build = parseBuildNumber(body.buildNumber);
+      if (!build.ok) return send(res, 400, { error: "invalid_build_number" });
       const { capabilities = [] } = body;
       if (!validDeviceCapabilities(capabilities)) return send(res, 400, { error: "invalid_device_capabilities" });
       const { device, created, reassignedFrom } = registerDeviceToken(store, {
@@ -5305,7 +5411,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         userId: user.id,
         token,
         platform,
-        appRole, tokenProvider, installChannel,
+        appRole, tokenProvider, installChannel, buildNumber: build.value,
         at: now(),
       });
       await save(store);
@@ -7713,7 +7819,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       installment.rejectedAt = null;
       installment.rejectedBy = null;
       installment.rejectionReason = null;
-      order.paymentMethod = "qr_manual";
+      chooseOnlinePayment(order);
       order.paymentStatus = installmentCode === "initial" ? "initial_payment_pending" : "final_online_pending";
       if (installmentCode === "initial") order.state = "initial_payment_review";
       order.updatedAt = submittedAt;
@@ -7783,6 +7889,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       installment.rejectedAt = rejectedAt;
       installment.rejectedBy = user.id;
       installment.rejectionReason = reason;
+      // A receipt still under review never released the shop, whatever an earlier shop's cash choice says.
+      if (installmentCode === "initial" && staleCashRelease(order) && order.state === "payment_authorized" && !recoveryHeld(order)) delete order.expressOrder.paymentRelease;
       if (installmentCode === "initial" && order.expressOrder?.paymentRelease) {
         // The shop already started on the receipt: work continues, handover waits for a new payment.
         order.expressOrder.paymentRelease.receiptRejected = { at: rejectedAt, reason };
@@ -7857,6 +7965,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order.state = order.expressOrder?.paymentRelease ? order.state
           : order.expressOrder?.paymentTiming==='after_acceptance'&&order.shopAcceptance?.status==='accepted'&&order.fileCheck?.status==='passed'
           ? 'payment_authorized' : order.moneyModelVersion === 3 ? "needs_qa" : "payment_authorized";
+        if (staleCashRelease(order)) delete order.expressOrder.paymentRelease;
+        refreshClientPayment(order);
         if (order.expressOrder?.paymentReview) order.expressOrder.paymentReview.confirmedAt = confirmedAt;
         if (order.expressOrder?.paymentRelease?.receiptRejected) delete order.expressOrder.paymentRelease.receiptRejected;
         // Paid up front, the one confirmation settles the whole order.
@@ -8200,7 +8310,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if(order.orderType==='express'&&homeProfile(store,order.supplierId)&&order.shopAcceptance?.status!=='accepted'
         &&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next))return send(res,409,{error:'home_express_accept_required'});
       if(order.expressOrder?.paymentTiming==='after_acceptance'&&['supplier_accepted','payment_authorized','production','supplier_self_qc','ready_for_dispatch'].includes(next)
-        && !paymentSettled(order.payments?.initial) && !(order.expressOrder.paymentRelease && !order.expressOrder.paymentRelease.receiptRejected))return send(res,409,{error:'payment_required',message:'The shop must accept A3 Express through its accept action, then the client pays before work starts.'});
+        && !paymentSettled(order.payments?.initial) && !(order.expressOrder.paymentRelease && !order.expressOrder.paymentRelease.receiptRejected && !staleCashRelease(order)))return send(res,409,{error:'payment_required',message:'The shop must accept A3 Express through its accept action, then the client pays before work starts.'});
       // Accept-first delivery reaches a rider only on a confirmed payment; a receipt lets the shop print, not dispatch.
       if(order.expressOrder?.acceptFlow===2 && order.fulfillmentMode==='delivery' && !paymentSettled(order.payments?.initial)
         && ['ready_for_dispatch','rider_assigned','picked_up','out_for_delivery','awaiting_collection','delivered','issue_window_open','completed'].includes(next))return send(res,409,{error:'payment_required'});
@@ -8381,7 +8491,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         order.cancelledAt = now();
         order.cancelledBy = user.id;
         // A staff cancel never forfeits the client's voucher, even when the same person is the client.
-        if (isOps(user)) releaseVoucherReservations(store, { id, at: order.cancelledAt }, row => row.data?.orderIds?.includes(order.id));
+        if (isOps(user)) returnUnpaidVoucher(store, order, { id, at: order.cancelledAt, actorId: user.id, clientCaused: false, reason });
         if (order.starterRiderAcceptances) order.starterCancellationRole = user.role;
         order.cancellationReason = reason;
       }
@@ -8460,6 +8570,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         const unreleased = (order.payoutMilestones || []).filter((milestone) => milestone.status !== "released");
         if (unreleased.length) {
+          assertShopNotPaidInCash(order);
           return send(res, 409, {
             error: "milestones_not_released",
             message: "Release every eligible supplier payout milestone before closing the supplier payout.",
@@ -8703,6 +8814,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (next === "supplier_assigned" && body.supplierId) {
         const previousSupplierId = order.supplierId;
         order.supplierId = body.supplierId;
+        if (previousSupplierId !== order.supplierId) clearUnpaidCashChoice(order);
         // optional: record which service lines justified eligibility
         if (Array.isArray(body.matchingServiceIds)) {
           order.matchingServiceIds = body.matchingServiceIds;
@@ -8734,6 +8846,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // treat as decline
         order.supplierId = null;
         order.pickup = null;
+        clearUnpaidCashChoice(order);
         order.matchingServiceIds = null;
       }
       if (next === "rider_assigned") {
@@ -9615,6 +9728,37 @@ const server = http.createServer({ ServerResponse: TimedResponse }, (req, res) =
 });
 server.on('checkContinue', (req, res) => traceRequest(req, res, () => dispatchRequest(req, res, true)));
 
+function runLockFreeExpressRead(req, res, pathname) {
+  req.gridgoLockFreeRead = true;
+  void handleRequest(req, res).catch((error) => {
+    if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
+    req.gridgoLockFreeRead = false;
+    dispatchDomainMutation(req, res, pathname);
+  });
+}
+
+/**
+ * Finishes a preview request whose preparation was still running. It runs
+ * after the request's own transaction, holding no connection or lock while it
+ * waits; then the request is read again, whole, exactly as a new poll would
+ * be. Once the budget is spent that read answers pending, as before.
+ */
+async function resumeHeldExpressPreview(req, res, pathname, pendingFileIds) {
+  const gone = new AbortController();
+  const onClose = () => gone.abort();
+  res.once('close', onClose);
+  let reason;
+  try {
+    reason = await expressPreviewHold.wait(pendingFileIds, req.gridgoPreviewHold.remaining(), { signal: gone.signal });
+  } finally {
+    res.removeListener('close', onClose);
+  }
+  if (reason === 'aborted' || res.destroyed || res.writableEnded) return;
+  // Out of time: the same read answers, pending or not, without waiting again.
+  if (reason === 'timeout') req.gridgoPreviewHold = null;
+  runLockFreeExpressRead(req, res, pathname);
+}
+
 function dispatchRequest(req, res, expectContinue = false) {
   req.receivedAt = now();
   // The same WHATWG normalization handleRequest routes on — a raw string split
@@ -9649,12 +9793,8 @@ function dispatchRequest(req, res, expectContinue = false) {
   // of waiting behind the domain lock (each poll held it for a whole-store
   // load). A read that must write after all runs again, whole, as a mutation.
   if (req.method === "POST" && LOCK_FREE_EXPRESS_READS.has(pathname)) {
-    req.gridgoLockFreeRead = true;
-    void handleRequest(req, res).catch((error) => {
-      if (!(error instanceof RetryUnderDomainLock) || res.headersSent) throw error;
-      req.gridgoLockFreeRead = false;
-      dispatchDomainMutation(req, res, pathname);
-    });
+    if (pathname === '/express/preview' && expressPreviewHold.holdMs > 0) req.gridgoPreviewHold = expressPreviewHold.budget();
+    runLockFreeExpressRead(req, res, pathname);
     return;
   }
   // A call list poll answers from one snapshot without the domain lock; one
@@ -9883,6 +10023,9 @@ function dispatchDomainMutation(req, res, pathname) {
       }
       if (isExpressDraftWrite(req.method, pathname)) {
         const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.length) {
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
+        }
         if (Array.isArray(body?.files) && body.files.some(file => hasShortArtworkLinks(file?.artworkLinks))) {
           const store = await timeRequestPhase("load", () => loadTesterProgramIdentityStore(database, verified.claims.sub));
           const auth = await authenticateRequest(req, store);
@@ -9893,9 +10036,22 @@ function dispatchDomainMutation(req, res, pathname) {
           }
         }
       }
+      if (req.method === "POST" && pathname === "/express/ask-price") {
+        const body = await readBody(req);
+        if (Array.isArray(body?.files) && body.files.length) {
+          await expressPdfMaterializer.ensureReadyForSources(body.files, verified.claims.sub);
+        }
+      }
+      if (req.method === "POST" && /^\/orders\/[^/]+\/express\/file-replacement(?:\/preview)?$/.test(pathname)) {
+        const body = await readBody(req);
+        if (typeof body?.fileId === "string") {
+          await expressPdfMaterializer.ensureReadyForSources([body.fileId], verified.claims.sub);
+        }
+      }
       if (req.gridgoKnockSettings && req.method === "POST" && pathname === "/express/knocks") {
         const cartId = (await readBody(req))?.cartId;
         if (typeof cartId === "string" && cartId && !cartId.includes("/")) {
+          await expressPdfMaterializer.ensureReadyForCart(cartId, verified.claims.sub);
           const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, `/me/carts/${encodeURIComponent(cartId)}/checkout`));
           const auth = await authenticateRequest(req, store);
           let client = null;
@@ -9906,15 +10062,30 @@ function dispatchDomainMutation(req, res, pathname) {
           if (client) await prepareExpressKnockLinks({ store, user: client, cartId });
         }
       }
-      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)) {
+      if (req.method === 'POST' && /^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/(?:checkout|reply|quote))?$/.test(pathname)) {
         const body = await readBody(req);
-        if (body?.artworkLinks?.length || pathname.endsWith('/checkout')) {
+        if (pathname.endsWith('/requests')) {
+          if (Array.isArray(body?.fileIds) && body.fileIds.length) {
+            await expressPdfMaterializer.ensureReadyForSources(body.fileIds, verified.claims.sub);
+          }
+        } else {
+          const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+          if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
+        }
+        if (/^\/me\/(?:one-)?order-flow\/requests(?:\/[^/]+\/checkout)?$/.test(pathname)
+          && (body?.artworkLinks?.length || pathname.endsWith('/checkout'))) {
           const store = await loadReadOnlyStore(database);
           const auth = await authenticateRequest(req, store, { recordSignIn: false });
           if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
         }
       }
+      if (req.method === 'POST' && /^\/supplier\/(?:one-)?order-flow\/requests\/[^/]+\/(?:reply|offer-preview)$/.test(pathname)) {
+        const requestId = (() => { try { return decodeURIComponent(pathname.split('/')[4] || ''); } catch { return ''; } })();
+        if (requestId) await expressPdfMaterializer.ensureReadyForOrderFlowRequest(requestId, verified.claims.sub);
+      }
       if (isArtworkCheckout(req.method, pathname)) {
+        const cartId = (() => { try { return decodeURIComponent(pathname.split("/")[3] || ""); } catch { return ""; } })();
+        if (cartId) await expressPdfMaterializer.ensureReadyForCart(cartId, verified.claims.sub);
         const store = await timeRequestPhase("load", () => loadCheckoutPreflightStore(database, verified.claims.sub, pathname));
         const auth = await authenticateRequest(req, store);
         if (auth.user && !accountHoldDenial(auth.user)) {
@@ -10213,6 +10384,7 @@ async function runLifecycleWork() {
       },
       // A drain now runs its queue back to back; the tick only wakes it.
       () => { void drainColourAnalyses().catch(() => console.warn("colour worker failed")); },
+      () => { void expressPdfMaterializer.drain().catch(() => console.warn("express pdf worker failed")); },
       () => { void drainArtworkPreviews(); },
       async () => {
         // Term end, unanswered requests and unclaimed list contacts.

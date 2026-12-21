@@ -398,7 +398,7 @@ Firebase project: **`gridgo-c2ce9`**. FCM apps need its `google-services.json` /
 ### `POST /devices`
 
 ```json
-{ "token": "fcm-registration-token-from-firebase", "platform": "android", "installChannel": "play" }
+{ "token": "fcm-registration-token-from-firebase", "platform": "android", "installChannel": "play", "buildNumber": "121" }
 ```
 
 Authenticated builds can also report optional `capabilities` on every registration or refresh.
@@ -417,11 +417,15 @@ the device response. The supplier build with the Knock screen sends
 `express_knock` even while the [Knock switch](EXPRESS_API.md#knock-a-closed-shop) is off.
 
 `installChannel` is optional and says how this build was installed: `apk` (the
-APK download), `play` (Google Play) or `ios` (TestFlight). A body without it —
-every build released before the field — is stored as unreported and treated as
-`apk`. Each re-registration replaces the stored value. It decides which app
-release notice the device receives; see
-[Release announcements: install channels](RELEASE_ANNOUNCEMENTS_API.md#install-channels).
+APK download), `play` (Google Play, any track) or `ios` (TestFlight or the App
+Store). A body without it — every build released before the field — is stored
+as unreported and treated as `apk`. `buildNumber` is optional and is the
+installed store build: the Android `versionCode` or the iOS `CFBundleVersion`,
+a whole number from 1 to 999999999, sent as a JSON number or a string of
+digits. Each re-registration replaces both stored values, back to unreported
+when absent. Together they decide which app release notice the device
+receives; see [Release announcements: install channels](RELEASE_ANNOUNCEMENTS_API.md#install-channels)
+and [tracks](RELEASE_ANNOUNCEMENTS_API.md#tracks).
 
 `201` when this token was not registered anywhere, `200` when an existing registration was updated or moved:
 
@@ -434,6 +438,7 @@ release notice the device receives; see
     "appRole": null,
     "tokenProvider": "fcm",
     "installChannel": "play",
+    "buildNumber": 121,
     "tokenTail": "a7c8d3f1",
     "createdAt": "2026-08-11T02:00:00.000Z",
     "updatedAt": "2026-08-11T02:00:00.000Z"
@@ -443,7 +448,7 @@ release notice the device receives; see
 }
 ```
 
-`installChannel` is `null` when the registration reported none. `reassigned` is `true` when the token was taken from another account. **The raw token is never returned** by any route; `tokenTail` is its last eight characters, enough to identify a registration in a list or a support conversation.
+`installChannel` and `buildNumber` are `null` when the registration reported none. `reassigned` is `true` when the token was taken from another account. **The raw token is never returned** by any route; `tokenTail` is its last eight characters, enough to identify a registration in a list or a support conversation.
 
 Registering a token that is currently **unclaimed** claims it for the caller: the same row, now owned, and `reassigned` is `false` because nobody lost a phone.
 
@@ -453,6 +458,7 @@ Registering a token that is currently **unclaimed** claims it for the caller: th
 | `400` | `device_token_too_long` | `token` longer than 4096 characters |
 | `400` | `invalid_token_provider` | unsupported provider, or APNs with a non-iOS platform |
 | `400` | `invalid_install_channel` | `installChannel` is present but not `apk`, `play`, or `ios`; the response repeats `allowed` |
+| `400` | `invalid_build_number` | `buildNumber` is present but not a whole number from 1 to 999999999 (number or digit string, no leading zero) |
 | `403` | `forbidden` | authenticated `appRole` is unknown or not a held membership |
 | `400` | `invalid_device_platform` | `platform` is not `android`, `ios`, or `web`; the response repeats `allowed` |
 | `401` | `unauthorized` | the request carried a bearer token that is expired or unknown |
@@ -507,10 +513,10 @@ An "update your app" notice has to reach every install, including the ones whose
 
 ```
 POST /devices          (no Authorization header)
-{ "token": "fcm-registration-token-from-firebase", "platform": "android", "installChannel": "play" }
+{ "token": "fcm-registration-token-from-firebase", "platform": "android", "installChannel": "play", "buildNumber": "121" }
 ```
 
-`installChannel` is optional here too, with the same values and meaning.
+`installChannel` and `buildNumber` are optional here too, with the same values and meaning.
 
 ```json
 { "ok": true }
@@ -525,6 +531,7 @@ POST /devices          (no Authorization header)
 | `400` | `invalid_token_provider` | unsupported provider, or APNs with a non-iOS platform |
 | `400` | `invalid_device_platform` | `platform` is not `android`, `ios`, or `web`; the response repeats `allowed` |
 | `400` | `invalid_install_channel` | `installChannel` is present but not `apk`, `play`, or `ios`; the response repeats `allowed` |
+| `400` | `invalid_build_number` | `buildNumber` is present but not a whole number from 1 to 999999999 |
 
 What apps can rely on:
 
@@ -533,7 +540,7 @@ What apps can rely on:
 - **`POST /devices/unregister` with no `Authorization` header** removes an unclaimed registration and answers `200 {"ok": true}`. A *claimed* registration is left alone and answers identically; removing one still requires its owner's bearer token.
 - **The unclaimed pool is bounded.** Past the pilot ceiling (5,000; `GRIDGO_MAX_UNCLAIMED_DEVICES`) the least recently seen unclaimed registrations are evicted to make room. Claimed registrations are never evicted, and a phone evicted while idle re-registers on its next launch. Registration is not refused at the ceiling: a refusal would let one script close the app-update channel to every genuine new install until an operator intervened.
 
-**What an unclaimed handset may receive — the hard rule.** An unclaimed registration is an anonymous phone; nothing proves who is holding it. It may only ever be sent a general announcement: never an order, a payout, a claim, an issue, a name, an amount, or anything else tied to a person. This is enforced in the delivery path — the delivery router refuses any batch containing an unclaimed device unless the message carries `data` of exactly `{"type": "announcement"}`, or, for an app release notice, `{"type": "announcement", "releaseChannel": …, "storeTarget": …}` with one of the fixed channel/target pairs in [Release announcements](RELEASE_ANNOUNCEMENTS_API.md#notification-data) — not by convention at the call sites.
+**What an unclaimed handset may receive — the hard rule.** An unclaimed registration is an anonymous phone; nothing proves who is holding it. It may only ever be sent a general announcement: never an order, a payout, a claim, an issue, a name, an amount, or anything else tied to a person. This is enforced in the delivery path — the delivery router refuses any batch containing an unclaimed device unless the message carries `data` of exactly `{"type": "announcement"}`, or, for an app release notice, `{"type": "announcement", "releaseChannel": …, "releaseTrack": …, "storeTarget": …}` with one of the fixed channel/track/target combinations in [Release announcements](RELEASE_ANNOUNCEMENTS_API.md#notification-data) — not by convention at the call sites.
 
 ### What a push looks like
 
@@ -560,7 +567,7 @@ Example FCM v1 message for an eligible device:
 ```
 
 - Domain push copy follows the privacy policy in [Realtime events](REALTIME_EVENTS.md#delivery-durability-and-scope); fetch the inbox for the detailed message. Announcements retain their public broadcast copy.
-- `data` values are always strings, and the keys are exactly `notificationId`, `type`, `orderId`, `at`, plus `demandVersion` on [Clients waiting](EXPRESS_API.md#clients-waiting) version 3 pushes and `releaseChannel` and `storeTarget` on an app release notice ([fixed values](RELEASE_ANNOUNCEMENTS_API.md#notification-data)). Keys with no value are omitted — a notification with no order carries no `orderId`. Route on `type` and `orderId`; fetch the order and re-read `GET /notifications` after opening, because the push carries no order state.
+- `data` values are always strings, and the keys are exactly `notificationId`, `type`, `orderId`, `at`, plus `demandVersion` on [Clients waiting](EXPRESS_API.md#clients-waiting) version 3 pushes and `releaseChannel`, `releaseTrack` and `storeTarget` on an app release notice ([fixed values](RELEASE_ANNOUNCEMENTS_API.md#notification-data)). Keys with no value are omitted — a notification with no order carries no `orderId`. Route on `type` and `orderId`; fetch the order and re-read `GET /notifications` after opening, because the push carries no order state.
 - **Android apps must create the notification channel `gridgo_default` with default sound and suitable importance** before requesting a token. If that channel does not exist on Android 8+, FCM falls back to the manifest default channel; its settings may differ. Android channel settings govern sound even when the payload requests it.
 - **`shop_production_inactive` and `ops_production_inactive` are the only types that name a different channel and sound.** Their FCM `android.notification.channel_id` is `gridgo_production_nudge`; their Android `sound` and APNs `aps.sound` are `notification_alert.mp3`. The supplier app creates that channel and bundles the file. Every other type, including `shop_job_may_start`, stays on `gridgo_default` with Android `sound: "default"` and `aps.sound: "default"`. Client and rider apps do not create the production channel. Lock-screen title and body stay the generic domain copy above; the detailed shop sentences live in the inbox.
 - `type` is the same discriminator as on the notification record: `supplier_assignment_final_price`, `pickup_check_escalation`, `pickup_escalation_resolved`, and any later value. Treat unknown types as "open the notification list".
@@ -1230,6 +1237,8 @@ Prepared transfers require their original `attemptId`; payer ownership, uncertai
 
 Only Operations/Super Admin (`403 forbidden` for everyone else). Stages release in any order their own gates allow; in practice that is plan order. A share that waits on a file and has none is `409 pof_required` (`production_started`, `delivered`; legacy `printing`, `packaging_qc`, `delivered`, `retention`); a share whose stage the order has not reached is `409 milestone_not_reached` (`delivered` before the client has the job is `409 delivery_required`; `issue_window` or `retention` before the window closes is `409 issue_window_open`); a code the order does not carry is `404 milestone_not_found`; insufficient confirmed supplier principal is `409 supplier_principal_not_collected`; an active claim or hold blocks every remaining stage with `409 payout_held`. Every release writes an `ops_payout_released` notification to each Operations and Super Admin membership and a `shop_payout_released` notification to the supplier. `completed -> payout_released` is permitted only after every milestone is released.
 
+An order whose shop is paid in cash is `409 shop_paid_in_cash` on `prepare` and `release`, at every order state: the client pays the shop at its counter, or the rider of a cash delivery pays it. The shop already keeps its share, so nothing may be sent. `completed -> payout_released` gives the same code while a share of such an order is unreleased. These orders finish at `completed`; that is their normal end, not a waiting payout. A share recorded as released earlier keeps its record and its replay answer. Extras the client paid online on such an order are paid by the settlement run instead. See [Shop balances](SHOP_MONEY_API.md#cash-the-shop-already-has).
+
 ## Production progress photos
 
 [Shop-to-rider handover](SHOP_HANDOVER_API.md) supersedes the packing sequence
@@ -1286,7 +1295,7 @@ Attaching a packing photo changes no order state or payout milestone. It atomica
 
 The owning client's order projection also includes `correction: { reason, requestedAt } | null`. `reason` is the client-facing Operations note from the latest `needs_qa` → `client_correction` transition; `requestedAt` is that transition's timestamp (or `null` if absent on an older row). It remains available after resubmission and later progress, until another correction request replaces it. A client-initiated proof rejection does not supply an Operations reason. Orders without a recoverable Operations correction or with a missing/blank reason return `null`, including legacy rows without history. This field is derived from existing history without a migration, and is absent for other clients, shops, riders and staff; the assigned shop and staff retain their existing raw-history access. Repeated-state internal notes never become correction reasons.
 
-Client and rider `timeline` entries contain only `{ at, state, note }` for allowlisted progress states, with plain server-owned wording (for example **In production**, **Checking and packing your order**, **Ready for dispatch**). Repeated-state entries, proof attachments, payout releases and arbitrary internal note/metadata fields are omitted; raw history is retained for the assigned supplier and Operations. This applies to historical rows as well as new events. `payoutMilestones`, `payoutPlanVersion`, `payoutHold` and raw proof/progress file-ID arrays are absent from client/rider orders; use `productionProgress` for the gallery. Their internal terminal `payout_released` state is projected as `completed`, including notification order-state metadata. Rider delivery earnings remain visible to the rider.
+Client and rider `timeline` entries contain only `{ at, state, note }` for allowlisted progress states, with plain server-owned wording (for example **In production**, **Checking and packing your order**, **Ready for dispatch**). Two notes follow the route the job takes: on the newer shop handover (`shopHandoverVersion` 2) `supplier_self_qc` reads **Checking your finished order** and `ready_for_dispatch` reads **Ready for rider pickup**; an order the client collects at the shop (an Express pickup, or the older contained pickup) reads **Ready for pickup at the shop** instead, because no rider is called and nothing goes to GRIDGO Office. GRIDGO Office pickup and delivery keep the rider wording. Repeated-state entries, proof attachments, payout releases and arbitrary internal note/metadata fields are omitted; raw history is retained for the assigned supplier and Operations. This applies to historical rows as well as new events. `payoutMilestones`, `payoutPlanVersion`, `payoutHold` and raw proof/progress file-ID arrays are absent from client/rider orders; use `productionProgress` for the gallery. Their internal terminal `payout_released` state is projected as `completed`, including notification order-state metadata. Rider delivery earnings remain visible to the rider.
 
 File metadata reads by clients/riders omit internal reference fields and expose legacy `fulfilment_proof` as `purpose: "order_photo"`; supplier/Operations proof metadata remains unchanged. Order progress notifications already use fixed client wording, and shop/Operations payout notifications remain role-scoped. The audit and claim-history endpoints remain staff-only. Refund history keeps the separate client refund contract and omits supplier-payment events.
 

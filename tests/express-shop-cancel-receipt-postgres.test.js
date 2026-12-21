@@ -7,6 +7,9 @@ import { defaultTaxonomy } from '../src/taxonomy.js';
 import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { shopPaidInCash } from '../src/shop-payment-method.js';
+import { shopMoneyBalances, shopPaidInCashSql, syncShopMoney } from '../src/shop-money.js';
+import { counterCashDueMinor } from '../src/pickup-pin.js';
 
 // A shop cancels an accept-first Express job after a receipt under the instant limit released it,
 // before Operations checked that receipt. The shop recovery hold must not strand the receipt:
@@ -25,12 +28,16 @@ test.after(async () => {
  * One accept-first Express order at `supplier`. With `replacementPriceMinor`, a second shop lists the same
  * item and options (Size, Colour, Sides), so a shop recovery offers it at that per-page price.
  */
-async function placeOrder(t, { instantMaxMinor = 30000, replacementPriceMinor = null, held = false } = {}) {
+async function placeOrder(t, { instantMaxMinor = 30000, replacementPriceMinor = null, held = false, cash = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
   const store = fixture();
   store.settings.heldPayments = { enabled: held };
+  if (cash) {
+    store.settings.cash = { ...store.settings.cash, enabled: true };
+    store.shopMoneyEvents = [{ id: 'cash_policy', key: 'policy:supplier:1', kind: 'policy', supplierId: 'supplier', at: AT, data: { counterCashEnabled: true, version: 1 } }];
+  }
   Object.assign(store, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [], taxonomy: defaultTaxonomy() });
   for (const service of store.supplierServices) service.categoryCode = 'document_publication';
   for (const item of store.catalogItems) {
@@ -348,4 +355,153 @@ test('held Express: an earlier supplement cannot displace the automatic full ref
   const preview = check(await api('ops', 'POST', `/refund-requests/${request.id}/settlement-preview`,
     { expectedVersion: request.version, shopEntitlementMinor: 0, riderEntitlementMinor: 0 }), 200);
   assert.equal(preview.availableTotalMinor, supplementMinor);
+});
+
+/**
+ * The client chose cash at the first shop, which cancelled before any cash was paid. The second shop takes
+ * QR only. `saved` puts back the facts an older server left on the order when it moved.
+ */
+async function movedCashOrder(t, { saved = false, ...options } = {}) {
+  const { db, orderId } = await placeOrder(t, { replacementPriceMinor: 300, held: true, cash: true, ...options });
+  const path = `/orders/${orderId}`;
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  const order = async () => (await loadStore(db)).orders.find(row => row.id === orderId);
+  check(await api('supplier', 'POST', `${path}/express/accept`, {}), 200);
+  check(await api('client', 'POST', `${path}/express/pay`, { method: 'cash_at_pickup' }), 200);
+  const chosen = await order();
+  assert.equal(shopPaidInCash(chosen), true);
+  check(await api('supplier', 'POST', `${path}/shop-cancel`, { reason: 'Printer broke' }), 200);
+  check(await api('client', 'POST', `${path}/shop-recovery/accept`, { recoveryId: (await order()).shopRecovery.id }), 200);
+  const moved = await order();
+  if (saved) {
+    await shape(db, orderId, row => {
+      Object.assign(row, { paymentMethod: chosen.paymentMethod, clientPayment: chosen.clientPayment, paymentStatus: chosen.paymentStatus });
+      row.expressOrder.paymentRelease = chosen.expressOrder.paymentRelease;
+      Object.assign(row.payments.initial, { method: 'cash', submittedAt: chosen.payments.initial.submittedAt });
+    });
+  } else {
+    assert.equal(moved.supplierId, 'replacement');
+    assert.deepEqual(moved.clientPayment.methods, ['in_app_qr']);
+    assert.equal(moved.paymentMethod, undefined);
+    assert.equal(moved.expressOrder.paymentRelease, undefined);
+    assert.equal(moved.paymentStatus, 'unpaid');
+  }
+  check(await api('replacement', 'POST', `${path}/express/accept`, {}), 200);
+  assert.equal((await order()).state, 'awaiting_initial_payment');
+  return { db, api, path, order, orderId };
+}
+const payQr = ({ api, path }) => api('client', 'POST', `${path}/express/pay`, { method: 'qr_ph', reference: 'MOVED-1', proofFileId: 'sc_proof' });
+
+/** Hand over without cash, then pay the second shop its share. */
+async function finishAndPayShop({ db, api, path, order, orderId }) {
+  await shape(db, orderId, row => { row.state = 'ready_for_dispatch'; });
+  const { expressOrder } = await order();
+  const code = expressOrder.pickupCode
+    ?? check(await api('client', 'POST', `${path}/express/on-my-way`, {}), 200).expressOrder.pickupPin;
+  check(await api('replacement', 'POST', `${path}/express/pickup`, { code }), 200);
+  assert.equal(check(await api('client', 'GET', path), 200).order.heldPayment?.status, 'held');
+  check(await api('client', 'POST', `${path}/confirm`, {}), 200);
+  const owed = await loadStore(db);
+  syncShopMoney(owed, { at: at(60), id });
+  const share = owed.orders[0].supplierPlatformPayoutMinor;
+  assert.ok(share > 0);
+  assert.equal(shopMoneyBalances(owed, 'replacement', at(60)).owedMinor, share);
+  assert.ok(!owed.shopMoneyEvents.some(row => row.kind === 'counter_cash'));
+  const released = check(await api('ops', 'POST', `${path}/milestones/delivered/release`, { reference: 'SHOP-B' }), 200);
+  assert.equal(released.milestone.status, 'released');
+  assert.equal(released.netAmountMinor, share);
+}
+
+for (const saved of [false, true]) {
+const when = saved ? 'already saved with the old cash facts' : 'moved now';
+test(`cash chosen, shop replaced, then QR within the instant limit (${when}): the new shop is paid and the payment is held`, { skip }, async t => {
+  const flow = await movedCashOrder(t, { saved });
+  check(await payQr(flow), 200);
+  const paid = await flow.order();
+  assert.equal(paid.state, 'payment_authorized');
+  assert.equal(paid.expressOrder.paymentRelease.kind, 'receipt_under_limit');
+  assert.deepEqual(paid.clientPayment.methods, ['in_app_qr']);
+  check(await flow.api('ops', 'POST', `${flow.path}/payments/initial/confirm`, {}), 200);
+  await finishAndPayShop(flow);
+});
+
+test(`cash chosen, shop replaced, then QR above the instant limit (${when}): printing waits for Operations`, { skip }, async t => {
+  const flow = await movedCashOrder(t, { saved, instantMaxMinor: 0 });
+  check(await payQr(flow), 200);
+  const waiting = await flow.order();
+  assert.equal(waiting.state, 'initial_payment_review');
+  assert.equal(waiting.expressOrder.paymentRelease, undefined);
+  assert.notEqual((await flow.api('replacement', 'POST', `${flow.path}/transition`, { state: 'production' })).status, 200);
+  check(await flow.api('ops', 'POST', `${flow.path}/payments/initial/confirm`, {}), 200);
+  assert.equal((await flow.order()).state, 'payment_authorized');
+  await finishAndPayShop(flow);
+});
+}
+
+for (const decision of ['confirm', 'reject']) {
+test(`an above-limit receipt an older server released by mistake stops printing until Operations ${decision}s it`, { skip }, async t => {
+  const flow = await movedCashOrder(t, { instantMaxMinor: 0 });
+  check(await payQr(flow), 200);
+  await shape(flow.db, flow.orderId, row => {
+    row.state = 'payment_authorized';
+    row.clientPayment = { methods: ['counter_cash'], settlement: 'daily' };
+    row.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: at(10) };
+  });
+  const stale = await flow.order();
+  assert.equal(shopPaidInCash(stale), false);
+  assert.equal(counterCashDueMinor(stale), 0);
+  assert.equal(check(await flow.api('replacement', 'POST', `${flow.path}/transition`, { state: 'production' }), 409).error, 'payment_required');
+  // The counter cannot turn the QR order into a cash sale.
+  await shape(flow.db, flow.orderId, row => { row.state = 'ready_for_dispatch'; });
+  assert.equal(check(await flow.api('replacement', 'POST', `${flow.path}/express/pickup`, { code: '123456', cashReceived: true }), 409).error, 'payment_required');
+  await shape(flow.db, flow.orderId, row => { row.state = 'payment_authorized'; });
+  check(await flow.api('ops', 'POST', `${flow.path}/payments/initial/${decision}`, { reason: 'Checked' }), 200);
+  const decided = await flow.order();
+  assert.equal(decided.expressOrder.paymentRelease, undefined);
+  assert.equal(decided.state, decision === 'confirm' ? 'payment_authorized' : 'awaiting_initial_payment');
+  if (decision === 'confirm') await finishAndPayShop(flow);
+});
+}
+
+for (const decision of ['confirm', 'reject']) {
+test(`Operations can ${decision} that receipt after the new shop cancels too, so the client is never stuck`, { skip }, async t => {
+  const flow = await movedCashOrder(t);
+  check(await payQr(flow), 200);
+  await shape(flow.db, flow.orderId, row => {
+    row.clientPayment = { methods: ['counter_cash'], settlement: 'daily' };
+    row.expressOrder.paymentRelease = { method: 'cash_at_pickup', kind: 'cash_at_pickup', at: at(10) };
+  });
+  check(await flow.api('replacement', 'POST', `${flow.path}/shop-cancel`, { reason: 'No paper' }), 200);
+  check(await flow.api('ops', 'POST', `${flow.path}/payments/initial/${decision}`, { reason: 'Checked' }), 200);
+  const order = await flow.order();
+  assert.notEqual(order.state, 'awaiting_initial_payment');
+  if (decision === 'confirm') assert.equal((await loadStore(flow.db)).refundRequests.length, 1);
+  else assert.equal(order.state, 'cancelled');
+});
+}
+
+test('a finished QR order saved with the old cash facts is payable, and the settlement check sees it exactly as the code does', { skip }, async t => {
+  const flow = await movedCashOrder(t);
+  check(await payQr(flow), 200);
+  check(await flow.api('ops', 'POST', `${flow.path}/payments/initial/confirm`, {}), 200);
+  await shape(flow.db, flow.orderId, row => { row.clientPayment = { methods: ['counter_cash'], settlement: 'daily' }; });
+  const sql = async () => (await flow.db.query(`SELECT ${shopPaidInCashSql} AS cash FROM orders o WHERE o.id=$1`, [flow.orderId])).rows[0].cash;
+  const base = await flow.order();
+  for (const paymentMethod of [undefined, 'qr_manual', 'counter_cash']) for (const methods of [['in_app_qr'], ['counter_cash', 'voucher']])
+    for (const method of [undefined, 'qr_ph', 'cash_at_pickup']) for (const status of ['not_submitted', 'confirmed'])
+      for (const confirmationSource of [null, 'manual_ops', 'counter_cash']) {
+        await flow.db.transaction(async () => {
+          const store = await loadStore(flow.db), row = store.orders[0];
+          row.paymentMethod = paymentMethod;
+          row.clientPayment = { methods, settlement: 'daily' };
+          row.expressOrder.paymentRelease = method && { method, kind: method, at: AT };
+          Object.assign(row.payments.initial, { status, confirmationSource });
+          await saveStore(flow.db, store);
+        });
+        const stored = await flow.order();
+        assert.equal(await sql(), shopPaidInCash(stored), JSON.stringify({ paymentMethod, methods, method, status, confirmationSource }));
+      }
+  await shape(flow.db, flow.orderId, row => { for (const key of Object.keys(row)) delete row[key]; Object.assign(row, structuredClone(base)); });
+  assert.equal(await sql(), false);
+  await finishAndPayShop(flow);
 });

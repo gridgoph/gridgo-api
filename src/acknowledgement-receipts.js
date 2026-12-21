@@ -15,13 +15,18 @@ const sum = values => money(Number(values.reduce((total, value) => total + BigIn
 const staff = user => ['ops_admin', 'super_admin'].includes(user?.role);
 const digitalMethods = new Set(['qr_manual', 'gcash', 'maya', 'bank_transfer', 'qr_ph']);
 
+/** The door handover is over: delivery evidence is recorded or the handover code was used. */
+function handoverFinished(order) {
+  return Boolean(order.deliveryEvidence?.recordedAt || order.handover?.consumedAt);
+}
+
 /** Receipt-only billing exception: recorded arrival in the current, unfinished door handover. */
 export function activeAcknowledgementHandover(order, user) {
   const assignedAt = assignmentTime(order);
   const progress = order.riderProgress;
   return user?.role === 'rider' && order.riderId === user.id && order.fulfillmentMode === 'delivery'
     && ['picked_up', 'out_for_delivery'].includes(order.state)
-    && !order.deliveryEvidence?.recordedAt && !order.handover?.consumedAt
+    && !handoverFinished(order)
     && progress?.riderId === user.id && progress.assignedAt === assignedAt
     && Number.isFinite(Date.parse(progress.events?.arrived))
     && (!assignedAt || Date.parse(progress.events.arrived) >= Date.parse(assignedAt));
@@ -123,7 +128,13 @@ const pesos = amount => {
   const absolute = value < 0n ? -value : value;
   return `PHP ${value < 0n ? '-' : ''}${absolute / 100n}.${String(absolute % 100n).padStart(2, '0')}`;
 };
-export function acknowledgementPdf(receipt, signature = null) {
+/**
+ * The downloadable copy says how this receipt is signed. A digital signature is named
+ * on it; an unsigned receipt on a handover still at the door is signed on the rider's
+ * phone, so it carries no paper lines. Only a handover finished without a digital
+ * signature (an older rider build) keeps the paper lines that copy was signed on.
+ */
+export function acknowledgementPdf(receipt, signature = null, { handedOver = false } = {}) {
   const lines = ['GRIDGO ACKNOWLEDGEMENT RECEIPT', '', `AR number: ${receipt.arNumber}`,
     `Order number: ${receipt.orderNumber}`, `Date issued: ${receipt.issuedAt}`, `Issued to: ${receipt.issuedTo}`, '',
     'Item description / quantity / unit price / subtotal'];
@@ -147,9 +158,14 @@ export function acknowledgementPdf(receipt, signature = null) {
   }
   if (signature) lines.push('', `Received by: ${signature.signerName}`, `Signed at: ${signature.signedAt}`,
     `Digital signature evidence: ${signature.fileId}`);
-  lines.push('', GRIDGO_INVOICE_NOTE, '', 'Collected by (paper signature): __________________________',
-    'Received by (paper signature): __________________________', '',
-    signature ? 'The digital signature image is available privately from the order.' : 'Signatures remain on the paper copy; this download does not certify a signature.', '', receipt.note);
+  lines.push('', GRIDGO_INVOICE_NOTE, '');
+  if (signature) lines.push('The digital signature image is available privately from the order.');
+  else if (handedOver) {
+    lines.push('Collected by (paper signature): __________________________',
+      'Received by (paper signature): __________________________', '',
+      'Signatures remain on the paper copy; this download does not certify a signature.');
+  } else lines.push('Not signed yet. The person receiving the order signs it on the rider\'s phone at the door.');
+  lines.push('', receipt.note);
   return textDocumentPdf(lines, 'GRIDGO Acknowledgement Receipt', { winAnsi: true });
 }
 
@@ -172,7 +188,7 @@ export async function routeAcknowledgement(args) {
   if (match[2] && !owner && !staff(user)) fail('forbidden', 403);
   const receipt = await readAcknowledgement(database, order.id);
   if (!receipt) fail('acknowledgement_receipt_not_found', 404);
-  if (match[2]) return { status: 200, pdf: acknowledgementPdf(receipt, order.acknowledgementSignature), filename: `${receipt.arNumber}.pdf` };
+  if (match[2]) return { status: 200, pdf: acknowledgementPdf(receipt, order.acknowledgementSignature, { handedOver: handoverFinished(order) }), filename: `${receipt.arNumber}.pdf` };
   return { status: 200, body: { receipt, signature: order.acknowledgementSignature ?? null, invoiceNote: GRIDGO_INVOICE_NOTE } };
 }
 

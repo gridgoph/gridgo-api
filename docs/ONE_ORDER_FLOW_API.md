@@ -405,9 +405,37 @@ The server checks the terms again when sending.
   Admin review when enabled. Calendar and map return
   `{target:"admin",triggers}` instead of a shop selection. Use the existing
   [Admin intake, queue, offer and checkout contract](ORDER_FLOW_API.md#shop-and-operations)
-  under its release gates. Keep `newOrderFlow` enabled for that handoff
-  when `bigOrders` is on.
+  with `oneOrderFlow` and `bigOrders` on. `newOrderFlow` is not needed. See
+  [Admin intake switches](#admin-intake-switches).
   No shop timer or direct-send bypass applies.
+
+### Admin intake switches
+
+With `oneOrderFlow` and `bigOrders` on and `newOrderFlow` off, only large
+orders use the category routes:
+
+- The client can list, send with `target:"admin"`, read, reply to, check out
+  and cancel their own large requests under `/me/order-flow/requests`.
+- Operations uses `/ops/big-orders` and `/ops/order-flow/requests/:id`.
+- Expiry and notices run as usual. These notices have no `oneOrderFlow` field.
+- Any other target, `/me/order-flow/services`, `/me/order-flow/shops` and all
+  `/supplier/order-flow` routes return `404 not_found`. An earlier shop
+  request returns `404 request_not_found` and is left out of lists.
+
+To cancel, the client sends `{action:"cancel",expectedVersion}` to
+`POST /me/order-flow/requests/:id/reply` any time before checkout. The request
+becomes `declined`, its queue entry closes and Admin is notified. Cancel is
+available only in this switch combination. With `newOrderFlow` on, the
+category routes answer exactly as before.
+
+**Turning a switch off midway.** If `oneOrderFlow` or `bigOrders` goes off and
+`newOrderFlow` is off, open large requests are hidden, return 404 and leave the
+queue. Nothing is cancelled and no notice goes out. This matches category
+orders when their switch goes off. The deadline keeps running. When the
+switches return, a request still in time continues at the same version, and an
+overdue one expires with its usual notices. Turning `newOrderFlow` off while
+the other two stay on leaves large requests open. Orders already checked out
+continue in every case. Drain open requests before a planned rollback.
 
 ### Custom sizes in Admin intake
 

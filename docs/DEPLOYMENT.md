@@ -554,6 +554,14 @@ reassignment and hangup at pickup/delivery. Test IPv6/carrier combinations used
 by riders. STUN-only operation is an explicit degraded mode and cannot prove
 carrier connectivity. This backend task does not perform that production rollout.
 
+## Online extras on cash orders
+
+Apply migration `1797529600000_cash_order_extra_payouts` before deploying. It only
+lets an extra's payout be recorded on a cash order after the handover; the running
+version never writes such a row, so it is safe to apply first. Without it, recording
+such a transfer fails and rolls back. After the deploy, the next balance update adds
+past confirmed extras to the shops' owed balances.
+
 ## Browser Web Push
 
 Apply migrations `1792058200000_web_push` and `1797503400000_client_web_push` before deploying. With **all three** VAPID

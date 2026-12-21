@@ -242,9 +242,10 @@ The signature file follows existing photo retention and open-case hold rules.
 `GET /orders/:id/acknowledgement-receipt` returns `{receipt, signature,
 invoiceNote}`, with `signature: null` for the paper flow. The original `receipt`
 object and its AR number remain unchanged. The client/staff PDF download records
-the digital signer, time and private evidence ID when present; the raster image
-is read separately through the authenticated file route. It adds the GRIDGO
-invoice note. Signature completion emits `acknowledgement_receipt_signed` to the
+the digital signer, time and private evidence ID when present, with no paper
+signature lines; the raster image is read separately through the authenticated
+file route. Before the handover it says the receipt is signed on the rider's
+phone. It adds the GRIDGO invoice note. Signature completion emits `acknowledgement_receipt_signed` to the
 owning client and **every** current Operations and Super Admin membership,
 with queued order/inbox invalidates. Receipt issuance's existing ready notice
 is separate. Signature handwriting and billing never appear in push data.

@@ -1302,6 +1302,11 @@ function readGraph(database) {
   async function read(name, where, values = [], options = {}) {
     const table = TABLES.find(table => table.name === name);
     if (!table) throw new Error(`Unknown read graph table: ${name}`);
+    if (values.length === 1 && Array.isArray(values[0]) && values[0].length === 0
+      && /^WHERE\s+[a-z_]+\s*=\s*ANY\(\$1::text\[\]\)$/i.test(String(where || '').trim())) {
+      loaded[name] = [];
+      return;
+    }
     const projection=name==='supplier_profiles'?{...options,select:[...(options.select||table.columns),`(${shopMoneyDeadlineSql}) AS shop_money_deadline_at`,
       `CASE WHEN supplier_profiles.home_printer IS NOT NULL THEN (
         SELECT jsonb_agg(DISTINCT COALESCE(f.data->>'verificationDocumentType',r.data->>'documentType'))
@@ -1388,7 +1393,7 @@ function readGraph(database) {
     notificationReadStores.add(store);
     return store;
   }
-  return Object.assign(graph, { loaded, read, finish });
+  return Object.assign(graph, { database, loaded, read, finish });
 }
 
 async function readIdentity(graph, userIds, options = {}) {
@@ -1843,6 +1848,43 @@ async function readOwnCatalogueRoute(database, graph, ids, pathname, searchParam
   return graph.finish();
 }
 
+const normalizeJsonTimestamps = (rows, keys) => {
+  for (const row of rows) for (const key of keys) if (row[key]) row[key] = new Date(row[key]).toISOString();
+  return rows;
+};
+
+async function readCatalogueSummaryChildren(database, loaded, serviceIds, itemIds, supplierIds) {
+  const { rows: [children] } = await database.query(`SELECT
+    COALESCE((SELECT json_agg(t) FROM supplier_service_file_formats t WHERE t.supplier_service_id = ANY($1::text[])), '[]'::json) AS supplier_service_file_formats,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_option_groups t WHERE t.catalog_item_id = ANY($2::text[])), '[]'::json) AS supplier_catalog_option_groups,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_options t WHERE t.option_group_id IN (SELECT id FROM supplier_catalog_option_groups WHERE catalog_item_id = ANY($2::text[]))), '[]'::json) AS supplier_catalog_options,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_item_photos t WHERE t.catalog_item_id = ANY($2::text[])), '[]'::json) AS supplier_catalog_item_photos,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_price_tiers t WHERE t.catalog_item_id = ANY($2::text[])), '[]'::json) AS supplier_catalog_price_tiers,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_speed_tiers t WHERE t.catalog_item_id = ANY($2::text[])), '[]'::json) AS supplier_catalog_speed_tiers,
+    COALESCE((SELECT json_agg(t) FROM supplier_catalog_item_file_formats t WHERE t.catalog_item_id = ANY($2::text[])), '[]'::json) AS supplier_catalog_item_file_formats,
+    COALESCE((SELECT json_agg(t) FROM supplier_shop_media t WHERE t.supplier_id = ANY($3::text[])), '[]'::json) AS supplier_shop_media`,
+    [serviceIds, itemIds, supplierIds]);
+  loaded.supplier_service_file_formats = children.supplier_service_file_formats;
+  loaded.supplier_catalog_option_groups = normalizeJsonTimestamps(children.supplier_catalog_option_groups, ['created_at', 'updated_at']);
+  loaded.supplier_catalog_options = normalizeJsonTimestamps(children.supplier_catalog_options, ['created_at', 'updated_at']);
+  loaded.supplier_catalog_item_photos = normalizeJsonTimestamps(children.supplier_catalog_item_photos, ['created_at']);
+  loaded.supplier_catalog_price_tiers = normalizeJsonTimestamps(children.supplier_catalog_price_tiers, ['created_at', 'updated_at']);
+  loaded.supplier_catalog_speed_tiers = normalizeJsonTimestamps(children.supplier_catalog_speed_tiers, ['created_at', 'updated_at']);
+  loaded.supplier_catalog_item_file_formats = children.supplier_catalog_item_file_formats;
+  loaded.supplier_shop_media = normalizeJsonTimestamps(children.supplier_shop_media, ['updated_at']);
+}
+
+async function readTaxonomyReference(database, loaded) {
+  const { rows: [ref] } = await database.query(`SELECT
+    COALESCE((SELECT json_agg(t ORDER BY position, id) FROM taxonomy_categories t), '[]'::json) AS taxonomy_categories,
+    COALESCE((SELECT json_agg(t ORDER BY position, code) FROM taxonomy_category_aliases t), '[]'::json) AS taxonomy_category_aliases,
+    COALESCE((SELECT json_agg(t ORDER BY position, id) FROM taxonomy_subcategories t), '[]'::json) AS taxonomy_subcategories,
+    COALESCE((SELECT json_agg(t ORDER BY position, id) FROM taxonomy_materials t), '[]'::json) AS taxonomy_materials,
+    COALESCE((SELECT json_agg(t ORDER BY position, id) FROM taxonomy_finishes t), '[]'::json) AS taxonomy_finishes,
+    COALESCE((SELECT json_agg(t ORDER BY code) FROM accepted_file_formats t), '[]'::json) AS accepted_file_formats`, []);
+  Object.assign(loaded, ref);
+}
+
 /** Only catalogue composites and their eligibility, rating and photo facts.
  * Approved snapshots can retain photos and a service absent from the draft.
  * Keep JS visibility/cursor policy authoritative, including review-only shops.
@@ -1877,26 +1919,36 @@ async function readCatalogueGraph(graph, actorIds, {
   const suppliers = [...new Set([...(supplierIds || []), ...loaded.supplier_catalog_items.map(row => row.supplier_id),
     ...loaded.supplier_shop_media.map(row => row.supplier_id)])];
   const owners = [...new Set([...actorIds, ...suppliers])];
-  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [suppliers]);
   const snapshotServices = loaded.supplier_catalog_items.map(row => row.approved_snapshot?.item?.supplierServiceId).filter(Boolean);
+  await read('supplier_profiles', 'WHERE user_id = ANY($1::text[])', [suppliers]);
   if (listingOnly) await read('supplier_services', 'WHERE id = ANY($1::text[])',
     [[...new Set([...loaded.supplier_catalog_items.map(row => row.supplier_service_id), ...snapshotServices])]]);
   else await read('supplier_services', 'WHERE supplier_id = ANY($1::text[]) OR id = ANY($2::text[])', [suppliers, snapshotServices]);
-  await read('supplier_service_file_formats', 'WHERE supplier_service_id = ANY($1::text[])', [loaded.supplier_services.map(row => row.id)]);
   const items = loaded.supplier_catalog_items.map(row => row.id);
-  for (const name of ['supplier_catalog_option_groups', 'supplier_catalog_item_photos', 'supplier_catalog_price_tiers',
-    'supplier_catalog_speed_tiers', 'supplier_catalog_item_file_formats', ...(summaryOnly ? [] : ['supplier_catalog_prep_steps']),
-    'supplier_catalog_colour_sizes', 'supplier_catalog_colour_prices']) {
-    await read(name, 'WHERE catalog_item_id = ANY($1::text[])', [items]);
+  const hasColourPriced = loaded.supplier_catalog_items.some(row => row.priced_by_colour || row.approved_snapshot?.item?.pricedByColour);
+  if (summaryOnly && !hasColourPriced && includeShopMedia && !publishedOnly) {
+    await readCatalogueSummaryChildren(graph.database, loaded, loaded.supplier_services.map(row => row.id), items, suppliers);
+    if (ratings) {
+      await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+      if (loaded.shop_reviews.length) {
+        await read('orders', 'WHERE id = ANY($1::text[])', [loaded.shop_reviews.map(row => row.order_id)]);
+      }
+    }
+  } else {
+    await read('supplier_service_file_formats', 'WHERE supplier_service_id = ANY($1::text[])', [loaded.supplier_services.map(row => row.id)]);
+    for (const name of ['supplier_catalog_option_groups', 'supplier_catalog_item_photos', 'supplier_catalog_price_tiers',
+      'supplier_catalog_speed_tiers', 'supplier_catalog_item_file_formats', ...(summaryOnly ? [] : ['supplier_catalog_prep_steps']),
+      ...(hasColourPriced ? ['supplier_catalog_colour_sizes', 'supplier_catalog_colour_prices'] : [])]) {
+      await read(name, 'WHERE catalog_item_id = ANY($1::text[])', [items]);
+    }
+    if (loaded.supplier_catalog_option_groups.length) await read('supplier_catalog_options', 'WHERE option_group_id = ANY($1::text[])', [loaded.supplier_catalog_option_groups.map(row => row.id)]);
+    if (includeShopMedia && !publishedOnly) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+    if (ratings) {
+      await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
+      if (loaded.shop_reviews.length) await read('orders', 'WHERE id = ANY($1::text[])', [loaded.shop_reviews.map(row => row.order_id)]);
+    }
   }
-  if (loaded.supplier_catalog_option_groups.length) await read('supplier_catalog_options', 'WHERE option_group_id = ANY($1::text[])', [loaded.supplier_catalog_option_groups.map(row => row.id)]);
-  if (includeShopMedia && !publishedOnly) await read('supplier_shop_media', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
   const photos = loaded.supplier_catalog_items.flatMap(row => row.approved_snapshot?.catalogItemPhotos || []).map(row => row.fileId);
-  if (ratings) {
-    await read('shop_reviews', 'WHERE supplier_id = ANY($1::text[])', [suppliers]);
-    // Ratings exclude marked orders even if the supplier itself is unmarked.
-    if (loaded.shop_reviews.length) await read('orders', 'WHERE id = ANY($1::text[])', [loaded.shop_reviews.map(row => row.order_id)]);
-  }
   const people = [...new Set([...owners, ...loaded.shop_reviews.map(row => row.client_id)])];
   if (callerUsers) {
     // The caller was mapped by Clerk subject in this snapshot. Fetch the other
@@ -1912,10 +1964,9 @@ async function readCatalogueGraph(graph, actorIds, {
   if(pendingSuppliers.length)await read('supplier_payout_accounts', 'WHERE supplier_id = ANY($1::text[])', [pendingSuppliers]);
   await read('files', 'WHERE file_id = ANY($1::text[])', [[...photos, ...loaded.supplier_catalog_item_photos.map(row => row.file_id),
     ...loaded.supplier_shop_media.map(row => row.file_id), ...loaded.supplier_payout_accounts.map(row => row.qr_file_id), ...(fileId ? [fileId] : [])]]);
+  await readTaxonomyReference(graph.database, loaded);
+  if (!loaded.platform_settings.length) await read('platform_settings', 'WHERE singleton');
   await read('file_references', 'WHERE file_id = ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
-  for (const name of ['taxonomy_categories', 'taxonomy_category_aliases', 'taxonomy_subcategories',
-    'taxonomy_materials', 'taxonomy_finishes', 'accepted_file_formats']) await read(name, '');
-  await read('platform_settings', 'WHERE singleton');
 }
 
 /** Shops whose night queue the rider map loads: an Express listing as Express
@@ -2835,6 +2886,74 @@ export async function finishPendingUpload(database, file) {
   if (!result.rowCount) throw new Error('Pending file changed inside its upload transaction');
 }
 
+/**
+ * Targeted commit for colour worker updates when no draft cart references the
+ * source file. Updates only the source file JSONB and appends the pending
+ * Express output file row (if any) without loading unrelated client tables.
+ */
+export async function saveColourAnalysisDirect(database, sourceFile, outputFile = null) {
+  if (outputFile) await insertPendingUpload(database, outputFile);
+  const { data } = fileRow(sourceFile, null);
+  const result = await database.query(
+    `UPDATE files SET data = $2 WHERE file_id = $1 AND state = 'ready' AND object_key = $3`,
+    [sourceFile.fileId, data, sourceFile.objectKey],
+  );
+  if (!result.rowCount) throw new Error('Source file changed during colour save');
+}
+
+/**
+ * Targeted commit for Stage-2 Express production PDF materialization.
+ * Transitions the pre-registered `pending_upload` output file to `ready`
+ * (or `deleted` with a failed analysis entry on the source file), keeping
+ * `data->'expressRendering'` untouched for `guard_express_rendering()`.
+ */
+export async function finishExpressOutputUpload(database, {
+  outputFileId, size = 0, readyAt = null, failed = false, errorCode = null,
+  sourceFileId = null, sourceObjectKey = null, analysisKey = null, completedAt = null,
+}) {
+  const outRow = (await database.query(`SELECT file_id, state, data FROM files WHERE file_id = $1`, [outputFileId])).rows[0];
+  if (outRow?.state === 'ready') return { committed: false, alreadyReady: true, deleteObject: false };
+  const srcRow = sourceFileId ? (await database.query(`SELECT file_id, state, object_key, data FROM files WHERE file_id = $1`, [sourceFileId])).rows[0] : null;
+  const stillLive = outRow && outRow.state === 'pending_upload' && !outRow.data?.deleteRequestedAt && !outRow.data?.deletedAt
+    && (!sourceFileId || (srcRow && srcRow.state === 'ready' && !srcRow.data?.deleteRequestedAt && !srcRow.data?.deletedAt
+      && (!sourceObjectKey || srcRow.object_key === sourceObjectKey)));
+  if (!stillLive) {
+    if (outRow && outRow.state === 'pending_upload') {
+      await database.query(`UPDATE files SET state = 'deleted', object_key = NULL, data = jsonb_set(data, '{deletedAt}', to_jsonb($2::text)) WHERE file_id = $1 AND state = 'pending_upload'`,
+        [outputFileId, completedAt || readyAt || new Date().toISOString()]);
+    }
+    return { committed: false, alreadyReady: false, deleteObject: true };
+  }
+  if (!failed) {
+    await database.query(
+      `UPDATE files SET state = 'ready', size_bytes = $2, data = jsonb_set(data, '{readyAt}', to_jsonb($3::text))
+       WHERE file_id = $1 AND state = 'pending_upload'`,
+      [outputFileId, size, readyAt],
+    );
+    return { committed: true, alreadyReady: false, deleteObject: false };
+  }
+  await database.query(
+    `UPDATE files SET state = 'deleted', object_key = NULL, data = jsonb_set(data, '{deletedAt}', to_jsonb($2::text))
+     WHERE file_id = $1 AND state = 'pending_upload'`,
+    [outputFileId, completedAt],
+  );
+  if (srcRow && analysisKey) {
+    const nextData = structuredClone(srcRow.data || {});
+    const job = nextData.colourAnalyses?.find(row => row.key === analysisKey && row.outputFileId === outputFileId);
+    if (job) {
+      Object.assign(job, {
+        status: 'failed',
+        error: errorCode || 'colour_detection_failed',
+        outputFileId: null,
+        completedAt,
+        stage2FailureUnseen: true,
+      });
+      await database.query(`UPDATE files SET data = $2 WHERE file_id = $1`, [sourceFileId, nextData]);
+    }
+  }
+  return { committed: false, alreadyReady: false, deleteObject: true };
+}
+
 export async function appendUploadAudit(database, store, previousFile) {
   finalizeAuditEntries(store, previousFile ? { files: [previousFile] } : null);
   for (const entry of store.auditLog) {
@@ -2892,16 +3011,27 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
     [loaded.users[0].review_data, loaded.users[0].review_data || loaded.platform_settings[0]?.settings?.expressAskPriceVisible === true,
       productType === 'plans' ? 'blueprint_cad_plotting' : 'document_printing'])).rows.map(row => row.user_id);
   if (!priced && !suppliers.length) return new Map();
-  await readCatalogueGraph(graph, actorIds, { supplierIds: suppliers, ratings: priced, recoveryOnly: true });
+  const callerUsers = loaded.users.length === actorIds.length && actorIds.every(id => loaded.users.some(row => row.id === id))
+    ? [...loaded.users] : undefined;
+  await readCatalogueGraph(graph, actorIds, { supplierIds: suppliers, ratings: priced, recoveryOnly: true, summaryOnly: true, callerUsers });
   const homes = loaded.supplier_profiles.filter(row => row.home_printer).map(row => row.user_id);
   if (homes.length) {
     // An approved home may still be a Starter. Eligibility depends on its ready
     // payout QR and verification documents, including approved-snapshot views.
     const payoutOwners = [...new Set([...homes, ...loaded.supplier_payout_accounts.map(row => row.supplier_id)])];
     await read('supplier_payout_accounts', 'WHERE supplier_id=ANY($1::text[])', [payoutOwners]);
-    const media = [...loaded.files.map(row => row.file_id), ...loaded.supplier_payout_accounts.map(row => row.qr_file_id)];
-    await read('files', "WHERE file_id=ANY($1::text[]) OR (owner_id=ANY($2::text[]) AND purpose='verification_document' AND state='ready')", [media, homes]);
-    await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+    const existingFiles = new Map(loaded.files.map(row => [row.file_id, row]));
+    const missingQr = [...new Set(loaded.supplier_payout_accounts.map(row => row.qr_file_id).filter(id => id && !existingFiles.has(id)))];
+    const existingIds = [...existingFiles.keys()];
+    await read('files', "WHERE (file_id=ANY($1::text[]) OR (owner_id=ANY($2::text[]) AND purpose='verification_document' AND state='ready')) AND NOT (file_id=ANY($3::text[]))", [missingQr, homes, existingIds]);
+    const addedFiles = loaded.files;
+    for (const row of addedFiles) existingFiles.set(row.file_id, row);
+    loaded.files = [...existingFiles.values()].sort((a, b) => a.position - b.position);
+    if (addedFiles.length) {
+      const existingRefs = loaded.file_references;
+      await read('file_references', 'WHERE file_id=ANY($1::text[])', [addedFiles.map(row => row.file_id)]);
+      loaded.file_references = [...existingRefs, ...loaded.file_references];
+    }
   }
   // Queue calendars consult current work and all its job assignments. An old
   // job left in production on a terminal parent cannot reserve capacity.
@@ -2917,23 +3047,22 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
         AND CASE WHEN pg_input_is_valid(e->>'at','timestamptz') THEN (e->>'at')::timestamptz END BETWEEN $3 AND $4)`,
   [homes.map(supplierId => JSON.stringify([{ state:'accepted', supplierId }])), homes, fromWeek, at])).rows.map(row => row.id) : [];
   const orderIds = [...active, ...homeEvents, ...ratingOrderIds];
-  if (priced) {
-    const fromMonth = new Date(Date.parse(at) - 30 * 86400000).toISOString();
-    // Preserve home redaction and the client's actual cash hold. Only offers
-    // assigned in the measurement window contribute to the answer-time card.
-    await read('orders', `WHERE id=ANY($1::text[]) OR data ?| ARRAY['homePrinter','homePrinterHistory']
-      OR supplier_id=ANY($2::text[]) OR (client_id=ANY($3::text[]) AND data#>>'{cashProgress,noShowApprovedAt}' IS NOT NULL)
-      OR (data#>>'{shopAcceptance,supplierId}'=ANY($4::text[]) AND CASE
-        WHEN pg_input_is_valid(data#>>'{shopAcceptance,assignedAt}','timestamptz')
-        THEN (data#>>'{shopAcceptance,assignedAt}')::timestamptz END BETWEEN $5 AND $6)`,
-    [orderIds, homes, actorIds, suppliers, fromMonth, at]);
-  } else if (homeEvents.length) await read('orders', 'WHERE id=ANY($1::text[])', [orderIds]);
-  await read('supplier_signups', 'WHERE supplier_id=ANY($1::text[])', [suppliers]);
-  // A published catalogue revision can create a view without the profile's
-  // precomputed deadline map. Keep the unresolved requests for that path.
-  await read('shop_money_events', `WHERE supplier_id=ANY($1::text[]) AND kind='pay_request'
-    AND NOT EXISTS (SELECT 1 FROM shop_money_events c WHERE c.supplier_id=shop_money_events.supplier_id
-      AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=shop_money_events.id)`, [suppliers]);
+  await Promise.all([
+    ...(priced
+      ? [read('orders', `WHERE id=ANY($1::text[]) OR data ?| ARRAY['homePrinter','homePrinterHistory']
+          OR supplier_id=ANY($2::text[]) OR (client_id=ANY($3::text[]) AND data#>>'{cashProgress,noShowApprovedAt}' IS NOT NULL)
+          OR (data#>>'{shopAcceptance,supplierId}'=ANY($4::text[]) AND CASE
+            WHEN pg_input_is_valid(data#>>'{shopAcceptance,assignedAt}','timestamptz')
+            THEN (data#>>'{shopAcceptance,assignedAt}')::timestamptz END BETWEEN $5 AND $6)`,
+        [orderIds, homes, actorIds, suppliers, new Date(Date.parse(at) - 30 * 86400000).toISOString(), at])]
+      : homeEvents.length ? [read('orders', 'WHERE id=ANY($1::text[])', [orderIds])] : []),
+    read('supplier_signups', 'WHERE supplier_id=ANY($1::text[])', [suppliers]),
+    // A published catalogue revision can create a view without the profile's
+    // precomputed deadline map. Keep the unresolved requests for that path.
+    read('shop_money_events', `WHERE supplier_id=ANY($1::text[]) AND kind='pay_request'
+      AND NOT EXISTS (SELECT 1 FROM shop_money_events c WHERE c.supplier_id=shop_money_events.supplier_id
+        AND c.kind IN ('pay_confirmed','pay_offset') AND c.data->>'requestId'=shop_money_events.id)`, [suppliers]),
+  ]);
   if (!priced) {
     // An unrelated public shop may reuse a former home's exact pickup pin.
     // Each candidate probes the private snapshot/pickup indexes. Historical
@@ -2950,29 +3079,39 @@ async function readPrinterMarket(database, graph, actorIds, priced, { productTyp
           WHERE h.home_printer IS NOT NULL AND o.pickup_lat=p.shop_lat AND o.pickup_lng=p.shop_lng))`, [suppliers]);
     return new Map(rows.map(row => [row.user_id, row.barangay]));
   }
-  await read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]);
-  if (includeUnavailable && releaseSwitch(loaded.platform_settings[0]?.settings, 'knock').enabled) {
-    // Map reads project capabilities only. The writable draft graph retains
-    // complete records for the selected team's knock-capable devices.
-    await read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [suppliers]);
-    await read('shop_team_member_settings', 'WHERE shop_id=ANY($1::text[]) AND NOT job_alerts', [suppliers]);
-    const people = selectedSupplier
-      ? [...new Set([selectedSupplier, ...loaded.shop_memberships.filter(row => row.shop_id === selectedSupplier).map(row => row.user_id)])]
-      : [...new Set([...loaded.users.map(row => row.id), ...loaded.shop_memberships.map(row => row.user_id)])];
-    await read('users', 'WHERE id=ANY($1::text[])', [people]);
-    await read('device_tokens', "WHERE user_id=ANY($1::text[]) AND 'express_knock'=ANY(capabilities)", [people],
-      { select: ['user_id', 'capabilities', "jsonb_build_object('appRole', data->>'appRole') AS data"] });
-  }
-  await read('shop_leaderboard_months', '');
-  await read('organization_accounts', 'WHERE user_id=ANY($1::text[])', [actorIds]);
-  await read('vouchers', 'WHERE client_id=ANY($1::text[])', [actorIds]);
+  const knockOn = includeUnavailable && releaseSwitch(loaded.platform_settings[0]?.settings, 'knock').enabled;
+  await Promise.all([
+    read('client_profiles', 'WHERE user_id=ANY($1::text[])', [actorIds]),
+    ...(knockOn ? [
+      read('shop_memberships', 'WHERE shop_id=ANY($1::text[])', [suppliers]),
+      read('shop_team_member_settings', 'WHERE shop_id=ANY($1::text[]) AND NOT job_alerts', [suppliers]),
+    ] : []),
+    read('shop_leaderboard_months', ''),
+    read('organization_accounts', 'WHERE user_id=ANY($1::text[])', [actorIds]),
+    read('vouchers', 'WHERE client_id=ANY($1::text[])', [actorIds]),
+    read('voucher_cart_choices', 'WHERE id IN (SELECT id FROM client_carts WHERE client_id=ANY($1::text[]))', [actorIds]),
+  ]);
   const vouchers = loaded.vouchers.map(row => row.id);
-  await read('voucher_campaigns', 'WHERE id=ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
-  await read('voucher_reservations', 'WHERE voucher_id=ANY($1::text[])', [vouchers]);
-  await read('voucher_cart_choices', 'WHERE id IN (SELECT id FROM client_carts WHERE client_id=ANY($1::text[]))', [actorIds]);
-  // A single actor is the usual case. Team and mixed identities use the full
-  // policy graph below, so a shop actor cannot borrow its carrier's perks.
-  await readMemberPerkContext(graph, actorIds[0]);
+  const knockPeople = knockOn
+    ? (selectedSupplier
+      ? [...new Set([selectedSupplier, ...loaded.shop_memberships.filter(row => row.shop_id === selectedSupplier).map(row => row.user_id)])]
+      : [...new Set([...loaded.users.map(row => row.id), ...loaded.shop_memberships.map(row => row.user_id)])])
+    : [];
+  const existingUsers = new Map(loaded.users.map(row => [row.id, row]));
+  const missingKnockUsers = knockOn ? knockPeople.filter(id => !existingUsers.has(id)) : [];
+  await Promise.all([
+    ...(knockOn ? [
+      ...(missingKnockUsers.length ? [read('users', 'WHERE id=ANY($1::text[])', [missingKnockUsers]).then(() => {
+        for (const row of loaded.users) existingUsers.set(row.id, row);
+        loaded.users = [...existingUsers.values()];
+      })] : []),
+      read('device_tokens', "WHERE user_id=ANY($1::text[]) AND 'express_knock'=ANY(capabilities)", [knockPeople],
+        { select: ['user_id', 'capabilities', "jsonb_build_object('appRole', data->>'appRole') AS data"] }),
+    ] : []),
+    read('voucher_campaigns', 'WHERE id=ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]),
+    read('voucher_reservations', 'WHERE voucher_id=ANY($1::text[])', [vouchers]),
+    readMemberPerkContext(graph, actorIds[0]),
+  ]);
 }
 
 export async function loadExpressReadStore(database, clerkSubject, pathname, fileInputs, context) {
@@ -2999,10 +3138,19 @@ export async function loadExpressReadStore(database, clerkSubject, pathname, fil
     }
     const ids = Array.isArray(fileInputs) && fileInputs.length <= 20 ? fileInputs
       .map(input => input?.fileId).filter(id => typeof id === 'string' && sqlReadText(id)) : [];
-    const media = loaded.files.map(row => row.file_id);
-    await read('files', 'WHERE file_id=ANY($1::text[])', [ids]);
-    const outputs = loaded.files.flatMap(row => (row.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
-    await read('files', 'WHERE file_id=ANY($1::text[])', [[...media, ...ids, ...outputs]]);
+    const existingFiles = new Map(loaded.files.map(row => [row.file_id, row]));
+    const missingIds = ids.filter(id => !existingFiles.has(id));
+    if (missingIds.length) {
+      await read('files', 'WHERE file_id=ANY($1::text[])', [missingIds]);
+      for (const row of loaded.files) existingFiles.set(row.file_id, row);
+    }
+    const outputs = ids.flatMap(id => (existingFiles.get(id)?.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
+    const missingOutputs = [...new Set(outputs.filter(id => !existingFiles.has(id)))];
+    if (missingOutputs.length) {
+      await read('files', 'WHERE file_id=ANY($1::text[])', [missingOutputs]);
+      for (const row of loaded.files) existingFiles.set(row.file_id, row);
+    }
+    loaded.files = [...existingFiles.values()].sort((a, b) => a.position - b.position);
     return graph.finish();
   });
 }
@@ -3306,7 +3454,7 @@ export async function loadColourSourceStore(database, fileId) {
 
 /** Commit colour results through the same own maintenance/audit/outbox writer.
  * A historical foreign cart sharing this original retains the complete graph. */
-export async function loadColourSaveStore(database, file) {
+export async function loadColourSaveStore(database, file, outputFileId = null) {
   const owner = (await database.query('SELECT clerk_user_id FROM users WHERE id=$1', [file.ownerId])).rows[0];
   if (!owner?.clerk_user_id) return loadStore(database);
   const foreign = await database.query(`SELECT 1 FROM client_cart_lines line
@@ -3316,7 +3464,8 @@ export async function loadColourSaveStore(database, file) {
   if (foreign.rowCount) return loadStore(database);
   // The renderer acts on the persisted file and its owning carts. It cannot
   // select a shop on behalf of the person's unrelated team membership.
-  const store = await loadClientSaveStore(database, owner.clerk_user_id, '/files', { fileId: file.fileId }, { colourWorker: true });
+  const body = outputFileId ? { fileId: file.fileId, outputFileId } : { fileId: file.fileId };
+  const store = await loadClientSaveStore(database, owner.clerk_user_id, '/files', body, { colourWorker: true });
   if (!store || store.files.find(row => row.fileId === file.fileId)?.ownerId !== file.ownerId) return loadStore(database);
   return store;
 }
@@ -3463,16 +3612,18 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
   if (['removed','suspended'].includes(identity.account_status)) return profileSave && !activation ? graph.finish() : null;
   let profilePeople = [];
   if (profileSave) {
-    await read('shop_memberships', 'WHERE user_id=$1', [identity.id]);
+    await Promise.all([
+      read('shop_memberships', 'WHERE user_id=$1', [identity.id]),
+      read('shop_team_member_settings', 'WHERE user_id=$1', [identity.id]),
+      read('shop_pin_staff', 'WHERE id=ANY($1::text[])', [loaded.shop_worker_sessions.map(row => row.pin_staff_id)]),
+    ]);
     profilePeople = [...new Set([identity.id, ...loaded.shop_memberships.map(row => row.shop_id)])];
-    await readIdentity(graph, profilePeople);
-    await read('shop_team_member_settings', 'WHERE user_id=$1', [identity.id]);
-    await read('shop_pin_staff', 'WHERE id=ANY($1::text[])', [loaded.shop_worker_sessions.map(row => row.pin_staff_id)]);
+    if (profilePeople.length > 1 || profilePeople[0] !== identity.id) await readIdentity(graph, profilePeople);
     if (supplierProfileSave && profileActor) {
       const context = graph.finish();
       clientId = profileActor(context, context.users.find(user => user.id === identity.id))?.id || identity.id;
     }
-    await read('supplier_shop_media', 'WHERE supplier_id=$1', [clientId]);
+    if (!preview) await read('supplier_shop_media', 'WHERE supplier_id=$1', [clientId]);
   }
   // Retain established nonclient/multirole policy on the legacy cart path.
   if (!profileSave && !loaded.user_role_memberships.some(row => row.user_id === clientId && row.role === 'client')) return null;
@@ -3483,6 +3634,53 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
     await read('device_tokens', 'WHERE token=$1', [sqlReadText(body.token.trim())]);
   }
   if (pathname === '/files' && (actor.role !== 'client' || loaded.user_role_memberships.some(row => row.user_id === clientId && row.role !== 'client'))) return null;
+  if (preview && !preflight && !loaded.shop_memberships.length && !loaded.shop_worker_sessions.length) {
+    const actorEmail = String(actor.email || '').trim().toLowerCase();
+    const { rows: [probe] } = await database.query(`SELECT (
+      EXISTS (SELECT 1 FROM orders WHERE client_id=$1 AND (
+        state IN ('issue_window_open', 'awaiting_collection')
+        OR (state IN ('completed','payout_released')
+          AND (SELECT launched_at FROM survey_launch WHERE singleton) IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM order_surveys s WHERE s.order_id = orders.id))
+        OR (supplier_id IS NOT NULL AND commercial_committed_at IS NOT NULL AND ready_by IS NOT NULL
+          AND state <> 'cancelled'
+          AND commercial_committed_at >= (SELECT launched_at FROM supplier_performance_launch WHERE singleton)
+          AND COALESCE(data->'performanceClock'->>'supplierId', '') <> supplier_id)
+      ))
+      OR EXISTS (SELECT 1 FROM supplier_verification_ledger l JOIN orders o ON o.id=l.order_id
+        WHERE o.client_id=$1 AND l.kind='held'
+          AND NOT EXISTS (SELECT 1 FROM supplier_verification_ledger r WHERE r.order_id=l.order_id AND r.payout_key=l.payout_key AND r.kind<>'held'))
+      OR EXISTS (SELECT 1 FROM voucher_reservations WHERE client_id=$1 AND status='reserved')
+      OR EXISTS (SELECT 1 FROM member_perk_uses WHERE client_id=$1 AND status='reserved')
+      OR EXISTS (SELECT 1 FROM client_carts WHERE client_id=$1 AND state='draft')
+      OR EXISTS (SELECT 1 FROM tester_invites WHERE (client_id=$1 OR email=$2) AND completed_at IS NULL)
+      OR EXISTS (SELECT 1 FROM promotion_invites WHERE (client_id=$1 OR email=$2) AND status = 'invited')
+      OR EXISTS (SELECT 1 FROM vouchers WHERE client_id=$1 AND status='available' AND expires_at <= now() + interval '24 hours')
+      OR EXISTS (SELECT 1 FROM supplier_profiles WHERE user_id=$1)
+    ) AS busy,
+    (SELECT launched_at FROM survey_launch WHERE singleton) AS survey_launched_at,
+    (SELECT launched_at FROM supplier_performance_launch WHERE singleton) AS perf_launched_at`, [clientId, actorEmail]);
+    if (!probe?.busy) {
+      const ids = Array.isArray(body?.files) && body.files.length <= 20
+        ? body.files.map(input => input?.fileId).filter(id => typeof id === 'string' && sqlReadText(id)) : [];
+      await Promise.all([
+        read('platform_settings', 'WHERE singleton'),
+        read('files', 'WHERE file_id=ANY($1::text[])', [ids]),
+      ]);
+      const outputs = loaded.files.flatMap(row => (row.data?.colourAnalyses || []).map(job => job.outputFileId).filter(Boolean));
+      if (outputs.length) await read('files', 'WHERE file_id=ANY($1::text[])', [outputs]);
+      await read('file_references', 'WHERE file_id=ANY($1::text[])', [loaded.files.map(row => row.file_id)]);
+      const store = storeFromRows(loaded, { writable: true,
+        surveyLaunchedAt: probe?.survey_launched_at || null,
+        supplierPerformanceLaunchedAt: probe?.perf_launched_at || null,
+      });
+      if (stable(store[BASELINE]) === stable(rowsFromStore(store))) {
+        return bindClientSaveScope(store, { clientId, supplierProfileSave: false, signupId: undefined,
+          registeringDevice: false, allowFileAppend: false, rawRows: structuredClone(loaded) });
+      }
+      return null;
+    }
+  }
   await readClientHomeGraph(graph, [clientId]);
   const ownOrders = loaded.orders.map(row => row.id);
   if (draft) {
@@ -3520,40 +3718,49 @@ export async function loadClientSaveStore(database, clerkSubject, pathname, body
       ...(row.data?.shopFailureEvents || []).map(event => event.supplierId),
       ...(row.data?.shopHandover?.arrivedPacked || []).map(event => event.supplierId)]).filter(Boolean)])];
   const profileIds = [...new Set([...suppliers, ...profilePeople])];
-  await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [profileIds]);
-  await read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [profileIds]);
-  await readShopWork(graph, suppliers);
-  // A moved/failed shop can have an unmaterialized incident even when neither
-  // the current order nor its current job is assigned to that shop anymore.
-  // Existing partial/GIN indexes bound these historical incident parents.
-  await read('orders', `WHERE (jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array'
-      THEN data->'shopFailureEvents' ELSE '[]'::jsonb END)>0 AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array'
-          THEN data->'shopFailureEvents' ELSE '[]'::jsonb END) e WHERE e->>'supplierId'=ANY($1::text[])))
-    OR (data#>'{shopHandover,arrivedPacked}' IS NOT NULL AND data#>'{shopHandover,arrivedPacked}' @> ANY($2::jsonb[]))`,
-  [suppliers, suppliers.map(supplierId => JSON.stringify([{ supplierId }]))]);
+  await Promise.all([
+    read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [profileIds]),
+    read('supplier_payment_terms', 'WHERE supplier_id=ANY($1::text[])', [profileIds]),
+  ]);
+  if (suppliers.length) {
+    await readShopWork(graph, suppliers);
+    // A moved/failed shop can have an unmaterialized incident even when neither
+    // the current order nor its current job is assigned to that shop anymore.
+    // Existing partial/GIN indexes bound these historical incident parents.
+    await read('orders', `WHERE (jsonb_array_length(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array'
+        THEN data->'shopFailureEvents' ELSE '[]'::jsonb END)>0 AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(data->'shopFailureEvents')='array'
+            THEN data->'shopFailureEvents' ELSE '[]'::jsonb END) e WHERE e->>'supplierId'=ANY($1::text[])))
+      OR (data#>'{shopHandover,arrivedPacked}' IS NOT NULL AND data#>'{shopHandover,arrivedPacked}' @> ANY($2::jsonb[]))`,
+    [suppliers, suppliers.map(supplierId => JSON.stringify([{ supplierId }]))]);
+  }
   await read('order_line_items', 'WHERE order_id=ANY($1::text[])', [loaded.orders.map(row => row.id)]);
   // Complete own order/hold/maintenance facts; workload parents stay context.
-  for (const name of ['order_jobs', 'order_line_item_options', 'order_payment_allocations', 'payout_milestones',
+  const orderChildTables = ['order_jobs', 'order_line_item_options', 'order_payment_allocations', 'payout_milestones',
     'claims', 'escalations', 'refund_requests', 'refund_supplier_payouts', 'order_change_requests',
-    'order_change_payments', 'order_change_payouts', 'delivery_pin_payments', 'supplier_invoices']) {
-    if (name === 'order_line_item_options') await read(name, 'WHERE order_line_item_id=ANY($1::text[])', [loaded.order_line_items.map(row => row.id)]);
-    else await read(name, 'WHERE order_id=ANY($1::text[])', [ownOrders]);
-  }
-  for (const name of ['refund_attempts', 'refund_payments', 'refund_events']) await read(name, 'WHERE request_id=ANY($1::text[])', [loaded.refund_requests.map(row => row.id)]);
-  await read('order_basket_groups', 'WHERE basket_id IN (SELECT id FROM order_baskets WHERE client_id=$1)', [clientId]);
-  await read('order_baskets', 'WHERE client_id=$1', [clientId]);
-  await read('organization_accounts', 'WHERE user_id=$1', [clientId]);
-  await read('sample_batch_drafts', 'WHERE client_id=$1', [clientId]);
-  await read('vouchers', 'WHERE client_id=$1', [clientId]);
-  await read('voucher_campaigns', 'WHERE id=ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]);
-  await read('voucher_reservations', 'WHERE client_id=$1', [clientId]);
-  await read('voucher_redemptions', 'WHERE client_id=$1', [clientId]);
-  await read('voucher_cart_choices', 'WHERE id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
-  await readMemberPerkContext(graph, clientId);
-  await read('promotion_settings', "WHERE id='launch'");
+    'order_change_payments', 'order_change_payouts', 'delivery_pin_payments', 'supplier_invoices'];
   const email = String(actor.email || '').trim().toLowerCase();
-  for (const name of ['tester_invites', 'promotion_invites']) await read(name, 'WHERE client_id=$1 OR email=$2', [clientId, email]);
+  await Promise.all([
+    ...orderChildTables.map(name => name === 'order_line_item_options'
+      ? read(name, 'WHERE order_line_item_id=ANY($1::text[])', [loaded.order_line_items.map(row => row.id)])
+      : read(name, 'WHERE order_id=ANY($1::text[])', [ownOrders])),
+    read('order_basket_groups', 'WHERE basket_id IN (SELECT id FROM order_baskets WHERE client_id=$1)', [clientId]),
+    read('order_baskets', 'WHERE client_id=$1', [clientId]),
+    read('organization_accounts', 'WHERE user_id=$1', [clientId]),
+    read('sample_batch_drafts', 'WHERE client_id=$1', [clientId]),
+    read('vouchers', 'WHERE client_id=$1', [clientId]),
+    read('voucher_reservations', 'WHERE client_id=$1', [clientId]),
+    read('voucher_redemptions', 'WHERE client_id=$1', [clientId]),
+    read('voucher_cart_choices', 'WHERE id=ANY($1::text[])', [loaded.client_carts.map(row => row.id)]),
+    read('promotion_settings', "WHERE id='launch'"),
+    read('tester_invites', 'WHERE client_id=$1 OR email=$2', [clientId, email]),
+    read('promotion_invites', 'WHERE client_id=$1 OR email=$2', [clientId, email]),
+  ]);
+  await Promise.all([
+    ...['refund_attempts', 'refund_payments', 'refund_events'].map(name => read(name, 'WHERE request_id=ANY($1::text[])', [loaded.refund_requests.map(row => row.id)])),
+    read('voucher_campaigns', 'WHERE id=ANY($1::text[])', [loaded.vouchers.map(row => row.campaign_id)]),
+    readMemberPerkContext(graph, clientId),
+  ]);
   const inviteEmails = [...new Set([...loaded.tester_invites, ...loaded.promotion_invites].map(row => row.email))];
   const related = [...new Set([...loaded.users.map(row => row.id), ...suppliers, ...loaded.orders.flatMap(row => [row.client_id, row.supplier_id, row.rider_id]),
     ...loaded.tester_invites.map(row => row.inviter_id), ...loaded.promotion_invites.map(row => row.founder_id)].filter(Boolean))];
@@ -4363,25 +4570,34 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
  */
 async function readClientHomeGraph(graph, ids, { surveys = false } = {}) {
   const { loaded, read } = graph;
-  await read('platform_settings', 'WHERE singleton');
-  await read('client_profiles', 'WHERE user_id = ANY($1::text[])', [ids]);
-  await read('founding_testers', 'WHERE client_id = ANY($1::text[])', [ids]);
-  await read('tester_rewards', 'WHERE client_id = ANY($1::text[]) OR inviter_id = ANY($1::text[])', [ids]);
-  await read('tester_tracking', 'WHERE client_id = ANY($1::text[])', [ids]);
-  await read('orders', 'WHERE client_id = ANY($1::text[])', [ids]);
+  await Promise.all([
+    read('platform_settings', 'WHERE singleton'),
+    read('client_profiles', 'WHERE user_id = ANY($1::text[])', [ids]),
+    read('founding_testers', 'WHERE client_id = ANY($1::text[])', [ids]),
+    read('tester_rewards', 'WHERE client_id = ANY($1::text[]) OR inviter_id = ANY($1::text[])', [ids]),
+    read('tester_tracking', 'WHERE client_id = ANY($1::text[])', [ids]),
+    read('orders', 'WHERE client_id = ANY($1::text[])', [ids]),
+    read('client_carts', 'WHERE client_id = ANY($1::text[])', [ids]),
+  ]);
   const orders = loaded.orders.map(row => row.id);
-  for (const name of ['order_payments', 'order_line_items', 'issues', 'refund_settlements']) await read(name, 'WHERE order_id = ANY($1::text[])', [orders]);
-  if (surveys) await read('refund_requests', 'WHERE order_id = ANY($1::text[])', [orders]);
-  if (surveys) await read('order_surveys', 'WHERE order_id = ANY($1::text[]) OR client_id = ANY($2::text[])', [orders, ids]);
-  else await read('order_surveys', 'WHERE order_id = ANY($1::text[])', [orders]);
-  await read('client_carts', 'WHERE client_id = ANY($1::text[])', [ids]);
-  await read('client_cart_lines', 'WHERE cart_id = ANY($1::text[])', [loaded.client_carts.map(row => row.id)]);
   const voucherIds = [...new Set([
     ...loaded.tester_rewards.flatMap(row => [row.voucher_id, row.inviter_voucher_id]),
     ...loaded.founding_testers.map(row => row.reward_voucher_id),
-    ...(surveys ? loaded.order_surveys.map(row => row.reward_voucher_id) : []),
   ].filter(Boolean))];
-  await read('vouchers', 'WHERE id = ANY($1::text[]) AND client_id = ANY($2::text[])', [voucherIds, ids]);
+  await Promise.all([
+    ...['order_payments', 'order_line_items', 'issues', 'refund_settlements'].map(name => read(name, 'WHERE order_id = ANY($1::text[])', [orders])),
+    ...(surveys ? [
+      read('refund_requests', 'WHERE order_id = ANY($1::text[])', [orders]),
+      read('order_surveys', 'WHERE order_id = ANY($1::text[]) OR client_id = ANY($2::text[])', [orders, ids]),
+    ] : [
+      read('order_surveys', 'WHERE order_id = ANY($1::text[])', [orders]),
+    ]),
+    read('client_cart_lines', 'WHERE cart_id = ANY($1::text[])', [loaded.client_carts.map(row => row.id)]),
+  ]);
+  const allVoucherIds = surveys
+    ? [...new Set([...voucherIds, ...loaded.order_surveys.map(row => row.reward_voucher_id).filter(Boolean)])]
+    : voucherIds;
+  await read('vouchers', 'WHERE id = ANY($1::text[]) AND client_id = ANY($2::text[])', [allVoucherIds, ids]);
   await readVoucherContext(graph);
 }
 

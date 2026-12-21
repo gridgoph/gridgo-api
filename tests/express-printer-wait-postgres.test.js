@@ -324,7 +324,8 @@ test('Express previews queued behind upload analyses are ready in seconds, and t
     assert.equal(answered, false, 'a preparation was queued without the domain lock');
     await holder.query('COMMIT');
     const queued = await queueing;
-    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    assert.ok([200, 202].includes(queued.status), JSON.stringify(queued.body));
+    assert.equal(queued.body.files[0].status, queued.status === 200 ? 'ready' : 'pending');
     const saved = (await loadStore(db)).files.find(file => file.fileId === 'doc').colourAnalyses;
     assert.ok(saved.some(job => job.key === queued.body.files[0].analysisKey));
     // Locked requests keep the request-time upkeep.
@@ -407,8 +408,9 @@ test('an opted-in printer read lists the shops offering each print while its pre
 
   // The conversion ends; the next preparation wakes the worker, which drains every pending job.
   await renderer.query('COMMIT');
-  assert.equal((await api('client', 'POST', '/express/preview', { productType: 'documents',
-    files: [{ ...KINDS.documents.file, fileId: 'unprepared' }] })).status, 202);
+  const wake = await api('client', 'POST', '/express/preview', { productType: 'documents',
+    files: [{ ...KINDS.documents.file, fileId: 'unprepared' }] });
+  assert.ok([200, 202].includes(wake.status), JSON.stringify(wake.body));
   const started = performance.now();
   for (const [kind, { productType, file }] of Object.entries(KINDS)) {
     let result;

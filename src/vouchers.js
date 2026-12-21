@@ -4,6 +4,8 @@ import { voucherMoney } from './voucher-money.js';
 import { privilegedAdminMemberships, queueInvalidate } from './notifications.js';
 import { emptyVoucherStore } from './voucher-store.js';
 import { campaignDisplayName, TESTER_CAMPAIGN_PURPOSES } from './tester-campaigns.js';
+import { collectionOnOrder } from './refund-policy.js';
+import { recoveryFault } from './shop-move-pricing.js';
 
 export const voucherFail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 export function initVouchers(store) { for (const [key, value] of Object.entries(emptyVoucherStore())) store[key] ||= value; }
@@ -94,10 +96,22 @@ export function reserveVoucher(store, voucher, cart, { id, at, orderIds = [], am
   Object.assign(reservation.data, { orderIds, amountMinor });
   return reservation;
 }
+/** These exact orders already used their own voucher, and no refund decision or return has touched it since. */
+function usedByTheseOrders(store, orders, discounted) {
+  const redemption = store.voucherRedemptions.find(r => r.status === 'consumed' && r.data.orderIds?.length === orders.length
+    && orders.every(o => r.data.orderIds.includes(o.id)));
+  return Boolean(redemption && !redemption.data.refundDecisions && discounted.every(o => o.voucher.id === redemption.voucherId)
+    && store.vouchers.find(v => v.id === redemption.voucherId)?.status === 'used');
+}
 export function confirmVoucher(store, orders, { id, at, actorId }) {
   initVouchers(store);
   const discounted = orders.filter(o => o.voucher);
   if (!discounted.length) return;
+  // Accept-first Express cash at pickup uses the voucher when the client chooses cash, before any
+  // payment. The hand-over, or the payment to a replacement shop, confirms the same order later and
+  // must not use it again. Every other order uses its voucher with the payment, so a repeat is refused.
+  if (orders.every(o => o.expressOrder?.acceptFlow === 2 && o.state !== 'cancelled')
+    && usedByTheseOrders(store, orders, discounted)) return;
   const reservation = store.voucherReservations.find(r => r.data.orderIds?.includes(discounted[0].id));
   const voucher = store.vouchers.find(v => v.id === reservation?.voucherId);
   if (!voucher || voucher.status !== 'available' || reservation.status !== 'reserved'
@@ -145,6 +159,46 @@ export function restoreVoucherForRefund(store, order, { id, at, actorId, clientC
     voucher.status = 'available'; redemption.status = 'restored';
     voucherEvent(store, voucher, 'restored', { id, at, actorId, reason, amountMinor: -redemption.amountMinor, redemptionId: redemption.id });
   }
+}
+/** Decided from the payment record only. A waiting receipt may be real money, so it counts as paid until Operations decides it. */
+function nothingPaid(store, order) {
+  return !Object.values(order.payments || {}).some(p => ['confirmed', 'pending_confirmation'].includes(p?.status))
+    && !collectionOnOrder(store, order) && !order.cashProgress?.shopPaidAt && !order.cashProgress?.collectedAt;
+}
+/** Choosing a refund after a shop or GRIDGO failure closes the order as the client, but the client did not cause it. */
+function clientEndedOrder(order) {
+  const recovery = order.shopRecovery;
+  return order.cancelledBy === order.clientId
+    && !(recovery?.status === 'refund_requested' && (recovery.fault || recoveryFault(recovery.kind)) !== 'client');
+}
+/**
+ * The one rule for an order that ends, or moves to another shop, before anything was paid: its
+ * voucher returns until its original expiry, unless the client ended the order. Cash at pickup uses
+ * the voucher when it is chosen, so a used voucher returns the same way as a reserved one. Once
+ * money is confirmed, or a refund is open, the refund workflow decides instead.
+ */
+export function returnUnpaidVoucher(store, order, { id, at, actorId = null, reason, clientCaused = clientEndedOrder(order) }) {
+  if (!clientCaused) releaseVoucherReservations(store, { id, at }, r => r.data?.orderIds?.includes(order.id));
+  if (nothingPaid(store, order)) restoreVoucherForRefund(store, order, { id, at, actorId, clientCaused, reason });
+}
+/**
+ * Whether this order's voucher can go with it to another shop: the same checks that let it
+ * return (restoreVoucherForRefund), and a campaign that still lets it be used.
+ */
+export function voucherCanMove(store, order, at) {
+  const voucher = store.vouchers?.find(v => v.id === order.voucher?.id);
+  return Boolean(voucher && ['available', 'used'].includes(voucher.status) && !expired(voucher.expiresAt, at)
+    && !voucher.data?.testerRewardVoided && !voucher.data?.referralCancelled && campaignFor(store, voucher)?.status === 'active');
+}
+/**
+ * The store as the next shop's checkout will see it: this order's voucher is back with the
+ * client, so a quote shows the price the client will really pay after the move.
+ */
+export function storeWithMovedVoucher(store, order, at) {
+  if (!voucherCanMove(store, order, at)) return store;
+  const held = r => r.voucherId === order.voucher.id && r.data?.orderIds?.includes(order.id);
+  return { ...store, vouchers: store.vouchers.map(v => v.id === order.voucher.id ? { ...v, status: 'available' } : v),
+    voucherReservations: (store.voucherReservations || []).filter(r => !held(r)) };
 }
 export function sweepVouchers(store, { id, at }) {
   let changed = releaseVoucherReservations(store, { id, at }, r => expired(r.expiresAt, at));
@@ -194,15 +248,23 @@ export function publicVoucher(store, voucher, at) {
 }
 export const generatedVoucherCode = () => crypto.randomBytes(8).toString('hex').toUpperCase();
 
-/** Unpaid cancellation releases the reservation; a client-caused cancellation forfeits it. */
-export function cancelVoucherReservations(store, { id, at }) {
+/**
+ * Unpaid cancellation releases the reservation; a client-caused cancellation forfeits it.
+ * `cancelledOrderIds` are the orders cancelled in this save. Only those have a used voucher
+ * decided here: orders closed before this rule are left as they are (past-vouchers.sql lists them).
+ */
+export function cancelVoucherReservations(store, { id, at, cancelledOrderIds = new Set() }) {
+  for (const orderId of cancelledOrderIds) {
+    const order = store.orders.find(o => o.id === orderId);
+    if (order?.state === 'cancelled' && order.voucher) returnUnpaidVoucher(store, order, { id, at, actorId: order.cancelledBy ?? null, reason: order.cancellationReason });
+  }
   for (const reservation of store.voucherReservations || []) {
     if (reservation.status !== 'reserved' || !reservation.data.orderIds?.length) continue;
     const orders = reservation.data.orderIds.map(orderId => store.orders.find(o => o.id === orderId));
     const cancelled = orders.filter(order => order?.state === 'cancelled');
     if (!cancelled.length) continue;
     const voucher = store.vouchers.find(v => v.id === reservation.voucherId);
-    if (cancelled.some(order => order.cancelledBy === order.clientId)) {
+    if (cancelled.some(clientEndedOrder)) {
       voucher.status = 'used';
       voucherEvent(store, voucher, 'client_fault', { id, at, reason: 'Client cancelled before payment confirmation', orderIds: reservation.data.orderIds });
     }

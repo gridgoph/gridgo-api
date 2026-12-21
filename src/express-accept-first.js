@@ -4,14 +4,14 @@ import { expressPrinterOrder } from './express-printers.js';
 import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
 import { EXPRESS_ACCEPTED_ORIGINAL } from './express-shop-pricing.js';
 import { expressFail as fail, startExpressAcceptance, onAcceptFirstRefusal, publicExpress, declineExpress, expressEvent } from './express-orders.js';
-import { PICKUP_PIN_VERSION } from './pickup-pin.js';
+import { PICKUP_PIN_VERSION, assertVoucherCashAllowed } from './pickup-pin.js';
 import { createExpressDraft, createAskPriceOrder, checkoutBasket, checkedArtworkRequest, quotedExpressPrinters, withClientCatalog } from './order-match-routes.js';
 import { notifyOrderParties, notifyOpsPaymentSubmitted } from './client-order-notifications.js';
 import { privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { manilaTimeLabel } from './shop-money-settings.js';
-import { releaseVoucherReservations, confirmVoucher } from './vouchers.js';
+import { releaseVoucherReservations, returnUnpaidVoucher, voucherCanMove, storeWithMovedVoucher, confirmVoucher } from './vouchers.js';
 import { releaseMemberPerk } from './member-perks.js';
-import { clientPaymentSnapshot } from './shop-payment-method.js';
+import { chooseOnlinePayment, clearUnpaidCashChoice, clientPaymentSnapshot, staleCashRelease } from './shop-payment-method.js';
 import { approvalPolicy } from './approval-proof.js';
 import { distanceMetersBetween, paymentSettled } from './operational-model.js';
 import { agreeToPrice, assertDiscussionOpen, discussionActive, priceDiscussion, PRICE_CHOICE_MS, recordPriceDestination, resolvePriceDiscussion, startExpressPayment } from './express-price-discussion.js';
@@ -24,7 +24,7 @@ import { activeOrderSql } from './order-removal.js';
 import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
-  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst } from './express-checkout-rules.js';
+  expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst, voucherPaysShop } from './express-checkout-rules.js';
 import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
 
 /*
@@ -156,7 +156,8 @@ function quotedCandidates(store, order, at, { forMap = false } = {}) {
   const client = clientOf(store, order);
   if (!client) return [];
   const draft = rerouteDraft(order);
-  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(store, client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
+  // Quoted with the voucher that moves with the order, so the offered price is the one the move charges.
+  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at), client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
   const { sort, nearestByDistance } = order.expressOrder.routing;
   if (sort === 'nearest' && nearestByDistance) return rows.sort(expressPrinterOrder(store, draft.dropoff ?? draft.location, sort));
@@ -219,7 +220,8 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   const { at, id } = ctx, e = order.expressOrder, client = clientOf(store, order);
   if (!client) fail(409, 'express_client_unavailable');
   const oldCart = (store.carts || []).find(cart => cart.checkedOutOrderId === order.id);
-  releaseVoucherReservations(store, { id, at }, row => row.data?.orderIds?.includes(order.id));
+  // The next order reserves the voucher again, so only that order holds it.
+  returnUnpaidVoucher(store, order, { id, at, clientCaused: false, reason: 'Sent to another printer. Nothing was charged.' });
   if (order.memberPerk) releaseMemberPerk(store, { memberPerk: structuredClone(order.memberPerk) }, 'express_moved', { id, at });
   const input = rerouteDraft(order);
   if (replacement) input.files[replacement.index] = replacement.file;
@@ -311,7 +313,8 @@ function advance(store, order, ctx) {
   };
   if ((r.roundAsked ?? 1) >= expressRoutingRules(order).shopsPerRound) { hold(store, order, 'exhausted', ctx, { searchAway: awayPreview() }); return null; }
   for (const row of fresh.filter(item => inScope(item, r))) {
-    if (!withinAgreedPrice(row, order) || approvalPolicy(store.settings).required) {
+    // Without its voucher the next order would cost the client more, so they choose first.
+    if (!withinAgreedPrice(row, order) || approvalPolicy(store.settings).required || (order.voucher && !voucherCanMove(store, order, ctx.at))) {
       hold(store, order, 'price_check', ctx, { candidate: candidateView(row, order), approvalRequired: approvalPolicy(store.settings).required });
       return null;
     }
@@ -606,6 +609,8 @@ function pay(store, user, order, body, ctx) {
   // A new receipt is a normal installment only while the released work is still open for handover.
   const resubmit = rejected && RESUBMIT_STATES.includes(order.state) && order.shopAcceptance?.status === 'accepted';
   if (rejected && !resubmit) return lateReceipt(store, user, order, body, ctx);
+  // An order moved to this shop before the move cleared it: an earlier shop's cash choice releases nothing here.
+  if (order.state === 'awaiting_initial_payment') clearUnpaidCashChoice(order);
   // A started payment is never thrown away: a receipt after the attempt stopped being payable is reviewed.
   if (!resubmit && e.paymentStart && !e.paymentRelease && !e.paymentReview
     && (order.state !== 'awaiting_initial_payment' || (e.payBy && Date.parse(at) >= Date.parse(e.payBy)))) return lateReceipt(store, user, order, body, ctx);
@@ -624,7 +629,7 @@ function pay(store, user, order, body, ctx) {
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
     // A replacement for a rejected receipt is another receipt: never cash that would release the shop.
-    if (resubmit || e.receiptReviewRequired || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    if (resubmit || e.receiptReviewRequired || voucherPaysShop(order) || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     // Nothing has been handed over yet, so a stale amount is simply refused.
     if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';
@@ -642,7 +647,7 @@ function pay(store, user, order, body, ctx) {
     // The expected amount belongs to this attempt only, never to a rejected one.
     if (mismatch) installment.expectedAmountMinor = body.expectedAmountMinor;
     else delete installment.expectedAmountMinor;
-    order.paymentMethod = 'qr_manual';
+    chooseOnlinePayment(order);
     order.paymentStatus = 'initial_payment_pending';
     const rules = expressCheckoutSettings(store.settings);
     // A replacement receipt keeps handover blocked until Operations confirms it.
@@ -700,6 +705,7 @@ export function commitExpressAcceptance(store, order, { at, id, actorId, actorRo
 /** Called by the shop's accept: open the five-minute payment window with its choices. */
 export function acceptFirstAccepted(store, order, at) {
   if (!isAcceptFirst(order) || paymentSettled(order.payments?.initial)) return;
+  clearUnpaidCashChoice(order);
   order.expressOrder.payBy = iso(Date.parse(at) + EXPRESS_PAY_WINDOW_MS);
   order.expressOrder.paymentOptions = expressPaymentOptions(store, order, clientOf(store, order), at);
   if (order.expressOrder.reroute) order.expressOrder.reroute = { ...order.expressOrder.reroute, status: 'accepted', at };
@@ -738,9 +744,10 @@ export function acceptFirstPickupPayment(order, body) {
   const release = order.expressOrder?.paymentRelease;
   if (!isAcceptFirst(order) || !release) return null;
   // After a rejected receipt, only a confirmed payment hands the print over.
-  if (release.receiptRejected) return paymentSettled(order.payments?.initial) ? 'released' : null;
+  if (release.receiptRejected || staleCashRelease(order)) return paymentSettled(order.payments?.initial) ? 'released' : null;
   if (release.method === 'cash_at_pickup' && !paymentSettled(order.payments?.initial)) {
     assertReviewMoneyAllowed(order);
+    assertVoucherCashAllowed(order);
     if (body.cashReceived !== true) fail(409, 'express_cash_confirmation_required');
     return 'cash';
   }

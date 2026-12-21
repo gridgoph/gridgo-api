@@ -2,6 +2,7 @@ import { homeSettings, homePrinterStatus, homeVerified } from './home-printers.j
 import { randomUUID } from 'node:crypto';
 import { tierSignup, supplierOnboardingSettings } from './supplier-onboarding.js';
 import { scheduledShopPayout } from './payout-plan.js';
+import { assertShopShareNotInCash } from './cash-order-extras.js';
 
 const DAY = 86400000;
 const CLOSED = new Set(['delivered','issue_window_open','completed','payout_released','cancelled']);
@@ -147,13 +148,12 @@ export function assertVerificationReplay(store,order,key,{attemptId,reference,am
 }
 export function prepareVerificationPayout(store,order,{key,amountMinor,at,actor,id,attemptId,recording=false,sharedAttempt=false,reconciling=false,dailyTransferId}) {
   if(!Number.isSafeInteger(amountMinor)||amountMinor<0)fail('invalid_money');
-  if(order.cash&&!key.startsWith('bonus:')) {
-    assertOnboardingCashShop(store,order.supplierId);
-    return {status:'ready',key,amountMinor,netAmountMinor:amountMinor,recoveryMinor:0,exempt:true};
-  }
+  if(order.cash&&!key.startsWith('bonus:'))assertOnboardingCashShop(store,order.supplierId);
   const previous=latest(store,key);
   if(previous&&['released','reserved'].includes(previous.kind))assertPayoutIdentity(previous,order);
   if(previous?.kind==='released')return {status:'released',key,...previous.data,amountMinor:previous.amountMinor};
+  // A launch bonus is GRIDGO's own money. Reconciling only records a transfer that was already sent.
+  if(!key.startsWith('bonus:')&&!reconciling)assertShopShareNotInCash(store,order,key,amountMinor);
   if(previous?.kind==='reserved') {
     if(previous.amountMinor!==amountMinor)fail('verification_payout_changed');
     const data=reservationData(previous);
@@ -190,7 +190,6 @@ export function prepareVerificationPayout(store,order,{key,amountMinor,at,actor,
   return {status:'ready',key,amountMinor,...data};
 }
 export function completeVerificationPayout(store,order,payout,ctx) {
-  if(payout.exempt)return;
   const previous=latest(store,payout.key);
   if(previous?.kind==='released') {assertVerificationReplay(store,order,payout.key,{attemptId:payout.attemptId,reference:ctx.transferReference});return;}
   if(previous?.kind!=='reserved')fail('verification_reservation_not_pending');
