@@ -1460,6 +1460,13 @@ export function publicOrderFor(order, user, store = null) {
   }
   delete publicRecord.riderProgress;
   delete publicRecord.deliveryMilestones;
+  delete publicRecord.riderArrivedAtShopAt;
+  const assignedSupplier = user?.role === "supplier" && order.supplierId === user.id;
+  if (user?.role === 'supplier') {
+    const at = assignedSupplier && order.fulfillmentMode === 'delivery' && order.riderId
+      ? deliveryMilestones(order).find(row => row.code === 'at_shop')?.at : null;
+    publicRecord.riderArrivedAtShopAt = typeof at === 'string' ? at : null;
+  }
   if (order.fulfillmentMode === 'delivery' && (['ops_admin', 'super_admin'].includes(user?.role)
       || (user?.role === 'client' && user.id === order.clientId) || (user?.role === 'rider' && user.id === order.riderId))) {
     publicRecord.deliveryMilestones = deliveryMilestones(order);
@@ -1641,7 +1648,6 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.approvalProofs;
   delete publicRecord.approvalPolicy;
   if (canReadApprovalProof(store, order, user)) publicRecord.approvalProof = approvalProofSummary(order);
-  const assignedSupplier = user?.role === "supplier" && order.supplierId === user.id;
   const owningClient = user?.role === "client" && order.clientId === user.id;
   const rider = user?.role === "rider";
   if (!ops && !(rider && order.riderId === user.id)) delete publicRecord.riderCommissionFree;

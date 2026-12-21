@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
-import { fixture, AT } from './fixtures/reschedule.js';
+import { publicOrderFor } from '../src/operational-model.js';
+import { actors, fixture, AT } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -151,9 +152,33 @@ test('HTTP: stale and absent fixes remain visible to Operations; clients retain 
   }
 });
 
+test('shop arrival is scoped to the assigned supplier and current assignment, even for the same rider', () => {
+  const store = fixture();
+  const order = Object.assign(store.orders[0], { riderId: 'rider', riderAssignedAt: AT,
+    riderProgress: { riderId: 'rider', assignedAt: AT, events: { at_shop: AT } },
+    riderArrivedAtShopAt: 'stale' });
+  assert.equal(publicOrderFor(order, actors.supplier, store).riderArrivedAtShopAt, AT);
+  for (const shopRole of ['manager', 'staff']) {
+    const shop = publicOrderFor(order, { ...actors.supplier, shopRole }, store);
+    assert.equal(shop.riderArrivedAtShopAt, AT);
+    assert.equal(shop.deliveryMilestones, undefined);
+    assert.equal(shop.supplierSubtotalMinor, undefined);
+  }
+  assert.equal(publicOrderFor(order, actors.replacement, store).riderArrivedAtShopAt, null);
+  for (const user of [actors.client, actors.rider, actors.ops, actors.admin]) {
+    const projected = publicOrderFor(order, user, store);
+    assert.equal(projected.riderArrivedAtShopAt, undefined);
+    assert.equal(projected.deliveryMilestones.find(row => row.code === 'at_shop').at, AT);
+  }
+  order.riderAssignedAt = '2026-10-05T01:00:00.000Z';
+  assert.equal(publicOrderFor(order, actors.supplier, store).riderArrivedAtShopAt, null);
+});
+
 test('HTTP: all client milestones are available without GPS, and rider events preserve handoff gates', { skip: !DATABASE_URL }, async t => {
   const { db, api } = await setup(t);
   const milestonePath = '/dispatch/order/milestones';
+  const shopOrder = async () => (await api('supplier', 'GET', '/orders/order')).body.order;
+  assert.equal((await shopOrder()).riderArrivedAtShopAt, null);
   const initial = (await api('client', 'GET', '/orders/order')).body.order;
   assert.equal(initial.pickup, undefined);
   assert.deepEqual(initial.deliveryMilestones.map(row => row.code), ['rider_assigned', 'heading_to_shop', 'at_shop', 'picked_up', 'on_the_way', 'arrived']);
@@ -169,7 +194,12 @@ test('HTTP: all client milestones are available without GPS, and rider events pr
     assert.ok(first.at);
     const repeated = await api('rider', 'POST', milestonePath, { milestone });
     assert.deepEqual(repeated.body.order.deliveryMilestones.find(row => row.code === milestone), first);
+    const shop = await shopOrder();
+    assert.equal(shop.riderArrivedAtShopAt, milestone === 'at_shop' ? first.at : null);
+    assert.equal(shop.riderProgress, undefined);
+    assert.equal(shop.deliveryMilestones, undefined);
   }
+  assert.equal((await api('replacement', 'GET', '/orders/order')).status, 403);
   let store = await loadStore(db);
   assert.equal(store.orders[0].state, 'rider_assigned');
   assert.equal(store.auditLog.filter(row => row.action === 'dispatch.milestone').length, 2);
@@ -194,6 +224,7 @@ test('HTTP: all client milestones are available without GPS, and rider events pr
     order.riderAssignedAt = new Date().toISOString(); });
   clientOrder = (await api('client', 'GET', '/orders/order')).body.order;
   assert.equal(clientOrder.deliveryMilestones[2].status, 'pending');
+  assert.equal((await shopOrder()).riderArrivedAtShopAt, null);
   assert.equal((await api('rider', 'POST', milestonePath, { milestone: 'at_shop' })).status, 404);
 });
 

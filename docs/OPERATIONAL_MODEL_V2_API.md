@@ -1514,6 +1514,8 @@ Only Super Admin may change `riderLocationRefreshIntervalSeconds` (integer **15â
 
 ### Delivery milestones
 
+Supplier order records include `riderArrivedAtShopAt`. Only the assigned shop receives the ISO timestamp of the current rider assignmentâ€™s recorded `at_shop` event. The field is `null` before arrival, after reassignment until the new arrival, or when no matching event exists. Suppliers receive neither `deliveryMilestones` nor rider coordinates through this field. Other roles omit `riderArrivedAtShopAt`.
+
 Every delivery order projection for its owning client, assigned rider and Operations/Super Admin includes `deliveryMilestones`, independent of GPS availability. It always contains these six entries in order, each `{code,label,status,at}`:
 
 | Code | Label | Source |
