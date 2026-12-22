@@ -31,6 +31,7 @@ import {
   snapshotPayoutPlan,
 } from './operational-model.js';
 import { operatingClockSnapshot } from './operating-hours.js';
+import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { CURRENT_PAYOUT_PLAN_VERSION } from './payout-plan.js';
 import { officerSnapshot } from './client-applications.js';
 import { approvedOrganization } from './organization-money.js';
@@ -1437,15 +1438,12 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       if (body.payment.method !== 'qr_manual') {
         fail(400, 'payment_method_not_allowed', 'Scan and copy checkout accepts QR Ph manual payment only.');
       }
-      paymentReference = parseText(body.payment.reference, 100, 'payment_reference_required').toUpperCase();
+      paymentReference = parseText(body.payment.reference, 100, 'payment_reference_required');
       const proofFileId = parseText(body.payment.proofFileId, 120, 'payment_proof_required');
       proofFile = (store.files || []).find((f) => f.fileId === proofFileId && f.ownerId === user.id
         && f.purpose === 'payment_proof' && f.state === 'ready' && f.objectKey && !f.deleteRequestedAt && !f.deletedAt);
       if (!proofFile) fail(400, 'payment_proof_invalid', 'Upload a ready payment proof image first.');
-      if (proofFile.references?.length) fail(409, 'file_already_attached');
-      if ((store.orders || []).some((o) => Object.values(o.payments || {}).some((p) => p.status === 'confirmed' && p.reference?.toUpperCase() === paymentReference))) {
-        fail(409, 'payment_reference_used');
-      }
+      assertPaymentProofUnused(store, { orderIds: [], reference: paymentReference, proof: proofFile });
       walletProvider = parseText(body.payment.walletProvider, 40, 'invalid_wallet_provider', { required: false }) || null;
     }
 

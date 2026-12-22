@@ -20,6 +20,7 @@ async function setup(t, state = 'issue_window_open') {
   await resetDatabase(db, 'TRUNCATE users, platform_settings, voucher_campaigns, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture(), at = new Date().toISOString();
   store.settings.foundingTesterLaunchAt = '2026-01-01T00:00:00.000Z';
+  store.settings.riderCommissionFreeEnabled = false;
   store.settings.testerSignupFormUrlTemplate = 'https://gridgo.example/invite?code={code}';
   store.users.find(user => user.id === 'client').name = 'Ana Maria Cruz';
   store.surveyLaunchedAt = (await db.query('SELECT launched_at FROM survey_launch')).rows[0].launched_at;

@@ -1,4 +1,5 @@
 import { askPriceShops, notifyAskPriceMissed } from './express-ask-price.js';
+import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { nearestTopShopOrder } from './shop-leaderboard-months.js';
 import { expressPrinterOrder } from './express-printers.js';
 import { EXPRESS_DELIVERY_MINIMUM } from './express-display-settings.js';
@@ -540,7 +541,7 @@ function cancelRequest(store, user, order, ctx) {
   return order;
 }
 
-/** One QR receipt proves one payment: its file and reference are never reused on another order. */
+/** The client's own ready receipt, not used on another order, attached to this one. */
 function receiptProof(store, user, order, body) {
   const reference = typeof body.reference === 'string' ? body.reference.trim() : '';
   if (!reference || reference.length > 100) fail(400, 'payment_reference_required');
@@ -548,10 +549,7 @@ function receiptProof(store, user, order, body) {
   if (!proof) fail(404, 'file_not_found');
   if (proof.purpose !== 'payment_proof') fail(400, 'payment_proof_invalid');
   if (proof.state !== 'ready') fail(409, 'file_not_ready');
-  if ((proof.references || []).some(ref => ref.type === 'order' && ref.id !== order.id)) fail(409, 'payment_proof_already_used');
-  const same = value => typeof value === 'string' && value.trim().toLowerCase() === reference.toLowerCase();
-  if ((store.orders || []).some(row => row.id !== order.id && (Object.values(row.payments || {}).some(p => p?.method === 'qr_manual' && same(p.reference))
-    || same(row.expressOrder?.lateReceipt?.reference)))) fail(409, 'payment_reference_already_used');
+  assertPaymentProofUnused(store, { orderIds: [order.id], reference, proof });
   const field = 'payment:initial:proof';
   if (!(proof.references || []).some(ref => ref.type === 'order' && ref.id === order.id && ref.field === field)) {
     proof.references = [...(proof.references || []), { type: 'order', id: order.id, field }];

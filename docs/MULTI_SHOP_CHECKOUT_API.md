@@ -199,7 +199,9 @@ payment](OPERATIONAL_MODEL_V2_API.md#staff-cancel-before-payment)). One transfer
 still covers every group, so a basket with a cancelled group no longer accepts a
 new receipt (`409 basket_payment_unavailable`); Operations cancels the other
 unpaid groups too, and the client checks out again. Submit checks in order: an
-already submitted payment (`payment_already_submitted`), then the cancelled group.
+already submitted payment (`payment_already_submitted`), then the cancelled group,
+then whether the receipt was used on an order outside this basket
+([one receipt proves one payment](ORDER_MATCH_API.md#one-receipt-proves-one-payment)).
 A shared member perk stays reserved until every unpaid group is cancelled. A
 basket with a group cancelled before the pending-receipt guard keeps the
 existing confirm branch: `confirmVoucher` runs first and can refuse (a cancelled

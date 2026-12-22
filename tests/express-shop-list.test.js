@@ -41,7 +41,9 @@ test('each card total is the checkout total for that printer, pickup and deliver
       if(body.fulfillmentMode==='delivery') assert.equal(shop.price.totalMinor,shop.quote.clientItemSubtotalMinor+shop.quote.deliveryFeeMinor);
       const draft=await call('POST','/express/drafts',{...body,supplierId:shop.supplierId});
       assert.equal(draft.body.quote.totalMinor,shop.price.totalMinor);
-      const placed=await call('POST',`/me/carts/${draft.body.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.body.confirmation,payment:{method:'qr_manual',reference:'REF1',proofFileId:'file_qr'}});
+      const proofFileId=`qr_${shop.supplierId}`;
+      store.files.push({...structuredClone(store.files.find(f=>f.fileId==='file_qr')),fileId:proofFileId,references:[]});
+      const placed=await call('POST',`/me/carts/${draft.body.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.body.confirmation,payment:{method:'qr_manual',reference:`REF-${shop.supplierId}`,proofFileId}});
       assert.equal(store.orders.find(o=>o.id===placed.body.order.id).totalMinor,shop.price.totalMinor);
     }
   }

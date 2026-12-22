@@ -946,7 +946,7 @@ test('verification recovery can settle a zero-net shop remainder without inventi
 test('fulfilled refund settlement retains and pays the separate launch bonus through the daily desk',{skip:!DATABASE_URL},async t=>{
   const db=createDatabase(process.env);t.after(()=>db.close());await fixture(db,{state:'issue_window_open'});
   const {syncShopMoney,runShopSettlement,routeShopMoney,shopMoneyBalances}=await import('../src/shop-money.js');
-  await db.transaction(async()=>{const s=await loadStore(db);s.settings.shopMoney.launchedAt=AT;s.files.push(readyFile('bonus_receipt','payout_receipt','ops'));syncShopMoney(s,{at:AT,id});await saveStore(db,s);});
+  await db.transaction(async()=>{const s=await loadStore(db);s.settings.shopMoney.launchedAt=AT;s.settings.shopMoney.weeklyNettingEnabled=false;s.files.push(readyFile('bonus_receipt','payout_receipt','ops'));syncShopMoney(s,{at:AT,id});await saveStore(db,s);});
   let refund=await settle(db,await review(db,await request(db,{kind:'complaint'})),{shop:50000,rider:4250,total:55000});
   assert.equal(refund.settlement.disposition,'fulfilled_with_refund');
   await call(db,'ops','POST',`/refund-requests/${refund.id}/supplier-payout`,{expectedVersion:refund.version,amountMinor:50000,payoutAccountVersion:1,destinationVerified:true,reference:'AGREED-SHOP-REMAINDER',receiptFileId:'shop_receipt',reason:'Agreed principal paid'});

@@ -242,6 +242,10 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   reuse.store.files.push({ fileId: 'file_qr2', ownerId: reuse.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
   reuse.store.orders.push({ id: 'paid_before', payments: { initial: { method: 'qr_manual', reference: 'ref-9' } } });
   await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-9', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
+  // The same for a reference a Scan and copy order stored as it was sent.
+  reuse.store.orders.push({ id: 'scanned_before', orderType: 'scan_copy', payments: { initial: { method: 'qr_manual', reference: 'Ref-12345678ß' } } });
+  await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-12345678ß', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
+  await reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-12345678SS', proofFileId: 'file_qr2' }, later(20));
   // A rejected receipt keeps handover blocked, even after a replacement, until Operations confirms.
   order.state = 'ready_for_dispatch';
   // As the Operations reject route leaves it: the installment emptied, the release marked.

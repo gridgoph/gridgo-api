@@ -45,6 +45,9 @@ test('member files are independently owned and normal selected-page totals equal
  const cartId=prepared.body.cartId;
  const refreshed=await call(client,'POST',`/express/groups/${g.id}/prepare`);assert.equal(refreshed.body.cartId,cartId);prepared.body.confirmation=refreshed.body.confirmation;
  await assert.rejects(routeOrderMatch({req:{method:'POST'},url:new URL(`http://test/me/carts/${cartId}/checkout`),store:{...store,expressGroups:[],expressGroupMembers:[]},user:client,readBody:async()=>({}),id,now:()=>AT}),e=>e.code==='group_checkout_required');
+ // The host's receipt is compared with every other order before the group is placed.
+ const used=structuredClone(store);used.orders.push({id:'earlier',clientId:'someone',payments:{initial:{method:'qr_manual',status:'confirmed',reference:'group-test'}}});
+ await assert.rejects(routeExpressGroups({req:{method:'POST',headers:{}},url:new URL(`http://test/express/groups/${g.id}/checkout`),store:used,user:used.users.find(u=>u.id===client.id),readBody:async()=>({looksRight:true,expressConfirmation:prepared.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-TEST',proofFileId:'file_qr'}}),id,now:()=>AT}),e=>e.status===409&&e.code==='payment_reference_already_used');
  const checkout=await call(client,'POST',`/express/groups/${g.id}/checkout`,{looksRight:true,expressConfirmation:prepared.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-TEST',proofFileId:'file_qr'}});
  assert.equal(checkout.status,201);
  const group=store.expressGroups[0],order=store.orders.find(o=>o.id===group.orderId);
