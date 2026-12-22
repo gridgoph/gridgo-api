@@ -363,6 +363,19 @@ curl -si -H 'Origin: https://not-gridgo.example' https://gridgo-api.talasora.com
 
 The first response echoes the dashboard origin; the second is `403 origin_not_allowed`.
 
+### Checkout amount check
+
+This release makes `cart.version` cover the amounts a client was shown
+(`docs/ORDER_MATCH_API.md`, "The approved amounts are the ones placed"). No migration.
+
+- **At the deploy:** a client with a basket already open is asked to approve once more, even if
+  no price moved. The app reads the basket again and the next approval works.
+- **Before relying on it:** no old API container may remain. An old process still accepts an
+  approval without comparing amounts, and clients that reach both versions can be asked
+  repeatedly. Check `/health.commit` and that the old container has stopped.
+- **Rollback:** redeploy the earlier image; the data needs nothing. The amount check stops, the new
+  expected amounts are ignored, and each open basket is asked to approve once more.
+
 ### Request correlation
 
 The API echoes a caller's UUID or 32-character hexadecimal `X-Request-Id`.

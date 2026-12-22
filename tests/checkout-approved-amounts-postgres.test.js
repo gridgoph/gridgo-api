@@ -9,7 +9,6 @@ import { checkoutFixture, liveCheckoutDeadline } from './helpers/promotion-check
 
 const skip = !process.env.DATABASE_URL;
 const device = { id: 'install', platform: 'android', appVersion: '1.0.1200' };
-const RAW_LIMIT = 2 ** 32;
 
 function organization(store) {
   const at = new Date().toISOString();
@@ -213,20 +212,47 @@ test('a price saved while checkout waits for its turn is the one compared', { sk
   }
 });
 
-test("a shop's edit counts once it is approved, and a cart read before the upgrade still checks out", { skip }, async t => {
-  const { db, call, read, makeCart, edit, approve } = await setup(t, { configure: reviewable });
+test("a shop's edit counts once it is approved", { skip }, async t => {
+  const { call, read, makeCart, edit, approve } = await setup(t, { configure: reviewable });
   const path = await makeCart(), shown = await read(path);
   const item = await edit(1250);
   assert.equal((await read(path)).version, shown.version);
   await call('client', 'POST', `${await makeCart()}/checkout`, { payment: { method: 'qr_manual', reference: 'PENDING-1', proofFileId: 'receipt2' } }, 201);
   await approve(item);
   assert.equal((await call('client', 'POST', `${path}/checkout`, oldBody(shown), 409)).error, 'approval_cart_stale');
-  // An app that read the cart before amounts joined the version holds the plain edit count.
-  const { version } = (await db.query('SELECT version FROM client_carts WHERE id=$1', [path.split('/').at(-1)])).rows[0];
-  assert.ok(version < RAW_LIMIT && shown.version >= RAW_LIMIT && Number.isSafeInteger(shown.version));
-  const plain = await read(path);
-  assert.equal((await call('client', 'POST', `${path}/checkout`, oldBody({ ...plain, version: version - 1 }), 409)).error, 'approval_cart_stale');
-  await call('client', 'POST', `${path}/checkout`, oldBody({ ...plain, version }), 201);
+});
+
+for (const moves of [true, false]) {
+  test(`a cart read before the upgrade is approved once more when its price ${moves ? 'moved' : 'did not move'}`, { skip }, async t => {
+    const { db, call, read, makeCart, edit, approve, state } = await setup(t, { configure: reviewable });
+    const path = await makeCart(), shown = await read(path);
+    // The earlier server answered with the stored edit count; the app holds that and sends it back.
+    const { version } = (await db.query('SELECT version FROM client_carts WHERE id=$1', [path.split('/').at(-1)])).rows[0];
+    const body = oldBody({ ...shown, version });
+    if (moves) await approve(await edit(1250));
+    const before = await state();
+    assert.equal((await call('client', 'POST', `${path}/checkout`, body, 409)).error, 'approval_cart_stale');
+    assert.deepEqual(await state(), before);
+    const again = await read(path);
+    assert.equal(again.clientQuote.totalMinor !== shown.clientQuote.totalMinor, moves);
+    await call('client', 'POST', `${path}/checkout`, oldBody(again), 201);
+  });
+}
+
+test('a cart edited two million times stays protected', { skip }, async t => {
+  const { db, call, read, makeCart, price } = await setup(t);
+  const path = await makeCart();
+  for (const count of [2 ** 21 - 1, 2 ** 21, 2 ** 21 + 5]) {
+    await db.query('UPDATE client_carts SET version=$1 WHERE id=$2', [count, path.split('/').at(-1)]);
+    await price(1000);
+    const shown = await read(path);
+    assert.ok(Number.isSafeInteger(shown.version));
+    await price(1200);
+    for (const version of [shown.version, count]) {
+      assert.equal((await call('client', 'POST', `${path}/checkout`, oldBody({ ...shown, version }), 409)).error, 'approval_cart_stale');
+    }
+  }
+  await call('client', 'POST', `${path}/checkout`, oldBody(await read(path)), 201);
 });
 
 test('a popular listing changes price without writing to the carts that hold it', { skip }, async t => {

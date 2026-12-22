@@ -1149,20 +1149,16 @@ function publicCartSampleBatch(store, line) {
   };
 }
 
-const PRICED_VERSION = 2 ** 32;
-const PRICED_VERSION_LIMIT = 2 ** 21; // beyond this the pair is no longer a safe integer
-
 /**
  * The version a client reads and approves: the stored edit count, then 32 bits
  * naming the amounts it was read with, each delivery's own total included. A
  * price, fee or discount that moves is so a new version to every released app,
  * with nothing written to the carts it touches. Clients compare it for equality.
+ * The count wraps at 21 bits so the pair always stays a safe integer.
  */
 function pricedCartVersion(cart, quote, plan) {
-  const version = cart.version || 1;
-  if (version >= PRICED_VERSION_LIMIT) return version;
   const amounts = [quote.totalMinor, quote.downpaymentMinor, plan?.groups.map(group => group.totalMinor) ?? null];
-  return version * PRICED_VERSION + createHash("sha256").update(JSON.stringify(amounts)).digest().readUInt32BE(0);
+  return ((cart.version || 1) % 2 ** 21) * 2 ** 32 + createHash("sha256").update(JSON.stringify(amounts)).digest().readUInt32BE(0);
 }
 
 /** What the client says it was shown, or null when an older app does not say. */
@@ -1914,7 +1910,7 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
   notifyAdmins(store, "sample_batch_ordered", "Batch ordered from an approved sample", order, `sample_batch_ordered:${draft.id}`, { createId, at });
 }
 
-export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null } = {}) {
+export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null, approvalByEditCount = false } = {}) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
@@ -1973,16 +1969,17 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     fail(409, 'member_perk_changed', 'Your member perk changed. Check the new total before you pay.', { memberPerkMinor: perkMinor });
   }
   const expected = { totalMinor: expectedAmount(body, "expectedTotalMinor"), dueNowMinor: expectedAmount(body, "expectedDueNowMinor") };
-  const approvedVersion = body.approval?.expectedCartVersion;
-  const quote = expected.totalMinor != null || expected.dueNowMinor != null || approvedVersion >= PRICED_VERSION || voucher?.data?.coversOrderTotal
+  const approvedAsRead = Boolean(body.approval) && !approvalByEditCount;
+  const quote = expected.totalMinor != null || expected.dueNowMinor != null || approvedAsRead || voucher?.data?.coversOrderTotal
     ? withSettledCatalogView(store, () => clientCartQuote(store, cart, lines, at)) : null;
   // An unpriced cart keeps its own refusal below, which names what is wrong.
   if (quote?.totalMinor != null) assertExpectedAmounts(expected, quote.totalMinor, cash ? quote.totalMinor : quote.downpaymentMinor);
-  // The approval names the version it was read at. Amounts that moved since leave
-  // it unmatched, and recording it then refuses. A version read before amounts
-  // were part of it is the plain edit count, and still counts as one.
-  if (quote && approvedVersion === pricedCartVersion(cart, quote, plan)) {
-    body = { ...body, approval: { ...body.approval, expectedCartVersion: cart.version } };
+  // A client's approval names the version it read. Recording it refuses unless that
+  // is the version now: a plain edit count, from before amounts were part of it,
+  // proves no amount and is asked for again. Only server-made carts approve by count.
+  if (approvedAsRead) {
+    const current = body.approval.expectedCartVersion === pricedCartVersion(cart, quote, plan);
+    body = { ...body, approval: { ...body.approval, expectedCartVersion: current ? cart.version : null } };
   }
   const assertWritten = orders => assertExpectedAmounts(expected, addMinor(orders.map(order => order.totalMinor), "checkout.total"),
     addMinor(orders.map(order => cash ? order.totalMinor : order.payments.initial.amountMinor), "checkout.dueNow"));

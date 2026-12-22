@@ -242,7 +242,7 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     // Keep the client's hand-over choice: an "I'm on my way" PIN order stays one (src/pickup-pin.js).
     const pin = e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {};
     const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at,
-      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)));
+      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)), { approvalByEditCount: true });
     return store.orders.find(row => row.id === result.order.id);
   });
   const paidReplacement = replacementRefundPaid(order);

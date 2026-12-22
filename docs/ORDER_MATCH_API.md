@@ -890,6 +890,12 @@ shops whose prices moved by equal opposite amounts.
 The version is a safe integer and an opaque label. Compare it for equality only. A shop's
 price edit that still waits for Operations moves nothing, so it refuses nothing.
 
+An approval that carries any other version gets the same refusal. That includes the plain
+edit count a cart was read with before the version covered amounts: it is asked for once
+more, whether or not the price moved. After a refusal always read the cart again before
+asking. A cash order pays the full total whatever the QR payment split is, but a changed
+split is still a new version, so it is approved once more too.
+
 A repeated checkout after a lost reply returns `409 cart_checked_out` before either check, so
 the client finds its order however the price moved since.
 
