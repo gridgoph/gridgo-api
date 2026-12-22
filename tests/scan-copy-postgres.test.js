@@ -10,6 +10,7 @@ import {
   sweepScanCopyLifecycle,
   widthFitsScanner,
 } from '../src/scan-copy.js';
+import { createPayoutMilestones } from '../src/operational-model.js';
 import { fixture, AT, id } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 import { resetDatabase } from './fixtures/reset-database.js';
@@ -659,4 +660,36 @@ test('3-day no-drop-off reminders (day 1, day 2) & auto-cancel full refund; 30-d
   assert.ok(afterUnclaimed.scanCopy.unclaimed.reminder7SentAt);
   assert.ok(afterUnclaimed.scanCopy.unclaimed.reminder21SentAt);
   assert.ok(afterUnclaimed.scanCopy.unclaimed.retentionEndedNotifiedAt);
+});
+
+test('a reference is stored as sent and compared as Express compares it, accented letters included', { skip }, async (t) => {
+  const { db, api } = await setup(t, (store) => {
+    store.settings.scanAndCopy = { enabled: true, minimumScanFeeMinor: 500 };
+    store.addProductsServices.forEach((s) => { s.scanAndCopyEnabled = true; });
+    store.supplierScanCopyServices = [{
+      id: 'scsvc_1', supplierId: 'supplier', supplierServiceId: 'svc_supplier_plans',
+      enabled: true, maxScanWidthMm: 610, scanFeesMinor: { a1: 2000, '20x30': 1800, '24x36': 2500 },
+      version: 1, createdAt: AT, updatedAt: AT,
+    }];
+    const express = { ...structuredClone(fixture().orders[0]), id: 'express', orderType: 'express',
+      expressOrder: { version: 1, originalSupplierId: 'supplier', pickupCode: '123456', events: [] } };
+    Object.assign(express.payments.initial, { method: 'qr_manual', reference: 'REF-12345678ß' });
+    express.payoutMilestones = createPayoutMilestones(express, { version: 2 });
+    store.orders.push(express);
+  });
+  const book = (reference, proofFileId) => api('client', 'POST', '/scan-copy/orders', {
+    supplierId: 'supplier', originalSize: 'a1', sheets: 3, copies: 1, printPaper: 'a1',
+    fulfillmentMode: 'pickup', location: { lat: 7.064, lng: 125.607 },
+    payment: { method: 'qr_manual', reference, proofFileId },
+  });
+  for (const same of ['REF-12345678ß', ' ref-12345678ß ']) {
+    const refused = await book(same, 'file_pay_1');
+    assert.deepEqual([refused.status, refused.body.error], [409, 'payment_reference_already_used']);
+  }
+  // "SS" is another reference, not the capital form of "ß".
+  ok(await book('REF-12345678SS', 'file_pay_1'), 201);
+  const { order } = ok(await book(' Ref-Añoß-1 ', 'file_pay_2'), 201);
+  assert.equal((await loadStore(db)).orders.find((row) => row.id === order.id).payments.initial.reference, 'Ref-Añoß-1');
+  const again = await book('ref-añoß-1', 'file_pay_3');
+  assert.deepEqual([again.status, again.body.error], [409, 'payment_reference_already_used']);
 });

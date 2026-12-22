@@ -1438,7 +1438,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       if (body.payment.method !== 'qr_manual') {
         fail(400, 'payment_method_not_allowed', 'Scan and copy checkout accepts QR Ph manual payment only.');
       }
-      paymentReference = parseText(body.payment.reference, 100, 'payment_reference_required').toUpperCase();
+      paymentReference = parseText(body.payment.reference, 100, 'payment_reference_required');
       const proofFileId = parseText(body.payment.proofFileId, 120, 'payment_proof_required');
       proofFile = (store.files || []).find((f) => f.fileId === proofFileId && f.ownerId === user.id
         && f.purpose === 'payment_proof' && f.state === 'ready' && f.objectKey && !f.deleteRequestedAt && !f.deletedAt);
