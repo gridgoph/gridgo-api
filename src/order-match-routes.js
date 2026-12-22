@@ -1082,14 +1082,13 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
       clientItemSubtotalMinor: itemSubtotalMinor == null ? null : addMinor([itemSubtotalMinor, serviceFeeMinor], "group.clientItems"), deliveryFeeMinor,
       totalMinor: deliveryFeeMinor == null || itemSubtotalMinor == null ? null : addMinor([itemSubtotalMinor, fee.serviceFeeMinor, deliveryFeeMinor], "group.totalMinor") };
   });
-  if (cart.state === 'draft') {
-    const plan = cartVoucherPlan(store, cart, lines, at);
-    if (plan) groups.forEach((group, index) => Object.assign(group, {
-      totalMinor: plan.groups[index].totalMinor, organizationDiscountMinor: plan.groups[index].organizationDiscountMinor,
-      voucherDiscountMinor: plan.groups[index].voucherDiscountMinor,
-      ...(plan.groups[index].memberPerkMinor ? { memberPerkMinor: plan.groups[index].memberPerkMinor } : {}),
-    }));
-  }
+  const plan = cart.state === 'draft' ? cartVoucherPlan(store, cart, lines, at) : null;
+  const clientQuote = cart.state === 'draft' ? clientCartQuote(store, cart, lines, at) : null;
+  if (plan) groups.forEach((group, index) => Object.assign(group, {
+    totalMinor: plan.groups[index].totalMinor, organizationDiscountMinor: plan.groups[index].organizationDiscountMinor,
+    voucherDiscountMinor: plan.groups[index].voucherDiscountMinor,
+    ...(plan.groups[index].memberPerkMinor ? { memberPerkMinor: plan.groups[index].memberPerkMinor } : {}),
+  }));
   const colourAmounts = clientCartLineAmounts(store,cart,lines,at);
   for (const line of publicLines) {
     if (!line.colourPricing) continue;
@@ -1119,7 +1118,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     operatingStatus,
     checkoutNotice: operatingStatus.isOpenNow ? null : { code: 'outside_operating_hours', ...operatingStatus, readyBy },
     state: cart.state,
-    version: cart.version,
+    version: clientQuote ? pricedCartVersion(cart, clientQuote, plan) : cart.version,
     serviceLevel: cart.serviceLevel,
     scheduledFor: cart.scheduledFor ?? null,
     deadline: lines.length ? sharedDeadline(grouped) : cart.deadline ?? null,
@@ -1132,7 +1131,7 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     shops: groups.length > 1 ? groups.map(({ id, label }) => ({ id, label })) : cartShops(store, lines),
     groups,
     ...(cart.checkedOutOrderId && basketForOrder(store, cart.checkedOutOrderId) ? { basketId: basketForOrder(store, cart.checkedOutOrderId).id } : {}),
-    clientQuote: cart.state === "draft" ? clientCartQuote(store, cart, lines, at) : null,
+    clientQuote,
     checkedOutOrderId: cart.checkedOutOrderId ?? null,
     createdAt: cart.createdAt,
     updatedAt: cart.updatedAt,
@@ -1148,6 +1147,38 @@ function publicCartSampleBatch(store, line) {
     sampleOrderId: draft?.sampleOrderId ?? null,
     heldUntil: draft?.heldUntil ?? null,
   };
+}
+
+const PRICED_VERSION = 2 ** 32;
+const PRICED_VERSION_LIMIT = 2 ** 21; // beyond this the pair is no longer a safe integer
+
+/**
+ * The version a client reads and approves: the stored edit count, then 32 bits
+ * naming the amounts it was read with, each delivery's own total included. A
+ * price, fee or discount that moves is so a new version to every released app,
+ * with nothing written to the carts it touches. Clients compare it for equality.
+ */
+function pricedCartVersion(cart, quote, plan) {
+  const version = cart.version || 1;
+  if (version >= PRICED_VERSION_LIMIT) return version;
+  const amounts = [quote.totalMinor, quote.downpaymentMinor, plan?.groups.map(group => group.totalMinor) ?? null];
+  return version * PRICED_VERSION + createHash("sha256").update(JSON.stringify(amounts)).digest().readUInt32BE(0);
+}
+
+/** What the client says it was shown, or null when an older app does not say. */
+function expectedAmount(body, field) {
+  const value = body[field] ?? null;
+  if (value !== null && (!Number.isSafeInteger(value) || value < 0)) {
+    fail(400, "invalid_request", `${field} must be a whole number of centavos.`, { field });
+  }
+  return value;
+}
+
+/** An order is never written at amounts other than the ones the client approved. */
+function assertExpectedAmounts(expected, totalMinor, dueNowMinor) {
+  if ((expected.totalMinor ?? totalMinor) !== totalMinor || (expected.dueNowMinor ?? dueNowMinor) !== dueNowMinor) {
+    fail(409, "checkout_total_changed", "The total changed. Check the new amount before you place the order.", { totalMinor, dueNowMinor });
+  }
 }
 
 function updateCart(cart, at) {
@@ -1941,7 +1972,21 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
       || (expectedMembershipId !== undefined && expectedMembershipId !== (memberPerk?.membership.id ?? null))) {
     fail(409, 'member_perk_changed', 'Your member perk changed. Check the new total before you pay.', { memberPerkMinor: perkMinor });
   }
-  const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && clientCartQuote(store, cart, lines, at).downpaymentMinor === 0);
+  const expected = { totalMinor: expectedAmount(body, "expectedTotalMinor"), dueNowMinor: expectedAmount(body, "expectedDueNowMinor") };
+  const approvedVersion = body.approval?.expectedCartVersion;
+  const quote = expected.totalMinor != null || expected.dueNowMinor != null || approvedVersion >= PRICED_VERSION || voucher?.data?.coversOrderTotal
+    ? withSettledCatalogView(store, () => clientCartQuote(store, cart, lines, at)) : null;
+  // An unpriced cart keeps its own refusal below, which names what is wrong.
+  if (quote?.totalMinor != null) assertExpectedAmounts(expected, quote.totalMinor, cash ? quote.totalMinor : quote.downpaymentMinor);
+  // The approval names the version it was read at. Amounts that moved since leave
+  // it unmatched, and recording it then refuses. A version read before amounts
+  // were part of it is the plain edit count, and still counts as one.
+  if (quote && approvedVersion === pricedCartVersion(cart, quote, plan)) {
+    body = { ...body, approval: { ...body.approval, expectedCartVersion: cart.version } };
+  }
+  const assertWritten = orders => assertExpectedAmounts(expected, addMinor(orders.map(order => order.totalMinor), "checkout.total"),
+    addMinor(orders.map(order => cash ? order.totalMinor : order.payments.initial.amountMinor), "checkout.dueNow"));
+  const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && quote.downpaymentMinor === 0);
   if (groups.length < 2) {
     const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock, agreement });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
@@ -1950,6 +1995,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     else releaseVoucherReservations(store, { id: createId, at }, r => r.cartId === cart.id);
     if (cash && voucher) confirmVoucher(store,[store.orders.find(o=>o.id===result.order.id)],{id:createId,at,actorId:user.id});
     const placed = store.orders.find(o => o.id === result.order.id);
+    assertWritten([placed]);
     if (zeroCashBoundary) {
       settleVoucherInitial(store, [placed], { id: createId, at, actorId: user.id });
       if (!placed.expressOrder?.acceptFlow) {
@@ -1985,6 +2031,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     });
   }
   const orders = results.map((result) => store.orders.find((order) => order.id === result.order.id));
+  assertWritten(orders);
   if (cash) requireCashCheckout(store.settings, user, addMinor(orders.map(o => o.supplierSubtotalMinor + o.serviceFeeMinor), 'cash.cartSubtotal'));
   if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, orders.filter(order => order.memberPerkMinor > 0), { id: createId, at });
   if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: orders.map(o => o.id), amountMinor: plan.voucherDiscountMinor });

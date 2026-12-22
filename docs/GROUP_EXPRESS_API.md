@@ -54,7 +54,9 @@ and app/store routing around that token.
 7. Voucher selection and quote refresh reuse today's cart voucher/quote routes.
    Submit only via `POST .../:id/checkout`, with today's `looksRight:true`,
    `expressConfirmation` and existing QR `payment` evidence (or enabled cash /
-   fully-funded voucher). The response is `{group,orderId}`. The internal
+   fully-funded voucher). Send the quote's amounts as
+   [expected amounts](ORDER_MATCH_API.md#the-approved-amounts-are-the-ones-placed) to be
+   refused instead of placed when they moved. The response is `{group,orderId}`. The internal
    `/me/carts/:cartId/checkout` rejects group carts. There is one ordinary Express
    order, invoice and host payment. The host's receipt must not be used on another order
    ([one receipt proves one payment](ORDER_MATCH_API.md#one-receipt-proves-one-payment)). No member collection or wallet is created.

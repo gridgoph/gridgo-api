@@ -64,7 +64,8 @@ signed listing photos; line mutations remain compact as before.
 
 ## Checkout response and payment
 
-`POST /me/carts/:id/checkout` keeps the same body:
+`POST /me/carts/:id/checkout` keeps the same body, with the basket's own
+[expected amounts](ORDER_MATCH_API.md#the-approved-amounts-are-the-ones-placed) when the client sends them:
 
 ```json
 {"payment":{"method":"qr_manual","proofFileId":"file_...","reference":"TRANSFER-123"}}

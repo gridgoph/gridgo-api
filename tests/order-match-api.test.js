@@ -2900,7 +2900,7 @@ test("signed catalogue reads protect full shop details and quotes expose client 
   const savedCart = (await request(api, `/me/carts/${cart.id}`, { subject: "clerk_client" })).body.cart;
   assert.equal(savedCart.fulfillmentMode, "delivery");
   assert.equal(savedCart.clientQuote.totalMinor, null);
-  assert.equal(savedCart.version, 2);
+  assert.equal(Math.floor(savedCart.version / 2 ** 32), 2); // one edit, above the bits that name its amounts
 });
 
 for (const groupCount of [1, 2]) {
