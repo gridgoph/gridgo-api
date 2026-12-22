@@ -62,6 +62,18 @@ test('member files are independently owned and normal selected-page totals equal
  await call(client,'PATCH',`/express/groups/${g.id}/members/member/paid-back`,{paidBack:true});
  assert.equal((await call(member,'GET',`/express/groups/${g.id}`)).body.group.me.paidBack,true);
 });
+test('a group checkout at another total or amount due is refused, and the shown amounts are placed',async()=>{
+ const {store,client,call,g}=await groupFixture();await call(client,'POST',`/express/groups/${g.id}/close`);
+ const {quote,confirmation}=(await call(client,'POST',`/express/groups/${g.id}/prepare`)).body,orders=store.orders.length;
+ const body={looksRight:true,expressConfirmation:confirmation,payment:{method:'qr_manual',reference:'GROUP-TOTAL',proofFileId:'file_qr'},expectedTotalMinor:quote.totalMinor,expectedDueNowMinor:quote.downpaymentMinor};
+ store.settings.deliveryFeeBands.forEach(band=>{band.feeMinor+=500;});
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/checkout`,body),e=>e.status===409&&e.code==='checkout_total_changed'&&e.details.totalMinor===quote.totalMinor+500&&e.details.dueNowMinor===quote.downpaymentMinor+500);
+ assert.equal(store.orders.length,orders);assert.equal(store.expressGroups[0].state,'checkout_open');
+ store.settings.deliveryFeeBands.forEach(band=>{band.feeMinor-=500;});
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/checkout`,{...body,expectedDueNowMinor:quote.downpaymentMinor-1}),e=>e.code==='checkout_total_changed');
+ assert.equal((await call(client,'POST',`/express/groups/${g.id}/checkout`,body)).status,201);
+ assert.equal(store.orders.at(-1).totalMinor,quote.totalMinor);
+});
 test('group COD uses the full amount including fare and refuses 1500 exactly without changing solo policy',async()=>{
  const {store,client,call,g}=await groupFixture();await call(client,'POST',`/express/groups/${g.id}/close`);
  const prepared=await call(client,'POST',`/express/groups/${g.id}/prepare`);

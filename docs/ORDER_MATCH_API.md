@@ -660,9 +660,13 @@ POST /me/carts/:cartId/checkout
     "method": "qr_manual",
     "proofFileId": "file_...",
     "reference": "QR-123"
-  }
+  },
+  "expectedTotalMinor": 47398,
+  "expectedDueNowMinor": 47398
 }
 ```
+
+The two expected amounts are optional: see [the approved amounts](#the-approved-amounts-are-the-ones-placed).
 
 No other payment method is accepted. Single-shop checkout creates one job, snapshots listings/options/artwork/mockups/drop-offs, and calculates delivery from the shop pin to the job's farthest effective drop-off. Pickup jobs have zero delivery fee. Multi-shop checkout creates independent orders as specified in the linked contract.
 
@@ -690,7 +694,7 @@ GET /orders/:orderId/invoice
 
 Returns `{ invoice }` with immutable line snapshots, one delivery line per job, item subtotal, visible service fee, delivery total, grand total, and the QR plan `{ method, downpaymentPercent, downpaymentMinor, balanceMinor }`. Invoices issued before the split was snapshotted report `downpaymentPercent: 75`.
 
-Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, `payment_proof_already_used`, `payment_reference_already_used`, and `payment_method_not_allowed`.
+Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, `payment_proof_already_used`, `payment_reference_already_used`, `checkout_total_changed`, `approval_cart_stale`, and `payment_method_not_allowed`.
 
 A member perk is applied automatically at checkout. Cart, order and invoice fields and the
 optional `expectedMemberPerkMinor` check: [organization members](ORGANIZATION_MEMBERS_API.md#perk-at-checkout).
@@ -839,6 +843,61 @@ manual review and dispatch for new orders follow the live platform schedule.
 ## Scheduling release 1
 
 The additive calendar/match/cart/order `scheduling` contract, listed speed-tier selection, same-day ready times and Tight pilot warnings are defined in [Scheduling](SCHEDULING_API.md).
+
+## The approved amounts are the ones placed
+
+An order is never written at a total, or an amount due now, other than the one the client
+approved. Both checks run in the transaction that writes the order. A refusal writes and
+holds nothing: the cart, voucher, perk, files and receipt stay as they were.
+
+### What the client sends
+
+`POST /me/carts/:cartId/checkout` and `POST /express/groups/:id/checkout` take two optional
+whole numbers of centavos. Each is checked on its own. Leaving one out, or `null`, skips that
+one. A client with no GRIDGO quote to show sends neither, and checkout works as before.
+
+| Field | Send |
+|---|---|
+| `expectedTotalMinor` | `clientQuote.totalMinor` (group: `quote.totalMinor`) as shown at approval |
+| `expectedDueNowMinor` | `clientQuote.downpaymentMinor` as shown. For cash, the full total. `0` when a voucher covers everything |
+
+Several shops are one basket: both amounts are the basket's. An Express order that is paid
+after the shop accepts has nothing due at checkout: send `expectedTotalMinor` only.
+
+| Error | When |
+|---|---|
+| `409 checkout_total_changed` | either amount differs from what the order would be written at |
+| `400 invalid_request` with `field` | an amount is not a whole number of zero or more |
+
+```json
+{ "error": "checkout_total_changed", "message": "The total changed. Check the new amount before you place the order.",
+  "totalMinor": 51748, "dueNowMinor": 51748 }
+```
+
+Read the cart again (prepare the group again), show both amounts and ask for a new approval.
+Do not resend with the amounts from the error alone. `409 member_perk_changed` is still
+answered first when `expectedMemberPerkMinor` or `expectedMembershipId` no longer matches.
+
+### The cart version covers the amounts
+
+`cart.version` names the cart's contents and the amounts it was read with: the total, the
+amount due now and each delivery's own total. It changes when any of them moves, whatever
+moved it: an approved listing edit, a delivery fee, the payment split, a discount, a voucher
+or perk that ended. An approval sent with the earlier version gets `409 approval_cart_stale`,
+which every released app answers by reading the cart and asking again. This also catches two
+shops whose prices moved by equal opposite amounts.
+
+The version is a safe integer and an opaque label. Compare it for equality only. A shop's
+price edit that still waits for Operations moves nothing, so it refuses nothing.
+
+An approval that carries any other version gets the same refusal. That includes the plain
+edit count a cart was read with before the version covered amounts: it is asked for once
+more, whether or not the price moved. After a refusal always read the cart again before
+asking. A cash order pays the full total whatever the QR payment split is, but a changed
+split is still a new version, so it is approved once more too.
+
+A repeated checkout after a lost reply returns `409 cart_checked_out` before either check, so
+the client finds its order however the price moved since.
 
 ## One receipt proves one payment
 
