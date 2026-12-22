@@ -289,6 +289,13 @@ test('full pickup lifecycle: booking (never Express), drop-off code privacy, Ori
   const created = ok(await api('client', 'POST', '/scan-copy/orders', payload, { key: 'idem-sc-1' }), 201);
   const replay = ok(await api('client', 'POST', '/scan-copy/orders', payload, { key: 'idem-sc-1' }), 201);
   assert.equal(replay.order.id, created.order.id);
+  // A different request cannot use that order's receipt file or reference.
+  for (const [proofFileId, reference, code] of [['file_pay_1', 'GCASH-1002', 'payment_proof_already_used'],
+    ['file_pay_2', 'gcash-1001', 'payment_reference_already_used']]) {
+    const reused = await api('client', 'POST', '/scan-copy/orders', { ...payload, payment: { ...payload.payment, proofFileId, reference } });
+    assert.equal(reused.status, 409);
+    assert.equal(reused.body.error, code);
+  }
   const orderId = created.order.id;
 
   // Never Express, no drop-off code until payment confirmed

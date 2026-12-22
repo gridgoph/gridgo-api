@@ -56,7 +56,8 @@ and app/store routing around that token.
    `expressConfirmation` and existing QR `payment` evidence (or enabled cash /
    fully-funded voucher). The response is `{group,orderId}`. The internal
    `/me/carts/:cartId/checkout` rejects group carts. There is one ordinary Express
-   order, invoice and host payment. No member collection or wallet is created.
+   order, invoice and host payment. The host's receipt must not be used on another order
+   ([one receipt proves one payment](ORDER_MATCH_API.md#one-receipt-proves-one-payment)). No member collection or wallet is created.
 8. `GET .../:id/tracking` supplies state, the caller's own totals/files, the
    existing delivery milestones and privacy-filtered live rider location/status.
    Only the host gets pickup/delivery codes or the replacement-shop decision.

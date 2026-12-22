@@ -192,6 +192,7 @@ import { catalogReviewNotice } from "./catalog-review-routes.js";
 
 import { rescheduleHold } from './order-reschedule-policy.js';
 import { routeOrderReschedule, expireRescheduleRequests } from './order-reschedule.js';
+import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { routeBaskets, basketForOrder } from "./baskets.js";
 import { isArtworkCheckout, prepareArtworkCheckout, isExpressDraftWrite, prepareExpressDraftLinks, prepareExpressKnockLinks } from "./order-match-routes.js";
 import { checkArtworkUpload } from "./artwork-file-check.js";
@@ -7848,6 +7849,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         if (proofFile.purpose !== "payment_proof") return send(res, 400, { error: "payment_proof_invalid", message: "Use a payment receipt upload for this installment." });
         if (proofFile.state !== "ready") return send(res, 409, { error: "file_not_ready", message: "Wait for the receipt upload to finish and try again." });
       }
+      assertPaymentProofUnused(store, { orderIds: [order.id], reference, proof: proofFile });
       const submittedAt = now();
       if (proofFile) {
         const field = `payment:${installmentCode}:proof`;

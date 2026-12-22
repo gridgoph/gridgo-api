@@ -32,6 +32,7 @@ async function setup(t, change = () => {}, { env = {}, server = true, storageHan
   const store = checkoutFixture(); store.vouchers = []; store.voucherLedger = []; store.voucherCampaigns = [];
   for (const key of ['member', 'second', 'phone', 'unverified']) person(store, key);
   addPartner(store, { at: AT });
+  for (const fileId of ['receipt_2', 'receipt_3']) store.files.push({ ...structuredClone(store.files.find(file => file.fileId === 'receipt')), fileId, objectKey: `private/${fileId}` });
   change(store);
   await db.transaction(() => saveStore(db, store));
   if (!server) return { db, store };
@@ -351,7 +352,7 @@ test('checkout over HTTP: one quote, immutable snapshot, counted results, cancel
   for (const sql of [`UPDATE orders SET data = jsonb_set(data, '{memberPerkMinor}', '900') WHERE id = $1`, `UPDATE orders SET data = data - 'memberPerk' WHERE id = $1`, `UPDATE orders SET data = data - 'memberPerkMinor' WHERE id = $1`,
     `UPDATE orders SET data = jsonb_set(data, '{memberPerk,label}', '"Other"') WHERE id = $1`]) await assert.rejects(db.query(sql, [first]), error => error.code === '23514' || error.code === 'P0001', sql);
   // A second order uses the second and last use.
-  const next = await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay('B'), 201);
+  const next = await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay('B', {}, 'receipt_2'), 201);
   assert.equal(next.order.memberPerk.useNumber, 2);
   const third = await cart(api, store);
   assert.equal((await ok(api, 'client', 'GET', third)).cart.clientQuote.memberPerkMinor, 0);
@@ -397,7 +398,7 @@ test('HTTP: after payment only a no-fault cancellation returns the use', { skip 
 test('a payment confirms or a use returns at the member cap, at the budget cap, with the perk off and after the member left', { skip }, async t => {
   const { db, store, api } = await setup(t, s => { setPerk(s, null, { ...PERK, maxOrdersPerTerm: 2, budgetCapMinor: 2000 }, AT); addMember(s, 'client', { at: NOW() }); });
   const placed = [];
-  for (const reference of ['ONE', 'TWO']) placed.push((await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay(reference), 201)).order.id);
+  for (const [reference, proof] of [['ONE', 'receipt'], ['TWO', 'receipt_2']]) placed.push((await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay(reference, {}, proof), 201)).order.id);
   await ok(api, 'ops', 'POST', `/orders/${placed[0]}/payments/initial/confirm`, { reason: 'Received' });
   await mutate(db, s => { s.memberPerkSettings[0].enabled = false; });
   const membership = (await ok(api, 'client', 'GET', '/me/memberships')).memberships[0];
@@ -417,7 +418,7 @@ test('concurrent checkouts never pass the member cap or the organization budget'
   });
   const carts = [];
   for (const user of ['client', 'client', 'client', 'member', 'second']) carts.push([user, await cart(api, store, user)]);
-  const placed = await Promise.all(carts.map(([user, path], index) => api(user, 'POST', `${path}/checkout`, pay(`RACE-${index}`, {}, user === 'client' ? 'receipt' : `receipt_${user}`))));
+  const placed = await Promise.all(carts.map(([user, path], index) => api(user, 'POST', `${path}/checkout`, pay(`RACE-${index}`, {}, user === 'client' ? ['receipt', 'receipt_2', 'receipt_3'][index] : `receipt_${user}`))));
   assert.deepEqual(placed.map(result => result.status), [201, 201, 201, 201, 201], JSON.stringify(placed.map(result => result.body.error)));
   const uses = await rows(db, 'member_perk_uses');
   assert.equal(uses.length, 3); assert.equal(uses.reduce((sum, row) => sum + row.amount_minor, 0), 3000);
@@ -773,7 +774,7 @@ test('a fixed term keeps voucher stacking until renewal, then only the monthly p
   const voucher = await quote();
   assert.deepEqual([voucher.memberPerkMinor, voucher.voucherDiscountMinor], [0, 300]);
   await ok(next, 'client', 'PUT', draft + '/member-perk', { membershipId: member.id });
-  const { order: renewed } = await ok(next, 'client', 'POST', draft + '/checkout', pay('renewed'), 201);
+  const { order: renewed } = await ok(next, 'client', 'POST', draft + '/checkout', pay('renewed', {}, 'receipt_2'), 201);
   assert.deepEqual([renewed.memberPerkMinor, renewed.memberPerk.useNumber, renewed.voucherDiscountMinor ?? 0], [725, 1, 0]);
   const [use] = await rows(db, 'member_perk_uses', "term = '2027-28'");
   assert.deepEqual([use.membership_id, use.data.month, Number(use.amount_minor)], [member.id, '2027-06', 725]);

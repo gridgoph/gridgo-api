@@ -63,6 +63,7 @@ Client projections receive fee-inclusive totals (`clientItemSubtotalMinor`, `tot
   - Filters to eligible non-home partner shops with Scan & Copy enabled, Admin service enabled, `maxScanWidthMm` fitting the original, and a valid scan fee `>= minimumScanFeeMinor` plus live print pricing.
 - `POST /scan-copy/orders` (client, requires `scanAndCopy.enabled === true`):
   - Creates a `scan_copy` order (never Express, payout plan v2, 100% upfront online QR payment; cash refused with `409 scan_copy_online_payment_required`).
+  - A receipt used on another order returns `409 payment_proof_already_used` or `409 payment_reference_already_used` ([one receipt proves one payment](ORDER_MATCH_API.md#one-receipt-proves-one-payment)).
   - Supports `Idempotency-Key` header and `expectedTotalMinor` price-lock check (`409 scan_copy_price_changed`).
   - Supports `timingMode: "asap"` (shop sets same-day ready time after drop-off) or `scheduledDate: "YYYY-MM-DD"` (from "Plan it for later"; the day stays).
 

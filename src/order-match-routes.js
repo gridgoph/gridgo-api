@@ -49,6 +49,7 @@ import { officerSnapshot } from "./client-applications.js";
 import { approvedOrganization, organizationFeeMoney, publicOrganizationDiscount } from "./organization-money.js";
 import { approvedCatalogView, CATALOG_REVIEW_TABLES, cloneApprovedCatalogView, withSettledCatalogView } from "./catalog-review-state.js";
 import { clientInvoice } from "./invoice-projection.js";
+import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { basketForOrder, publicBasket, shopLabel, splitBasketFee } from "./baskets.js";
 import { fileCheckProjection } from "./artwork-gates.js";
 import { publicHubPickup } from "./hub-pickup.js";
@@ -1668,6 +1669,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     if (payment.method !== 'qr_manual') fail(400, 'payment_method_not_allowed', 'Checkout accepts QR Ph manual payment only.', { allowed: ['qr_manual'] });
     const reference = text(payment.reference, 'payment.reference', 100);
     proof = fileFor(store, user, text(payment.proofFileId, 'payment.proofFileId', 120), 'payment_proof', 'payment.proofFileId');
+    // One transfer pays every group of a basket, so its earlier groups are this same payment.
+    assertPaymentProofUnused(store, { reference, proof,
+      orderIds: basketId ? store.orders.filter(row => row.basketId === basketId).map(row => row.id) : [orderId] });
     Object.assign(order.payments.initial, { reference, proofFileId: proof.fileId, submittedAt: at });
   }
   order.invoiceNumber = invoiceNumber(orderId, at);

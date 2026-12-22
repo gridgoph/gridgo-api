@@ -680,6 +680,8 @@ balanceMinor = totalMinor - downpaymentMinor
 
 New orders are paid in full up front: at `100`, `downpaymentMinor = totalMinor`, `balanceMinor = 0`, and the balance installment is `not_required`, which every balance gate treats as settled and which cannot be submitted, confirmed or rejected (`409 balance_not_required`). At `75` the order has a 25% balance exactly as before. The split is snapshotted per order; contract: `docs/OPERATIONAL_MODEL_V2_API.md#upfront-checkout`.
 
+A receipt already used on another order is refused: see [one receipt proves one payment](#one-receipt-proves-one-payment).
+
 Success is `201` with `{ order, invoice }`. The order is `initial_payment_review`; initial QR payment is `pending_confirmation`; the balance is `not_required` (100%) or `not_submitted` (75/25). `order.downpaymentPercent` and `order.paymentPlan` (`method`, `downpaymentPercent`, `downpaymentMinor`, `balanceMinor`, `downpaymentStatus`, `balanceStatus`) describe the split. Jobs are not notified until a later Operations approval slice. Client projections contain job shop/queue/fulfillment and client totals but never supplier payouts or milestones.
 
 ```text
@@ -688,7 +690,7 @@ GET /orders/:orderId/invoice
 
 Returns `{ invoice }` with immutable line snapshots, one delivery line per job, item subtotal, visible service fee, delivery total, grand total, and the QR plan `{ method, downpaymentPercent, downpaymentMinor, balanceMinor }`. Invoices issued before the split was snapshotted report `downpaymentPercent: 75`.
 
-Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, and `payment_method_not_allowed`.
+Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, `payment_proof_already_used`, `payment_reference_already_used`, and `payment_method_not_allowed`.
 
 A member perk is applied automatically at checkout. Cart, order and invoice fields and the
 optional `expectedMemberPerkMinor` check: [organization members](ORGANIZATION_MEMBERS_API.md#perk-at-checkout).
@@ -837,3 +839,29 @@ manual review and dispatch for new orders follow the live platform schedule.
 ## Scheduling release 1
 
 The additive calendar/match/cart/order `scheduling` contract, listed speed-tier selection, same-day ready times and Tight pilot warnings are defined in [Scheduling](SCHEDULING_API.md).
+
+## One receipt proves one payment
+
+Regular orders follow the same rule as [Express Pay](EXPRESS_API.md). Every route that takes
+a client's order receipt makes the same check before it changes anything:
+
+| Error | When |
+|---|---|
+| `409 payment_proof_already_used` | the receipt file is attached to another order |
+| `409 payment_reference_already_used` | the reference is on another order's QR payment. Case and outer spaces are ignored |
+
+It applies to checkout, `POST /orders/:id/payments/:installment/submit`, the
+[basket payment](MULTI_SHOP_CHECKOUT_API.md#basket-endpoints),
+[group checkout](GROUP_EXPRESS_API.md) and [Scan and copy](SCAN_AND_COPY_API.md) booking.
+
+- One receipt still pays a basket of several shops: all of its orders are one payment.
+- After Operations rejects a receipt, the same file and reference can be sent again for the
+  same order or basket. The rejected reference can also be used on a different order; the file
+  stays with its order, so upload the picture again there. This also holds after the order is
+  cancelled.
+- A repeated checkout of the same cart still returns `409 cart_checked_out`, and a repeated
+  installment `409 payment_already_submitted`. Read the cart or order to find the result.
+- The error names no client, order, file or amount. Orders placed before this rule are unchanged.
+
+Nothing is placed or charged by a refused request, and the cart stays open. Clients should ask
+for the receipt of this order rather than suggest sending the same one again.

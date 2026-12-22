@@ -36,7 +36,7 @@ async function checkoutFlyers(api, { quantity, dropoff = { lat: 7.07, lng: 125.6
   });
   assert.equal(line.status, 201, JSON.stringify(line.body));
   const checkedOut = await api("client", "POST", `/me/carts/${cartId}/checkout`, {
-    payment: { method: "qr_manual", reference: "QR-REF-12345", proofFileId: "proof_client" },
+    payment: { method: "qr_manual", reference: `QR-REF-${quantity}`, proofFileId: `proof_${quantity}` },
   });
   return checkedOut;
 }
@@ -90,18 +90,18 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
       artworkCheck: { status: "passed", checkedAt: AT },
       createdAt: AT,
     },
-    {
-      fileId: "proof_client",
+    ...[1500, 799, 900].map((quantity) => ({
+      fileId: `proof_${quantity}`,
       ownerId: "client",
       purpose: "payment_proof",
       state: "ready",
-      objectKey: "private/proof_client.png",
+      objectKey: `private/proof_${quantity}.png`,
       originalFilename: "proof.png",
       declaredContentType: "image/png",
       detectedContentType: "image/png",
       size: 100,
       createdAt: AT,
-    },
+    })),
   );
   // Test-operations user (review-data isolated)
   s.users.push({

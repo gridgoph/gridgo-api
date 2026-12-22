@@ -24,7 +24,7 @@ const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLen
 const JWT_KEY = publicKey.export({ type: "spki", format: "pem" });
 const ITEM = "item_supplier_a";
 const DROPOFF = { lat: 7.07, lng: 125.61, label: "Client office" };
-const PAYMENT = (reference) => ({ payment: { method: "qr_manual", proofFileId: "file_qr", reference } });
+const PAYMENT = (reference) => ({ payment: { method: "qr_manual", proofFileId: `qr_${reference}`, reference } });
 
 function token(subject) {
   const current = Math.floor(Date.now() / 1000);
@@ -134,7 +134,7 @@ async function fixture(database) {
     }
     // Bulk tier on the sampled listing: PHP 8.00 a piece from 200.
     store.catalogPriceTiers.push({ id: "tier_200", catalogItemId: ITEM, minQuantity: 200, unitPriceMinor: 800, createdAt: AT, updatedAt: AT });
-    for (const [fileId, purpose, type] of [["file_art", "artwork", "application/pdf"], ["file_qr", "payment_proof", "image/jpeg"],
+    for (const [fileId, purpose, type] of [["file_art", "artwork", "application/pdf"], ...["SAMPLE", "BATCH", "CURRENT", "EDGE", "EDGE-BATCH", "RESAMPLE", "THIRD", "CANCELLED"].map((reference) => [`qr_${reference}`, "payment_proof", "image/jpeg"]),
       ["file_sample_photo", "approval_sample_photo", "image/jpeg"], ["file_sample_photo_2", "approval_sample_photo", "image/jpeg"]]) {
       store.files.push({ fileId, ownerId: "user_client", purpose, ...(purpose === "artwork" ? { artworkCheck: { status: "passed", checkedAt: AT } } : {}),
         originalFilename: fileId, declaredContentType: type, detectedContentType: type, size: 10, state: "ready", objectKey: `client/${fileId}`, references: [], createdAt: AT });

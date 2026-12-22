@@ -187,6 +187,7 @@ async function fixture(database, { brackets = false } = {}) {
       { fileId: "file_art", ownerId: "user_client", purpose: "artwork", artworkCheck: { status: "passed", checkedAt: AT }, originalFilename: "art.pdf", declaredContentType: "application/pdf", detectedContentType: "application/pdf", size: 10, state: "ready", objectKey: "client/art.pdf", references: [], createdAt: AT },
       { fileId: "file_mock", ownerId: "user_client", purpose: "mockup", originalFilename: "mock.jpg", declaredContentType: "image/jpeg", detectedContentType: "image/jpeg", size: 10, state: "ready", objectKey: "client/mock.jpg", references: [], createdAt: AT },
       { fileId: "file_qr", ownerId: "user_client", purpose: "payment_proof", originalFilename: "qr.jpg", declaredContentType: "image/jpeg", detectedContentType: "image/jpeg", size: 10, state: "ready", objectKey: "client/qr.jpg", references: [], createdAt: AT },
+      { fileId: "file_qr_2", ownerId: "user_client", purpose: "payment_proof", originalFilename: "qr.jpg", declaredContentType: "image/jpeg", detectedContentType: "image/jpeg", size: 10, state: "ready", objectKey: "client/qr2.jpg", references: [], createdAt: AT },
       { fileId: "file_drop", ownerId: "user_rider", purpose: "delivery_photo", originalFilename: "drop.jpg", declaredContentType: "image/jpeg", detectedContentType: "image/jpeg", size: 10, state: "ready", objectKey: "rider/drop.jpg", references: [], createdAt: AT },
       { fileId: "file_sign", ownerId: "user_rider", purpose: "handoff_signature", originalFilename: "pickup-signature.png", declaredContentType: "image/png", detectedContentType: "image/png", size: 10, state: "ready", objectKey: "rider/pickup-signature.png", references: [], createdAt: AT },
     );
@@ -2730,7 +2731,7 @@ test("hub pickup settings are Super Admin-only and early choices survive Postgre
     assert.equal(changed.status, 409);
     assert.equal(changed.body.error, "request_fulfillment_locked");
     const checked = await post(`/me/carts/${cartId}/checkout`, { payment: {
-      method: "qr_manual", proofFileId: "file_qr", reference: "TEST-123",
+      method: "qr_manual", proofFileId: fulfillmentMode === "pickup" ? "file_qr_2" : "file_qr", reference: `TEST-${fulfillmentMode}`,
     } });
     assert.equal(checked.status, 201, JSON.stringify(checked.body));
     assert.equal(checked.body.order.deliveryFeeMinor, selected.deliveryFeeMinor);
@@ -3095,7 +3096,7 @@ test('DOCX upload, PDF/DOCX listing override and per-page checkout retain inspec
       assert.deepEqual((await patch({ measurement: { pages }, pageRange: range })).body.cart.lines[0].documentPages, expected);
     }
     const place = () => call(`/me/carts/${cartId}/checkout`, { method: 'POST', body: {
-      payment: { method: 'qr_manual', proofFileId: 'file_qr', reference: `DOCX-${file.fileId}` },
+      payment: { method: 'qr_manual', proofFileId: file === unknown ? 'file_qr_2' : 'file_qr', reference: `DOCX-${file.fileId}` },
     } });
     // A previously saved cart also has to pass the current listing gate.
     await database.transaction(async () => {
@@ -3143,7 +3144,7 @@ test('outside-hours checkout exposes its review estimate and payment confirmatio
   assert.equal(added.body.cart.checkoutNotice.code, 'outside_operating_hours');
   assert.equal(added.body.cart.checkoutNotice.readyBy, added.body.cart.groups[0].readyBy);
   const checkout = await call(`/me/carts/${cart.body.cart.id}/checkout`, { method: 'POST', subject: 'clerk_client', body: {
-    payment: { method: 'qr_manual', proofFileId: 'file_qr', reference: 'CLOSED-OFFICE' },
+    payment: { method: 'qr_manual', proofFileId: 'file_qr_2', reference: 'CLOSED-OFFICE' },
   } });
   assert.equal(checkout.status, 201, JSON.stringify(checkout.body));
   assert.equal(checkout.body.order.review.label, 'Waiting for review');
@@ -3542,7 +3543,7 @@ test('saved address deletion preserves an existing order and an open cart throug
   assert.deepEqual(cartAfter.body.cart.defaultDropoff, destination);
   assert.deepEqual(cartAfter.body.cart.lines[0].dropoff, cartBefore.body.cart.lines[0].dropoff);
   const checkout = await call(`/me/carts/${cartId}/checkout`, { ...client, method: 'POST', body: {
-    payment: { method: 'qr_manual', proofFileId: 'file_qr', reference: 'ADDRESS-DELETE' },
+    payment: { method: 'qr_manual', proofFileId: 'file_qr_2', reference: 'ADDRESS-DELETE' },
   } });
   assert.equal(checkout.status, 201, JSON.stringify(checkout.body));
   assert.deepEqual(checkout.body.order.jobs[0].dropoff, destination);
