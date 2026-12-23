@@ -189,6 +189,70 @@ test('the client ending an unpaid order forfeits its voucher, also after 30 minu
   assert.ok(s.ledger.includes('client_fault'));
 });
 
+/** Operations rejects the receipt, opens a recovery with this cause, and the client chooses the refund. */
+async function endByRecovery(api, o, cause, orderId = o.orderId) {
+  if ((await o.read()).orders[0].payments.initial.status === 'pending_confirmation') check(await api('ops', 'POST', `${o.desk}/reject`, { reason: 'No transfer arrived' }));
+  check(await api('ops', 'POST', `/orders/${orderId}/shop-recovery/start`, { cause, reason: 'Stopped' }));
+  const { shopRecovery } = (await o.read()).orders.find(row => row.id === orderId);
+  check(await api('client', 'POST', `/orders/${orderId}/shop-recovery/refund`, { recoveryId: shopRecovery.id }));
+}
+const faults = s => s.ledger.filter(kind => kind === 'client_fault').length;
+
+test('the client ending a stuck unpaid order forfeits its free voucher once', { skip }, async t => {
+  const o = await place(t); await o.stick();
+  const api = await apiAt(t, o, DAY);
+  assert.equal(await quoted(api, o.second), 2500);
+  await endByRecovery(api, o, 'client');
+  let s = await o.read();
+  assert.deepEqual([s.orders[0].state, s.orders[0].cancelledBy, s.voucher.status, s.redemptions, faults(s)], ['cancelled', 'client', 'used', [], 1]);
+  assert.equal(await quoted(api, o.second), 0);
+  // A later full save adds nothing.
+  check(await api('admin', 'POST', '/admin/voucher-campaigns', { name: 'Later', mode: 'assigned', valueMinor: 100, totalLimit: 1, validityDays: 7 }), 201);
+  s = await o.read();
+  assert.deepEqual([s.voucher.status, faults(s)], ['used', 1]);
+});
+
+for (const how of ['gridgo', 'staff', 'staff who is the client']) test(`a stuck order leaves its voucher free when ended by: ${how}`, { skip }, async t => {
+  const o = await place(t); await o.stick();
+  const self = how === 'staff who is the client';
+  if (self) await o.edit(now => now.userRoleMemberships.push({ userId: 'client', role: 'ops_admin', createdAt: AT }));
+  const api = await apiAt(t, o, DAY);
+  if (how === 'gridgo') await endByRecovery(api, o, 'gridgo');
+  else {
+    check(await api('ops', 'POST', `${o.desk}/reject`, { reason: 'No transfer arrived' }));
+    check(await api(self ? 'client' : 'ops', 'POST', `/orders/${o.orderId}/transition`, { state: 'cancelled', reason: 'Stopped' }, self ? { headers: { 'X-GRIDGO-Role': 'ops_admin' } } : {}));
+  }
+  const s = await o.read();
+  assert.deepEqual([s.orders[0].state, s.voucher.status, faults(s)], ['cancelled', 'available', 0], how);
+  if (how !== 'staff') assert.equal(s.orders[0].cancelledBy, 'client');
+});
+
+for (const now of ['basket', 'order', 'used', 'expired']) test(`the client ending a stuck order changes nothing on a voucher now: ${now}`, { skip }, async t => {
+  const o = await place(t, { validityDays: now === 'expired' ? 1 : 30 }); await o.stick();
+  const api = await apiAt(t, o, now === 'expired' ? 2 * DAY : DAY);
+  if (now === 'basket') check(await api('client', 'POST', `${o.second}/voucher`, { voucherId: o.voucherId }));
+  if (['order', 'used'].includes(now)) {
+    const next = check(await api('client', 'POST', `${o.second}/checkout`, { payment: { method: 'qr_manual', reference: 'HOLD-NEXT', proofFileId: 'receipt2' } }), 201).order.id;
+    if (now === 'used') check(await api('ops', 'POST', `/orders/${next}/payments/initial/confirm`, {}));
+  }
+  const before = await o.read();
+  await endByRecovery(api, o, 'client');
+  const s = await o.read();
+  assert.equal(s.orders[0].state, 'cancelled');
+  assert.deepEqual([s.voucher, s.holds, s.redemptions, s.ledger], [before.voucher, before.holds, before.redemptions, before.ledger], now);
+});
+
+for (const staffFirst of [false, true]) test(`the client ending one order of a basket ${staffFirst ? 'keeps a voucher staff already gave back' : 'forfeits the free voucher of a stuck one'}`, { skip }, async t => {
+  const o = await place(t, { shops: 2 });
+  if (!staffFirst) await o.stick();
+  const api = await apiAt(t, o, DAY);
+  check(await api('ops', 'POST', `${o.desk}/reject`, { reason: 'No transfer arrived' }));
+  if (staffFirst) check(await api('ops', 'POST', `/orders/${o.orderIds[1]}/transition`, { state: 'cancelled', reason: 'Stopped' }));
+  await endByRecovery(api, o, 'client');
+  const s = await o.read();
+  assert.deepEqual([s.voucher.status, faults(s)], staffFirst ? ['available', 0] : ['used', 1]);
+});
+
 test('a basket hold with no order still ends after 30 minutes', { skip }, async t => {
   const o = await place(t);
   // Free the voucher, then hold it for the open basket only.
@@ -204,18 +268,16 @@ test('a basket hold with no order still ends after 30 minutes', { skip }, async 
   assert.equal((await wallet(late, o.voucherId)).reservation, null);
 });
 
-test('a stuck order is confirmed with its own unused voucher, once, even after the voucher expired', { skip }, async t => {
-  for (const [shops, seconds] of [[1, DAY], [2, 3 * DAY]]) {
-    const o = await place(t, { shops, validityDays: 2 }); await o.stick();
-    const total = (await o.read()).orders.map(row => row.totalMinor), api = await apiAt(t, o, seconds, { sweep: true });
-    assert.equal((await o.read()).hold.status, 'released', 'nothing changes the order by itself');
-    const both = await Promise.all([1, 2].map(() => api('ops', 'POST', `${o.desk}/confirm`, {})));
-    assert.deepEqual(both.map(row => row.status).sort(), [200, 409]);
-    const s = await o.read();
-    assertUsedOnce(s, o.orderIds);
-    assert.deepEqual(s.orders.map(row => row.totalMinor), total);
-    assert.equal(await quoted(api, o.second), 0);
-  }
+for (const [shops, seconds] of [[1, DAY], [2, 3 * DAY]]) test(`a stuck checkout of ${shops} is confirmed with its own unused voucher, once${shops > 1 ? ', even after the voucher expired' : ''}`, { skip }, async t => {
+  const o = await place(t, { shops, validityDays: 2 }); await o.stick();
+  const total = (await o.read()).orders.map(row => row.totalMinor), api = await apiAt(t, o, seconds, { sweep: true });
+  assert.equal((await o.read()).hold.status, 'released', 'nothing changes the order by itself');
+  const both = await Promise.all([1, 2].map(() => api('ops', 'POST', `${o.desk}/confirm`, {})));
+  assert.deepEqual(both.map(row => row.status).sort(), [200, 409]);
+  const s = await o.read();
+  assertUsedOnce(s, o.orderIds);
+  assert.deepEqual(s.orders.map(row => row.totalMinor), total);
+  assert.equal(await quoted(api, o.second), 0);
 });
 
 test('a stuck order takes its voucher back from a basket whose 30 minutes have passed', { skip }, async t => {

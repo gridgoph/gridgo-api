@@ -305,6 +305,23 @@ export function publicVoucher(store, voucher, at) {
     ...(['survey', ...TESTER_CAMPAIGN_PURPOSES].includes(campaign?.purpose) ? { code: campaign.code } : {}),
     fundedBy: 'GRIDGO', transferable: false, cashValue: false };
 }
+/**
+ * The forfeit below, for an order whose hold had already ended by time (placed under the old rule).
+ * Only a client-caused recovery ends an unpaid order at the client's cost: an Express cancel before
+ * paying and a staff member cancelling their own order also carry the client's id, and return it.
+ * A hold released because a sibling order was cancelled earlier was given back, so it stays free.
+ */
+function forfeitReleasedVoucher(store, order, { id, at, cancelledOrderIds }) {
+  if (!clientEndedOrder(order) || order.shopRecovery?.status !== 'refund_requested') return;
+  const hold = (store.voucherReservations || []).find(r => r.status === 'released' && r.voucherId === order.voucher.id && r.data?.orderIds?.includes(order.id));
+  const voucher = hold && store.vouchers.find(v => v.id === hold.voucherId);
+  if (!voucher || voucher.status !== 'available' || expired(voucher.expiresAt, at)
+    || store.voucherReservations.some(r => r.voucherId === voucher.id && liveVoucherHold(r, at))) return;
+  const orders = hold.data.orderIds.map(orderId => store.orders.find(o => o.id === orderId));
+  if (!orders.every(o => o && nothingPaid(store, o) && (o.state !== 'cancelled' || cancelledOrderIds.has(o.id)))) return;
+  voucher.status = 'used';
+  voucherEvent(store, voucher, 'client_fault', { id, at, reason: 'Client cancelled before payment confirmation', orderIds: hold.data.orderIds });
+}
 export const generatedVoucherCode = () => crypto.randomBytes(8).toString('hex').toUpperCase();
 
 /**
@@ -316,6 +333,7 @@ export function cancelVoucherReservations(store, { id, at, cancelledOrderIds = n
   for (const orderId of cancelledOrderIds) {
     const order = store.orders.find(o => o.id === orderId);
     if (order?.state === 'cancelled' && order.voucher) returnUnpaidVoucher(store, order, { id, at, actorId: order.cancelledBy ?? null, reason: order.cancellationReason });
+    if (order?.state === 'cancelled' && order.voucher) forfeitReleasedVoucher(store, order, { id, at, cancelledOrderIds });
   }
   for (const reservation of store.voucherReservations || []) {
     if (reservation.status !== 'reserved' || !reservation.data.orderIds?.length) continue;

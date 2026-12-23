@@ -224,6 +224,15 @@ test('an Express order whose payment time is over gives back a voucher that was 
   assert.deepEqual([s.voucher.status, s.reservation.status, s.ledger], ['available', 'released', ['issued', 'reserved', 'released']]);
 });
 
+for (const stuck of [false, true]) test(`cancelling an Express request before paying leaves the voucher free${stuck ? ', also when its hold had ended by time' : ''}`, { skip }, async t => {
+  const o = await placeOrder(t);
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  if (stuck) await o.edit(store => Object.assign(store.voucherReservations[0], { status: 'released' }));
+  check(await api('client', 'POST', `${o.path}/express/cancel`, {}), 200);
+  const s = await o.state();
+  assert.deepEqual([s.order.state, s.order.cancelledBy, s.voucher.status, s.ledger.includes('client_fault')], ['cancelled', 'client', 'available', false]);
+});
+
 test('an Express order that moves after 30 minutes takes its held voucher to the next shop', { skip }, async t => {
   const o = await placeOrder(t, { replacement: true });
   await apiForTest(t, domainClockEnv(at(2400)));
