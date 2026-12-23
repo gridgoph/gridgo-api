@@ -1,4 +1,4 @@
-import { initVouchers, issueVoucher, publicVoucher, voucherEvent, voucherFail as fail, generatedVoucherCode } from './vouchers.js';
+import { initVouchers, liveVoucherHold, issueVoucher, publicVoucher, voucherEvent, voucherFail as fail, generatedVoucherCode } from './vouchers.js';
 import { promotionSettings, promotionVersion } from './promotion-settings.js';
 import { isReviewData } from './review-data.js';
 import { queueInvalidate, privilegedAdminMemberships } from './notifications.js';
@@ -155,7 +155,7 @@ export function sweepPromotions(store, ctx) {
   const settings = promotionSettings(store);
   if (windowError(settings, ctx.at, 'friend_pass') || Date.parse(ctx.at) < Date.parse(settings.friendPass.upgradeAt)) return changed;
   const candidates = (store.vouchers || []).filter(v => v.promotionKind === 'friend_pass' && !v.data.upgradedAt && v.status === 'available' && live(v, ctx.at)
-    && !(store.voucherReservations || []).some(r => r.voucherId === v.id && r.status === 'reserved' && Date.parse(r.expiresAt) > Date.parse(ctx.at)))
+    && !(store.voucherReservations || []).some(r => r.voucherId === v.id && liveVoucherHold(r, ctx.at)))
     .sort((a, b) => Date.parse(a.issuedAt) - Date.parse(b.issuedAt) || (a.data.promotionClaimSequence ?? 0) - (b.data.promotionClaimSequence ?? 0) || a.id.localeCompare(b.id));
   for (const voucher of candidates) {
     if (!promotionSlotsLeft(store, ctx.at)) break;

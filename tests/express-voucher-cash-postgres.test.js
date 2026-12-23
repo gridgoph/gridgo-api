@@ -175,9 +175,6 @@ for (const [name, start, change] of [
     store.voucherRedemptions.push({ id: 'vrd_other', voucherId: voucher.id, reservationId: other.id, clientId: 'client', amountMinor: 500, status: 'consumed',
       createdAt: at(40), data: { orderIds: ['ord_other'] } });
   }],
-  ['expired before it was used', reservedCash, (store, order) => {
-    store.vouchers.find(row => row.id === order.voucher.id).expiresAt = at(20);
-  }],
   ['given back', chooseCash, (store, order) => {
     store.vouchers.find(row => row.id === order.voucher.id).status = 'available';
     store.voucherRedemptions.find(row => row.voucherId === order.voucher.id).status = 'restored';
@@ -195,6 +192,47 @@ for (const [name, start, change] of [
     assert.deepEqual([after.voucher, after.redemptions, after.counter], [before.voucher, before.redemptions, []]);
   });
 }
+
+test('an older cash order placed before its voucher expired still uses it at pickup', { skip }, async t => {
+  const o = await reservedCash(t);
+  await o.edit((store, order) => { store.vouchers.find(row => row.id === order.voucher.id).expiresAt = at(20); });
+  check(await pickup(o.api, o), 200);
+  assertHandedOver(await o.state());
+});
+
+test('an Express receipt is confirmed a day later with the voucher its order holds', { skip }, async t => {
+  const o = await placeOrder(t);
+  await o.edit(store => { store.settings.expressCheckout = { ...(store.settings.expressCheckout || {}), manualQrInstantMaxMinor: 100 }; });
+  const api = await apiForTest(t, domainClockEnv(at(30)));
+  check(await api('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
+  check(await payQr({ ...o, api }), 200);
+  assert.equal((await o.state()).order.state, 'initial_payment_review');
+  const later = await apiForTest(t, domainClockEnv(at(86400)));
+  check(await later('ops', 'POST', `${o.path}/payments/initial/confirm`, {}), 200);
+  assertUsedOnce(await o.state());
+});
+
+test('an Express order whose payment time is over gives back a voucher that was only held', { skip }, async t => {
+  const o = await placeOrder(t);
+  const early = await apiForTest(t, domainClockEnv(at(30)));
+  check(await early('supplier', 'POST', `${o.path}/express/accept`, {}), 200);
+  // The timer compares with the database clock, so the window has to be over on both clocks.
+  await o.edit((store, order) => { order.expressOrder.payBy = at(60); });
+  await apiForTest(t, { ...domainClockEnv(at(3600)), GRIDGO_LIFECYCLE_INTERVAL_MS: '1000' });
+  await until(async () => (await o.state()).order.state === 'cancelled');
+  const s = await o.state();
+  assert.deepEqual([s.voucher.status, s.reservation.status, s.ledger], ['available', 'released', ['issued', 'reserved', 'released']]);
+});
+
+test('an Express order that moves after 30 minutes takes its held voucher to the next shop', { skip }, async t => {
+  const o = await placeOrder(t, { replacement: true });
+  await apiForTest(t, domainClockEnv(at(2400)));
+  const nextOrder = async () => (await o.state()).store.orders.find(row => row.expressOrder?.previousOrderId === o.orderId);
+  await until(nextOrder);
+  const next = await nextOrder(), s = await o.state();
+  assert.deepEqual([s.order.state, next.totalMinor, next.voucher.id], ['cancelled', 3850, o.voucherId]);
+  assert.deepEqual(s.store.voucherReservations.filter(row => row.status === 'reserved').map(row => row.data.orderIds), [[next.id]]);
+});
 
 test('a voucher that pays part of the shop price closes cash, keeps QR, and stops an order that already chose cash', { skip }, async t => {
   const o = await placeOrder(t, { voucherMinor: 2000, coversOrderTotal: true, pin: true });
