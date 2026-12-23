@@ -7,9 +7,17 @@ import { campaignDisplayName, TESTER_CAMPAIGN_PURPOSES } from './tester-campaign
 import { collectionOnOrder } from './refund-policy.js';
 import { recoveryFault } from './shop-move-pricing.js';
 
-export const voucherFail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
+export const voucherFail = (status, code, message = code) => { throw Object.assign(new Error(message), { status, code }); };
 export function initVouchers(store) { for (const [key, value] of Object.entries(emptyVoucherStore())) store[key] ||= value; }
 const expired = (expiresAt, at) => Date.parse(expiresAt) <= Date.parse(at);
+/**
+ * The one rule for when a hold ends. A hold on a basket ends at its time. Once it carries orders it
+ * no longer ends by time: their payment is confirmed, or the order is cancelled.
+ * PLACED_HOLD_SQL is the same test for the idle lifecycle probe.
+ */
+const holdsOrder = reservation => Boolean(reservation.data?.orderIds?.length);
+export const liveVoucherHold = (reservation, at) => reservation.status === 'reserved' && (holdsOrder(reservation) || !expired(reservation.expiresAt, at));
+const PLACED_HOLD_SQL = `r.status = 'reserved' AND COALESCE(r.data->'orderIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)`;
 const campaignFor = (store, voucher) => store.voucherCampaigns.find(c => c.id === voucher.campaignId);
 export const normalizeVoucherCode = code => typeof code === 'string' ? code.trim().toUpperCase() : '';
 export function voucherEvent(store, voucher, kind, { id, at, actorId = null, reason = null, amountMinor = 0, ...detail }) {
@@ -58,9 +66,9 @@ export function issueVoucher(store, campaign, clientId, { id, at, actorId = null
 export function availableVouchers(store, clientId, at, cartId = null) {
   return (store.vouchers || []).filter(v => v.clientId === clientId && v.status === 'available' && !expired(v.expiresAt, at)
     && (campaignFor(store, v)?.status === 'active' || (cartId && (store.voucherReservations || []).some(r => r.voucherId === v.id
-      && r.cartId === cartId && r.status === 'reserved' && !expired(r.expiresAt, at))))
+      && r.cartId === cartId && liveVoucherHold(r, at))))
     && !(store.voucherReservations || []).some(r => r.voucherId === v.id
-      && r.status === 'reserved' && !expired(r.expiresAt, at) && r.cartId !== cartId));
+      && liveVoucherHold(r, at) && r.cartId !== cartId));
 }
 export function selectVoucher(store, cart, groups, at) {
   const candidates = availableVouchers(store, cart.clientId, at, cart.id).filter(v => (!v.data?.expressDeliveryReward || cart.fulfillmentMode === 'delivery') && voucherMoney(groups, v.valueMinor, v.data).voucherDiscountMinor > 0);
@@ -82,7 +90,7 @@ export function releaseVoucherReservations(store, { id, at }, predicate = () => 
   return changed;
 }
 export function reserveVoucher(store, voucher, cart, { id, at, orderIds = [], amountMinor = 0 }) {
-  releaseVoucherReservations(store, { id, at }, r => expired(r.expiresAt, at));
+  releaseVoucherReservations(store, { id, at }, r => !liveVoucherHold(r, at));
   if (!availableVouchers(store, cart.clientId, at, cart.id).some(v => v.id === voucher.id)) voucherFail(409, 'voucher_unavailable');
   let reservation = store.voucherReservations.find(r => r.cartId === cart.id && r.voucherId === voucher.id && r.status === 'reserved');
   if (reservation?.data.orderIds?.length) voucherFail(409, 'voucher_already_checked_out');
@@ -103,6 +111,22 @@ function usedByTheseOrders(store, orders, discounted) {
   return Boolean(redemption && !redemption.data.refundDecisions && discounted.every(o => o.voucher.id === redemption.voucherId)
     && store.vouchers.find(v => v.id === redemption.voucherId)?.status === 'used');
 }
+const CANCELLED_CHECKOUT = 'An order in this checkout was cancelled, so its voucher cannot pay for the rest. Nothing was confirmed.';
+/**
+ * Why this order can no longer use its voucher, or null. The voucher's own expiry does not matter:
+ * it was checked when the order was placed. A released hold belongs to an order placed when holds
+ * still ended by time; it can take the same voucher back while nobody else has it.
+ */
+function voucherLost(store, voucher, reservation, at) {
+  const because = text => `${text} This order's lower total cannot be confirmed without its voucher. Nothing was confirmed.`;
+  if (!voucher || !['reserved', 'released'].includes(reservation.status)) return because('The voucher on this order was already used or given back.');
+  if (voucher.status === 'used') return because('The voucher on this order was already used.');
+  if (voucher.status !== 'available') return because('The voucher on this order was withdrawn.');
+  const other = store.voucherReservations.find(r => r !== reservation && r.voucherId === voucher.id && liveVoucherHold(r, at));
+  if (!other) return null;
+  return because(holdsOrder(other) ? 'The voucher on this order is now held by another order.'
+    : 'The voucher on this order is now held by another basket. Try again after that hold ends.');
+}
 export function confirmVoucher(store, orders, { id, at, actorId }) {
   initVouchers(store);
   const discounted = orders.filter(o => o.voucher);
@@ -114,10 +138,19 @@ export function confirmVoucher(store, orders, { id, at, actorId }) {
     && usedByTheseOrders(store, orders, discounted)) return;
   const reservation = store.voucherReservations.find(r => r.data.orderIds?.includes(discounted[0].id));
   const voucher = store.vouchers.find(v => v.id === reservation?.voucherId);
-  if (!voucher || voucher.status !== 'available' || reservation.status !== 'reserved'
-    || expired(voucher.expiresAt, at) || expired(reservation.expiresAt, at)) voucherFail(409, 'voucher_expired_or_unavailable');
+  const released = reservation?.status === 'released';
+  if (released && orders.some(o => o.state === 'cancelled')) voucherFail(409, 'voucher_cancelled_checkout', CANCELLED_CHECKOUT);
+  const lost = voucherLost(store, voucher, reservation, at)
+    || (released && discounted.some(o => o.voucher.id !== voucher.id) ? 'This order names a different voucher. Nothing was confirmed.' : null);
+  if (lost) voucherFail(409, 'voucher_expired_or_unavailable', lost);
   if (reservation.data.orderIds.length !== orders.length || !orders.every(o => reservation.data.orderIds.includes(o.id))) voucherFail(409, 'voucher_payment_boundary_required');
-  if (orders.some(o => o.state === 'cancelled')) voucherFail(409, 'voucher_cancelled_checkout');
+  if (orders.some(o => o.state === 'cancelled')) voucherFail(409, 'voucher_cancelled_checkout', CANCELLED_CHECKOUT);
+  if (released) {
+    // Only a basket hold past its time can still be here: a live one is refused above.
+    releaseVoucherReservations(store, { id, at }, r => r.voucherId === voucher.id);
+    reservation.data.retakenAt = at;
+    voucherEvent(store, voucher, 'reserved', { id, at, actorId, reservationId: reservation.id, retaken: true, orderIds: [...reservation.data.orderIds] });
+  }
   // Pausing stops new reservations; an existing valid promise is honored.
   reservation.status = 'consumed';
   voucher.status = 'used';
@@ -201,9 +234,11 @@ export function storeWithMovedVoucher(store, order, at) {
     voucherReservations: (store.voucherReservations || []).filter(r => !held(r)) };
 }
 export function sweepVouchers(store, { id, at }) {
-  let changed = releaseVoucherReservations(store, { id, at }, r => expired(r.expiresAt, at));
+  let changed = releaseVoucherReservations(store, { id, at }, r => !liveVoucherHold(r, at));
+  // Already on an order: there is nothing left for the client to use before it expires.
+  const ordered = new Set(store.voucherReservations.filter(r => r.status === 'reserved' && holdsOrder(r)).map(r => r.voucherId));
   for (const voucher of store.vouchers) {
-    if (voucher.status !== 'available' || expired(voucher.expiresAt, at)) continue;
+    if (voucher.status !== 'available' || expired(voucher.expiresAt, at) || ordered.has(voucher.id)) continue;
     const remaining = Date.parse(voucher.expiresAt) - Date.parse(at);
     for (const hours of [48, 24]) {
       const key = `reminded${hours}At`;
@@ -214,6 +249,29 @@ export function sweepVouchers(store, { id, at }) {
     }
   }
   return sweepPromotions(store, { id, at }) || changed;
+}
+/** Read-only: whether sweepVouchers has work now. Idle wallets must not take the domain lock. */
+export async function voucherSweepDue(database, at) {
+  const due = await database.query(`SELECT 1 FROM vouchers v CROSS JOIN promotion_settings p
+    WHERE p.id='launch' AND v.promotion_kind='friend_pass' AND v.status='available'
+      AND v.expires_at > $1 AND v.data->>'upgradedAt' IS NULL
+      AND NOT EXISTS (SELECT 1 FROM voucher_reservations r WHERE r.voucher_id = v.id AND ${PLACED_HOLD_SQL})
+      AND (p.settings->'friendPass'->>'upgradeAt')::timestamptz <= $1
+      AND (p.settings->'founding'->>'endsAt')::timestamptz > $1
+    UNION ALL
+    SELECT 1 FROM voucher_reservations r
+    WHERE r.status = 'reserved' AND r.expires_at <= $1 AND NOT (${PLACED_HOLD_SQL})
+    UNION ALL
+    SELECT 1 FROM vouchers v
+    WHERE v.status = 'available' AND v.expires_at > $1
+      AND NOT EXISTS (SELECT 1 FROM voucher_reservations r WHERE r.voucher_id = v.id AND ${PLACED_HOLD_SQL})
+      AND ((v.expires_at <= $1::timestamptz + interval '48 hours'
+        AND v.expires_at > $1::timestamptz + interval '24 hours'
+        AND v.issued_at < v.expires_at - interval '48 hours' AND v.data->>'reminded48At' IS NULL)
+      OR (v.expires_at <= $1::timestamptz + interval '24 hours'
+        AND v.issued_at < v.expires_at - interval '24 hours' AND v.data->>'reminded24At' IS NULL))
+    LIMIT 1`, [at]);
+  return due.rowCount > 0;
 }
 export function addVoucherCode(store, clientId, code, { id, at }) {
   initVouchers(store);
@@ -234,7 +292,7 @@ export function addVoucherCode(store, clientId, code, { id, at }) {
   return { status: 200, body: { voucher: publicVoucher(store, result.voucher, at), issued: result.issued }, mutated: true };
 }
 export function publicVoucher(store, voucher, at) {
-  const reservation = store.voucherReservations.find(r => r.voucherId === voucher.id && r.status === 'reserved' && !expired(r.expiresAt, at));
+  const reservation = store.voucherReservations.find(r => r.voucherId === voucher.id && liveVoucherHold(r, at));
   const status = voucher.status === 'available' && expired(voucher.expiresAt, at) ? 'expired' : voucher.status;
   const campaign = campaignFor(store, voucher);
   return { id: voucher.id, campaignId: voucher.campaignId, name: campaignDisplayName(campaign),
@@ -242,9 +300,27 @@ export function publicVoucher(store, voucher, at) {
     ...(voucher.data?.expressDeliveryReward ? {kind:'delivery_reward'} : {valueMinor:voucher.valueMinor}), status, issuedAt: voucher.issuedAt, expiresAt: voucher.expiresAt,
     secondsRemaining: Math.max(0, Math.ceil((Date.parse(voucher.expiresAt) - Date.parse(at)) / 1000)),
     redeemable: status === 'available' && !reservation && campaign?.status === 'active',
-    reservation: reservation ? { id: reservation.id, cartId: reservation.cartId, expiresAt: reservation.expiresAt } : null,
+    reservation: reservation ? { id: reservation.id, cartId: reservation.cartId, expiresAt: reservation.expiresAt,
+      ...(holdsOrder(reservation) ? { orderPlaced: true } : {}) } : null,
     ...(['survey', ...TESTER_CAMPAIGN_PURPOSES].includes(campaign?.purpose) ? { code: campaign.code } : {}),
     fundedBy: 'GRIDGO', transferable: false, cashValue: false };
+}
+/**
+ * The forfeit below, for an order whose hold had already ended by time (placed under the old rule).
+ * Only a client-caused recovery ends an unpaid order at the client's cost: an Express cancel before
+ * paying and a staff member cancelling their own order also carry the client's id, and return it.
+ * A hold released because a sibling order was cancelled earlier was given back, so it stays free.
+ */
+function forfeitReleasedVoucher(store, order, { id, at, cancelledOrderIds }) {
+  if (!clientEndedOrder(order) || order.shopRecovery?.status !== 'refund_requested') return;
+  const hold = (store.voucherReservations || []).find(r => r.status === 'released' && r.voucherId === order.voucher.id && r.data?.orderIds?.includes(order.id));
+  const voucher = hold && store.vouchers.find(v => v.id === hold.voucherId);
+  if (!voucher || voucher.status !== 'available' || expired(voucher.expiresAt, at)
+    || store.voucherReservations.some(r => r.voucherId === voucher.id && liveVoucherHold(r, at))) return;
+  const orders = hold.data.orderIds.map(orderId => store.orders.find(o => o.id === orderId));
+  if (!orders.every(o => o && nothingPaid(store, o) && (o.state !== 'cancelled' || cancelledOrderIds.has(o.id)))) return;
+  voucher.status = 'used';
+  voucherEvent(store, voucher, 'client_fault', { id, at, reason: 'Client cancelled before payment confirmation', orderIds: hold.data.orderIds });
 }
 export const generatedVoucherCode = () => crypto.randomBytes(8).toString('hex').toUpperCase();
 
@@ -257,6 +333,7 @@ export function cancelVoucherReservations(store, { id, at, cancelledOrderIds = n
   for (const orderId of cancelledOrderIds) {
     const order = store.orders.find(o => o.id === orderId);
     if (order?.state === 'cancelled' && order.voucher) returnUnpaidVoucher(store, order, { id, at, actorId: order.cancelledBy ?? null, reason: order.cancellationReason });
+    if (order?.state === 'cancelled' && order.voucher) forfeitReleasedVoucher(store, order, { id, at, cancelledOrderIds });
   }
   for (const reservation of store.voucherReservations || []) {
     if (reservation.status !== 'reserved' || !reservation.data.orderIds?.length) continue;

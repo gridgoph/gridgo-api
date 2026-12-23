@@ -64,24 +64,46 @@ test('supplier payout stages, principal allocations and rider earnings are byte-
     }
   }
 });
-test('reservation ownership, double-use prevention, confirmation expiry and released checkout refusal', () => {
+test('reservation ownership, double-use prevention and the 30 minutes of a basket hold', () => {
   const { store, voucher, cart } = fixture();
   reserveVoucher(store, voucher, cart, { ...atOptions, orderIds: ['order'], amountMinor: 1500 });
   assert.throws(() => reserveVoucher(store, voucher, { ...cart, id: 'other' }, atOptions), { code: 'voucher_unavailable' });
   const o = { id: 'order', voucher: { id: voucher.id } };
-  assert.throws(() => confirmVoucher(store, [o], { ...atOptions, at: '2026-10-09T00:30:00.000Z' }), { code: 'voucher_expired_or_unavailable' });
-  confirmVoucher(store, [o], atOptions);
+  // The hold carries an order, so neither its time nor a sweep ends it.
+  const day = { ...atOptions, at: '2026-10-10T00:00:00.000Z' };
+  sweepVouchers(store, day);
+  assert.throws(() => reserveVoucher(store, voucher, { ...cart, id: 'other' }, day), { code: 'voucher_unavailable' });
+  confirmVoucher(store, [o], day);
   assert.equal(voucher.status, 'used'); assert.equal(store.voucherRedemptions.length, 1);
   assert.throws(() => confirmVoucher(store, [o], atOptions), { code: 'voucher_expired_or_unavailable' });
   const other = fixture(); reserveVoucher(other.store, other.voucher, other.cart, atOptions);
   sweepVouchers(other.store, { ...atOptions, at: '2026-10-09T00:31:00.000Z' });
   assert.equal(other.store.voucherReservations[0].status, 'released');
 });
-test('expired voucher refuses payment even when reservation timestamp is later', () => {
+test('a voucher that expires after its order was placed still pays for that order, and no other', () => {
   const { store, voucher, cart } = fixture();
   reserveVoucher(store, voucher, cart, { ...atOptions, orderIds: ['order'], amountMinor: 1500 });
   voucher.expiresAt = '2026-10-09T00:01:00.000Z';
-  assert.throws(() => confirmVoucher(store, [{ id: 'order', voucher: {} }], { ...atOptions, at: voucher.expiresAt }), { code: 'voucher_expired_or_unavailable' });
+  const late = { ...atOptions, at: voucher.expiresAt };
+  assert.throws(() => reserveVoucher(store, voucher, { ...cart, id: 'other' }, late), { code: 'voucher_unavailable' });
+  confirmVoucher(store, [{ id: 'order', voucher: { id: voucher.id } }], late);
+  assert.equal(voucher.status, 'used');
+});
+test('a released hold is taken back only for the exact orders and voucher it was made for', () => {
+  const setup = () => {
+    const { store, voucher, cart } = fixture();
+    reserveVoucher(store, voucher, cart, { ...atOptions, orderIds: ['order'], amountMinor: 1500 });
+    store.voucherReservations[0].status = 'released';
+    return { store, voucher };
+  };
+  const later = { ...atOptions, at: '2026-10-10T00:00:00.000Z' };
+  let { store, voucher } = setup();
+  assert.throws(() => confirmVoucher(store, [{ id: 'order', voucher: { id: 'another' } }], later), { code: 'voucher_expired_or_unavailable' });
+  assert.throws(() => confirmVoucher(store, [{ id: 'order', voucher: { id: voucher.id } }, { id: 'extra' }], later), { code: 'voucher_payment_boundary_required' });
+  assert.throws(() => confirmVoucher(store, [{ id: 'unknown', voucher: { id: voucher.id } }], later), { code: 'voucher_expired_or_unavailable' });
+  assert.deepEqual([voucher.status, store.voucherReservations[0].status, store.voucherRedemptions.length], ['available', 'released', 0]);
+  confirmVoucher(store, [{ id: 'order', voucher: { id: voucher.id } }], later);
+  assert.deepEqual(store.voucherLedger.map(row => row.kind), ['issued', 'reserved', 'reserved', 'redeemed']);
 });
 test('no-fault restoration is idempotent, unexpired only and waits for all basket groups', () => {
   for (const fault of [true, false]) {
