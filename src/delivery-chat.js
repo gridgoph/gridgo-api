@@ -37,10 +37,6 @@ const POST_WINDOW_MS = 10 * 60 * 1000;
 const NOTICE_QUIET_MS = 5 * 60 * 1000;
 const ROUTE = /^\/orders\/([^/]+)\/delivery-chat(\/messages)?$/;
 
-export function isDeliveryChatRoute(pathname) {
-  return ROUTE.test(pathname);
-}
-
 /** When this order's delivery was recorded, or null before then. */
 export function deliveredAtOf(order) {
   const at = order?.deliveryEvidence?.recordedAt ?? order?.issueWindowOpenedAt ?? null;

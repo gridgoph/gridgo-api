@@ -525,10 +525,6 @@ export function notifyOrderParties(store, order, { createId, at }) {
   return { created, client: client.notification };
 }
 
-export function backfillClientOrderNotifications(store, createId, clock = () => new Date().toISOString()) {
-  return backfillOrderInboxNotifications(store, createId, clock);
-}
-
 export function backfillOrderInboxNotifications(store, createId, clock = () => new Date().toISOString()) {
   const created = [];
   for (const order of store.orders || []) {

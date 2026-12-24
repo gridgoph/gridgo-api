@@ -45,10 +45,6 @@ export function getCachedSourceRasters(file) {
   return entry;
 }
 
-export function hasCachedSourceRasters(file) {
-  return getCachedSourceRasters(file) !== null;
-}
-
 export function setCachedSourceRasters(file, { total, pages }) {
   const key = keyFor(file);
   if (!key || !Array.isArray(pages) || !pages.length) return;

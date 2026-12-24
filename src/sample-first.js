@@ -32,13 +32,6 @@ export function sampleBatchHoldDays(settings) {
   return Number.isInteger(settings?.sampleBatchHoldDays) ? settings.sampleBatchHoldDays : DEFAULT_SAMPLE_BATCH_HOLD_DAYS;
 }
 
-export function validateSampleBatchHoldDays(value, failWith) {
-  if (value === undefined) return;
-  if (!Number.isInteger(value) || value < 1 || value > 90) {
-    failWith(400, "invalid_sample_batch_hold_days", "Hold a sampled batch price for a whole number of days from 1 to 90.", { field: "sampleBatchHoldDays" });
-  }
-}
-
 /** Shop listing fields. A sample price stays stored while the offer is off. */
 export function parseSampleListing(body, item, failWith) {
   const next = {
