@@ -1,60 +1,48 @@
 # GRIDGO API
 
-Order payment status, client release, shop failure refunds and Express price modes are documented in [Held payments and fixed-price Express](docs/HELD_PAYMENTS_API.md).
-
-Express order chat, agreed shop extras and the shared team inbox: [Order conversations](docs/ORDER_CLIENT_SHOP_CHAT_API.md#express-order-chat-and-shared-shop-inbox).
-
-Gated shop onboarding, own tier prices, required payout QR and finish-to-live:
-[Shop onboarding](docs/SHOP_ONBOARDING_API.md). Production defaults retain review.
-
-Private rider document uploads, consent, Operations review and per-document re-upload: [Rider onboarding](docs/RIDER_ONBOARDING_API.md).
-
-First-delivery commission-free dates, completion snapshots, COD custody credits and read-only wallet/Admin state: [Rider commission-free period](docs/RIDER_COMMISSION_FREE_API.md). The production benefit defaults off pending release approval.
-
-Daily rider settlement, private QR and transfer proof, and wallet payout history: [Rider payouts](docs/RIDER_PAYOUTS_API.md).
-
-Local shop rankings, monthly Top Shop awards and Operations sticker delivery: [Shop leaderboards](docs/SHOP_LEADERBOARDS_API.md).
-
-Structured review tags, private comments and client shop summaries: [Shop ratings](docs/SHOP_RATINGS_API.md).
-
-Ready-made product templates, full price tables, price checks, assisted setup and explicit legacy conversion: [Product templates](docs/PRODUCT_TEMPLATES_API.md).
-
-My shop status, expiring pauses and night Express documents: [Express API](docs/EXPRESS_API.md#my-shop-status-and-night-documents).
-
-Resumable supplier sign-up, document capabilities, owner invitations and payout
-consent/pauses: [Supplier sign-up API](docs/SUPPLIER_SIGNUP_API.md).
-
-Home-printer enrollment, private pins, Starter/Verified levels and online Express rules: [Home printers](docs/HOME_PRINTERS_API.md).
-
 Custom backend for GRIDGO clients, suppliers, riders, Operations, and Super Admin. The API uses PostgreSQL 17 for all domain data, MinIO for private file bytes, Clerk for every authenticated request, and optional push delivery. Notification delivery and privacy rules are in [Realtime events](docs/REALTIME_EVENTS.md).
 
-Exact cancellation quotes, gathered problem evidence and manual fault decisions are documented in [Refunds and fault](docs/REFUNDS_AND_FAULT_API.md).
+## Feature contracts
 
-Super Admin test-order cleanup, exact-email confirmation, retained history and financial guards are documented in [Recorded order removal](docs/ORDER_REMOVAL_API.md).
-
-Immutable checkout/sample approvals, private signature evidence and PDF downloads are documented in [Approval proof](docs/APPROVAL_PROOF_API.md). Enforcement defaults off until the companion apps ship.
-
-Map-home exclusive offers, Operations countdown and digital receipt signatures: [Rider map home API](docs/RIDER_MAP_HOME_API.md).
-
-Cash checkout, rider wallets, manual top-ups, custody reconciliation and evidenced remedies: [Cash on delivery API](docs/CASH_ON_DELIVERY_API.md). Cash ships off by default; companion app screens are separate releases.
-
-Pilot door-delivery acknowledgement receipts, automatic AR numbering, rider reads and client PDF downloads are documented in [Acknowledgement receipts](docs/ACKNOWLEDGEMENT_RECEIPTS_API.md).
-
-Order share-card state, tap telemetry and weekly rider handoff reminders are documented in [Sharing and reminders](docs/SHARING_AND_REMINDERS_API.md).
-
-Per-page document/construction colour estimates, shop tier prices, copies/sets and price-check gates are documented in [Colour pricing](docs/COLOUR_PRICING_API.md).
-
-Per-item special instructions, shop acknowledgement and paid specification changes are documented in [Order changes](docs/ORDER_CHANGES_API.md).
-
-Delivery pin confirmation, one change before dispatch, QR surcharges and non-cancelling credits are documented in [Delivery pins](docs/DELIVERY_PIN_API.md).
-
-Staff invitations, QR/OTP handovers, hub reminders and receipt scans are documented in [Hub handovers](docs/HUB_HANDOVER_API.md). Monthly supplier invoice details and paper collection are documented in [Supplier invoices](docs/SUPPLIER_INVOICES_API.md). OTP rollout defaults off until the companion app updates are ready.
-
-The authoritative mobile contracts are [Operational Model v2](docs/OPERATIONAL_MODEL_V2_API.md), [Client refunds](docs/REFUNDS_API.md), [Storage API](docs/STORAGE_API.md), and [Taxonomy API](docs/TAXONOMY_API.md). Production setup, cutover, backup, and recovery are in [Deployment](docs/DEPLOYMENT.md).
-
-Daily shop settlement, Owner money reads, launch bonuses and manual Pay GRIDGO confirmation: [Shop money](docs/SHOP_MONEY_API.md).
-
-Pending-shop online work, verification limits and the payout desk prepare calls: [Supplier verification](docs/SUPPLIER_VERIFICATION_API.md).
+| Contract | Summary |
+|---|---|
+| [Operational Model v2](docs/OPERATIONAL_MODEL_V2_API.md) | Authoritative mobile contract for orders, roles, payouts, dispatch, and settings. |
+| [Client refunds](docs/REFUNDS_API.md) | Authoritative mobile contract for client refunds. |
+| [Storage API](docs/STORAGE_API.md) | Authoritative mobile contract for file uploads, attachment, and downloads. |
+| [Taxonomy API](docs/TAXONOMY_API.md) | Authoritative mobile contract for categories and subcategories. |
+| [Deployment](docs/DEPLOYMENT.md) | Production setup, cutover, backup, and recovery. |
+| [Held payments and fixed-price Express](docs/HELD_PAYMENTS_API.md) | Order payment status, client release, shop failure refunds and Express price modes. |
+| [Order conversations](docs/ORDER_CLIENT_SHOP_CHAT_API.md#express-order-chat-and-shared-shop-inbox) | Express order chat, agreed shop extras and the shared team inbox. |
+| [Shop onboarding](docs/SHOP_ONBOARDING_API.md) | Gated shop onboarding, own tier prices, required payout QR and finish-to-live. Production defaults retain review. |
+| [Rider onboarding](docs/RIDER_ONBOARDING_API.md) | Private rider document uploads, consent, Operations review and per-document re-upload. |
+| [Rider commission-free period](docs/RIDER_COMMISSION_FREE_API.md) | First-delivery commission-free dates, completion snapshots, COD custody credits and read-only wallet/Admin state. The production benefit defaults off pending release approval. |
+| [Rider payouts](docs/RIDER_PAYOUTS_API.md) | Daily rider settlement, private QR and transfer proof, and wallet payout history. |
+| [Shop leaderboards](docs/SHOP_LEADERBOARDS_API.md) | Local shop rankings, monthly Top Shop awards and Operations sticker delivery. |
+| [Shop ratings](docs/SHOP_RATINGS_API.md) | Structured review tags, private comments and client shop summaries. |
+| [Product templates](docs/PRODUCT_TEMPLATES_API.md) | Ready-made product templates, full price tables, price checks, assisted setup and explicit legacy conversion. |
+| [Express API](docs/EXPRESS_API.md#my-shop-status-and-night-documents) | My shop status, expiring pauses and night Express documents. |
+| [Supplier sign-up API](docs/SUPPLIER_SIGNUP_API.md) | Resumable supplier sign-up, document capabilities, owner invitations and payout consent/pauses. |
+| [Home printers](docs/HOME_PRINTERS_API.md) | Home-printer enrollment, private pins, Starter/Verified levels and online Express rules. |
+| [Refunds and fault](docs/REFUNDS_AND_FAULT_API.md) | Exact cancellation quotes, gathered problem evidence and manual fault decisions. |
+| [Recorded order removal](docs/ORDER_REMOVAL_API.md) | Super Admin test-order cleanup, exact-email confirmation, retained history and financial guards. |
+| [Approval proof](docs/APPROVAL_PROOF_API.md) | Immutable checkout/sample approvals, private signature evidence and PDF downloads. Enforcement defaults off until the companion apps ship. |
+| [Rider map home API](docs/RIDER_MAP_HOME_API.md) | Map-home exclusive offers, Operations countdown and digital receipt signatures. |
+| [Cash on delivery API](docs/CASH_ON_DELIVERY_API.md) | Cash checkout, rider wallets, manual top-ups, custody reconciliation and evidenced remedies. Cash ships off by default; companion app screens are separate releases. |
+| [Acknowledgement receipts](docs/ACKNOWLEDGEMENT_RECEIPTS_API.md) | Pilot door-delivery acknowledgement receipts, automatic AR numbering, rider reads and client PDF downloads. |
+| [Sharing and reminders](docs/SHARING_AND_REMINDERS_API.md) | Order share-card state, tap telemetry and weekly rider handoff reminders. |
+| [Colour pricing](docs/COLOUR_PRICING_API.md) | Per-page document/construction colour estimates, shop tier prices, copies/sets and price-check gates. |
+| [Order changes](docs/ORDER_CHANGES_API.md) | Per-item special instructions, shop acknowledgement and paid specification changes. |
+| [Delivery pins](docs/DELIVERY_PIN_API.md) | Delivery pin confirmation, one change before dispatch, QR surcharges and non-cancelling credits. |
+| [Hub handovers](docs/HUB_HANDOVER_API.md) | Staff invitations, QR/OTP handovers, hub reminders and receipt scans. OTP rollout defaults off until the companion app updates are ready. |
+| [Supplier invoices](docs/SUPPLIER_INVOICES_API.md) | Monthly supplier invoice details and paper collection. |
+| [Shop money](docs/SHOP_MONEY_API.md) | Daily shop settlement, Owner money reads, launch bonuses and manual Pay GRIDGO confirmation. |
+| [Supplier verification](docs/SUPPLIER_VERIFICATION_API.md) | Pending-shop online work, verification limits and the payout desk prepare calls. |
+| [Staff list pagination](docs/STAFF_LIST_PAGINATION_API.md) | Opt-in, compatible rollout: parameters, route coverage and dashboard adoption. |
+| [Home promotions](docs/HOME_PROMOTIONS_API.md) | Home partner cards, staff CRUD, private media and Manila daily reporting. |
+| [Early access](docs/EARLY_ACCESS_API.md) | Public customer/shop tester sign-ups, per-app staff grants and private email delivery. |
+| [Organization accounts API](docs/ORGANIZATION_ACCOUNTS_API.md) | Business and organization application documents, shared-login email codes, officer handover/history, and quarterly notices. |
+| [Account deletion API](docs/ACCOUNT_DELETION_API.md) | Account deletion requests and the manual Operations queue. |
+| [Legal & Privacy API](docs/LEGAL_API.md) | Legal documents, versioned enrollment/order consent, acceptance CSV and the manual Privacy Requests queue. |
 
 ## Architecture decisions
 
@@ -175,12 +163,6 @@ Local compose and `npm run seed:dev` seed three approved Davao fixture shops map
 
 Missing Clerk or database configuration refuses startup with the variable name only. Push remains optional; storage can degrade independently after startup.
 
-Staff list pagination is an opt-in, compatible rollout: [parameters, route coverage and dashboard adoption](docs/STAFF_LIST_PAGINATION_API.md).
-
-Home partner cards, staff CRUD, private media and Manila daily reporting: [Home promotions](docs/HOME_PROMOTIONS_API.md).
-
-Public customer/shop tester sign-ups, per-app staff grants and private email delivery: [Early access](docs/EARLY_ACCESS_API.md).
-
 ## Main route groups
 
 All routes except `/health`, `/catalog`, `/season-windows`, `/app-minimum-builds`, public `GET /rider-commission-free`, public `/legal/documents` and effective `/legal/versions/*` reads, public support-ticket and issue-report submit, public early-access submit/token status, and the documented anonymous device registration calls require a verified Clerk bearer. The support desk (ticket list/reply/delete, `/issue-reports` read/mark) additionally requires the Clerk account's verified primary email to be on `SUPPORT_DESK_ALLOWED_EMAILS`. `POST /admin/login` is retired (`404`). The API has no password desk administrator seed or local desk tokens; only the desk email allowlist remains as desk access configuration.
@@ -201,12 +183,6 @@ All routes except `/health`, `/catalog`, `/season-windows`, `/app-minimum-builds
 - Season awareness: public `/season-windows`, Super Admin editor and disabled-by-default scheduled notices under `/admin/season-windows`; see [Season windows API](docs/SEASON_WINDOWS_API.md).
 
 See the authoritative contract documents for exact methods, roles, bodies, states, and error codes.
-
-- Business and organization application documents, shared-login email codes, officer handover/history, and quarterly notices: [Organization accounts API](docs/ORGANIZATION_ACCOUNTS_API.md).
-
-Account deletion requests and the manual Operations queue: [Account deletion API](docs/ACCOUNT_DELETION_API.md).
-
-Legal documents, versioned enrollment/order consent, acceptance CSV and the manual Privacy Requests queue: [Legal & Privacy API](docs/LEGAL_API.md).
 
 ### File preview read scope
 
