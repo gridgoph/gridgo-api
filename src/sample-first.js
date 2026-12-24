@@ -5,7 +5,7 @@
  * checked, delivered, escrowed and refunded like any other. At its checkout the
  * client's intended batch is kept as a draft with a private copy of the
  * listing's batch pricing rules as they stood then. The batch can be ordered at
- * those rules (bulk tiers included, decided 18 Oct 2026 option A) for
+ * those rules (bulk tiers included) for
  * `sampleBatchHoldDays` after the sample reaches the client, once the client
  * has approved the sample. Changed specs are a new sample, never the held price.
  */

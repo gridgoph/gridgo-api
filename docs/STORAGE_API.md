@@ -624,7 +624,7 @@ cleanup, including before the host prepares a group cart. Removing the selection
 or ending the group releases that reference. Any other cart, group, order or case
 continues to apply its own protection.
 
-The policy decided on 4 October 2026 is implemented in `src/file-retention-policy.js`. All deadlines use UTC instants. A year means a calendar year (29 February rolls to 1 March in a non-leap year).
+The retention policy is implemented in `src/file-retention-policy.js`. All deadlines use UTC instants. A year means a calendar year (29 February rolls to 1 March in a non-leap year).
 
 | File type | Retention |
 | --- | --- |
@@ -654,7 +654,7 @@ GRIDGO_FILE_RETENTION_DELETE_ENABLED=true npm run files:retention -- --execute
 
 Even `--execute` only reports counts while the flag is off. Real passes also report `deleted` and `failed`; a CLI pass with failures exits nonzero. Keep the flag off for the first production rollout. Firstmate must run the production dry run, report counts by file type, and stop for approval before enabling deletion. This implementation does not execute production cleanup.
 
-Captain-approved replacement artwork wording for the landing/client privacy notice (26–29 October 2026 decision; website publication is a separate release task): “Artwork and design files, and mockups: 30 days after the order is completed. Files you choose to keep with 'Save to My files' stay in My files until you delete them or close your account. You can delete any of them sooner yourself once the order is completed and nothing about it is still open.” Money evidence stays at five years after order closure, production/delivery evidence at one year, and verification documents while an account is active plus one year after closure or application rejection; open cases pause deletion.
+Replacement artwork wording for the landing/client privacy notice (website publication is a separate release task): “Artwork and design files, and mockups: 30 days after the order is completed. Files you choose to keep with 'Save to My files' stay in My files until you delete them or close your account. You can delete any of them sooner yourself once the order is completed and nothing about it is still open.” Money evidence stays at five years after order closure, production/delivery evidence at one year, and verification documents while an account is active plus one year after closure or application rejection; open cases pause deletion.
 
 ## File lifecycle and crash recovery
 

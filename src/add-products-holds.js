@@ -70,7 +70,7 @@ export const changeName = (code) => CHANGE_NAMES[code] || code;
  * `photos`, `extras` (option groups other than the table's own), `rush`
  * (speed tiers) and `files` (unless this save set them), compared with the
  * approved version, or with none for a listing never approved. Auto-approve
- * never carries them to approved (firstmate decision of 6 December 2026).
+ * never carries them to approved.
  */
 export function otherPendingChanges(store, item, filesSet = false) {
   const table = item.templateData?.groupId || `${item.id}_template_variants`;

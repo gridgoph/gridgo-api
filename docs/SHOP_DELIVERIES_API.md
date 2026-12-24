@@ -1,6 +1,6 @@
 # Shop deliveries: earliest deadline and "deliver separately"
 
-Implements [gridgo-api#275](https://github.com/gridgoph/gridgo-api/issues/275) (decided 2 Nov 2026: build now).
+Implements [gridgo-api#275](https://github.com/gridgoph/gridgo-api/issues/275).
 It extends [per-line deadlines](PER_LINE_DEADLINES_API.md) and the
 [multi-shop checkout](MULTI_SHOP_CHECKOUT_API.md). All amounts are safe integer PHP minor units.
 

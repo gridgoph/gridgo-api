@@ -1,8 +1,8 @@
 # Late-production warnings and deductions
 
-**Current rollout:** [Supplier Performance](SUPPLIER_PERFORMANCE_API.md) implements
-issue 223 decision B. After its migration timestamp, production assessments are
-warnings only, including pending older lapses, regardless of the stored deductions
+**Current rollout:** [Supplier Performance](SUPPLIER_PERFORMANCE_API.md) switches
+production assessments after its migration timestamp to warnings only,
+including pending older lapses, regardless of the stored deductions
 switch or agreement consent. The switch stays untouched and must remain off.
 Applied historical deductions remain immutable. The current one-hour shop-time
 grace, completed-work notices, exemptions and Top Pick rules are defined there.

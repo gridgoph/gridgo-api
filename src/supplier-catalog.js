@@ -1469,8 +1469,8 @@ export function privateCatalogItem(store, item, { staff = false } = {}) {
 }
 
 /**
- * A table saved from an Express service (Documents, Plans) is Express-only
- * (CEO Q7). Decided only by the classification stored when the shop saved it,
+ * A table saved from an Express service (Documents, Plans) is Express-only,
+ * decided only by the classification stored when the shop saved it,
  * so every route answers alike and a later staff edit of the service never
  * changes a listing's sellability; no stored classification means regular.
  */

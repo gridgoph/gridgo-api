@@ -47,7 +47,7 @@ Custom backend for GRIDGO clients, suppliers, riders, Operations, and Super Admi
 ## Architecture decisions
 
 - Money is PostgreSQL `BIGINT` integer minor units (centavos). The HTTP API exposes safe JavaScript integers; no money is stored as floating point.
-- Geography uses constrained `DOUBLE PRECISION` latitude/longitude columns. Current queries fetch an order point or the latest ping for one order; they do not perform SQL radius/nearest-neighbor searches, so PostGIS would add cost without serving an actual query.
+- Geography uses constrained `DOUBLE PRECISION` latitude/longitude columns. Current queries fetch an order point or the latest ping for one order and do not perform SQL radius/nearest-neighbor searches, so PostGIS is not installed.
 - `pg` is used directly behind `src/postgres-store.js`. Identity, relationships, lifecycle state, money, and filtered fields are relational columns with constraints/indexes. JSONB is limited to bounded composites such as timelines and pickup checklists.
 - `node-pg-migrate` owns ordered forward migrations in `migrations/`. The API never creates schema at boot.
 - Every mutation runs in one database transaction with a transaction-scoped advisory lock. Order/payment/payout/credit/claim/issue changes and their audit/notification rows commit atomically across API processes; read graphs use repeatable-read snapshots.

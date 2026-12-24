@@ -16,9 +16,10 @@ Before finishing, compare the actual result with the request. Use evidence suite
 
 Each repository has its own Git history. Check the branch, current changes and local instructions in each affected checkout. Distinguish available code, enabled settings, deployed versions and installed apps.
 
-- Trace the affected role and flow to the matching gridgo-api contract, response projection and consumer. Preserve compatibility for released apps and existing orders. Use the order’s stored terms and server-authorized actions.
+- The newest request decides how a feature works. Guides, contracts, comments and tests describe today's behaviour and are not a reason to keep it. Build the new behaviour, remove the old one, and update its tests, contract and guides in the same change. Orders already placed finish on their stored terms, and released apps keep working. Ask only before deleting or rewriting real data, moving money differently on orders already paid, widening access, or when the request has two real meanings.
+- Trace the affected role and flow to the matching gridgo-api contract, response projection and consumer. Use server-authorized actions.
 - Keep identity, membership, shop-team permissions, review data, private files and money boundaries intact. Use isolated fixtures for data-changing checks. Never exercise real payments, broadcasts or deployments as a test.
-- Complete authorized work across affected repositories, diagnose failures, correct them and rerun meaningful checks. Verify both sides of a changed contract, including a relevant rejection or recovery case. For a review, give evidence and impact without changing the product.
+- Verify both sides of a changed contract, including a relevant rejection or recovery case. For a review, give evidence and impact without changing the product.
 - Check the final changes in each repository. Distinguish results actually observed from behavior that still needs a device, environment, access or approval.
 
 ## Task prompts

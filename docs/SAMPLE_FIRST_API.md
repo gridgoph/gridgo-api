@@ -21,8 +21,8 @@ and checkout paths in `src/order-match-routes.js`.
   copies the listing's batch pricing rules privately and immutably: base rate,
   the chosen options' price effects, every bulk (volume) tier, the minimums and
   the chosen speed tier. The batch is priced from that copy through the ordinary
-  pricing engine, so a changed quantity lands in whichever held bulk tier applies
-  (decided 18 Oct 2026, option A). Later listing changes do not touch it.
+  pricing engine, so a changed quantity lands in whichever held bulk tier applies.
+  Later listing changes do not touch it.
 - **The hold runs `sampleBatchHoldDays` (default 14) from sample delivery.** The
   clock starts when the sample reached the client (the issue window opening, else
   the delivered timeline step) and is copied onto the draft when the client
@@ -38,7 +38,7 @@ and checkout paths in `src/order-match-routes.js`.
   batch orders as `sampleDecision`, so Operations sees what was approved when a
   batch dispute is raised.
 
-Not offered, by design in this release:
+Not offered in this release:
 
 - Colour-priced listings (`pricedByColour`) cannot offer a sample: their price
   comes from the artwork's pages, which a price list cannot hold. Private quote
