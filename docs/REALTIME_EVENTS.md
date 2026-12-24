@@ -144,7 +144,7 @@ lifecycle notice without access to call records or signals. Full API/app behavio
 
 `POST /dispatch/:id/milestones` writes `rider_delivery_milestone` inbox rows to the owning client and every current Operations/Super Admin membership. It queues `orders`/`dispatch` invalidation before `save()`; push/SSE delivery occurs after commit. Duplicate milestone submissions retain the original event without another notification. Position uploads remain polled via the [location contract](OPERATIONAL_MODEL_V2_API.md#rider-location), without a push for every GPS fix.
 
-## Chat push delivery and app requirements
+## Chat push delivery and app follow-up
 
 Operations/Super Admin replies to a client, supplier or rider support thread
 create `support_message` for that thread's owning user and `appRole`. The message,
