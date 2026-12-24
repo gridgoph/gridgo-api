@@ -3,7 +3,7 @@
 Authoritative contract for the client and supplier apps. Field names here are exact;
 build against this file, not against the source.
 
-The taxonomy has **four categories, seventeen subcategories**, one "best for" audience line per category and one examples line per subcategory.
+The taxonomy in `src/taxonomy.js` has **five categories, twenty-two subcategories**, one "best for" audience line per category and one examples line per subcategory.
 
 ---
 
