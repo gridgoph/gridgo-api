@@ -762,7 +762,7 @@ Every shop, ranked. Without `categoryCode` the table is overall; with one, only 
   "categoryCode": "marketing_collateral",
   "rankedCount": 6,
   "rows": [
-    { "supplierId": "supplier_a", "shopName": "Lovis Print", "position": 1, "count": 5,
+    { "supplierId": "supplier_a", "shopName": "Example Print Shop", "position": 1, "count": 5,
       "quality": 4.8, "speed": 4.2, "value": 4.6, "overall": 4.53,
       "onTime": { "count": 7, "rate": 0.86 }, "fromPriceMinor": 10000 }
   ]

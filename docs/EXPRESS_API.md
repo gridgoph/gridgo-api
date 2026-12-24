@@ -2567,7 +2567,7 @@ client, shop and staff see the order and chat projections:
   "newTotalMinor": 2900,
   "reason": null,
   "note": null,
-  "changedBy": { "role": "supplier", "firstName": "Ana", "shop": "Lovis Printshop" },
+  "changedBy": { "role": "supplier", "firstName": "Ana", "shop": "Example Print Shop" },
   "approvedBy": null
 }
 ```

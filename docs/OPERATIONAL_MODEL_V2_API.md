@@ -318,7 +318,7 @@ Auth: supplier membership, including a shop still waiting for accreditation. Suc
   "payoutAccount": {
     "supplierId": "user_supplier",
     "provider": "gcash",
-    "accountName": "Lovis P.",
+    "accountName": "Example Print Shop",
     "accountNumber": "+639171234567",
     "institution": null,
     "qr": {
@@ -344,7 +344,7 @@ Creates the account on the first write (`201`) and updates it afterwards (`200`)
 {
   "expectedVersion": 2,
   "provider": "gcash",
-  "accountName": "Lovis P.",
+  "accountName": "Example Print Shop",
   "accountNumber": "0917 123 4567",
   "institution": null,
   "qrFileId": "file_8c9f61e4b2aa"
