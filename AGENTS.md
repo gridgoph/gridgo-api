@@ -4,6 +4,8 @@ Keep the print-order lifecycle consistent across every app and role.
 
 Infer the deliverable and observable acceptance criteria from the request. For implementation, choose reversible defaults and continue through verification without waiting for routine approval. Diagnose failures, correct them within scope and rerun checks. If a decision or missing access blocks one part, continue independent work. Preserve existing edits and respect review-only requests. Report the result, evidence and remaining gaps.
 
+The newest request decides how a feature works.
+
 [Shared working defaults and example prompts](WORKFLOWS.md)
 
 ## Project boundaries

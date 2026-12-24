@@ -314,14 +314,14 @@ shows it with `categoryCode: null`).
 }
 ```
 
-`goLive` is the per-service go-live rule (CEO answer Q10), read by the save
+`goLive` is the per-service go-live rule, read by the save
 ([Go live](#go-live)). A shop's save of an `auto` service goes live at once only while
 the global `addProducts.autoApprove` switch is on; with the switch off (the
 default), or for a `review` service, the save enters the price check. A row
 without `goLive` (one the team saved before this field existed, which the seed
 leaves as it is) is served as `review` on every read (staff list and
 `GET /me/add-products`); the stored row is not changed. Staff edits from the dashboard go live at
-once, audited (also Q10): [Staff edits of Add products data](#staff-edits-of-add-products-data).
+once, audited: [Staff edits of Add products data](#staff-edits-of-add-products-data).
 
 Staff routes (Operations and Super Admin):
 
@@ -406,9 +406,8 @@ option, snapshot or v1 template.
 | Corporate & Event Merchandise | Shirts (`custom_apparel`) | Jackets (`custom_apparel`) |
 | Recognition, Awards & Signage | — (category shows SOON) | — |
 
-The CEO's answers of 6 December 2026 (plan questions C1–C12), as seeded in
-catalogue revision 2 (and revision 3 for [gridgo-api#562](https://github.com/gridgoph/gridgo-api/issues/562)
-starting `bigOrderLimit` values and Jackets SOON, revision 4 for the Business cards limit of 1,000; see `docs/BIG_ORDERS_API.md`):
+Catalogue revision 2 (and revision 3 for [gridgo-api#562](https://github.com/gridgoph/gridgo-api/issues/562)
+starting `bigOrderLimit` values and Jackets SOON, revision 4 for the Business cards limit of 1,000; see `docs/BIG_ORDERS_API.md`) seeds:
 
 - **Q3:** Document printing has two colour rows, `light` "Light colour" and
   `full` "Full colour", each writing its own Express tier. Automatic colour
@@ -545,7 +544,7 @@ No other field is accepted (`400 invalid_template_request` with `field`).
   none is `400 template_price_required`, more than 200 is
   `400 template_price_limit`. `priceMinor` is a positive integer
   (`template_price_required`) in **whole pesos** (`priceMinor % 100 === 0`,
-  else `400 template_price_whole_pesos`; CEO Q5). Whole pesos is a v2 rule
+  else `400 template_price_whole_pesos`). Whole pesos is a v2 rule
   only; v1 saves still take centavos. Errors carry `field`, e.g.
   `prices[2].priceMinor`.
 - **`unit`**: `{code, packQty?, customName?}`, one for the whole table
@@ -625,7 +624,7 @@ re-snapshotted.
   needs no photo to go live. A regular service leaves `express` as it is
   (false on a new listing); Document printing and Plans write their Express
   prices ([Express from the table](#express-from-the-table)).
-- **Documents and Plans are Express-only** (CEO Q7). A table saved from an
+- **Documents and Plans are Express-only.** A table saved from an
   Express service records `template.addProductsExpress` (`documents` or
   `plans`) and is never sold as a regular order, however it is approved: the
   regular catalogue, shop pages, quotes, carts, matching and checkout treat it
@@ -699,7 +698,7 @@ rewritten either way.
 - **Express ready time.** `readyTime` minutes (Documents 15/30/60/120, Plans
   30/60/120) are the listing's production time, counted from acceptance within
   the shop's hours. The Express map's `readyAt` shows it. Plans `same_day`
-  means ready before the shop closes today (CEO Q3): see
+  means ready before the shop closes today: see
   [Same day on Plans](#same-day-on-plans).
 - **What goes live, and when.** Express prices follow today's rule for any
   `expressPricing` change: they go live when Operations approves the listing in
@@ -715,8 +714,7 @@ rewritten either way.
 - **A shop with an older Express listing for the same product** (hand-entered
   prices, an Ask price answer or a signup listing) keeps it exactly as it is:
   the first save creates a separate listing and nothing converts, rewrites or
-  re-prices the older one. On Express the table comes first (decided 6 Dec
-  2026). Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop; that is by design. So a print the table cannot price is still offered at the
+  re-prices the older one. On Express the table comes first. Each file is priced by exactly one listing, and every page charge of that file comes from that listing. The table listing prices a file when its approved table covers everything the file needs (its paper and every tier actually present in the print; for Plans its type, ink and size); otherwise the shop's older listing prices the whole file if it alone can; otherwise the shop is not offered for that file. An order with several files chooses per file, as for a shop's older listings before this release, so two files of one order may come from two listings of the same shop. So a print the table cannot price is still offered at the
   older listing's price if it has one, until the shop hides that listing (or
   the app's Replace step exists).
 - No deploy, migration or seed writes any of this: Express rows appear only
@@ -796,7 +794,7 @@ the shop's service lines.
 
 ### Go live
 
-Per report section 3.10 and CEO Q10. With `addProducts.autoApprove` on, a
+With `addProducts.autoApprove` on, a
 save of a `goLive: auto` service (Document printing, Plans) is approved at
 once, on this save route and on the single-service save alike (a preview never
 is): `reviewStatus` `approved`, no approved snapshot left behind,
@@ -807,8 +805,7 @@ a `catalog_review_decided` inbox notice to every Operations and Super Admin
 membership, and a `template_product_live` notice to the shop. With the switch
 off, or for a `review` service, the save enters the price check as before.
 
-**Auto-approve covers the saved price table only** (firstmate decision of
-6 December 2026). It covers what the table save writes: prices, unit,
+**Auto-approve covers the saved price table only.** It covers what the table save writes: prices, unit,
 minimum, its option group, Express rows, and the files when this save sends
 `files`. It never carries an unreviewed ordinary-editor change to approved. A
 listing with such a change pending against its approved version (or, never
@@ -861,7 +858,7 @@ save (`409 listing_suspended`).
 `readyTime: "same_day"` on Plans is stored as its own value, distinct from
 2 hours: the listing keeps the two-hour production time and the new
 `readyByClose: true` (column `supplier_catalog_items.ready_by_close`). It means
-ready before the shop closes today (CEO Q3). Express offers the listing only
+ready before the shop closes today. Express offers the listing only
 when the two-hour same-day finish, counted from now in the shop's own hours
 (schedule, closures and same-day extension) with its queue and capacity, ends
 by the shop's last closing today. GRIDGO's review calendar and the client
@@ -904,7 +901,7 @@ photos, accepted files, prep steps, ready time and rush (`speedTiers`).
 
 ### Prices no longer on the table
 
-Decided 8 December 2026 (gridgo-supplier#347, answer 2). A saved box is
+A saved box is
 **no longer on the table** when the listing's service, as it stands now, cannot
 show it: Operations (or a seed revision) removed its row, column or sheet size,
 or the service is hidden (`active: false`), back to SOON, or has no table. This
@@ -948,7 +945,7 @@ table's `<row>.<column>[.<extra>]` keys.
 
 ### Staff edits of Add products data
 
-CEO Q10 (gridgo-supplier#347): staff edits from the dashboard go live at once
+Staff edits from the dashboard go live at once
 and are audited. Three routes, for `ops_admin` and `super_admin` memberships
 only (anyone else `403 forbidden`, a shop included; no session `401`). Each
 answers `409 add_products_disabled` while `addProducts.enabled` is not `true`,

@@ -129,7 +129,7 @@ function recordEvent(store, order, lapse, kind, at, createId) {
 
 /** Call under the domain transaction lock; save records, audits and outbox together. */
 export function assessProductionLapses(store, { at, createId, orderId = null }) {
-  // Decision B supersedes assessment from rollout onward, including pending legacy
+  // Warnings-only assessment from rollout onward, including pending legacy
   // lapses. Historical applied rows remain immutable; no setting is rewritten.
   const warningsOnly = performanceEnabled(store, at);
   store.productionLapses ||= [];

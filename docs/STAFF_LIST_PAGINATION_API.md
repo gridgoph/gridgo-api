@@ -128,7 +128,7 @@ shared Orders, basket/payment history, issue lists and credit ledger screens can
 now adopt these contracts. They must keep their current summary fields and
 separate list state; fetching a page must not replace a total with its row count.
 This release changes API contracts only and does not update dashboard or apps.
-`/ops/riders/locations` remains a complete live map snapshot by design.
+`/ops/riders/locations` returns a complete live map snapshot.
 
 ## Deployment and verification
 

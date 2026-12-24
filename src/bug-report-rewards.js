@@ -1,5 +1,5 @@
 /**
- * The one-time bug-report voucher (gridgo-client#335, decided 26 Oct 2026): a
+ * The one-time bug-report voucher (gridgo-client#335): a
  * tester earns PHP 15 once, only when Operations or Super Admin confirm that one
  * of their in-app issue reports is a real bug. Contract: docs/CLIENT_HOME_API.md.
  *

@@ -7,7 +7,7 @@ artwork review and payout model. Express document production skips finished phot
 and product QA; regular orders retain their evidence gates. It is not the legacy scheduling override represented by a
 listing's `express` flag. Existing orders and custom checkout remain unchanged.
 
-The 19 November decision applies: the client pays GRIDGO using the existing QR,
+The client pays GRIDGO using the existing QR,
 cash-delivery (when enabled and eligible), or voucher paths. Printing includes
 the existing service fee. There is no Express fee, direct shop payment, load
 wallet, or starter load. **Spending Credits, refunds to Credits, and the Credits
@@ -1185,7 +1185,7 @@ unchanged) but never moves the end of the wait. Past 30 looks in 10 minutes
 from one client, per API process, a look is answered the same way and writes
 nothing.
 
-**How long a client waits** (decision 6):
+**How long a client waits:**
 until the client sends any order, or 60 minutes after their first look
 (`CLIENT_WAITING_MINUTES` in `src/clients-waiting.js`). Rows are deleted 48 hours
 after they end.
@@ -1234,8 +1234,8 @@ active Owners (`clientsWaitingRecipients`). The words are screen 5 of the report
 - One client: `A client needs plans now` (or `documents`) /
   `2 sheets A1 Whiteprint, 600 m from your shop. Open now and the job can be yours.`
 
-Express has no needed-by date yet. Both forms use `now` (decision 7).
-`clientsWaitingCopy` formats the jobs and names up to three (decision 10).
+Express has no needed-by date yet. Both forms use `now`.
+`clientsWaitingCopy` formats the jobs and names up to three.
 
 For `printer_demand`, the inbox and stream return the stored numeric `demandVersion` when present.
 Version 3 pushes carry `notificationId`, `type`, `at` and `demandVersion: "3"`.
@@ -1336,7 +1336,7 @@ for the job (its listings priced exactly as the draft builder prices an Express
 draft, without the GRIDGO fee or delivery), the distance rounded up to 100 m
 (500 m for a home printer) from the draft's point (the drop-off for delivery),
 and `order_id` once accepted. Express jobs always show `"now"` as the needed-by
-label (`needed: "now"`, CEO answer Q7). No route returns the client's identity,
+label (`needed: "now"`). No route returns the client's identity,
 point, file or address to the shop, and the client never receives the list price.
 
 Refusals, each `{error, message}` plus the fields named:
@@ -1364,7 +1364,7 @@ Refusals, each `{error, message}` plus the fields named:
 
 The limits come first, then the draft, then the shop; a refusal stores nothing
 and spends no knock. Only a shop closed by its weekly hours or a closed day can
-be knocked (CEO answer Q3); a home printer only when it is live by onboarding,
+be knocked; a home printer only when it is live by onboarding,
 has its own weekly hours and is closed by them, as `expressAvailability` reads
 it. That check is one function, `knockEligibility` in `src/express-knocks.js`,
 which the closed-card facts and the shop app reuse: it follows the Express map
@@ -1379,7 +1379,7 @@ client never learns more than the map already shows them. The acting client is
 built with `selectActorRole(…, 'client', {restrictMemberships:true})`, so
 visibility reads the client audience even for an account that began as a shop.
 
-**Night knocks** (CEO answer Q5). Each shop has `availability.nightKnocks`
+**Night knocks.** Each shop has `availability.nightKnocks`
 beside its other alert preferences, on unless it is `false`. Off, the shop
 cannot be knocked from 9 PM Manila until its next opening. A shop open at 9 PM,
 or opening later that evening, is open to the end of that stretch (windows that
@@ -1481,7 +1481,7 @@ job to a shop or closed their account). The accept-first sweep, which already
 runs every second, ends waiting knocks at exactly `expiresAt` (at most 100 a
 tick): one indexed probe while none is due. When an Express order is created for
 a client, every other waiting knock of theirs becomes `withdrawn` in the same
-transaction (CEO answer Q8), whichever shop or draft the order came from (by
+transaction, whichever shop or draft the order came from (by
 client, not by draft: a knock from a second draft ends too). With the switch off
 this costs no statement; a knock left waiting then ends by the sweep. Audit rows
 `express_knock.created`, `.accepted`, `.declined`, `.expired` and `.withdrawn`
@@ -1501,7 +1501,7 @@ and native device capability at delivery and retry.
 
 When a knock is created, an inbox notice of type `express_knock` is written to the shop owner and every
 active staff member (including managers) whose `jobAlerts` preference is not
-`false` (CEO answer Q1 B), plus generic `ops_express_knock` rows to `ops_admin`
+`false`, plus generic `ops_express_knock` rows to `ops_admin`
 and `super_admin` without client identity. All notices for one shop share the
 collapse key `express-knock-<shopId>` (`android.collapse_key`, Android Expo
 `data.tag`, APNs `apns-collapse-id`) so unanswered knocks replace one notice on
@@ -1537,12 +1537,12 @@ queries without loading the complete domain store:
 - **`GET /me/knocks`** (`?limit=1..100`, default 50, lock-free): returns
   `{count, knocks}` for this shop's waiting unexpired knocks, newest first. Each
   knock contains `{id, status, job, needed: "now", listPriceMinor, distanceMeters, createdAt, expiresAt, answeredAt}`
-  (plus `orderId` when accepted). Both owner and staff see `listPriceMinor`
-  (CEO answer Q1 B). No client name, id, phone, email, location or file details
+  (plus `orderId` when accepted). Both owner and staff see `listPriceMinor`.
+No client name, id, phone, email, location or file details
   ever appear.
 - **`GET /me/knocks/:id`** (lock-free): returns `{knock}` for this shop in any
   status (`404 knock_not_found` for another shop). When `status` is `withdrawn`,
-  `knock.statusMessage` is `"This client found another shop"` (CEO answer Q8).
+  `knock.statusMessage` is `"This client found another shop"`.
 - **`POST /me/knocks/:id/decline`** ("Not today"): ends a waiting knock as
   `declined`, writes `express_knock.declined`, notifies the client with
   `express_knock_answer` (`"<shop> can't take it today"`), charges nothing, and
@@ -1554,7 +1554,7 @@ queries without loading the complete domain store:
   graph (`loadKnockAcceptStore`) and creates a normal accept-first Express order
   for **this shop only** (`routing.shopsPerRound: 1`, `expressOrder.fromKnock: true`,
   no automatic reroute), bypassing `shop_closed` for this order only while the
-  shop stays closed to every other client (CEO answer Q2 A). Pricing uses the
+  shop stays closed to every other client. Pricing uses the
   knock's `list_price_minor` / `pricing_snapshot` even if the shop later edited
   its catalog prices (a missing or mismatched `pricing_snapshot` refuses with
   `409 knock_price_changed`); ready time is counted from now (`projectKnockFinish`),
@@ -1569,7 +1569,7 @@ queries without loading the complete domain store:
   the normal 60-second window via `POST /orders/:id/express/accept` while still
   closed.
 
-**Miss or decline during the 60-second window (CEO Q2 A, Q8, Q11)**: if a knock
+**Miss or decline during the 60-second window**: if a knock
 order is declined or times out during the 60-second acceptance window, it is
 **never rerouted** to another shop. It closes immediately as `cancelled`
 (`reroute.status: "closed"`, `reroute.reason: "knock_missed" | "knock_declined"`,
@@ -1580,8 +1580,7 @@ job and never triggers the missed-job pause**. When an expiry sweep closes one
 or more unanswered knocks, Operations and Super Admin receive at most one
 grouped inbox-only `ops_express_knock_expired` row (`push: false`) per sweep.
 
-**The client's answer notices** (`knockAnswerNotice`, type `express_knock_answer`,
-CEO answers Q8 & Q11):
+**The client's answer notices** (`knockAnswerNotice`, type `express_knock_answer`):
 
 - Accepted: title `"<shop> can take it"`, body `""`, `orderId` set.
 - Declined (knock or 60s order): title `"<shop> can't take it today"`, body `""`.
@@ -1820,7 +1819,7 @@ the one place the shop enters those prices. Only that listing is written.
   tier, the listing's options or the platform rates.
 - **Plans:** each row writes its plan type and ink, each column every size of
   its pair: A2 and `20x30`, A1 and `24x36`, `30x40`, A0 and `36x42` (the sheet
-  Davao shops call A0, CEO Q6). Both sizes of a pair quote the same price.
+  Davao shops call A0). Both sizes of a pair quote the same price.
   `36x42` is a new exact paper for Plans requests (see Plans below).
 - **Ready time:** the table's Express ready time (15/30/60/120 minutes) is the
   listing's production time; an accept-first read counts it in the shop's

@@ -1,6 +1,5 @@
 /**
- * Saved Add products prices the current table can no longer show
- * (gridgo-supplier#347, decided 8 December 2026, answer 2). Contract:
+ * Saved Add products prices the current table can no longer show. Contract:
  * docs/PRODUCT_TEMPLATES_API.md#prices-no-longer-on-the-table.
  *
  * A listing saved from an Add products service keeps one option per filled box,

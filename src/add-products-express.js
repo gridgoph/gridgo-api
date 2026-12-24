@@ -167,8 +167,8 @@ export function approvedExpressTable(settings, item) {
 }
 
 /**
- * The one rule for which listing prices a file at a shop (decision of 6 Dec
- * 2026, option A, as restated in review): one file is priced by ONE listing.
+ * The one rule for which listing prices a file at a shop: one file is priced
+ * by ONE listing.
  * The shop's table listing prices the file when its approved table has a
  * filled box for everything the file needs (its paper and every tier present
  * in the print; for Plans its type, ink and size). Otherwise an older listing

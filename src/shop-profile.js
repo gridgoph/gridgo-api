@@ -35,9 +35,9 @@ import { hasCurrentPhotoVariants, signPhotoWithCopies } from './photo-variants.j
  * Gated by the `shopProfile` release switch (OFF by default). Returns only
  * public, client-safe fields: client-facing prices (never supplier base prices),
  * the shop's own listing photos plus its cover photo as "Shop front" (never
- * GRIDGO stock/sample pictures), recent reviews with Decision #3's <5-review
- * star hiding, and hours including weekly hours when closed or when next
- * opening is unknown (Decision #4). Home printers stay redacted to barangay,
+ * GRIDGO stock/sample pictures), recent reviews with <5-review star hiding,
+ * and hours including weekly hours when closed or when next opening is
+ * unknown. Home printers stay redacted to barangay,
  * approximate 500 m distance and no shop media.
  */
 
@@ -413,7 +413,7 @@ export function buildShopProfile(source, supplierId, { viewer, location = null, 
   const services = serviceBuckets.map(({ items: _items, sortOrder: _sortOrder, categoryCode: _category, ...service }) => service);
 
   // "Their work": shop's own listing photos + cover photo as "Shop front".
-  // Never include GRIDGO template stockPhotos (Decision #2).
+  // Never include GRIDGO template stockPhotos.
   const seenFileIds = new Set();
   const listingPhotos = [];
   const chipCounts = new Map();
