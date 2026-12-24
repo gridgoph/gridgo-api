@@ -148,16 +148,6 @@ function fail(status, code, message, details = {}) {
   throw error;
 }
 
-export function latestApplicantSnapshot(store, caseId) {
-  const events = (store.approvalCaseEvents || [])
-    .filter((event) => event.approvalCaseId === caseId && event.actorKind === "applicant")
-    .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
-  const snapshot = events.at(-1)?.snapshot || {};
-  const rest = { ...snapshot };
-  delete rest.requestPayloadHash;
-  return rest;
-}
-
 export function businessApplicationProjection(store, approvalCase) {
   const snapshot = currentApplication(store, approvalCase);
   const profile = (store.clientProfiles || []).find((candidate) => candidate.userId === approvalCase.userId);

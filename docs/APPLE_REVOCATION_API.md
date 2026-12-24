@@ -174,4 +174,4 @@ code or a timeout as proof of revocation. Tokens are kept only in request memory
 so there is no automatic retry of an exchanged token after a failure.
 
 Deployment variables and key setup: [Deployment](DEPLOYMENT.md). Forward
-migration `1792539400000` is required. App screen changes are a separate release.
+migration `1792539400000` is required.

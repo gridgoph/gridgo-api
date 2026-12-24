@@ -318,7 +318,7 @@ Auth: supplier membership, including a shop still waiting for accreditation. Suc
   "payoutAccount": {
     "supplierId": "user_supplier",
     "provider": "gcash",
-    "accountName": "Lovis P.",
+    "accountName": "Example Print Shop",
     "accountNumber": "+639171234567",
     "institution": null,
     "qr": {
@@ -344,7 +344,7 @@ Creates the account on the first write (`201`) and updates it afterwards (`200`)
 {
   "expectedVersion": 2,
   "provider": "gcash",
-  "accountName": "Lovis P.",
+  "accountName": "Example Print Shop",
   "accountNumber": "0917 123 4567",
   "institution": null,
   "qrFileId": "file_8c9f61e4b2aa"
@@ -1569,7 +1569,7 @@ GET /orders/:id/delivery-chat
 POST /orders/:id/delivery-chat/messages
 ```
 
-`{ "body": "Gate is the blue one", "attachmentFileIds": ["file_…"] }` — `body` trimmed, up to 1000 characters, and may be empty only when the message carries a photo (`400 invalid_request`). `attachmentFileIds` is optional, up to four of the sender's own ready, unsent `delivery_chat_image` uploads (JPEG, PNG or WebP through `POST /files`); anything else is `400 invalid_chat_image`, and a photo already sent is `409 file_already_attached`. Photos are readable through `GET /files/:id/download-url` by the two parties only while the conversation is, and are deleted with it (see `docs/STORAGE_API.md`). `201 { chat, message }`; `409 delivery_chat_read_only` once delivered; `429 too_many_requests` past 30 messages in 10 minutes; the same `401`/`403`/`404`/`409`/`410` as the read. The other party gets an inbox row and push of type `delivery_message` (`appRole` `client` or `rider`, `orderId` set). Its copy never contains the message, because inbox rows outlive the conversation, and a burst within five minutes rides on the recipient's still-unread notice for the same assigned rider instead of ringing again. Chat push/tap contracts and app follow-ups: [Chat push delivery](REALTIME_EVENTS.md#chat-push-delivery-and-app-follow-up).
+`{ "body": "Gate is the blue one", "attachmentFileIds": ["file_…"] }` — `body` trimmed, up to 1000 characters, and may be empty only when the message carries a photo (`400 invalid_request`). `attachmentFileIds` is optional, up to four of the sender's own ready, unsent `delivery_chat_image` uploads (JPEG, PNG or WebP through `POST /files`); anything else is `400 invalid_chat_image`, and a photo already sent is `409 file_already_attached`. Photos are readable through `GET /files/:id/download-url` by the two parties only while the conversation is, and are deleted with it (see `docs/STORAGE_API.md`). `201 { chat, message }`; `409 delivery_chat_read_only` once delivered; `429 too_many_requests` past 30 messages in 10 minutes; the same `401`/`403`/`404`/`409`/`410` as the read. The other party gets an inbox row and push of type `delivery_message` (`appRole` `client` or `rider`, `orderId` set). Its copy never contains the message, because inbox rows outlive the conversation, and a burst within five minutes rides on the recipient's still-unread notice for the same assigned rider instead of ringing again. Chat push/tap contracts and app requirements: [Chat push delivery](REALTIME_EVENTS.md#chat-push-delivery-and-app-follow-up).
 
 ## Delivery and issue window
 

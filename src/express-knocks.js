@@ -44,9 +44,6 @@ import { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName } f
 export { lastNightStart, nextOpeningFrom, nightAlertsQuiet as nightKnockQuiet } from './shop-availability.js';
 export { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName };
 
-export const KNOCK_STATUSES = Object.freeze(['waiting', 'accepted', 'declined', 'expired', 'withdrawn']);
-/** Night knocks (CEO answer Q5): a shop that turned them off is not knocked from 9 PM Manila until it next opens. */
-export const NIGHT_KNOCKS_FROM_MINUTE = 21 * 60;
 const DAY = 86400000;
 
 export const knockEnabled = settings => releaseSwitch(settings, 'knock').enabled === true;
@@ -221,10 +218,6 @@ export function knockPricing(store, client, cart, lines, supplierId, at) {
     if (error.status) return null;
     throw error;
   }
-}
-
-export function knockListPrice(store, client, cart, lines, supplierId, at) {
-  return knockPricing(store, client, cart, lines, supplierId, at)?.listPriceMinor ?? null;
 }
 
 /** Active owner and staff members (with job alerts on) who receive `express_knock` (CEO Q1 B). */

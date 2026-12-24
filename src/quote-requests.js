@@ -387,9 +387,6 @@ export function expireQuoteRequests(store, { at, id, audit }) {
 
 const CLIENT_PATH = /^\/me\/quote-requests(?:\/([^/]+)(?:\/(accept|cancel))?)?$/;
 const OPS_PATH = /^\/ops\/quote-requests(?:\/([^/]+)(?:\/(replies(?:\/([^/]+))?|publish|validity|cancel))?)?$/;
-export const isQuoteRequestPath = (pathname) => CLIENT_PATH.test(pathname) || OPS_PATH.test(pathname);
-/** GET paths served from the targeted read graph (src/postgres-store.js). */
-export const isQuoteRequestReadPath = (pathname) => /^\/me\/quote-requests(?:\/[^/]+)?$/.test(pathname) || /^\/ops\/quote-requests(?:\/[^/]+)?$/.test(pathname);
 
 function findRequest(store, requestId) {
   const request = (store.quoteRequests || []).find(row => row.id === requestId);

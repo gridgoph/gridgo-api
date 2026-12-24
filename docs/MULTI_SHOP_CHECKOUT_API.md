@@ -143,7 +143,7 @@ basket.totalMinor = sum(group.totalMinor)
 ```
 
 Service-fee rounding is per group. Delivery orders snapshot the current delivery
-split (default 85% rider / 15% GRIDGO) and existing payout plan. No new commission
+split (default 80% rider / 20% GRIDGO) and existing payout plan. No new commission
 tiers, organization discounts, or supplier payout shares are introduced.
 
 ### One hub pickup fee

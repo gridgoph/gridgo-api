@@ -18,12 +18,6 @@ export function availableDispatch(order, store, at = new Date().toISOString()) {
     && !isContainedPickup(order) && !dispatchWorkHeld(store, order));
 }
 
-/** Keep aligned with the rider app's ACTIVE_TRIP_STATES. */
-export function riderHasActiveDelivery(store, userId) {
-  return (store.orders || []).some(order => order.riderId === userId
-    && ["rider_assigned", "picked_up", "out_for_delivery"].includes(order.state));
-}
-
 /** Exclusive reservation visibility; stale handsets cannot read/accept the next rider's offer. */
 export function riderOfferVisible(order, riderId, at = new Date().toISOString()) {
   const offer = order?.dispatchOffer;

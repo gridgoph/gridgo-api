@@ -178,7 +178,7 @@ rider's notice cannot silence the new rider. Historical delivery notices without
 a rider scope do not suppress the first new scoped notice. Chat read receipts
 and notification read state remain separate.
 
-Client/rider follow-ups (and supplier parity for support/pick-up):
+Client/rider requirements (and supplier parity for support/pick-up):
 
 - Create Android channel `gridgo_default` with audible default sound and suitable
   importance before token registration; use the same channel for foreground
