@@ -94,7 +94,7 @@ It makes no Clerk/network calls and ignores future audit times. Accounts without
 that evidence remain unchanged: creation times and ordinary activity cannot
 recover past client, supplier or rider sign-ins. This command never runs at boot.
 
-This preserves the existing Google activation response shape. Follow-up app/dashboard work must remove calls expecting `{token,user}` from API login/signup, use Clerk JWTs directly, and call authenticated `POST /devices` after sign-in to claim a phone.
+This preserves the existing Google activation response shape.
 
 ## First administrator
 
@@ -136,7 +136,7 @@ the development database served by the local API:
 ```bash
 docker compose exec postgres createdb -U gridgo gridgo_test
 DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm run migrate
-DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm test
+TEST_DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm test
 ```
 
 `npm test` writes `[run-tests] started` and `finished` lines to stderr for each
@@ -152,7 +152,7 @@ development Clerk `sk_test_` key. It refuses all other environments before any
 database, identity, or storage call. Production compose has no development seed
 service. See [sample retirement and production verification](docs/DEMO_SHOP_RETIREMENT.md).
 
-Local compose and `npm run seed:dev` seed three approved Davao fixture shops from existing development Clerk users. **Lovis Printshop** remains fixed to `felyciaaa0220@gmail.com`; two other real Clerk email identities receive local-only Davao Quickprint and Matina Creative Hub fixtures. All three publish Flyers plus another listing for matching and same-shop bundling. Production `deploy/docker-compose.yml` still runs `npm run seed` only.
+Local compose and `npm run seed:dev` seed three approved Davao fixture shops mapped to existing development Clerk users. All three publish Flyers plus another listing for matching and same-shop bundling. Production `deploy/docker-compose.yml` still runs `npm run seed` only.
 
 ## Health
 
