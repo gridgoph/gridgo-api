@@ -25,7 +25,7 @@ Custom backend for GRIDGO clients, suppliers, riders, Operations, and Super Admi
 | [Home printers](docs/HOME_PRINTERS_API.md) | Home-printer enrollment, private pins, Starter/Verified levels and online Express rules. |
 | [Refunds and fault](docs/REFUNDS_AND_FAULT_API.md) | Exact cancellation quotes, gathered problem evidence and manual fault decisions. |
 | [Recorded order removal](docs/ORDER_REMOVAL_API.md) | Super Admin test-order cleanup, exact-email confirmation, retained history and financial guards. |
-| [Approval proof](docs/APPROVAL_PROOF_API.md) | Immutable checkout/sample approvals, private signature evidence and PDF downloads. Enforcement defaults off until the companion apps ship. |
+| [Approval proof](docs/APPROVAL_PROOF_API.md) | Immutable checkout/sample approvals, private signature evidence and PDF downloads. Enforcement defaults off. |
 | [Rider map home API](docs/RIDER_MAP_HOME_API.md) | Map-home exclusive offers, Operations countdown and digital receipt signatures. |
 | [Cash on delivery API](docs/CASH_ON_DELIVERY_API.md) | Cash checkout, rider wallets, manual top-ups, custody reconciliation and evidenced remedies. Cash ships off by default; companion app screens are separate releases. |
 | [Acknowledgement receipts](docs/ACKNOWLEDGEMENT_RECEIPTS_API.md) | Pilot door-delivery acknowledgement receipts, automatic AR numbering, rider reads and client PDF downloads. |

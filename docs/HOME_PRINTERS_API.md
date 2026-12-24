@@ -224,7 +224,4 @@ home-kind profiles are conservatively marked offline with unknown barangay,
 requiring new private-pin consent, file agreement and Starter review. Their
 original supplier enrollment still starts the verification window.
 
-API-only validation uses focused tests on an isolated PostgreSQL database;
-full PostgreSQL 17 tests run on CI. There are no new rendered screens or
-phone/desktop screenshots in this API change. Supplier/client/rider/dashboard
-screen releases and production end-to-end verification are follow-up work.
+Supplier and dashboard screens exist in `gridgo-supplier` and `gridgo-web`. Production end-to-end verification remains open.

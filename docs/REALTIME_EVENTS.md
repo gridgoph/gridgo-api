@@ -144,7 +144,7 @@ lifecycle notice without access to call records or signals. Full API/app behavio
 
 `POST /dispatch/:id/milestones` writes `rider_delivery_milestone` inbox rows to the owning client and every current Operations/Super Admin membership. It queues `orders`/`dispatch` invalidation before `save()`; push/SSE delivery occurs after commit. Duplicate milestone submissions retain the original event without another notification. Position uploads remain polled via the [location contract](OPERATIONAL_MODEL_V2_API.md#rider-location), without a push for every GPS fix.
 
-## Chat push delivery and app follow-up
+## Chat push delivery and app requirements
 
 Operations/Super Admin replies to a client, supplier or rider support thread
 create `support_message` for that thread's owning user and `appRole`. The message,
@@ -178,7 +178,7 @@ rider's notice cannot silence the new rider. Historical delivery notices without
 a rider scope do not suppress the first new scoped notice. Chat read receipts
 and notification read state remain separate.
 
-Client/rider follow-ups (and supplier parity for support/pick-up):
+Client/rider requirements (and supplier parity for support/pick-up):
 
 - Create Android channel `gridgo_default` with audible default sound and suitable
   importance before token registration; use the same channel for foreground

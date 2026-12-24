@@ -633,13 +633,13 @@ and readiness still require confirmed payment. Legacy accepted orders without a
 retains the existing voucher settlement and requires no cash submission window.
 This changes no payout shares or releases.
 
-Client follow-up call sequence: upload/read Preview files; `POST /express/shops`;
+Client call sequence: upload/read Preview files; `POST /express/shops`;
 `POST /express/drafts` (manual or Just print it); existing cart quote/voucher
 calls if needed; `POST /me/carts/:cartId/checkout` with its confirmation; observe
 `GET /orders/:id`/realtime for acceptance, `payBy`, moves or `repickRequired`;
 submit initial payment only after acceptance for A3/plans. Standard documents
 retain checkout payment. Supplier calls remain `/orders/:id/express/accept` and
-`/decline`. The client app screen is a separate release; no UI ships here.
+`/decline`.
 Enable the new screen after every API process runs this version, so older
 processes cannot apply the earlier A3 reassignment/payment-window behavior.
 
