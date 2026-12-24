@@ -17,7 +17,7 @@ GRIDGO uses the API as the **control plane** and MinIO as the **download data pl
 3. `POST /files/:fileId/attach` separately binds a ready file to a domain record. It rechecks lifecycle state, uploader, purpose, detected media type, target ownership/state, metadata integrity, and MinIO object existence and byte size.
 4. `GET /files/:fileId/download-url` authorizes the caller from current domain relationships, checks the object, and returns a short-lived presigned GET. MinIO serves the bytes.
 
-Presigned GETs avoid routing large artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
+Presigned GETs avoid routing large artwork back through the single Node process. Real artwork reaches 50–200 MiB and whole-file buffering exhausts mobile memory, which is why uploads stream to a temporary spool and downloads use presigned GETs. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
 
 The prior NestJS API's broader shape—upload, presigned URL, inspect, get, delete, and my-uploads—was evaluated. This contract adopts upload, metadata get, presigned GET, and safe delete. The opt-in client library is `GET /me/files` below; it lists only files explicitly saved by the client. Binary inspection remains deferred.
 
