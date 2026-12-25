@@ -254,8 +254,9 @@ test('invites go out once in the early evening with one reminder at most, and a 
 });
 
 test('a term end expires members and stops the perk; renewing is an officer action each year', { skip }, async t => {
-  const { db, api } = await setup(t, store => {
-    setPerk(store, null, PERK, AT);
+  const { db, api } = await setup(t, store => setPerk(store, null, PERK, AT));
+  // Added once the API is up, so its start-up sweep has not seen these members.
+  await mutate(db, store => {
     const past = { term: '2024-25', termEndsAt: '2025-05-31T16:00:00.000Z', data: { terms: [{ term: '2024-25', approvedAt: '2024-08-01T00:00:00.000Z', approvedBy: 'org' }] } };
     addMember(store, 'member', { at: NOW(), ...past });
     addMember(store, 'second', { at: NOW(), ...past });
@@ -761,7 +762,9 @@ test('a fixed term keeps voucher stacking until renewal, then only the monthly p
   const uses = await rows(db, 'member_perk_uses');
   const invoice = async () => (await db.query('SELECT snapshot FROM order_invoices WHERE order_id = $1', [order.id])).rows[0].snapshot;
   const originalInvoice = await invoice();
-  const next = await apiForTest(t, domainClockEnv(after));
+  // Runs beside the term-end sweep on purpose: that sweep raises the member's version
+  // after the list already showed it expired, so a renewal can be refused as stale.
+  const next = await apiForTest(t, domainClockEnv(after), { startupWork: false });
   const base = '/me/organization/members';
   const [expired] = (await ok(next, 'org', 'GET', base + '?status=expired')).members;
   const { member } = await ok(next, 'org', 'POST', base + '/' + expired.id + '/renew', { expectedVersion: expired.version });

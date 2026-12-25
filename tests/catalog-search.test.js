@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -213,7 +214,7 @@ async function startApi() {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
       const response = await fetch(`${api}/health`);
-      if (response.ok) return { api, child, output: () => output };
+      if (response.ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }

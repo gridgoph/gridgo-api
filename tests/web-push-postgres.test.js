@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -190,6 +191,7 @@ test('HTTP Web Push requires Clerk supplier membership, keeps credentials privat
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.ok(ready, output);
+    await afterStartup({ child, output: () => output });
     const call = async (pathname, subject, body) => {
       const response = await fetch(origin + pathname, { method: body ? 'POST' : 'GET', headers: {
         ...(subject ? { Authorization: `Bearer ${token(subject)}` } : {}),

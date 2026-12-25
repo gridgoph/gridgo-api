@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { seedReferenceData } from '../src/seed.js';
@@ -160,6 +161,7 @@ test('PostgreSQL HTTP: roles, signed anonymous public read, version race, audit,
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.ok(ready, logs);
+    await afterStartup({ child, output: () => logs });
     async function request(path, method = 'GET', role, body) {
       const res = await fetch(`${base}${path}`, { method, headers: { 'Content-Type': 'application/json',
         ...(role ? { Authorization: `Bearer ${token(role)}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });

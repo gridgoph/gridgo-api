@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
 import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import os from "node:os";
@@ -74,7 +75,7 @@ async function startApi(extraEnv = {}) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
       const response = await fetch(`${api}/health`);
-      if (response.ok) return { api, child, output: () => output };
+      if (response.ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -1134,12 +1135,8 @@ test("sign-up endpoints retain Super Admin gates except rider review access", { 
   await addApprovalDecisionFixtures(database);
   const instance = await startApi();
   try {
-    // Settle the independently audited lifecycle tick before checking refused writes:
-    // its last write here is the shop-money sweep, one transaction with its audit rows.
+    // Settle the independently audited lifecycle tick before checking refused writes.
     await request(instance.api, '/settings', { subject: 'clerk_super' });
-    const swept = async () => (await database.query("SELECT 1 FROM audit_log WHERE action = 'shop_money.entitlement'")).rowCount > 0;
-    for (let n = 0; n < 400 && !await swept(); n++) await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.ok(await swept(), 'boot shop-money sweep did not write the entitlement');
     const before = await loadStore(database);
     for (const subject of ["clerk_ops", "clerk_client", "clerk_supplier", "clerk_rider"]) {
       const routes = [

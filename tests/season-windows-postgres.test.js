@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createDatabase } from '../src/database.js';
 import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { applySeasonNotices } from '../src/season-windows.js';
@@ -56,6 +57,7 @@ test('HTTP season roles and CRUD persist; locked concurrent sweeps enqueue once 
       try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
       await new Promise(r => setTimeout(r, 25));
     }
+    await afterStartup({ child, output: () => logs });
     async function request(path, method = 'GET', role, body) {
       const response = await fetch(`${base}${path}`, { method, headers: { ...(role ? { Authorization: `Bearer ${jwt(`${prefix}_${role}`)}` } : {}), 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       return { status: response.status, body: await response.json() };

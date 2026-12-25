@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { spawn } from 'node:child_process';
 import { createDatabase } from '../src/database.js';
 import { emptyStore, loadStore, saveStore } from '../src/postgres-store.js';
@@ -401,6 +402,7 @@ async function apiForTest(t, { bytes, storageControl = {} } = {}) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(healthy, output);
+  await afterStartup({ child, output: () => output });
   const api = async (key, method, path, body, opts = {}) => {
     const res = await fetch(`${origin}${path}`, { method,
       headers: { ...(key ? { Authorization: `Bearer ${token(key, opts.claims)}` } : {}),

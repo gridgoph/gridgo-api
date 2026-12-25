@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { createDatabase } from '../src/database.js';
 import { seedLegalDocuments, validateEnrollmentConsent, recordEnrollmentConsent, recordArtworkConsent, loadLegalPenaltyGate } from '../src/legal.js';
 import { publicOrderFor } from '../src/operational-model.js';
@@ -41,6 +42,7 @@ test('legal HTTP, immutable evidence, enrollment, artwork and privacy contracts'
       try {if ((await fetch(`${base}/health`)).ok) break;} catch {}
       await new Promise(r=>setTimeout(r,25));
     }
+    await afterStartup({child,output:()=>logs});
     async function call(path,method='GET',role,body) {
       const res=await fetch(base+path,{method,headers:{'Content-Type':'application/json',...(role?{Authorization:`Bearer ${jwt(user(role).id)}`}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const text=await res.text();

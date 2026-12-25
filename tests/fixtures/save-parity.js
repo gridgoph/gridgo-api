@@ -89,7 +89,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       ${failSql ? `if(url.endsWith('/src/database.js')) source=source.replace('async function query(text, values) {', ${JSON.stringify(injected)});` : ''}
       return { ...result, source };
     } });`;
-  const api = await apiForTest(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid', ...env }, { onOutput, storageHandler });
+  const api = await apiForTest(t, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid', ...env }, { onOutput, storageHandler, startupWork: false });
   return (who, method, pathname, body, opts = {}) => api(who, method, pathname, body, { ...opts,
     claims: { iat: (timing ? Date.now()/1000 : clockAt/1000)-5, nbf: (timing ? Date.now()/1000 : clockAt/1000)-5, exp: (timing ? Date.now()/1000 : clockAt/1000)+3600, ...opts.claims } });
 }
