@@ -13,6 +13,7 @@ const GUARD = fileURLToPath(new URL('./assert-test-database.mjs', import.meta.ur
  * against the source database, after every lane has finished.
  */
 export const ALONE = {
+  'tests/account-deletion.test.js': 'gives the API 1.5 seconds to answer while the sign-in provider stalls, which needs the machine to itself',
   'tests/audit-postgres.test.js': 'creates and drops a database role, which belongs to the whole server',
   'tests/complete-store-cache-postgres.test.js': 'expects no other transaction on the server: the cache compares pg_current_snapshot(), which counts them all',
   'tests/express-docs-head-start-postgres.test.js': 'expects the upload folder .tmp/uploads to hold only its own files',

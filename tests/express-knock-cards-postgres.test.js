@@ -59,6 +59,8 @@ async function setup(t, { enabled = true, clock = MON_19, mutate = () => {} } = 
   profile('missed').availability.missedJobPause = { active: true, at: AT };
   profile('hidden').mapVisibility = { clients: false, shops: true, riders: true, version: 2 };
   store.shopMoneyEvents = [{ id: 'fees_due', key: 'fees_due', kind: 'pay_request', supplierId: 'fees', at: AT, data: { amountMinor: 100, deadlineAt: AT } }];
+  // The debt behind that request; the shop-money sweep closes a request without one.
+  store.supplierVerificationLedger = [{ id: 'fees_debt', supplierId: 'fees', payoutKey: 'recovery:fees', kind: 'recovery_due', amountMinor: 100, at: AT, data: {} }];
   for (const owner of ['client', 'other']) store.files.push({ fileId: `art_${owner}`, ownerId: owner, purpose: 'artwork', state: 'ready',
     objectKey: `${owner}/thesis.pdf`, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
     originalFilename: 'thesis.pdf', size: 100, createdAt: AT, detected: { pageCount: 12 }, artworkCheck: { status: 'passed' }, references: [] });

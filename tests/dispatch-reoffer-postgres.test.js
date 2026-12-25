@@ -25,7 +25,7 @@ function age(order, seconds) {
 }
 /** End the current offer now, without moving anything else. */
 const expireNow = order => { order.dispatchOffer.expiresAt = new Date(Date.now() - 1000).toISOString(); };
-async function setup(t, { riders = [], mutate = () => {}, env = {} } = {}) {
+async function setup(t, { riders = [], mutate = () => {}, beforeApi = () => {}, env = {} } = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -36,6 +36,7 @@ async function setup(t, { riders = [], mutate = () => {}, env = {} } = {}) {
   store.orders[0].state = 'ready_for_dispatch';
   mutate(store);
   await db.transaction(() => saveStore(db, store));
+  await beforeApi(db);
   const edit = fn => db.transaction(async () => { const s = await loadStore(db); fn(s); await saveStore(db, s); });
   return { db, api: await apiForTest(t, env), edit };
 }
@@ -447,10 +448,10 @@ test('an order exhausted before this build: no burst at boot, no second staff al
     for (const userId of ['ops', 'admin']) s.notifications.push({ id: `ntf_old_${userId}`, userId,
       appRole: userId === 'ops' ? 'ops_admin' : 'super_admin', type: 'dispatch_offer_exhausted', orderId: 'order',
       title: 'No rider accepted this delivery', body: 'old', at, read: false });
-  } });
+  // The API's first save marks the order as noticed, so this is checked before it starts.
+  }, beforeApi: async db => assert.equal((await db.query(LEGACY_EXHAUSTED_SQL)).rowCount, 1) });
   const { api, db } = ctx;
   const exhaustedRows = async () => (await loadStore(db)).notifications.filter(n => n.type === 'dispatch_offer_exhausted').length;
-  assert.equal((await db.query(LEGACY_EXHAUSTED_SQL)).rowCount, 1);
   await sleep(2500);
   // Booted and swept: still exhausted, nothing offered, nothing new for staff.
   assert.equal((await loadStore(db)).orders[0].dispatchOffer.status, 'exhausted');
