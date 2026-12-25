@@ -68,9 +68,10 @@ jobs:
       - run: npm ci
       - run: npm run migrate
       - run: npm run seed
-      # Successful runs take 34-68 minutes. GitHub stops a stuck run at the
-      # step limit; a "[run-tests] started" line without a matching "finished"
-      # line names a file that hung.
+      # Runs with four lanes take 40-60 minutes, depending on the machine
+      # GitHub gives. GitHub stops a stuck run at the step limit; a
+      # "[run-tests] started" line without a matching "finished" line names a
+      # file that hung.
       - name: Run npm test in lanes
         run: npm test -- "--lanes=$TEST_LANES"
         env:

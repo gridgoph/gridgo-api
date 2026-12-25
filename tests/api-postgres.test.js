@@ -1134,8 +1134,12 @@ test("sign-up endpoints retain Super Admin gates except rider review access", { 
   await addApprovalDecisionFixtures(database);
   const instance = await startApi();
   try {
-    // Settle the independently audited lifecycle tick before checking refused writes.
+    // Settle the independently audited lifecycle tick before checking refused writes:
+    // its last write here is the shop-money sweep, one transaction with its audit rows.
     await request(instance.api, '/settings', { subject: 'clerk_super' });
+    const swept = async () => (await database.query("SELECT 1 FROM audit_log WHERE action = 'shop_money.entitlement'")).rowCount > 0;
+    for (let n = 0; n < 400 && !await swept(); n++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(await swept(), 'boot shop-money sweep did not write the entitlement');
     const before = await loadStore(database);
     for (const subject of ["clerk_ops", "clerk_client", "clerk_supplier", "clerk_rider"]) {
       const routes = [
