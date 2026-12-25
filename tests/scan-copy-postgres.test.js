@@ -507,16 +507,18 @@ test('delivery returns original in same package and enforces originalReturned at
     }];
   });
 
+  // The API takes today or a later date by the real clock.
+  const scheduledDate = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
   const o = ok(await api('client', 'POST', '/scan-copy/orders', {
     supplierId: 'supplier', originalSize: 'a1', sheets: 2, copies: 1, printPaper: 'a1',
     fulfillmentMode: 'delivery',
     location: { lat: 7.064, lng: 125.607 },
     dropoff: { lat: 7.070, lng: 125.610, label: 'Client Office, Davao City' },
-    scheduledDate: '2026-12-25',
+    scheduledDate,
     payment: { method: 'qr_manual', reference: 'GCASH-DEL-1', proofFileId: 'file_pay_1' },
   }), 201).order;
   assert.equal(o.scanCopy.timingMode, 'scheduled');
-  assert.equal(o.scanCopy.scheduledDate, '2026-12-25');
+  assert.equal(o.scanCopy.scheduledDate, scheduledDate);
   assert.equal(o.scanCopy.returnInSamePackage, true);
 
   const conf = ok(await api('ops', 'POST', `/orders/${o.id}/payments/initial/confirm`, {})).order;

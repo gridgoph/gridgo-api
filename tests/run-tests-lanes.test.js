@@ -61,11 +61,11 @@ test('every file kept out of the lanes exists and says why', () => {
   for (const [file, reason] of Object.entries(ALONE)) assert.ok(existsSync(file) && reason.length > 20, file);
 });
 
-test('lanes run at once in their own clones, lone files run afterwards, and the totals cover every file', { skip }, async t => {
+test('lanes run at once in their own clones, every file gets a fresh one, lone files run afterwards, and the totals cover every file', { skip }, async t => {
   // "one" and "two" finish only if they run at the same time.
-  const record = `const rows = async () => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); await c.connect();
-    try { return (await c.query('SELECT current_database() AS db, (SELECT count(*)::int FROM marker) AS n')).rows[0]; } finally { await c.end(); } };
-    const save = async file => { const row = await rows(); assert.equal(row.n, 1); assert.equal(process.env.TEST_DATABASE_URL, process.env.DATABASE_URL);
+  const record = `const rows = async change => { const c = new pg.Client({ connectionString: process.env.DATABASE_URL }); await c.connect();
+    try { const { rows: [row] } = await c.query('SELECT current_database() AS db, (SELECT count(*)::int FROM marker) AS n'); await c.query(change); return row; } finally { await c.end(); } };
+    const save = async file => { const row = await rows('INSERT INTO marker VALUES (2)'); assert.equal(row.n, 1); assert.equal(process.env.TEST_DATABASE_URL, process.env.DATABASE_URL);
       fs.writeFileSync(dir + '/' + file + '.json', JSON.stringify({ db: row.db, lane: process.env.TEST_LANE })); };\n`;
   const meet = (own, other) => `${record}test('meets ${other}', async () => { fs.writeFileSync(dir + '/${own}.here', ''); await until(() => fs.existsSync(dir + '/${other}.here')); await save('${own}'); });`;
   const { name, url, dir, paths } = await setup(t, {

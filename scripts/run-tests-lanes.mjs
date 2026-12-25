@@ -14,6 +14,7 @@ const GUARD = fileURLToPath(new URL('./assert-test-database.mjs', import.meta.ur
  */
 export const ALONE = {
   'tests/audit-postgres.test.js': 'creates and drops a database role, which belongs to the whole server',
+  'tests/complete-store-cache-postgres.test.js': 'expects no other transaction on the server: the cache compares pg_current_snapshot(), which counts them all',
   'tests/express-docs-head-start-postgres.test.js': 'expects the upload folder .tmp/uploads to hold only its own files',
   'tests/run-tests-lanes.test.js': 'creates and drops databases on the server',
   'tests/upload-size-http.test.js': 'counts the files in the upload folder .tmp/uploads',
@@ -38,8 +39,9 @@ async function withServer(url, work) {
 }
 
 /**
- * Runs each file in its own `node --test`, `lanes` at a time. Every lane has a
- * clone of the migrated database in DATABASE_URL, so files never share one.
+ * Runs each file in its own `node --test`, `lanes` at a time. Every lane has its
+ * own database in DATABASE_URL, cloned again from the migrated one before each
+ * file, so a result never depends on which files the lane ran before.
  * Returns the exit code, or the signal that stopped the run.
  */
 export async function runInLanes({ files, nodeArgs, lanes, databaseUrl = process.env.DATABASE_URL, alone = ALONE }) {
@@ -97,18 +99,25 @@ export async function runInLanes({ files, nodeArgs, lanes, databaseUrl = process
       const run = randomBytes(4).toString('hex');
       await withServer(databaseUrl, async client => {
         const { rows: [{ name: source }] } = await client.query('SELECT current_database() AS name');
-        for (let lane = 1; lane <= Math.min(lanes, queue.length) && !stopped; lane++) {
+        for (let lane = 1; lane <= Math.min(lanes, queue.length); lane++) {
           const url = new URL(databaseUrl), name = `gridgo_test_lane${lane}_${run}`;
           url.pathname = `/${name}`;
           await assertTestDatabase(url.href);
-          await client.query(`CREATE DATABASE ${name} TEMPLATE ${pg.escapeIdentifier(source)}`);
           clones.push({ name, url: url.href });
         }
+        note(`${queue.length} files in ${clones.length} lanes, then ${last.length} alone`);
+        // One connection makes every clone: a second one to the source would block them.
+        const ended = await Promise.allSettled(clones.map(async ({ name, url }, index) => {
+          while (queue.length && !stopped) {
+            const file = queue.shift();
+            await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+            await client.query(`CREATE DATABASE ${name} TEMPLATE ${pg.escapeIdentifier(source)}`);
+            if (!stopped) await runFile(file, index + 1, url);
+          }
+        }));
+        const broken = ended.find(lane => lane.status === 'rejected');
+        if (broken) throw broken.reason;
       });
-      note(`${queue.length} files in ${clones.length} lanes, then ${last.length} alone`);
-      await Promise.all(clones.map(async ({ url }, index) => {
-        while (queue.length && !stopped) await runFile(queue.shift(), index + 1, url);
-      }));
     }
     for (const file of last) if (!stopped) await runFile(file, 'alone', databaseUrl);
   } finally {

@@ -40,6 +40,9 @@ export async function setupSaveParity(db) {
 export async function saveParityApi(t, full, { failSql = null, upkeep = false, timing = false, clockAt = SAVE_AT, onOutput, sourceRef = null, storageHandler, disableColour = false, traceLoads = false, legacyRouteScope = false, traceInvalidates = false, timer = null, previewRender = null, env = {} } = {}) {
   if (timer && !['sweepCalls', 'sweepDispatchOffers', 'sweepExpressAcceptFirst', 'sweepSaveUpkeep'].includes(timer)) throw new Error('Unsupported test timer');
   const injected = `async function query(text, values) { if (text.includes(${JSON.stringify(failSql)})) throw new Error("injected_sql_failure");`;
+  // The frozen clock and random bytes below give two servers the same upload file
+  // names, so a server in a test lane gets an upload folder of its own.
+  const lane = /^\d+$/.test(process.env.TEST_LANE || '') ? process.env.TEST_LANE : null;
   const hook = `
     import { registerHooks, syncBuiltinESMExports } from 'node:module';
     import crypto from 'node:crypto';
@@ -60,6 +63,7 @@ export async function saveParityApi(t, full, { failSql = null, upkeep = false, t
       const result=${sourceRef ? `path.startsWith('src/') && path.endsWith('.js') ? {format:'module',source:execFileSync('git',['show',${JSON.stringify(sourceRef)}+':'+path],{encoding:'utf8'}),shortCircuit:true} :` : ''} next(url,context); let source=String(result.source);
       if(url.endsWith('/src/server.js')) {
         source=source.replace('function kickPushDrain() {','function kickPushDrain() { return;');
+        ${lane ? `source=source.replace('".tmp", "uploads"', '".tmp", "uploads-lane-${lane}"');` : ''}
         ${full ? `source=source.replace('const clientSave = database.inWriteTransaction() && isClientSavePath(req.method, pathname);', 'const clientSave = false;');` : ''}
         ${full ? `source=source.replace('await loadOrderMutationStore(database, req.gridgoVerifiedClaims.claims.sub, pathname, await readBody(req))', 'await load()');` : ''}
         ${full ? `source=source.replace("let hotRead = req.method === 'GET' && isHotReadPath(pathname);", "let hotRead = req.method === 'GET' && !isDispatchLocationRead(pathname) && isHotReadPath(pathname);");` : ''}

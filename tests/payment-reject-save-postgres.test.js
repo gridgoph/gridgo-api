@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createDatabase } from '../src/database.js';
 import { saveStore } from '../src/postgres-store.js';
 import { createPayoutMilestones } from '../src/operational-model.js';
@@ -63,6 +64,10 @@ test('rejecting a payment writes, notifies and answers exactly what the original
   const run = async (t, original) => {
     await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
     await db.transaction(() => saveStore(db, seeded()));
+    // The API records a new sign-in in the background, so the row could land
+    // before or after the snapshot. This session is already recorded.
+    await db.query("INSERT INTO user_sign_in_sessions (user_id, session_hash, authenticated_at) VALUES ('ops', $1, $2)",
+      [createHash('sha256').update('session_ops').digest('hex'), AT]);
     const api = await apiForTest(t, { ...hook, ...(original ? { GRIDGO_TEST_ORIGINAL_SAVE: '1' } : {}) });
     const claims = { iat: Math.floor(Date.parse(NOW) / 1000) - 5, nbf: Math.floor(Date.parse(NOW) / 1000) - 5, exp: Math.floor(Date.parse(NOW) / 1000) + 300 };
     // Boot upkeep commits first, under the same domain lock, in both runs. Its

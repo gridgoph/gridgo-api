@@ -130,7 +130,7 @@ TEST_DATABASE_URL=postgresql://gridgo:gridgo_dev@127.0.0.1:55439/gridgo_test npm
 `npm test` writes `[run-tests] started` and `finished` lines to stderr for each
 test file and lists the five slowest files at the end. If a run hangs, a
 `started` line without a `finished` line names the file. Files run one at a
-time. `npm test -- --lanes=N` runs N at once, each lane in its own clone of the
+time. `npm test -- --lanes=N` runs N at once, each file in a fresh clone of the
 test database, then the files listed in `scripts/run-tests-lanes.mjs` alone. A
 file that reports no test event for `TEST_FILE_IDLE_MINUTES` (default 15) gets
 a warning line; nothing is stopped or killed, so CI's step timeout ends a stuck
