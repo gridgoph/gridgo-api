@@ -54,7 +54,17 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+      # A pull request that changes only documentation leaves out the test suite;
+      # the log says so. Every other run skips this step and tests everything.
+      - name: Check whether only documentation changed
+        id: scope
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        continue-on-error: true
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-scope.mjs
       - name: Install PDF preview and colour analysis tools
+        if: steps.scope.outputs.docs_only != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils fontconfig fonts-urw-base35 fonts-dejavu-core util-linux imagemagick zbar-tools tesseract-ocr tesseract-ocr-eng
       - run: npm ci
       - run: npm run migrate
@@ -64,6 +74,7 @@ jobs:
       # matching "finished" line names the file that hung.
       - run: npm test -- --maxWorkers=2
         timeout-minutes: 120
+        if: steps.scope.outputs.docs_only != 'true'
       # Production dependencies, high/critical gate. Only the two approved IDs
       # in audit-check.js are exempt through 2026-11-14 UTC; see issue #330.
       - run: node scripts/audit-check.js
