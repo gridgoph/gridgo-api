@@ -2,9 +2,10 @@ name: Build and deploy API
 
 on:
   push:
-    branches: [main, "fm/**"]
+    branches: [main]
   pull_request:
-    branches: [main, dev]
+    # "fm/**" is for a pull request stacked on another branch.
+    branches: [main, dev, "fm/**"]
   workflow_dispatch:
 
 env:
