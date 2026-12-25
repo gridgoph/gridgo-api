@@ -265,7 +265,8 @@ async function noDomainLockWanted(ms, during) {
     const end = Date.now() + ms;
     const watching = (async () => {
       while (Date.now() < end) {
-        waits += (await client.query(`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)).rows[0].n;
+        waits += (await client.query(`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)).rows[0].n;
         await sleep(50);
       }
     })();

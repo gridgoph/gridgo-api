@@ -2,7 +2,7 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -126,17 +126,6 @@ function token(subject, claims = {}) {
   })).toString("base64url");
   const input = `${header}.${payload}`;
   return `${input}.${crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
-}
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
-    });
-  });
 }
 
 async function startApi(extraEnv = {}) {

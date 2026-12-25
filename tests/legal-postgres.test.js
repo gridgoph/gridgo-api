@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import net from 'node:net';
+import { freePort } from './helpers/free-port.mjs';
 import { createDatabase } from '../src/database.js';
 import { seedLegalDocuments, validateEnrollmentConsent, recordEnrollmentConsent, recordArtworkConsent, loadLegalPenaltyGate } from '../src/legal.js';
 import { publicOrderFor } from '../src/operational-model.js';
@@ -32,8 +32,7 @@ test('legal HTTP, immutable evidence, enrollment, artwork and privacy contracts'
         VALUES($1,$1,$2,'Legal fixture',$3,CASE WHEN $3='client' THEN 'individual' ELSE NULL END,CASE WHEN $3 IN ('supplier','rider') THEN 'approved' ELSE NULL END,now(),0,'{}')`,[p.id,`${p.id}@test.invalid`,p.role === 'staff' ? 'client' : p.role]);
       await database.query('INSERT INTO user_role_memberships(user_id,role,created_at) VALUES($1,$2,now())',[p.id,p.role]);
     }
-    const reservation = net.createServer(); reservation.listen(0,'127.0.0.1'); await once(reservation,'listening');
-    const port = reservation.address().port; await new Promise(r=>reservation.close(r));
+    const port = await freePort();
     child = spawn(process.execPath,['src/server.js'],{env:{...process.env,DATABASE_URL,HOST:'127.0.0.1',PORT:String(port),CLERK_SECRET_KEY:'test-only-placeholder',CLERK_ISSUER:issuer,CLERK_AUTHORIZED_PARTIES:party,CLERK_JWT_KEY:publicKey.export({type:'spki',format:'pem'}),GRIDGO_FCM_SERVICE_ACCOUNT_FILE:'',GRIDGO_APNS_KEY_FILE:'',NOTIFICATION_HEARTBEAT_MS:'50'},stdio:['ignore','pipe','pipe']});
     let logs=''; child.stdout.on('data',d=>logs+=d); child.stderr.on('data',d=>logs+=d);
     const base=`http://127.0.0.1:${port}`;

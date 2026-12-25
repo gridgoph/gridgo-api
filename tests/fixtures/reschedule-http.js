@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import net from 'node:net';
+import { freePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { id } from './reschedule.js';
@@ -15,13 +15,6 @@ function token(key, extra = {}) {
     iat: seconds - 5, nbf: seconds - 5, exp: seconds + 300, ...extra })).toString('base64url');
   const input = `${head}.${payload}`;
   return `${input}.${crypto.sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
-}
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 // Freeze domain dates in the child without changing JWT expiry or network timers.
 export function domainClockEnv(at) {

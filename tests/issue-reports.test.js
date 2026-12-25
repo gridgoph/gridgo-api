@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -758,17 +758,6 @@ test("the list pages with before=<last id shown>, never repeating or skipping a 
 });
 
 const ISSUER = "https://casual-crab-9.clerk.accounts.dev";
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
 
 async function startApi(extraEnv) {
   const port = await freePort();

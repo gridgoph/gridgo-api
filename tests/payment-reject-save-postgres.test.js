@@ -72,7 +72,7 @@ test('rejecting a payment writes, notifies and answers exactly what the original
     const swept = async () => (await db.query("SELECT 1 FROM shop_money_ledger WHERE kind = 'entitlement' AND order_id = 'pay'")).rowCount > 0;
     for (let n = 0; n < 400 && !await swept(); n++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(await swept(), 'boot shop-money sweep did not write the entitlement');
-    for (let n = 0; n < 400 && (await db.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory'")).rowCount; n++) await new Promise(resolve => setTimeout(resolve, 25));
+    for (let n = 0; n < 400 && (await db.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")).rowCount; n++) await new Promise(resolve => setTimeout(resolve, 25));
     const response = await api('ops', 'POST', '/orders/pay/payments/initial/reject', { reason: 'The transfer could not be matched to this order.' },
       { headers: { 'x-gridgo-role': 'ops_admin' }, claims });
     assert.equal(response.status, 200, JSON.stringify(response.body));

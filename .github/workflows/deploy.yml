@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      lanes:
+        description: Test files run at once (1 runs them one at a time)
+        default: "4"
 
 env:
   API_URL: https://gridgo-api.talasora.com
@@ -31,9 +35,15 @@ jobs:
           POSTGRES_DB: gridgo_test
           POSTGRES_USER: gridgo
           POSTGRES_PASSWORD: ci-postgres-only
+          # Test data only: kept in memory, with crash safety off. Every test
+          # lane has its own API processes and pools, hence the connections.
+          POSTGRES_INITDB_ARGS: >-
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+            -c max_connections=300
         ports:
           - 5432:5432
         options: >-
+          --tmpfs /var/lib/postgresql/data
           --health-cmd "pg_isready -U gridgo -d gridgo_test"
           --health-interval 2s
           --health-timeout 3s
@@ -59,9 +69,12 @@ jobs:
       - run: npm run migrate
       - run: npm run seed
       # Successful runs take 34-68 minutes. GitHub stops a stuck run at the
-      # step limit; the log's last "[run-tests] started" line without a
-      # matching "finished" line names the file that hung.
-      - run: npm test -- --maxWorkers=2
+      # step limit; a "[run-tests] started" line without a matching "finished"
+      # line names a file that hung.
+      - name: Run npm test in lanes
+        run: npm test -- "--lanes=$TEST_LANES"
+        env:
+          TEST_LANES: ${{ inputs.lanes || '4' }}
         timeout-minutes: 120
       # Production dependencies, high/critical gate. Only the two approved IDs
       # in audit-check.js are exempt through 2026-11-14 UTC; see issue #330.

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import https from 'node:https';
-import net from 'node:net';
+import { freePort } from './helpers/free-port.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -171,10 +171,7 @@ test('HTTP Web Push requires Clerk supplier membership, keeps credentials privat
   };
   let child;
   try {
-    const probe = net.createServer();
-    probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
-    const port = probe.address().port;
-    await new Promise(resolve => probe.close(resolve));
+    const port = await freePort();
     child = spawn(process.execPath, ['src/server.js'], { env: {
       ...process.env, NODE_ENV: 'test', DATABASE_URL: databaseUrl,
       CLERK_SECRET_KEY: 'test-only-placeholder', CLERK_ISSUER: issuer,
