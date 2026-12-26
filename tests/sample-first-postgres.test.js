@@ -7,7 +7,8 @@ import { alwaysOpenOperatingHours } from "./helpers/operating-hours.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -37,17 +38,6 @@ function token(subject) {
   return `${input}.${crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
 }
 
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
-    });
-  });
-}
-
 async function startApi() {
   const port = await freePort();
   const api = `http://127.0.0.1:${port}`;
@@ -67,7 +57,7 @@ async function startApi() {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
-      if ((await fetch(`${api}/health`)).ok) return { api, child, output: () => output };
+      if ((await fetch(`${api}/health`)).ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }

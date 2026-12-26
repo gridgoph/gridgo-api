@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createDatabase } from '../src/database.js';
+import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { enqueueNotificationPushes } from '../src/push-outbox.js';
 import { applySeasonNotices } from '../src/season-windows.js';
@@ -41,12 +43,7 @@ test('HTTP season roles and CRUD persist; locked concurrent sweeps enqueue once 
       store.deviceTokens.push({ id: `${prefix}_device`, userId: users[0].id, token: `${prefix}_token`, appRole: 'client', platform: 'android', createdAt: AT, updatedAt: AT });
       await saveStore(db, store);
     });
-    const { createServer } = await import('node:net');
-    const reservation = createServer();
-    reservation.listen(0, '127.0.0.1');
-    await once(reservation, 'listening');
-    const port = reservation.address().port;
-    await new Promise(r => reservation.close(r));
+    const port = await freePort();
     child = spawn(process.execPath, ['src/server.js'], {
       env: { ...process.env, DATABASE_URL, HOST: '127.0.0.1', PORT: String(port), CLERK_SECRET_KEY: 'test-only-placeholder', CLERK_ISSUER: ISSUER, CLERK_AUTHORIZED_PARTIES: PARTY, CLERK_JWT_KEY: publicKey.export({ type: 'spki', format: 'pem' }), GRIDGO_FCM_SERVICE_ACCOUNT_FILE: '', GRIDGO_APNS_KEY_FILE: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -60,6 +57,7 @@ test('HTTP season roles and CRUD persist; locked concurrent sweeps enqueue once 
       try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
       await new Promise(r => setTimeout(r, 25));
     }
+    await afterStartup({ child, output: () => logs });
     async function request(path, method = 'GET', role, body) {
       const response = await fetch(`${base}${path}`, { method, headers: { ...(role ? { Authorization: `Bearer ${jwt(`${prefix}_${role}`)}` } : {}), 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
       return { status: response.status, body: await response.json() };

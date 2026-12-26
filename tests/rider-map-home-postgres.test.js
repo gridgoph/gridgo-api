@@ -7,7 +7,7 @@ import { fixture, AT } from './fixtures/reschedule.js';
 import { apiForTest } from './fixtures/reschedule-http.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const ok = (r, status = 200) => { assert.equal(r.status, status, JSON.stringify(r.body)); return r.body; };
-async function setup(t, mutate = () => {}, env = {}) {
+async function setup(t, mutate = () => {}, env = {}, options = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
@@ -19,7 +19,7 @@ async function setup(t, mutate = () => {}, env = {}) {
   mutate(store);
   await db.transaction(() => saveStore(db, store));
   const edit = fn => db.transaction(async () => { const s = await loadStore(db); fn(s); await saveStore(db, s); });
-  return { db, api: await apiForTest(t, env), edit };
+  return { db, api: await apiForTest(t, env, options), edit };
 }
 test('Operations countdown-only settings handshake, validation and immutable per-offer timeout', { skip: !DATABASE_URL }, async t => {
   const { api } = await setup(t);
@@ -215,7 +215,7 @@ test('first offer read refreshes when the scheduler commits between its scoped s
       }
       return { ...result, source };
     } });`;
-  const { api } = await setup(t, () => {}, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}` });
+  const { api } = await setup(t, () => {}, { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}` }, { startupWork: false });
   const first = ok(await api('rider', 'GET', '/dispatch/offers'));
   assert.equal(first.offers.length, 1);
   assert.equal(first.offers[0].dispatchOffer.riderId, 'rider');

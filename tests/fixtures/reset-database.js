@@ -9,6 +9,8 @@ export async function resetDatabase(database, sql) {
     for (const table of ['rider_commission_periods', 'rider_payout_runs', 'shop_leaderboard_months', 'supplier_signups', 'staff_roles', 'season_windows', 'tester_program_settings', 'express_demand_recap_runs']) {
       if (!new RegExp(`\\b${table}\\b`).test(sql)) sql = sql.replace(/TRUNCATE\s+/i, `TRUNCATE ${table}, `);
     }
+    // The seeded catalogue has no user FK either, and its codes would clash with a fixture's.
+    if (!/\btaxonomy_categories\b/.test(sql)) sql = sql.replace(/TRUNCATE\s+/i, 'TRUNCATE taxonomy_categories, ');
   }
   if (/\busers\b/.test(sql) && !/\baudit_log\b/.test(sql)) sql = sql.replace(/TRUNCATE\s+/i, 'TRUNCATE audit_log, ');
   // Add products services have no foreign key to the taxonomy (an older binary

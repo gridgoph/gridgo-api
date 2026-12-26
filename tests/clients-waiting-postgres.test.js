@@ -259,6 +259,8 @@ test('two looks at once: one client stays one row; two clients both count and on
   const otherApi = await apiForTest(t, ENV);
   const same = await Promise.all([api, otherApi, api, otherApi].map(call => call('c1', 'POST', '/express/demand', look(docs()))));
   for (const response of same) assert.deepEqual(response.body, { ok: true });
+  // One pass can take every look so far, so the first client's ends before the next two look.
+  await settled(db);
   const both = await Promise.all([api('c2', 'POST', '/express/demand', look(plans(), 500)), otherApi('c3', 'POST', '/express/demand', look(docs(3), 800))]);
   for (const response of both) assert.deepEqual(response.body, { ok: true });
   await settled(db);

@@ -5,7 +5,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import os from "node:os";
@@ -47,17 +48,6 @@ function token(subject, claims = {}) {
   return `${input}.${crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
 }
 
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
-    });
-  });
-}
-
 async function startApi(extraEnv = {}) {
   const port = await freePort();
   const api = `http://127.0.0.1:${port}`;
@@ -85,7 +75,7 @@ async function startApi(extraEnv = {}) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
       const response = await fetch(`${api}/health`);
-      if (response.ok) return { api, child, output: () => output };
+      if (response.ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }

@@ -254,8 +254,9 @@ test('invites go out once in the early evening with one reminder at most, and a 
 });
 
 test('a term end expires members and stops the perk; renewing is an officer action each year', { skip }, async t => {
-  const { db, api } = await setup(t, store => {
-    setPerk(store, null, PERK, AT);
+  const { db, api } = await setup(t, store => setPerk(store, null, PERK, AT));
+  // Added once the API is up, so its start-up sweep has not seen these members.
+  await mutate(db, store => {
     const past = { term: '2024-25', termEndsAt: '2025-05-31T16:00:00.000Z', data: { terms: [{ term: '2024-25', approvedAt: '2024-08-01T00:00:00.000Z', approvedBy: 'org' }] } };
     addMember(store, 'member', { at: NOW(), ...past });
     addMember(store, 'second', { at: NOW(), ...past });

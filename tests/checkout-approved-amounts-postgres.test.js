@@ -198,7 +198,7 @@ test('a price saved while checkout waits for its turn is the one compared', { sk
         answer = api('client', 'POST', `${path}/checkout`, body(shown));
         // Checkout is queued behind this transaction before the price moves.
         for (let n = 0; ; n++) {
-          const { rows } = await db.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objid=(hashtext($1)::bigint & 4294967295)::oid", [DOMAIN_MUTATION_LOCK]);
+          const { rows } = await db.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND objid=(hashtext($1)::bigint & 4294967295)::oid", [DOMAIN_MUTATION_LOCK]);
           if (rows.length) break;
           assert.ok(n < 400, 'checkout never waited');
           await new Promise(resolve => setTimeout(resolve, 25));

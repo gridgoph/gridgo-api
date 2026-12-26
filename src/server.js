@@ -10304,6 +10304,7 @@ async function sweepExpressAcceptFirst() {
 }
 const sweepClientsWaitingRecap = createRecapSweep({ database, now, id, save });
 let lifecycleBusy = false;
+let startupWorkLogged = false;
 async function runLifecycleWork() {
   if (lifecycleBusy) return;
   lifecycleBusy = true;
@@ -10487,7 +10488,10 @@ async function runLifecycleWork() {
       sweepOrderCallHistory,
       drainPushOutbox,
     ]);
-  } finally { lifecycleBusy = false; }
+  } finally {
+    lifecycleBusy = false;
+    if (!startupWorkLogged) { startupWorkLogged = true; console.log('startup work finished'); }
+  }
 }
 // Migrations and the reference seed are explicit operator steps. Boot never
 // creates schema; it refuses before listening when PostgreSQL is not ready.

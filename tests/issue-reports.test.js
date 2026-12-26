@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -759,17 +760,6 @@ test("the list pages with before=<last id shown>, never repeating or skipping a 
 
 const ISSUER = "https://casual-crab-9.clerk.accounts.dev";
 
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
 async function startApi(extraEnv) {
   const port = await freePort();
   const api = `http://127.0.0.1:${port}`;
@@ -801,7 +791,7 @@ async function startApi(extraEnv) {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
-      if ((await fetch(`${api}/health`)).ok) return { api, child };
+      if ((await fetch(`${api}/health`)).ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import net from 'node:net';
+import { freePort } from '../helpers/free-port.mjs';
+import { afterStartup } from '../helpers/startup-work.mjs';
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { id } from './reschedule.js';
@@ -16,13 +17,6 @@ function token(key, extra = {}) {
   const input = `${head}.${payload}`;
   return `${input}.${crypto.sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
 }
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
 // Freeze domain dates in the child without changing JWT expiry or network timers.
 export function domainClockEnv(at) {
   const clock = `const NativeDate = Date; globalThis.Date = class extends NativeDate {
@@ -30,7 +24,8 @@ export function domainClockEnv(at) {
   };`;
   return { NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=data:text/javascript,${encodeURIComponent(clock)}` };
 }
-export async function apiForTest(t, env = {}, { storageHandler, onOutput } = {}) {
+// `startupWork: false` is for an API whose start-up work the test removed, or must run beside.
+export async function apiForTest(t, env = {}, { storageHandler, onOutput, startupWork = true } = {}) {
   const storage = http.createServer(storageHandler || ((req, res) => {
     if (req.method === 'HEAD') { res.writeHead(200, { 'Content-Length': '100', 'Content-Type': 'image/png', ETag: 'test' }); res.end(); }
     else if (req.method === 'DELETE') { res.writeHead(204); res.end(); }
@@ -60,6 +55,7 @@ export async function apiForTest(t, env = {}, { storageHandler, onOutput } = {})
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(healthy, output);
+  if (startupWork) await afterStartup({ child, output: () => output });
   return async (key, method, path, body, opts = {}) => {
     // Uploads and tests of initialized file reads wait for boot recovery.
     // Other callers can exercise requests made while storage is initializing.
