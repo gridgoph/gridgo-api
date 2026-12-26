@@ -80,10 +80,11 @@ test('staff list page parameters are opt-in, bounded and scope-bound', () => {
 });
 
 test('unpaged staff lists retain actual-dev targeted HTTP bodies, order and headers', { skip: skip || (!hasDevRef && 'historical dev source is unavailable; set STAFF_LIST_DEV_REF') }, async t => {
-  const database = createDatabase(process.env); t.after(() => database.close()); await fixture(database);
+  const database = createDatabase(process.env); await fixture(database);
   const at = Date.now() + 120000;
   const old = await parityApiForTest(t, false, at, { sourceRef: devRef, stableFixture: true });
   const current = await parityApiForTest(t, false, at, { stableFixture: true });
+  t.after(() => database.close());
   let comparisons = 0;
   for (const who of [null, 'client', 'supplier', 'rider', 'ops', 'admin', 'test_ops', 'staff', 'dual', 'suspended']) {
     for (const path of [...paths, '/me/vouchers?tab=all', '/me/production-lapses', '/ops/vouchers?clientId=client&tab=available', '/ops/vouchers?clientId=client&tab=used', '/ops/vouchers?clientId=client&tab=expired',
@@ -99,8 +100,11 @@ test('unpaged staff lists retain actual-dev targeted HTTP bodies, order and head
 
 test('unpaged voucher enumeration retains dev SQL under sequential and selective indexed plans', { skip }, async t => {
   const database = createDatabase(process.env);
+  // This test starts APIs along the way: stop them all before cleanup.
+  const stops = [], apis = { after: stop => stops.push(stop) };
   t.after(async () => {
     try {
+      for (const stop of stops) await stop();
       await database.query("DELETE FROM vouchers WHERE id LIKE 'repro_voucher_%'");
       await database.query("DELETE FROM voucher_campaigns WHERE id LIKE 'repro_campaign_%'");
       await database.query('VACUUM ANALYZE vouchers');
@@ -134,13 +138,13 @@ test('unpaged voucher enumeration retains dev SQL under sequential and selective
     const heapIds = (await database.query(`${sql} ORDER BY ctid`, ['client'])).rows.map(row => row.id);
     assert.notDeepEqual(oldIds, heapIds, 'fixture must distinguish native dev enumeration from heap order');
     if (hasDevRef) {
-      const old = await parityApiForTest(t, false, at, { sourceRef: devRef, stableFixture: true });
+      const old = await parityApiForTest(apis, false, at, { sourceRef: devRef, stableFixture: true });
       devBody = await old('ops', 'GET', '/ops/vouchers?clientId=client&tab=all', null, { raw: true });
     }
   } finally {
     for (const index of indexes) await database.query(index.indexdef);
   }
-  const current = await parityApiForTest(t, false, at, { stableFixture: true });
+  const current = await parityApiForTest(apis, false, at, { stableFixture: true });
   const body = await current('ops', 'GET', '/ops/vouchers?clientId=client&tab=all', null, { raw: true });
   assert.equal(body.status, 200);
   assert.deepEqual(JSON.parse(body.body).vouchers.map(row => row.id), oldIds, 'migration must preserve the selective dev response');
@@ -156,7 +160,7 @@ test('unpaged voucher enumeration retains dev SQL under sequential and selective
       const store = await loadHotReadStore(db, 'clerk_ops', '/ops/vouchers', { searchParams: new URLSearchParams('clientId=client&tab=all') });
       assert.equal(queries.find(query => query.sql.includes('FROM vouchers ')).sql, sql, label);
       assert.deepEqual(store.vouchers.map(row => row.id), expected, label);
-      const api = await parityApiForTest(t, false, at, { stableFixture: true, planner });
+      const api = await parityApiForTest(apis, false, at, { stableFixture: true, planner });
       const result = await api('ops', 'GET', '/ops/vouchers?clientId=client&tab=all');
       assert.equal(result.status, 200); assert.deepEqual(result.body.vouchers.map(row => row.id), expected, label);
     } finally { await planned.close(); }
@@ -165,8 +169,9 @@ test('unpaged voucher enumeration retains dev SQL under sequential and selective
 });
 
 test('keyset pages cover equal keys, filters, last/empty pages, cursor errors and authorization', { skip }, async t => {
-  const database = createDatabase(process.env); t.after(() => database.close()); await fixture(database);
+  const database = createDatabase(process.env); await fixture(database);
   const api = await parityApiForTest(t, false, Date.now() + 120000);
+  t.after(() => database.close());
   for (const path of [...paths, '/ops/vouchers?clientId=client&tab=available', '/ops/vouchers?clientId=client&tab=used', '/ops/vouchers?clientId=client&tab=expired',
     '/users?role=client&foundingTester=true', '/users?role=client&foundingTester=false', '/supplier-services?state=live', '/ops/reschedule-requests?status=accepted',
     '/supplier-services?supplierId=%00', '/supplier-services?state=%00', '/users?role=%00', '/refund-requests?status=%00', '/ops/reschedule-requests?supplierId=%00', '/ops/reschedule-requests?status=%00']) {
@@ -215,8 +220,9 @@ test('keyset pages cover equal keys, filters, last/empty pages, cursor errors an
 });
 
 test('paged selection retains review-only, party and explicit role-header scopes', { skip }, async t => {
-  const database = createDatabase(process.env); t.after(() => database.close()); await fixture(database);
+  const database = createDatabase(process.env); await fixture(database);
   const api = await parityApiForTest(t, false, Date.now() + 120000);
+  t.after(() => database.close());
   for (const who of ['ops', 'test_ops', 'supplier', 'client', 'dual']) for (const path of paths) {
     const url = new URL(path, 'http://test'), plan = parseStaffPage(url.pathname, new URLSearchParams('limit=1'));
     const full = await api(who, 'GET', path), collected = [];
@@ -258,8 +264,9 @@ test('paged readers hydrate at most one page of parent rows before related facts
 });
 
 test('reschedule page totals exclude retained removals across filters and review scopes', { skip }, async t => {
-  const database=createDatabase(process.env); t.after(()=>database.close()); await fixture(database);
+  const database=createDatabase(process.env); await fixture(database);
   const api=await parityApiForTest(t,false,Date.now()+120000);
+  t.after(()=>database.close());
   const historical=await api('admin','GET','/ops/reschedule-requests?supplierId=supplier');
   const historicalPage=await api('admin','GET','/ops/reschedule-requests?supplierId=supplier&limit=1');
   assert.ok(historical.body.requests.some(row=>row.orderId==='page_historical_request'));

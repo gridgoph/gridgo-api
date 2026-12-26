@@ -14,12 +14,6 @@ const shopPaths = ['/catalog/shops?categoryCode=marketing_collateral', '/catalog
 
 test('personal reads for a shop teammate preserve full HTTP bodies and avoid global history', { skip: !process.env.DATABASE_URL }, async t => {
   const db = createDatabase(process.env);
-  t.after(async () => {
-    try {
-      await db.query('TRUNCATE legal_documents CASCADE');
-      await seedLegalDocuments(db);
-    } finally { await db.close(); }
-  });
   const store = await setupOrders(db);
   store.users.find(row => row.id === 'client').reviewData = true;
   store.users.find(row => row.id === 'supplier').reviewData = true;
@@ -55,6 +49,14 @@ test('personal reads for a shop teammate preserve full HTTP bodies and avoid glo
   const options = { stableFixture: true };
   const full = await parityApiForTest(t, true, Date.parse(AT), options);
   const fast = await parityApiForTest(t, false, Date.parse(AT), { ...options, rejectFullLoad: true });
+  const normal = await parityApiForTest(t, false, Date.parse(AT), options);
+  // Stop the APIs before truncation so their work cannot deadlock with it.
+  t.after(async () => {
+    try {
+      await db.query('TRUNCATE legal_documents CASCADE');
+      await seedLegalDocuments(db);
+    } finally { await db.close(); }
+  });
   for (const path of ownerPaths) {
     for (const headers of [{}, { 'x-gridgo-role': 'client' }]) {
       const expected = await full('client', 'GET', path, null, { raw: true, headers });
@@ -73,7 +75,6 @@ test('personal reads for a shop teammate preserve full HTTP bodies and avoid glo
       }
     }
   }
-  const normal = await parityApiForTest(t, false, Date.parse(AT), options);
   for (const path of ownerPaths) {
     const anon = await fast(null, 'GET', path);
     assert.equal(anon.status, 401, path);
@@ -153,7 +154,6 @@ test('address privacy probes only matching pickups and snapshots as unrelated or
 
 test('shop directory and boards preserve successful client, shop and staff HTTP bodies with preparation steps', { skip: !process.env.DATABASE_URL }, async t => {
   const db = createDatabase(process.env);
-  t.after(() => db.close());
   const store = await setupOrders(db);
   store.catalogPrepSteps.push({ id: 'press_ready', catalogItemId: 'item_supplier', sortOrder: 0,
     title: 'Prepare the PDF', body: 'Embed the fonts', createdAt: AT, updatedAt: AT });
@@ -161,6 +161,7 @@ test('shop directory and boards preserve successful client, shop and staff HTTP 
   await db.transaction(() => saveStore(db, store));
   const full = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
   const fast = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true });
+  t.after(() => db.close());
   const contexts = [
     ['client', 'client', ''], ['supplier', 'supplier', ''], ['staff', 'staff', ''],
     ['ops', 'ops_admin', '/ops'], ['admin', 'super_admin', '/ops'],

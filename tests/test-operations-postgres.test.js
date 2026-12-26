@@ -92,13 +92,14 @@ function world() {
 
 async function setup(t, mutate = () => {}) {
   const db = createDatabase({ DATABASE_URL });
-  // Support chat tests count every thread on the desk; leave none behind.
-  t.after(async () => { await db.query('DELETE FROM support_chat_threads'); await db.close(); });
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, funnel_events RESTART IDENTITY CASCADE');
   const store = world();
   mutate(store);
   await db.transaction(() => saveStore(db, store));
   const api = await apiForTest(t);
+  // Support chat tests count every thread on the desk; leave none behind.
+  // Registered after the API, so the API has stopped even if this fails.
+  t.after(async () => { try { await db.query('DELETE FROM support_chat_threads'); } finally { await db.close(); } });
   return { db, api };
 }
 
