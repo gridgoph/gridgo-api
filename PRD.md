@@ -29,7 +29,7 @@ Client users have explicit `accountType: individual | business | organization`. 
 
 ## Product and supplier catalogue
 
-The platform-governed taxonomy contains four categories and seventeen subcategories. Materials and finishes reference flat category codes. `GET /taxonomy` derives `categoryTree` per response and never persists it.
+The platform-governed taxonomy contains five categories and twenty-two subcategories. Materials and finishes reference flat category codes. `GET /taxonomy` derives `categoryTree` per response and never persists it.
 
 Supplier service states are `draft | pending_verification | live | suspended | withdrawn`. Operations/Super Admin verifies live capability. Matching remains explainable and manual: an eligible supplier (approved or within the pending-shop verification policy) needs at least one live service covering product family, material, quantity, and zone.
 

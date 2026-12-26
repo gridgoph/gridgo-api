@@ -161,7 +161,7 @@ Aliases have **no `id`** — the retired `code` is the identity.
 
 ---
 
-## 3. The four categories and seventeen subcategories
+## 3. The categories and subcategories
 
 | # | Category (`code`) | Subcategories (`code`) |
 |---|---|---|
@@ -169,6 +169,7 @@ Aliases have **no `id`** — the retired `code` is the identity.
 | 2 | Corporate & Event Merchandise (`corporate_event_merch`) | `lanyards_id_accessories`, `custom_apparel`, `drinkware`, `corporate_giveaways` |
 | 3 | Recognition, Awards & Signage (`recognition_awards_signage`) | `certificates_diplomas`, `plaques_trophies`, `medals_ribbons`, `business_store_signages` |
 | 4 | Specialized & Prototyping Services (`specialized_prototyping`) | `three_d_printing_scale_models`, `blueprint_cad_plotting`, `packaging_box_production` |
+| 5 | Documents & Publications (`document_publication`) | `document_printing`, `booklets`, `risograph`, `binding_hardbound`, `id_photos` |
 
 `3D Printing & Scale Models` is coded `three_d_printing_scale_models` because codes
 do not start with a digit.
