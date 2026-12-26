@@ -626,13 +626,14 @@ function seedMarketStore(shopCount = 40) {
 
 test('PostgreSQL parity, switch toggle via PATCH /settings, and 40-shop map size and latency before/after', { skip }, async t => {
   const db = createDatabase({ DATABASE_URL });
-  t.after(async () => { await resetDatabase(db, PG_RESET); await db.close(); });
   await resetDatabase(db, PG_RESET);
   const store = seedMarketStore(40);
   await db.transaction(() => saveStore(db, store));
 
   const scoped = await parityApiForTest(t, false, Date.parse(EVENING_AT), { stableFixture: true, rejectFullLoad: true });
   const full = await parityApiForTest(t, true, Date.parse(EVENING_AT), { stableFixture: true });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await resetDatabase(db, PG_RESET); } finally { await db.close(); } });
 
   const payload = {
     location: LOCATION,
@@ -734,7 +735,6 @@ test('PostgreSQL parity, switch toggle via PATCH /settings, and 40-shop map size
 
 test('Knock acceptance charges the exact totalMinor shown on the closed_hours map card', { skip }, async t => {
   const db = createDatabase({ DATABASE_URL });
-  t.after(async () => { await resetDatabase(db, PG_RESET); await db.close(); });
   await resetDatabase(db, PG_RESET);
   const store = seedMarketStore(20);
   store.settings.closedShopPrice = { enabled: true };
@@ -744,6 +744,8 @@ test('Knock acceptance charges the exact totalMinor shown on the closed_hours ma
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(EVENING_AT));
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await resetDatabase(db, PG_RESET); } finally { await db.close(); } });
   const files = [{ fileId: 'file_doc', copies: 2, colour: 'bw', paper: 'a4', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] }];
   const mapRes = await api('client', 'POST', '/express/shops', {
     location: LOCATION, fulfillmentMode: 'pickup', acceptFirst: true, includeUnavailable: true, files,
