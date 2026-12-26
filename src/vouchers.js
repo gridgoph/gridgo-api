@@ -20,12 +20,14 @@ export const liveVoucherHold = (reservation, at) => reservation.status === 'rese
 const PLACED_HOLD_SQL = `r.status = 'reserved' AND COALESCE(r.data->'orderIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)`;
 const campaignFor = (store, voucher) => store.voucherCampaigns.find(c => c.id === voucher.campaignId);
 export const normalizeVoucherCode = code => typeof code === 'string' ? code.trim().toUpperCase() : '';
-export function voucherEvent(store, voucher, kind, { id, at, actorId = null, reason = null, amountMinor = 0, ...detail }) {
+/** Records the event in the ledger and audit log, and tells staff unless `staffNotice` is false. */
+export function voucherEvent(store, voucher, kind, { id, at, actorId = null, reason = null, amountMinor = 0, staffNotice = true, ...detail }) {
   store.voucherLedger.push({ id: id('vled'), voucherId: voucher.id, campaignId: voucher.campaignId, clientId: voucher.clientId,
     kind, amountMinor, at, data: { actorId, reason, ...detail } });
   store.auditLog ||= [];
   store.auditLog.push({ id: id('aud'), at, actorId, actorRole: (store.users || []).find(user => user.id === actorId)?.role || null,
     action: `voucher.${kind}`, entityType: 'voucher', entityId: voucher.id, detail: { amountMinor, ...detail }, reason });
+  if (!staffNotice) return;
   store.notifications ||= [];
   const name = campaignDisplayName(campaignFor(store, voucher)) || 'Voucher';
   for (const membership of privilegedAdminMemberships(store)) store.notifications.push({ id: id('not'), userId: membership.userId,
@@ -84,7 +86,8 @@ export function releaseVoucherReservations(store, { id, at }, predicate = () => 
   for (const reservation of store.voucherReservations.filter(r => r.status === 'reserved' && predicate(r))) {
     reservation.status = 'released'; reservation.data.releasedAt = at;
     const voucher = store.vouchers.find(v => v.id === reservation.voucherId);
-    voucherEvent(store, voucher, 'released', { id, at, reservationId: reservation.id });
+    // A client changing a basket lets its voucher go and holds it again each time: staff hear only about orders.
+    voucherEvent(store, voucher, 'released', { id, at, reservationId: reservation.id, staffNotice: holdsOrder(reservation) });
     changed = true;
   }
   return changed;
@@ -99,7 +102,7 @@ export function reserveVoucher(store, voucher, cart, { id, at, orderIds = [], am
     reservation = { id: id('vres'), voucherId: voucher.id, clientId: cart.clientId, cartId: cart.id, status: 'reserved',
       createdAt: at, expiresAt: new Date(Math.min(Date.parse(voucher.expiresAt), Date.parse(at) + 30 * 60000)).toISOString(), data: {} };
     store.voucherReservations.push(reservation);
-    voucherEvent(store, voucher, 'reserved', { id, at, reservationId: reservation.id });
+    voucherEvent(store, voucher, 'reserved', { id, at, reservationId: reservation.id, staffNotice: orderIds.length > 0 });
   }
   Object.assign(reservation.data, { orderIds, amountMinor });
   return reservation;
