@@ -389,7 +389,6 @@ test('optimized Express printer read and Regular quote match full-store pricing 
 test('two-stage Express preparation materializes Stage 2 transparently on demand for drafts, preview-url and download-url, and handles source deletion cleanly', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -409,6 +408,8 @@ test('two-stage Express preparation materializes Stage 2 transparently on demand
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
   const spec = { fileId: 'file_live', copies: 1, printVersion: 2, paper: 'a4', colourMode: 'auto', orientation: 'auto', sides: 'one', layout: 'fit_to_paper', acceptedWarnings: [] };
 
   // 1. Trigger preview and poll until Stage 1 marks it ready.
@@ -494,7 +495,6 @@ test('two-stage Express preparation materializes Stage 2 transparently on demand
 test('B2: Ask price send and Order-flow Express succeed while Stage 2 is still pending_upload', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -534,6 +534,8 @@ test('B2: Ask price send and Order-flow Express succeed while Stage 2 is still p
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
 
   // Create approved ap_document_printing table for shop_open_1 before seeding Stage-1 pending_upload outputs.
   const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
@@ -740,7 +742,6 @@ function oversizeStage2NoisePdf(pages = 16) {
 test('N1: One order flow /shops and /calendar price shops and dates while Stage 2 is pending_upload, and /requests materializes Stage 2', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -771,6 +772,8 @@ test('N1: One order flow /shops and /calendar price shops and dates while Stage 
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
 
   const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
     addProductsServiceId: 'ap_document_printing',
@@ -847,7 +850,6 @@ test('N1: One order flow /shops and /calendar price shops and dates while Stage 
 test('N2a: Stage-2 > 64 MiB failure after Stage-1 ready returns 409 express_preview_required instead of a silent 201 fallback draft until preview is re-polled', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -887,6 +889,8 @@ test('N2a: Stage-2 > 64 MiB failure after Stage-1 ready returns 409 express_prev
   assert.equal(afterStage1.files.find(f => f.fileId === outId).state, 'pending_upload');
 
   const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
 
   // 1. Draft while Stage 2 is pending_upload triggers on-demand Stage 2 -> fails with > 64 MiB -> MUST return 409 (never 201 fallback).
   const draft1 = await api('client', 'POST', '/express/drafts', {
@@ -927,7 +931,6 @@ test('N2a: Stage-2 > 64 MiB failure after Stage-1 ready returns 409 express_prev
 test('N2b: transient storage PUT error during Stage 2 returns 409 and leaves output pending_upload so retry succeeds', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -979,6 +982,8 @@ test('N2b: transient storage PUT error during Stage 2 returns 409 and leaves out
       },
     }),
   });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
 
   // 1. Draft while storage PUT is returning 500 -> MUST return 409 (never 201 fallback),
   //    output MUST stay pending_upload, and analysis MUST stay ready.
@@ -1012,7 +1017,6 @@ test('N2b: transient storage PUT error during Stage 2 returns 409 and leaves out
 test('B-1: Operations offer on a big-order Express Plans request succeeds even when Stage 2 fails with stage2FailureUnseen set', { skip }, async t => {
   const db = createDatabase(process.env);
   const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
   await reset();
 
   const store = fixture();
@@ -1043,6 +1047,8 @@ test('B-1: Operations offer on a big-order Express Plans request succeeds even w
   await db.transaction(() => saveStore(db, store));
 
   const api = await apiForTest(t, domainClockEnv(AT), { storageHandler: memoryStorageServer(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(); } finally { await db.close(); } });
 
   // Publish an approved Plans table for shop_open_1.
   const tbl = await api('shop_open_1', 'POST', '/me/template-products', {
