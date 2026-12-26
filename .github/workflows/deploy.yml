@@ -79,7 +79,7 @@ jobs:
       - run: npm ci
       - run: npm run migrate
       - run: npm run seed
-      # Runs with four lanes take 40-60 minutes, depending on the machine
+      # Runs with four lanes take 39-68 minutes, depending on the machine
       # GitHub gives. A file with no test event for 15 minutes is stopped and
       # fails the run; "[run-tests] failed" names it.
       - name: Run npm test in lanes
