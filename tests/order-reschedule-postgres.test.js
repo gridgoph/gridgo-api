@@ -53,6 +53,7 @@ test('PostgreSQL rematch preserves finalized lines, scopes jobs to replacement a
     mutate(db, store => call(store, 'client', 'refund', { requestId })),
   ]);
   assert.equal(results.filter(row => row.status === 'fulfilled').length, 1);
+  assert.equal(results.find(row => row.status === 'rejected').reason.status, 409, 'the loser is refused, not failed by the database');
   const after = await loadStore(db);
   assert.deepEqual(after.orderLineItems, before.orderLineItems);
   if (after.orders[0].rescheduleRequest.resolution === 'rematched') {
@@ -101,6 +102,52 @@ test('HTTP routes authenticate every actor, expose safe projections and block wo
   const refund = await api('client', 'POST', `${path}/refund`, { requestId });
   assert.equal(refund.status, 200, JSON.stringify(refund.body));
   assert.equal(refund.body.request.resolution, 'refund_requested');
+});
+
+test('HTTP replacement acceptance moves the order and its job to the new shop, which can accept it', { skip: !DATABASE_URL }, async t => {
+  const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
+  const store = fixture();
+  store.orders[0].readyBy = '2099-01-01T00:00:00.000Z'; store.orders[0].promiseBy = '2099-01-01T01:00:00.000Z';
+  await setup(db, store);
+  const api = await apiForTest(t);
+  const path = '/orders/order/reschedule-request';
+  const created = await api('supplier', 'POST', path, { reason: 'Equipment repair', proposedReadyBy: '2099-01-02T00:00:00.000Z' });
+  const requestId = created.body.request.id;
+  const declined = await api('client', 'POST', `${path}/answer`, { requestId, answer: 'decline' });
+  assert.equal(declined.body.request.resolution, 'rematch_offered', JSON.stringify(declined.body));
+  const before = await loadStore(db);
+  const body = { requestId, action: 'accept', offerId: declined.body.request.rematch.id };
+  const replies = await Promise.all([1, 2].map(() => api('client', 'POST', `${path}/rematch`, body)));
+  assert.deepEqual(replies.map(row => row.status).sort(), [200, 409], JSON.stringify(replies.map(row => row.body)));
+  assert.equal(replies.find(row => row.status === 200).body.request.resolution, 'rematched');
+  assert.equal(replies.find(row => row.status === 409).body.error, 'reschedule_rematch_unavailable');
+  assert.equal((await api('client', 'POST', `${path}/rematch`, body)).body.error, 'reschedule_rematch_unavailable');
+
+  const moved = await loadStore(db), order = moved.orders[0], old = before.orders[0];
+  assert.equal(order.state, 'supplier_assigned');
+  assert.equal(order.supplierId, 'replacement');
+  assert.equal(moved.orderJobs.length, 1);
+  assert.equal(moved.orderJobs[0].supplierId, 'replacement');
+  assert.equal(moved.orderJobs[0].state, 'approved_for_production');
+  assert.equal(moved.orderJobs[0].riderId ?? null, null);
+  assert.equal(order.promiseBy, old.promiseBy);
+  for (const key of ['totalMinor', 'supplierSubtotalMinor', 'serviceFeeMinor', 'deliveryFeeMinor', 'payments', 'paymentAllocations']) {
+    assert.deepEqual(order[key], old[key], key);
+  }
+  const shares = rows => rows.map(({ code, sharePercent, amountMinor }) => ({ code, sharePercent, amountMinor }));
+  assert.deepEqual(shares(order.payoutMilestones), shares(old.payoutMilestones));
+  assert.ok(order.payoutMilestones.every(stage => stage.status === 'pending_pof'));
+  assert.deepEqual(moved.orderLineItems, before.orderLineItems);
+  assert.equal(order.timeline.length, old.timeline.length + 1);
+  assert.equal(order.timeline.at(-1).state, 'supplier_assigned');
+  assert.equal(moved.auditLog.filter(row => row.action === 'order.reschedule_rematched').length, 1);
+
+  assert.equal((await api('supplier', 'GET', '/orders/order')).status, 403);
+  const accepted = await api('replacement', 'POST', '/orders/order/transition', { state: 'payment_authorized' });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.order.state, 'payment_authorized');
+  const started = await api('replacement', 'POST', '/orders/order/transition', { state: 'production' });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
 });
 
 test('declined reschedule can reach an approved full refund through the existing settlement ledger', { skip: !DATABASE_URL }, async t => {
