@@ -2,8 +2,9 @@
 
 Companion to [the client flow](https://github.com/gridgoph/gridgo-client/pull/639).
 Apply migration `1797308000000` before deploying the API. The release switch
-`settings.newOrderFlow.enabled` defaults to false. Leave it off until all three
-apps support the handoff. Super Admin can change it with the usual version and
+`settings.newOrderFlow.enabled` defaults to false. Leave it off: on
+16 December 2026 the [one order flow](ONE_ORDER_FLOW_API.md) was chosen to
+replace this one. Super Admin can change it with the usual version and
 reason on `PATCH /settings`. Missing or false returns 404 on these routes and
 hides request entries from the queue. The exception is large orders sent to
 Admin, which stay open while `oneOrderFlow` and `bigOrders` are both on. See
