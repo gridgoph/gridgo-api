@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { voucherMoney, splitVoucherMinor, applyVoucherMoney } from '../src/voucher-money.js';
-import { issueVoucher, reserveVoucher, confirmVoucher, restoreVoucherForRefund, sweepVouchers, addVoucherCode, publicVoucher } from '../src/vouchers.js';
+import { issueVoucher, reserveVoucher, releaseVoucherReservations, confirmVoucher, restoreVoucherForRefund, sweepVouchers, addVoucherCode, publicVoucher } from '../src/vouchers.js';
 import { routeVouchers, parseVoucherCsv } from '../src/voucher-routes.js';
 import { calculateRefundSettlement } from '../src/refund-policy.js';
 import { createPayoutMilestones, deliverySplit } from '../src/operational-model.js';
@@ -227,9 +227,48 @@ test('old campaign names in new expiry reminders and staff activity use Founding
   Object.assign(campaign, { purpose: 'tester_referral', name: 'Founding Tester invite reward' });
   store.notifications = [];
   sweepVouchers(store, { id, at: '2026-10-14T00:00:00.000Z' });
-  reserveVoucher(store, voucher, cart, { id, at: '2026-10-14T00:00:00.000Z' });
+  reserveVoucher(store, voucher, cart, { id, at: '2026-10-14T00:00:00.000Z', orderIds: ['order'] });
   assert.equal(store.notifications.filter(n => n.type === 'voucher_expiry_48h').length, 3);
   assert.equal(store.notifications.filter(n => n.type === 'voucher_reserved').length, 2);
   for (const notice of store.notifications) assert.match(notice.body, /^Founding User invite reward:/);
   assert.equal(campaign.name, 'Founding Tester invite reward');
+});
+
+test('a basket holding a voucher or letting it go writes no staff notice, and an order still does', () => {
+  const { store, voucher, cart } = fixture();
+  const basket = r => r.cartId === cart.id;
+  const staffNotices = () => store.notifications.map(n => `${n.type}:${n.userId}`);
+  store.notifications = [];
+  store.voucherLedger = [];
+  store.auditLog = [];
+
+  reserveVoucher(store, voucher, cart, atOptions);
+  releaseVoucherReservations(store, atOptions, basket);
+  const held = reserveVoucher(store, voucher, cart, atOptions);
+  assert.deepEqual(staffNotices(), []);
+  const kinds = ['reserved', 'released', 'reserved'];
+  assert.deepEqual(store.voucherLedger.map(row => row.kind), kinds);
+  assert.deepEqual(store.auditLog.map(row => row.action), kinds.map(kind => `voucher.${kind}`));
+  const [first] = store.voucherReservations;
+  assert.deepEqual(store.voucherLedger.map(row => row.data), [first, first, held]
+    .map(row => ({ actorId: null, reason: null, reservationId: row.id })));
+  assert.deepEqual(store.auditLog.map(row => row.detail), [first, first, held]
+    .map(row => ({ amountMinor: 0, reservationId: row.id })));
+
+  // A hold that runs out of time on a basket is quiet too.
+  const later = '2026-10-09T01:00:00.000Z';
+  sweepVouchers(store, { id, at: later });
+  assert.equal(store.voucherLedger.at(-1).kind, 'released');
+  assert.deepEqual(staffNotices(), []);
+
+  // Checkout with no earlier hold, giving a placed order's hold back, taking it again and using it.
+  const placed = order();
+  placed.voucher = { id: voucher.id };
+  reserveVoucher(store, voucher, cart, { id, at: later, orderIds: [placed.id], amountMinor: 1500 });
+  releaseVoucherReservations(store, { id, at: later }, basket);
+  confirmVoucher(store, [placed], { id, at: later, actorId: 'ops' });
+  assert.deepEqual(staffNotices(), ['reserved', 'released', 'reserved', 'redeemed']
+    .flatMap(kind => [`voucher_${kind}:super`, `voucher_${kind}:ops`]));
+  assert.equal(store.voucherLedger.length, 8);
+  assert.equal(store.auditLog.length, 8);
 });
