@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,8 +47,8 @@ async function setup(t, files) {
   return { name, url: url.href, dir, paths };
 }
 
-function start(args, url) {
-  const env = { ...process.env, DATABASE_URL: url };
+function start(args, url, extra = {}) {
+  const env = { ...process.env, DATABASE_URL: url, ...extra };
   delete env.NODE_TEST_CONTEXT; // This is a suite of its own, not a part of the one running this file.
   const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const run = { child, out: '', err: '' };
@@ -130,6 +130,26 @@ test('a signal stops the files, the processes they started, and drops the clones
   for (let n = 0; n < 200 && alive(); n++) await new Promise(done => setTimeout(done, 25));
   assert.equal(alive(), false, 'the process a test started is stopped too');
   assert.equal(existsSync(path.join(dir, 'later')), false);
+  assert.deepEqual(await laneDatabases(), before);
+});
+
+test('a file that hangs after a failed cleanup is stopped, fails the run and still shows its error', { skip }, async t => {
+  const { url, dir, paths } = await setup(t, {
+    // A failed hook skips the hooks after it, so the helper lives on and keeps the file from ending.
+    stuck: `test('stuck', async t => { t.after(() => { throw new Error('cleanup went wrong'); });
+      const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      fs.writeFileSync(dir + '/pid', String(helper.pid)); t.after(() => helper.kill()); });`,
+    right: "test('right', () => {});",
+  });
+  const before = await laneDatabases();
+  const run = start(['scripts/run-tests.mjs', '--lanes=2', '--test-reporter=tap', ...paths], url, { TEST_FILE_IDLE_MINUTES: '0.1' });
+  t.after(() => run.child.kill('SIGTERM'));
+  assert.deepEqual(await run.ended, { code: 1, signal: null }, run.err);
+  assert.match(run.err, /failed .*stuck\.test\.mjs: stopped after 0\.1 min without a test event/);
+  assert.match(run.err, /failed files: \S*stuck\.test\.mjs\n/);
+  assert.match(run.err, /total: 2 of 2 files/);
+  assert.match(run.out, /cleanup went wrong/);
+  assert.throws(() => process.kill(Number(readFileSync(path.join(dir, 'pid'), 'utf8')), 0), { code: 'ESRCH' });
   assert.deepEqual(await laneDatabases(), before);
 });
 

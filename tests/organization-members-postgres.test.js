@@ -274,10 +274,51 @@ test('a term end expires members and stops the perk; renewing is an officer acti
   await refused(api, 'org', 'POST', '/me/organization/members/mem_org_client/renew', { expectedVersion: 1 }, 409, 'membership_not_expired');
   await refused(api, 'org', 'POST', '/me/organization/members/renew', { memberIds: ['mem_org_member', 'mem_org_client'] }, 409, 'membership_not_expired');
   assert.equal((await rows(db, 'organization_memberships', "client_id = 'member'"))[0].status, 'expired', 'a refused bulk renewal changes nobody');
-  const renewed = (await ok(api, 'org', 'POST', '/me/organization/members/mem_org_member/renew', { expectedVersion: 2 })).member;
+  const renewed = (await ok(api, 'org', 'POST', '/me/organization/members/mem_org_member/renew', { expectedVersion: 1 })).member;
   assert.deepEqual([renewed.status, renewed.term.code, renewed.termsCount, renewed.memberSince], ['active', term.code, 2, '2024-08-01']);
   assert.deepEqual((await ok(api, 'org', 'POST', '/me/organization/members/renew', { memberIds: ['mem_org_second'] })).renewed, ['mem_org_second']);
   assert.equal((await ok(api, 'member', 'GET', '/me/memberships')).memberships[0].perk.left, 5);
+});
+
+// One server before the term ends and one after it, with the sweep in between. Neither server's own
+// sweep can change the order: the first has nothing to expire and the second finds it already stored.
+async function officerAcrossTermEnd(t, keys) {
+  const before = '2027-05-31T15:00:00Z', after = '2027-05-31T17:00:00Z', base = '/me/organization/members';
+  const { db, api } = await setup(t, store => { for (const key of keys) addMember(store, key, { at: before }); }, { env: domainClockEnv(before) });
+  const loaded = new Map((await ok(api, 'org', 'GET', base)).members.map(row => [row.id.replace('mem_org_', ''), row.version]));
+  assert.deepEqual([...loaded.keys()].sort(), [...keys].sort());
+  const sweep = async () => {
+    assert.equal(await mutate(db, store => sweepMembers(store, db, { at: after, id })), true);
+    assert.deepEqual((await rows(db, 'organization_memberships')).map(row => row.status), keys.map(() => 'expired'));
+    return apiForTest(t, domainClockEnv(after));
+  };
+  return { db, api, base, loaded, sweep };
+}
+
+test('an officer who loaded the list before the sweep stored the expiry can still renew, edit and remove', { skip }, async t => {
+  const { base, loaded, sweep } = await officerAcrossTermEnd(t, ['member', 'second', 'phone']);
+  const api = await sweep();
+  const { member } = await ok(api, 'org', 'POST', `${base}/mem_org_member/renew`, { expectedVersion: loaded.get('member') });
+  assert.deepEqual([member.status, member.term.code, member.termsCount], ['active', '2027-28', 2]);
+  const edited = (await ok(api, 'org', 'PATCH', `${base}/mem_org_second`, { expectedVersion: loaded.get('second'), memberSince: '2023-07-01' })).member;
+  assert.deepEqual([edited.status, edited.memberSince], ['expired', '2023-07-01']);
+  await ok(api, 'org', 'DELETE', `${base}/mem_org_phone`, { expectedVersion: loaded.get('phone') });
+});
+
+test('renewing from an old list is still refused after another officer edits, renews or removes the member', { skip }, async t => {
+  const { db, api, base, loaded, sweep } = await officerAcrossTermEnd(t, ['member', 'second', 'phone', 'unverified']);
+  const change = (server, key, method, suffix = '', body = {}) => ok(server, 'org', method, `${base}/mem_org_${key}${suffix}`, { expectedVersion: loaded.get(key), ...body });
+  await change(api, 'member', 'PATCH', '', { memberSince: '2023-07-01' });
+  const next = await sweep();
+  await change(next, 'unverified', 'PATCH', '', { memberSince: '2023-07-01' });
+  await change(next, 'second', 'POST', '/renew');
+  await change(next, 'phone', 'DELETE');
+  const before = await rows(db, 'organization_memberships');
+  for (const [key, version] of loaded) {
+    const { currentVersion } = await refused(next, 'org', 'POST', `${base}/mem_org_${key}/renew`, { expectedVersion: version }, 409, 'membership_stale');
+    assert.equal(currentVersion, version + 1, key);
+  }
+  assert.deepEqual(await rows(db, 'organization_memberships'), before, 'a refused renewal changes nobody');
 });
 
 test('an officer handover keeps the list under the same account; losing the officer closes it', { skip }, async t => {
@@ -762,9 +803,7 @@ test('a fixed term keeps voucher stacking until renewal, then only the monthly p
   const uses = await rows(db, 'member_perk_uses');
   const invoice = async () => (await db.query('SELECT snapshot FROM order_invoices WHERE order_id = $1', [order.id])).rows[0].snapshot;
   const originalInvoice = await invoice();
-  // Runs beside the term-end sweep on purpose: that sweep raises the member's version
-  // after the list already showed it expired, so a renewal can be refused as stale.
-  const next = await apiForTest(t, domainClockEnv(after), { startupWork: false });
+  const next = await apiForTest(t, domainClockEnv(after));
   const base = '/me/organization/members';
   const [expired] = (await ok(next, 'org', 'GET', base + '?status=expired')).members;
   const { member } = await ok(next, 'org', 'POST', base + '/' + expired.id + '/renew', { expectedVersion: expired.version });

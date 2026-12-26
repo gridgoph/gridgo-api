@@ -61,7 +61,7 @@ export async function runInLanes({ files, nodeArgs, lanes, databaseUrl = process
 
   // Each file leads its own process group, so stopping it also stops the API
   // processes it started.
-  const kill = signal => { for (const child of running) try { process.kill(-child.pid, signal); } catch {} };
+  const kill = (signal, children = running) => { for (const child of children) try { process.kill(-child.pid, signal); } catch {} };
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   const stop = signal => {
     if (stopped) return;
@@ -74,7 +74,7 @@ export async function runInLanes({ files, nodeArgs, lanes, databaseUrl = process
 
   const runFile = (file, lane, url) => new Promise(done => {
     const began = Date.now(), output = [];
-    let counts = null;
+    let counts = null, stuck = null;
     const child = spawn(process.execPath, [...nodeArgs, file], {
       detached: true,
       stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -82,15 +82,22 @@ export async function runInLanes({ files, nodeArgs, lanes, databaseUrl = process
     });
     const finish = (code, signal, error) => {
       if (!running.delete(child)) return;
-      const passed = code === 0 && COUNTS.every(name => Number.isInteger(counts?.[name])) && !counts.fail && !counts.cancelled;
+      const passed = !stuck && code === 0 && COUNTS.every(name => Number.isInteger(counts?.[name])) && !counts.fail && !counts.cancelled;
       process.stdout.write(Buffer.concat(output));
-      if (!passed) note(`failed ${file}: ${error?.message || (signal ? `stopped by ${signal}` : `exit code ${code}${counts ? '' : ', no totals reported'}`)}`);
+      if (!passed) note(`failed ${file}: ${error?.message || stuck || (signal ? `stopped by ${signal}` : `exit code ${code}${counts ? '' : ', no totals reported'}`)}`);
       results.push({ file, passed, counts, ms: Date.now() - began });
       done();
     };
     running.add(child);
     child.stdout.on('data', chunk => output.push(chunk));
-    child.on('message', message => { counts = message.counts; });
+    child.on('message', message => {
+      if (message.counts) counts = message.counts;
+      if (!message.stuck) return;
+      // Its output is printed when it ends, so a stuck file must end to show what went wrong.
+      stuck = message.stuck;
+      kill('SIGTERM', [child]);
+      setTimeout(() => kill('SIGKILL', [child]), 3000).unref();
+    });
     child.once('error', error => finish(null, null, error));
     child.once('close', (code, signal) => finish(code, signal));
   });

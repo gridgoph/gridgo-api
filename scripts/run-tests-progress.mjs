@@ -4,8 +4,8 @@ import { relative } from 'node:path';
 // and the five slowest files at the end. If CI times a stuck run out, the last
 // "started" line without its "finished" line names the file. It never stops
 // a test and prints nothing to the suite's own output. In a test lane it names
-// the lane and sends the file's totals to scripts/run-tests-lanes.mjs, which
-// prints the summary.
+// the lane and tells scripts/run-tests-lanes.mjs the file's totals, or that the
+// file is stuck; that script stops a stuck file and prints the summary.
 const idleMinutes = Number(process.env.TEST_FILE_IDLE_MINUTES) > 0 ? Number(process.env.TEST_FILE_IDLE_MINUTES) : 15;
 const line = text => { try { writeSync(2, `[run-tests] ${text}\n`); } catch {} };
 const lane = process.send && process.env.TEST_LANE;
@@ -20,8 +20,9 @@ export default async function* progress(source) {
     if (current && !current.warned && Date.now() - current.progressAt > idleMinutes * 60_000) {
       current.warned = true;
       line(`no test event from ${current.file} for ${idleMinutes} min; last finished test: ${current.lastTest ? `"${current.lastTest}"` : 'none'}`);
+      if (lane) process.send({ stuck: `stopped after ${idleMinutes} min without a test event` });
     }
-  }, 10_000).unref();
+  }, Math.min(10_000, idleMinutes * 60_000)).unref();
   for await (const { type, data } of source) {
     if (!data?.file) {
       // Node ends a run with its totals: "tests 12", "pass 12", ...
