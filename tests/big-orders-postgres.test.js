@@ -43,10 +43,6 @@ async function checkoutFlyers(api, { quantity, dropoff = { lat: 7.07, lng: 125.6
 
 test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, checkout flagging, queue actions, role privacy, and money invariance", { skip: !DATABASE_URL }, async (t) => {
   const db = createDatabase({ DATABASE_URL });
-  t.after(async () => {
-    await resetDatabase(db, CLEAN_DB);
-    await db.close();
-  });
   await resetDatabase(db, CLEAN_DB);
 
   // Verify partial index from migration 1796610000000 is valid and ready
@@ -117,6 +113,8 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
   await db.transaction(() => saveStore(db, s));
 
   const api = await apiForTest(t);
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await resetDatabase(db, CLEAN_DB); } finally { await db.close(); } });
 
   // 1. Switch ships OFF; client and supplier settings keep identical keys
   const clientSettings = await api("client", "GET", "/settings");
