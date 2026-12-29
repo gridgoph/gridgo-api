@@ -52,6 +52,8 @@ test('shop-set paper prices exclude unrelated or private quote products and disa
   assert.equal(hasOwnPaperPrices(store), false);
   store.supplierScanCopyServices[0].enabled = true;
   assert.equal(hasOwnPaperPrices(store), true);
+  store.supplierScanCopyServices[0].scanFeesMinor.a4 = 0;
+  assert.equal(hasOwnPaperPrices(store), true);
 });
 
 test('old signups generated from platform rates do not complete the own-prices step', () => {

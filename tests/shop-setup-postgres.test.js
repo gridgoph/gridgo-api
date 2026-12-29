@@ -61,6 +61,43 @@ test('setup reflects saved facts, skips steps and never leaks payment or job dat
   assert.equal(busy.show, false);
 });
 
+test('active shop requests take precedence before an assigned order exists', { skip }, async t => {
+  const { api, db } = await setup(t);
+  const progress = async waiting => {
+    const setup = check(await api('supplier', 'GET', path));
+    assert.equal(setup.jobWaiting, waiting);
+    assert.equal(setup.show, !waiting);
+  };
+  const starts = AT;
+  const ends = new Date(Date.parse(AT) + 60_000).toISOString();
+  await db.query(`UPDATE platform_settings SET settings=settings || '{"oneOrderFlow":{"enabled":true}}'`);
+  await db.query(`INSERT INTO order_flow_requests(id, client_id, supplier_id, version, status, created_at, updated_at, data)
+    VALUES ('request', 'client', 'supplier', 1, 'waiting', $1, $1, $2)`, [AT, {
+    oneOrderFlow: true, mode: 'now', reviewData: false, acceptStartsAt: starts, expiresAt: ends, events: [],
+  }]);
+  await progress(true);
+  const change = (data, status = 'waiting') => db.query(
+    "UPDATE order_flow_requests SET data=data || $1::jsonb, status=$2 WHERE id='request'", [data, status]);
+  await change({ mode: 'dated', acceptStartsAt: ends });
+  await progress(false);
+  await change({ acceptStartsAt: starts }, 'discussing');
+  await progress(true);
+  await change({ events: [{ status: 'open' }] }, 'discussing');
+  await progress(false);
+  await change({ events: [], expiresAt: AT });
+  await progress(false);
+  await change({ expiresAt: ends, reviewData: true });
+  await progress(false);
+  await change({ reviewData: false }, 'agreed');
+  await progress(false);
+  await change({ oneOrderFlow: false });
+  await progress(false);
+  await db.query(`UPDATE platform_settings SET settings=settings || '{"newOrderFlow":{"enabled":true}}'`);
+  await progress(true);
+  await db.query("UPDATE users SET review_data=true WHERE id='client'");
+  await progress(false);
+});
+
 test('only an active enrolled owner can snooze, once per Manila day across sessions', { skip }, async t => {
   const { api, db } = await setup(t);
   check(await api(null, 'GET', path), 401);

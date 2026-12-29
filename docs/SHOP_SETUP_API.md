@@ -24,12 +24,16 @@ when complete. Refetch after saving a step, on foreground and when a job
 changes. Display automatically only when show is true and the device has
 no active incoming job or Express alert. Snooze ends at the next Manila
 midnight, across devices. Repeating it the same day keeps the deadline.
-The server also suppresses the reminder while an assignment awaits the shop
-or an unexpired knock is waiting. Snoozing never marks a step done.
+The server also suppresses the reminder while an assignment awaits the shop,
+an unexpired knock is waiting or a shop request needs a reply. This includes
+the acceptance window before an order exists. A future window, an expired
+request or an offer awaiting the client does not hide setup. Snoozing never
+marks a step done.
 
 - hours requires a saved weekly schedule from /me/shop-hours.
 - prices checks for shop-set paper rates in the catalogue, including legacy
-  document options, plans and enabled scan fees. Platform rates alone do
+  document options, plans and enabled scan fees (including a saved zero).
+  Platform rates alone do
   not count. The separate market banner can still apply to mixed prices.
 - payoutQr checks the shop's ready receiving QR from /me/payout-account.
   No account details or payout authorization are returned.

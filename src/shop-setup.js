@@ -37,7 +37,7 @@ export async function setupOwner(db, req, store, user) {
 // owner rate from a marketplace quote or a regular product's base price.
 export function hasOwnPaperPrices(store) {
   if (store.supplierScanCopyServices.some(row => row.enabled
-    && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate > 0))) return true;
+    && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate >= 0))) return true;
   return store.catalogItems.some(item => {
     if (isQuoteListing(item)) return false;
     const type = ['documents', 'plans'].find(type => expressProductListing(item, type));
@@ -103,7 +103,16 @@ export async function routeShopSetup({ db, req, path, at, identity, store, body 
         WHERE m.supplier_id=$1 AND m.slot='cover' AND f.owner_id=$1 AND f.purpose='supplier_shop_image'
           AND f.state='ready' AND f.data->>'deleteRequestedAt' IS NULL AND f.data->>'deletedAt' IS NULL) AS cover,
       EXISTS (SELECT FROM express_knocks k JOIN users u ON u.id=k.client_id
-        WHERE k.supplier_id=$1 AND k.status='waiting' AND k.expires_at>$2 AND u.review_data=$3) AS knock`,
+        WHERE k.supplier_id=$1 AND k.status='waiting' AND k.expires_at>$2 AND u.review_data=$3) AS knock,
+      EXISTS (SELECT FROM order_flow_requests r JOIN users u ON u.id=r.client_id
+        CROSS JOIN platform_settings p
+        WHERE r.supplier_id=$1 AND r.status IN ('waiting','discussing')
+          AND p.singleton AND (CASE WHEN r.data->>'oneOrderFlow'='true'
+            THEN p.settings#>>'{oneOrderFlow,enabled}' ELSE p.settings#>>'{newOrderFlow,enabled}' END)='true'
+          AND u.review_data=$3 AND COALESCE((r.data->>'reviewData')::boolean,false)=$3
+          AND COALESCE((r.data->>'acceptStartsAt')::timestamptz,r.created_at)<=$2
+          AND (r.data->>'expiresAt')::timestamptz>$2
+          AND NOT COALESCE(r.data->'events' @> '[{"status":"open"}]',false)) AS request`,
   [actor.id, at, actor.reviewData]);
   const { rows: assignments } = await db.query(`
     SELECT state, supplier_id AS "supplierId", data->'shopAcceptance' AS "shopAcceptance",
@@ -116,7 +125,7 @@ export async function routeShopSetup({ db, req, path, at, identity, store, body 
     prices: hasOwnPaperPrices(await loadShopSetupRates(db, actor.id)),
     payoutQr: readyPayoutQr(qr, 'supplier_payout_qr', actor.id),
     photo: facts.cover,
-    jobWaiting: facts.knock || assignments.some(order => waitingAssignment(order, at)),
+    jobWaiting: facts.knock || facts.request || assignments.some(order => waitingAssignment(order, at)),
     snoozedUntil: facts.snoozedUntil,
   }, at);
   return { body: { setup } };
