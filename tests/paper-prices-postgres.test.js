@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { listingSnapshot } from '../src/catalog-review-state.js';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import {
   paperFixture,
+  preparePaperFile,
   at,
   request,
   plan,
@@ -476,3 +478,96 @@ test('regular-only shop defaults agree across owner, staff, Operations and actua
   assert.equal(stored.express, false);
   assert.equal(stored.expressPricing, undefined);
 });
+
+const longBw = { ...document, fileId: 'prepared_long', paper: 'long', colourMode: 'all_bw' };
+const a4Prices = { bw: 400, light: 700, full: 900 };
+function partialMatrix(store, compatible) {
+  const item = compatible ? compatibleLegacyDocuments(store) : legacyPaperListing(store, 'documents');
+  item.expressPricing = { a4: { ...a4Prices } };
+  preparePaperFile(store, [longBw], [0]);
+  return item;
+}
+
+async function releasedLongRate(api, persisted) {
+  const body = { ...request(longBw), supplierId: 'supplier' };
+  const draft = ok(await api('client', 'POST', '/express/drafts', body), 201);
+  const print = (await persisted()).cartLines.find(line => line.cartId === draft.cartId).expressPrint;
+  assert.equal(print.paperPreview, undefined);
+  assert.equal(print.renderStatus, 'ready');
+  return print.pagePricing.pages[0].priceMinor;
+}
+
+test('a partial matrix protects a conflicting released Long rate while A4 remains editable', { skip }, async t => {
+  const { api, read, patch, persisted } = await setup(t, store => partialMatrix(store, false));
+  const before = await read();
+  const listing = before.listings.find(row => row.productType === 'documents');
+  const { itemId } = listing;
+  assert.equal(listing.readOnlySizes.long, 'legacy_option_price_conflict');
+  assert.equal(await releasedLongRate(api, persisted), 500);
+  for (const [paper, rates, reason] of [
+    ['long', { light: 800 }, 'legacy_option_price_conflict'],
+    ['a4', { full: null }, 'legacy_fallback_change'],
+    ['a4', { bw: null, full: null, light: null }, 'legacy_fallback_change'],
+  ]) {
+    const response = ok(await api('supplier', 'PATCH', mine, { expectedVersion: before.version,
+      twoSided: false, listings: [{ itemId, expressPricing: { [paper]: rates } }] }), 409);
+    assert.deepEqual([response.error, response.reason, response.paper], ['paper_listing_read_only', reason, paper]);
+    assert.deepEqual(await read(), before);
+  }
+  await patch({ listings: [{ itemId, expressPricing: { a4: { light: 800 } } }] });
+  const pending = (await persisted()).catalogItems.find(row => row.id === itemId);
+  assert.deepEqual(pending.expressPricing, { a4: { ...a4Prices, light: 800 } });
+  ok(await api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision', {
+    status: 'approved', expectedVersion: pending.version, photosUnbranded: true,
+  }));
+  assert.equal(await releasedLongRate(api, persisted), 500);
+});
+
+test('a compatible first Long row carries its displayed fallback rates through two pending edits and review', { skip }, async t => {
+  const { api, read, patch, persisted } = await setup(t, store => partialMatrix(store, true));
+  const row = (await read()).listings.find(item => item.productType === 'documents');
+  const { itemId } = row;
+  assert.deepEqual(row.conversionPrices, { long: { bw: 300, light: 500, full: 500 } });
+  assert.deepEqual(row.expressPricing, { a4: a4Prices });
+  const edit = light => patch({ listings: [{ itemId, expressPricing: { long: { light } } }] });
+  await edit(500);
+  assert.equal((await persisted()).catalogItems.find(item => item.id === itemId).reviewStatus, 'approved');
+  for (const amount of [800, 900]) {
+    await edit(amount);
+    assert.equal(await releasedLongRate(api, persisted), 300);
+  }
+  const pending = (await persisted()).catalogItems.find(item => item.id === itemId);
+  assert.deepEqual(pending.expressPricing, { a4: a4Prices, long: { bw: 300, light: 900, full: 500 } });
+  ok(await api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision', {
+    status: 'approved', expectedVersion: pending.version, photosUnbranded: true,
+  }));
+  assert.equal(await releasedLongRate(api, persisted), 300);
+});
+
+for (const oldDraft of [false, true]) {
+  test('review protects the released fallback from ' + (oldDraft ? 'an older sparse pending row' : 'a scanner enabled after conversion'),
+    { skip }, async t => {
+      const { api, read, patch, persisted } = await setup(t, store => {
+        const item = partialMatrix(store, true);
+        if (oldDraft) {
+          item.approvedSnapshot = listingSnapshot(store, item);
+          item.reviewStatus = 'pending';
+          item.expressPricing.long = { light: 800 };
+        }
+      });
+      const { itemId } = (await read()).listings.find(row => row.productType === 'documents');
+      if (!oldDraft) {
+        await patch({ listings: [{ itemId, expressPricing: { long: { light: 800 } } }] });
+        await patch({ scanners: [{ supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297,
+          scanFeesMinor: { a4: 500 } }] });
+      }
+      const pending = (await persisted()).catalogItems.find(item => item.id === itemId);
+      const decide = body => api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision',
+        { expectedVersion: pending.version, ...body });
+      const error = ok(await decide({ status: 'approved', photosUnbranded: true }), 409);
+      assert.deepEqual([error.error, error.reason, error.paper], ['paper_listing_read_only', 'legacy_conversion_changed', 'long']);
+      assert.equal(await releasedLongRate(api, persisted), 300);
+      ok(await decide({ status: 'needs_revision', reason: 'Check the original Long rates' }));
+      assert.equal(await releasedLongRate(api, persisted), 300);
+    });
+}

@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
-import { bumpVersion, catalogGroupsForItem, catalogItemBlockers } from './supplier-catalog.js';
-import { expressCatalogOptions, expressRates } from './express-orders.js';
+import { bumpVersion, catalogItemBlockers } from './supplier-catalog.js';
+import { legacyGrid, recordConversions } from './paper-legacy-prices.js';
+import { expressRates } from './express-orders.js';
 import { queueInvalidate } from './notifications.js';
 import { expressBoxes, expressPricingFromTable, isTableExpressItem } from './add-products-express.js';
 import { saveAddProductsTable, tableOptions } from './add-products-save.js';
@@ -16,7 +17,10 @@ import { paperProduct, paperSizes, scannerWidthsMm } from './paper-eligibility.j
 const fail = (status = 400, code = 'invalid_paper_prices') => {
   throw Object.assign(new Error(code), { status, code });
 };
-const readOnly = () => fail(409, 'paper_listing_read_only');
+function readOnly(reason, paper) {
+  const code = 'paper_listing_read_only';
+  throw Object.assign(new Error(code), { status: 409, code, details: { reason, paper } });
+}
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
 function keys(value, allowed) {
   if (!object(value) || !Object.keys(value).length || Object.keys(value).some((key) => !allowed.includes(key)))
@@ -41,74 +45,6 @@ const scannerFor = (store, shopId, id) =>
 const definition = (store, item) =>
   store.addProductsServices?.find((row) => row.id === item.templateData?.addProductsServiceId);
 
-// A first matrix retires option fallback for the whole listing. Quote the
-// listing's own active options, including paused papers, before applying edits.
-// A single matrix cell cannot preserve different stock or duplex prices, or
-// fractional pesos (supplier_catalog_express_prices stores whole pesos).
-function legacyDocumentPrices(store, item) {
-  const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
-  const otherAxes = groups.filter(
-    (group) =>
-      group.kind !== 'addon' &&
-      /paper|material|stock|sides/i.test(group.name) &&
-      !/size|colou?r/i.test(group.name) &&
-      !group.options.some((o) => o.specBinding?.fieldCode === 'size'),
-  );
-  if (otherAxes.some((group) => new Set(group.options.map((o) => o.priceModifierMinor)).size > 1)) return null;
-  // selectedCatalogPrice normally reads the approved snapshot. Seed a pending
-  // revision from its own options, never from a different approved version.
-  const view = {
-    settings: store.settings,
-    supplierProfiles: store.supplierProfiles,
-    supplierServices: store.supplierServices,
-    catalogItems: [{ ...item, approvedSnapshot: null }],
-    catalogOptionGroups: groups,
-    catalogOptions: groups.flatMap((group) => group.options),
-  };
-  const scanner = scannerFor(store, item.supplierId, item.supplierServiceId);
-  const prices = {};
-  for (const paper of paperSizes.documents) {
-    for (const colour of ['bw', 'colour']) {
-      let rate;
-      for (const sides of ['one', 'two']) {
-        const print = { productType: 'documents', paper, colour, sides };
-        try {
-          const { rateMinor } = expressCatalogOptions(view, item, print, { ownPrice: true });
-          // A new matrix takes precedence on released checkouts too. All
-          // three pricing paths must agree before seeding untouched cells.
-          if (expressCatalogOptions(view, item, print).rateMinor !== rateMinor ||
-              (scanner?.enabled && item.basePriceMinor !== rateMinor)) return null;
-          if (rateMinor % 100 || (rate != null && rate !== rateMinor)) return null;
-          rate = rateMinor;
-        } catch (error) {
-          if (['invalid_money', 'invalid_catalog_options'].includes(error.code)) return null;
-          if (!['document_capability_unavailable', 'express_listing_configuration_required'].includes(error.code))
-            throw error;
-        }
-      }
-      if (rate == null) continue;
-      const row = (prices[paper] ||= {});
-      if (colour === 'bw') row.bw = rate;
-      else row.light = row.full = rate;
-    }
-  }
-  // A legacy colour-only listing can borrow B&W pages from a sibling.
-  // Converting it to an explicit matrix would break those mixed files.
-  if (
-    Object.values(prices).some((rates) => rates.full && !rates.bw) &&
-    store.catalogItems.some(
-      (row) =>
-        row.id !== item.id &&
-        row.supplierServiceId === item.supplierServiceId &&
-        paperProduct(row) === 'documents' &&
-        !isTableExpressItem(row) &&
-        row.express,
-    )
-  )
-    return null;
-  return Object.keys(prices).length ? prices : null;
-}
-
 // Both editors draw a fixed grid. Custom Add products tables can bind one
 // price to several colours or a different set of sizes, even for empty cells.
 // Compare the grouping, not the amount: two separate rates may be equal.
@@ -128,11 +64,11 @@ function matchesPaperGrid(service) {
   return sameGroups(tiers, expectedTiers) && sameGroups(sizes, expectedSizes);
 }
 
-function editablePrices(store, item) {
-  if (item.suspendedAt || item.suspendReason || item.templateData?.shopConfirmed === false) return null;
+function editablePrices(store, item, grid) {
+  if (grid.readOnlyReason || item.suspendedAt || item.suspendReason || item.templateData?.shopConfirmed === false) return null;
   if (!item.templateData?.addProductsServiceId) {
     if (item.templateData?.managed) return null;
-    if (!item.expressPricing && paperProduct(item) === 'documents') return legacyDocumentPrices(store, item);
+    if (!item.expressPricing && paperProduct(item) === 'documents') return grid.conversionPrices;
     return item.expressPricing || {};
   }
   const service = definition(store, item);
@@ -203,13 +139,15 @@ export function paperPrices(store, shopId, canEdit) {
     ),
     listings: items.map((item) => {
       const live = approved.get(item.id);
+      const grid = legacyGrid(store, item);
       return {
         itemId: item.id,
         supplierServiceId: item.supplierServiceId,
         name: item.name,
         productType: paperProduct(item),
         reviewStatus: item.reviewStatus || 'approved',
-        editable: Boolean(editablePrices(store, item)),
+        editable: Boolean(editablePrices(store, item, grid)),
+        ...grid,
         table: isTableExpressItem(item),
         expressPricing: structuredClone(item.expressPricing ?? null),
         approvedExpressPricing: structuredClone(
@@ -299,13 +237,33 @@ function saveTable(store, item, edits, args) {
 function saveListing(store, shopId, patch, args) {
   keys(patch, ['itemId', 'expressPricing']);
   const item = itemsFor(store, shopId).find((row) => row.id === patch.itemId);
-  const prior = item && editablePrices(store, item);
-  if (!prior) readOnly();
+  if (!item) readOnly();
+  const grid = legacyGrid(store, item);
+  const prior = editablePrices(store, item, grid);
+  if (!prior) readOnly(grid.readOnlyReason, Object.keys(grid.readOnlySizes ?? {})[0]);
   const edits = changes(patch.expressPricing, paperProduct(item));
   if (isTableExpressItem(item)) return saveTable(store, item, edits, args);
-  const prices = structuredClone(prior);
+  const converted = item.expressPricing ? {} : { ...prior };
+  // A partial matrix retires fallback only on the first edit of this
+  // paper. Ignore blank cells and unchanged fallback amounts.
+  const baseline = structuredClone(prior);
   for (const { type, size, tier, value } of edits) {
-    if (!type && !item.expressPricing && value !== null && !prior[size]?.[tier]) fail();
+    if (type) continue;
+    if (grid.readOnlySizes?.[size]) readOnly(grid.readOnlySizes[size], size);
+    const fallback = grid.conversionPrices?.[size];
+    if (fallback && !fallback[tier] && value !== null) fail();
+    if (fallback && value !== null && value !== fallback[tier]) {
+      baseline[size] = converted[size] = fallback;
+    }
+    if (value === null && (prior[size]?.[tier] || fallback?.[tier]) &&
+        (tier !== 'light' || fallback || item.approvedSnapshot?.paperConversions?.[size] ||
+          Object.keys(prior[size]).length === 1))
+      readOnly('legacy_fallback_change', size);
+    if (value !== null && !item.expressPricing?.[size] && !fallback) fail();
+  }
+  const prices = structuredClone(baseline);
+  for (const { type, size, tier, value } of edits) {
+    if (!type && !baseline[size]) continue;
     const rows = type ? ((prices.plans ||= {})[type] ||= {}) : prices;
     const rates = (rows[size] ||= {});
     if (value === null) delete rates[tier];
@@ -314,7 +272,7 @@ function saveListing(store, shopId, patch, args) {
     if (type && !Object.keys(rows).length) delete prices.plans[type];
     if (type && !Object.keys(prices.plans).length) delete prices.plans;
   }
-  if (isDeepStrictEqual(prices, prior)) return;
+  if (isDeepStrictEqual(prices, baseline)) return;
   // Removing the entire matrix on a legacy listing would revive base-price fallback.
   if (!Object.keys(prices).length) fail();
   const before = listingSnapshot(store, item),
@@ -322,6 +280,7 @@ function saveListing(store, shopId, patch, args) {
   item.expressPricing = prices;
   bumpVersion(item, args.now());
   startListingReview(store, item, before);
+  recordConversions(item, converted);
   if (!pending) catalogReviewNotice(store, item, args, 'catalog_review_pending');
 }
 
@@ -402,7 +361,11 @@ export function updatePaperPrices(store, shopId, canEdit, body, args) {
     eachPatch(body.scanners, 'supplierServiceId', (patch) => saveScanner(store, shopId, patch, args));
   // A scanner enabled in the same atomic edit must also be protected.
   if ('listings' in body) eachPatch(body.listings, 'itemId', (patch) => {
-    if (before.listings.some(row => row.itemId === patch?.itemId && !row.editable)) readOnly();
+    const previous = before.listings.find(row => row.itemId === patch?.itemId);
+    if (!previous?.editable) readOnly(previous?.readOnlyReason, Object.keys(previous?.readOnlySizes ?? {})[0]);
+    for (const paper of Object.keys(patch.expressPricing ?? {})) {
+      if (previous.readOnlySizes?.[paper]) readOnly(previous.readOnlySizes[paper], paper);
+    }
     saveListing(store, shopId, patch, args);
   });
   prefs.version = (prefs.version || 0) + 1;
