@@ -1,0 +1,224 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { paperFixture, at, request, plan, document, location } from './fixtures/paper-prices.js';
+
+const skip = !process.env.DATABASE_URL;
+const mine = '/me/paper-prices',
+  ops = '/ops/shops/supplier/paper-prices';
+const trial = { headers: { 'X-GRIDGO-Paper-Preview': '1' } };
+const team = { headers: { 'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier' } };
+function ok(response, status = 200) {
+  assert.equal(response.status, status, JSON.stringify(response.body));
+  return response.body;
+}
+async function setup(t) {
+  const db = createDatabase(process.env);
+  t.after(() => db.close());
+  await resetDatabase(
+    db,
+    'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE',
+  );
+  const store = paperFixture();
+  store.shopMemberships.push({
+    shopId: 'supplier',
+    userId: 'other',
+    role: 'staff',
+    status: 'active',
+    createdAt: at,
+    updatedAt: at,
+  });
+  store.shopTeamMemberSettings.push({ shopId: 'supplier', userId: 'other', manager: false, jobAlerts: true });
+  await db.transaction(() => saveStore(db, store));
+  await db.query(
+    "INSERT INTO design_preview_accounts(user_id,enabled) SELECT id,true FROM users WHERE id <> 'rider'",
+  );
+  const api = await apiForTest(t, domainClockEnv(at));
+  const read = async () => ok(await api('supplier', 'GET', mine)).paperPrices;
+  const patch = async (body) =>
+    ok(await api('supplier', 'PATCH', mine, { expectedVersion: (await read()).version, ...body })).paperPrices;
+  const persisted = () => db.transaction(() => loadStore(db));
+  return { db, api, read, patch, persisted };
+}
+
+test(
+  'enrollment follows the signed-in actor, staff see only switches and Operations changes require reasons',
+  { skip },
+  async (t) => {
+    const { db, api, read, persisted } = await setup(t);
+    ok(await api(null, 'GET', mine), 401);
+    ok(await api('client', 'GET', mine), 403);
+    ok(await api('supplier', 'GET', ops), 403);
+    ok(await api('supplier', 'GET', mine, null, { headers: { 'X-GRIDGO-Shop-Id': 'replacement' } }), 403);
+    ok(await api('rider', 'GET', mine, null, trial), 404);
+    assert.deepEqual(ok(await api('ops', 'GET', ops)).paperPrices, await read());
+    const staff = ok(await api('other', 'GET', mine, null, team)).paperPrices;
+    assert.deepEqual(Object.keys(staff).sort(), ['canEdit', 'services', 'shopId', 'version']);
+    assert.equal(staff.canEdit, false);
+    ok(await api('other', 'PATCH', mine, { expectedVersion: staff.version, printerWidthInches: 24 }, team), 403);
+    const saved = ok(
+      await api('other', 'PATCH', mine, { expectedVersion: staff.version, services: { plans: false } }, team),
+    ).paperPrices;
+    assert.equal(saved.services.plans, false);
+    assert.equal(saved.listings, undefined);
+    await db.query("UPDATE design_preview_accounts SET enabled=false WHERE user_id='other'");
+    ok(await api('other', 'GET', mine, null, team), 404);
+    await db.query("UPDATE shop_team_member_settings SET manager=true WHERE user_id='other'");
+    await db.query("UPDATE design_preview_accounts SET enabled=true WHERE user_id='other'");
+    const manager = ok(
+      await api('other', 'PATCH', mine, { expectedVersion: saved.version, trueScale: false }, team),
+    ).paperPrices;
+    assert.equal(manager.canEdit, true);
+    assert.equal(manager.trueScale, false);
+    const body = { expectedVersion: manager.version, printerWidthInches: 24 };
+    ok(await api('ops', 'PATCH', ops, body), 400);
+    const after = ok(await api('admin', 'PATCH', ops, { ...body, reason: 'Confirmed printer width' })).paperPrices;
+    assert.deepEqual(await read(), after);
+    const dbStore = await persisted();
+    const audit = dbStore.auditLog.filter((row) => row.action === 'shop.paper_prices_updated');
+    assert.deepEqual(
+      audit.map((row) => row.actorId),
+      ['other', 'other', 'admin'],
+    );
+    assert.ok(audit.every((row) => row.entityId === 'supplier'));
+    assert.equal(audit.at(-1).reason, 'Confirmed printer width');
+    assert.equal(audit.at(-1).after.printerWidthInches, 24);
+    assert.equal(dbStore.paperPreferences.replacement, undefined);
+    await db.query("UPDATE platform_settings SET settings=jsonb_set(settings,'{designPreview,enabled}','false')");
+    ok(await api('supplier', 'GET', mine), 404);
+    ok(await api('client', 'POST', '/express/shops', request(plan), trial), 404);
+  },
+);
+
+test(
+  'one writer wins, multi-field validation rolls back and the existing SQL matrix remains the only price list',
+  { skip },
+  async (t) => {
+    const { db, api, read, patch, persisted } = await setup(t);
+    const before = await read();
+    assert.equal(before.printerWidthInches, null);
+    const races = await Promise.all(
+      [24, 36].map((printerWidthInches) =>
+        api('supplier', 'PATCH', mine, { expectedVersion: before.version, printerWidthInches }),
+      ),
+    );
+    assert.deepEqual(races.map((r) => r.status).sort(), [200, 409]);
+    assert.equal(races.find((r) => r.status === 409).body.error, 'paper_prices_stale');
+    const current = await read();
+    const itemId = current.listings.find((l) => l.productType === 'documents').itemId;
+    const listings = [{ itemId, expressPricing: { a4: { light: 1100 } } }];
+    const scanners = [
+      { supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297, scanFeesMinor: { a4: 755 } },
+    ];
+    ok(
+      await api('supplier', 'PATCH', mine, {
+        expectedVersion: current.version,
+        listings,
+        scanners: [{ ...scanners[0], supplierServiceId: 'service_replacement' }],
+      }),
+      400,
+    );
+    assert.deepEqual(await read(), current);
+    const updated = await patch({ listings, scanners });
+    assert.deepEqual(updated, await read());
+    const doc = updated.listings.find((l) => l.itemId === itemId);
+    assert.equal(doc.reviewStatus, 'pending');
+    assert.deepEqual(doc.approvedExpressPricing.a4, { bw: 300, light: 800, full: 1500 });
+    const prices = await db.query(
+      "SELECT tier_code,price_minor FROM supplier_catalog_express_prices WHERE catalog_item_id=$1 AND paper_size='a4'",
+      [itemId],
+    );
+    assert.deepEqual(Object.fromEntries(prices.rows.map((row) => [row.tier_code, Number(row.price_minor)])), {
+      bw: 300,
+      light: 1100,
+      full: 1500,
+    });
+    const stored = await persisted();
+    assert.equal(
+      stored.supplierScanCopyServices.find((s) => s.supplierServiceId === 'documents').scanFeesMinor.a4,
+      755,
+    );
+    assert.deepEqual(Object.keys(stored.paperPreferences.supplier).sort(), ['printerWidthInches', 'version']);
+    assert.equal(stored.auditLog.filter((row) => row.action === 'shop.paper_prices_updated').length, 2);
+  },
+);
+
+test(
+  'scoped location and file reads, sign services, checkout and acceptance honor the same preview gates',
+  { skip },
+  async (t) => {
+    const { db, api, patch, persisted } = await setup(t);
+    const code = ok(await api('supplier', 'GET', '/me/shop-code')).shopCode.code;
+    const sign = async () =>
+      ok(await api('client', 'GET', '/shop-codes/' + code, null, trial)).shop.services.map((s) => s.serviceKey);
+    assert.ok((await sign()).includes('blueprint_cad_plotting'));
+    const path = '/express/shops/locations?productType=plans&paper=a0';
+    assert.equal(ok(await api('client', 'GET', path, null, trial)).shops.length, 1);
+    await patch({ printerWidthInches: 24 });
+    for (const result of [
+      await api('client', 'GET', path, null, trial),
+      await api('client', 'POST', '/express/shops', request(plan), trial),
+    ]) {
+      const body = ok(result);
+      assert.deepEqual(body.shops, []);
+      assert.deepEqual(body.paperHidden, [{ reason: 'printer_width', count: 1 }]);
+    }
+    assert.equal(
+      ok(await api('client', 'POST', '/express/shops', { ...request(plan), paperPreview: true })).shops.length,
+      1,
+    );
+    const draft = async (file) =>
+      api('client', 'POST', '/express/drafts', { ...request(file), supplierId: 'supplier' }, trial);
+    ok(await draft(plan), 409);
+    await patch({ services: { plans: false } });
+    assert.ok(!(await sign()).includes('blueprint_cad_plotting'));
+    const d = ok(await draft(document), 201);
+    const send = (opts) =>
+      api(
+        'client',
+        'POST',
+        '/me/carts/' + d.cartId + '/checkout',
+        { looksRight: true, expressConfirmation: d.confirmation },
+        opts,
+      );
+    ok(await send(), 409);
+    await patch({ services: { documents: false } });
+    assert.equal(ok(await send(trial), 409).error, 'paper_unavailable');
+    await patch({ services: { documents: true } });
+    const order = ok(await send(trial), 201).order;
+    assert.equal((await persisted()).orders.find((o) => o.id === order.id).expressOrder.paperPreview, true);
+    await db.query("UPDATE design_preview_accounts SET enabled=false WHERE user_id='client'");
+    ok(await api('client', 'POST', '/express/shops', request(document), trial), 404);
+    await patch({ services: { documents: false } });
+    const accept = () => api('supplier', 'POST', '/orders/' + order.id + '/express/accept', {});
+    assert.equal(ok(await accept(), 409).error, 'paper_unavailable');
+    await patch({ services: { documents: true } });
+    ok(await accept());
+  },
+);
+
+test('paper copies need both a priced scan and a compatible output before order creation', { skip }, async (t) => {
+  const { api, patch, persisted } = await setup(t);
+  const body = { originalSize: 'a0', printPaper: 'a1', location, sheets: 1, supplierId: 'supplier' };
+  const shops = () => api('client', 'POST', '/scan-copy/shops', body, trial);
+  await patch({
+    services: { scanCopy: true },
+    scanners: [{ supplierServiceId: 'plans', enabled: true, maxScanWidthMm: 914, scanFeesMinor: { a0: 4550 } }],
+  });
+  const quote = ok(await shops()).shops[0].quote;
+  await patch({ sizes: { plans: { a1: false } } });
+  assert.deepEqual(ok(await shops()).paperHidden, [{ reason: 'size_off', count: 1 }]);
+  ok(await api('client', 'POST', '/scan-copy/orders', body, trial), 409);
+  await patch({ sizes: { plans: { a1: true } } });
+  const order = ok(
+    await api('client', 'POST', '/scan-copy/orders', { ...body, expectedTotalMinor: quote.totalMinor }, trial),
+    201,
+  ).order;
+  const frozen = (await persisted()).orders.find((row) => row.id === order.id).scanCopy;
+  assert.equal(frozen.paperPreview, true);
+  assert.equal(frozen.scanFeePerSheetMinor, 4550);
+  assert.equal(frozen.printUnitPriceMinor, 3000);
+});

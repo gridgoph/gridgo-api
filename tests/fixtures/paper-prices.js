@@ -1,0 +1,147 @@
+import { actors, fixture, AT, id, audit } from './reschedule.js';
+import { defaultProductTemplates } from '../../src/product-template-data.js';
+import { defaultTaxonomy } from '../../src/taxonomy.js';
+import { defaultAcceptedFileFormats } from '../../src/reference-data.js';
+import { defaultCategoryAddProducts, defaultAddProductsServices } from '../../src/add-products.js';
+import { saveAddProductsTable } from '../../src/add-products-save.js';
+import { expressPrintRequest } from '../../src/express-print.js';
+import { analysisKey } from '../../src/colour-analysis.js';
+
+export const at = '2026-10-05T03:00:00.000Z';
+export const location = { lat: 7.06, lng: 125.6 };
+export const args = { user: actors.supplier, now: () => at, id, audit };
+export const document = {
+  fileId: 'pages',
+  copies: 1,
+  paper: 'a4',
+  colourMode: 'auto',
+  orientation: 'auto',
+  sides: 'one',
+  layout: 'fit_to_paper',
+  acceptedWarnings: [],
+};
+export const plan = {
+  fileId: 'plan',
+  copies: 1,
+  paper: 'a0',
+  colour: 'bw',
+  planType: 'whiteprint',
+  printVersion: 2,
+  orientation: 'auto',
+  sides: 'one',
+  layout: 'fit_to_paper',
+  acceptedWarnings: [],
+};
+export const request = (file) => ({
+  acceptFirst: true,
+  location,
+  fulfillmentMode: 'pickup',
+  productType: file.planType ? 'plans' : 'documents',
+  files: [file],
+});
+
+function prepare(store, inputs, coverage) {
+  const fileId = inputs[0].fileId;
+  const file = {
+    fileId,
+    ownerId: 'client',
+    purpose: 'artwork',
+    state: 'ready',
+    objectKey: 'private/' + fileId + '.pdf',
+    declaredContentType: 'application/pdf',
+    detectedContentType: 'application/pdf',
+    originalFilename: fileId + '.pdf',
+    size: 100,
+    createdAt: AT,
+    detected: { pageCount: coverage.length },
+    artworkCheck: { status: 'passed' },
+    references: [],
+    colourAnalyses: [],
+  };
+  for (const input of inputs) {
+    const req = expressPrintRequest(store.settings, input, request(input).productType);
+    const key = analysisKey(req),
+      outputFileId = 'out_' + key;
+    file.colourAnalyses.push({
+      key,
+      request: req,
+      status: 'ready',
+      outputFileId,
+      requestedAt: AT,
+      completedAt: AT,
+      pages: coverage.map((strongColourBps, i) => ({
+        page: i + 1,
+        strongColourBps,
+        printColour: strongColourBps ? 'colour' : 'bw',
+      })),
+    });
+    const { colourAnalyses, artworkCheck, ...output } = file;
+    store.files.push({
+      ...output,
+      fileId: outputFileId,
+      objectKey: 'artwork/express/' + key + '.pdf',
+      expressRendering: { key },
+    });
+  }
+  store.files.push(file);
+}
+
+export function paperFixture() {
+  const s = fixture();
+  Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [] });
+  s.taxonomy = defaultTaxonomy();
+  for (const category of s.taxonomy.categories)
+    Object.assign(category, defaultCategoryAddProducts()[category.code]);
+  s.acceptedFileFormats = defaultAcceptedFileFormats();
+  s.productTemplates = defaultProductTemplates();
+  s.addProductsServices = defaultAddProductsServices();
+  s.settings.addProducts = { enabled: true, autoApprove: false };
+  s.settings.designPreview = { enabled: true };
+  s.settings.scanAndCopy = { enabled: true, minimumScanFeeMinor: 500 };
+  s.paperPreferences = {};
+  for (const [type, categoryCode, addProductsServiceId, prices] of [
+    [
+      'documents',
+      'document_publication',
+      'ap_document_printing',
+      { 'bw.a4': 300, 'light.a4': 800, 'full.a4': 1500 },
+    ],
+    [
+      'plans',
+      'specialized_prototyping',
+      'ap_plans',
+      { 'whiteprint_bw.a1_24x36': 3000, 'whiteprint_bw.30x40': 4000, 'whiteprint_bw.a0': 5500 },
+    ],
+  ]) {
+    s.supplierServices.push({ ...s.supplierServices[0], id: type, categoryCode });
+    s.supplierServiceFileFormats.push({ supplierServiceId: type, formatCode: 'pdf' });
+    s.addProductsServices.find((service) => service.id === addProductsServiceId).scanAndCopyEnabled = true;
+    const item = saveAddProductsTable(
+      s,
+      'supplier',
+      {
+        addProductsServiceId,
+        supplierServiceId: type,
+        readyTime: 60,
+        prices: Object.entries(prices).map(([optionKey, priceMinor]) => ({ optionKey, priceMinor })),
+      },
+      args,
+    );
+    Object.assign(item, { reviewStatus: 'approved', reviewedAt: AT, reviewedBy: 'ops' });
+    item.templateData.priceCheck.required = false;
+  }
+  prepare(s, [document, { ...document, sides: 'two' }], [0, 1000, 6000]);
+  prepare(
+    s,
+    [
+      plan,
+      { ...plan, paper: 'a1' },
+      { ...plan, paper: '30x40' },
+      { ...plan, paper: 'a1', layout: 'actual_size_centered' },
+    ],
+    [0],
+  );
+  s.auditLog = [];
+  s.notifications = [];
+  return s;
+}
