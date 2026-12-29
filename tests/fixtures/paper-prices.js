@@ -86,7 +86,7 @@ function prepare(store, inputs, coverage) {
   store.files.push(file);
 }
 
-export function paperFixture({ sharedColour = false } = {}) {
+export function paperFixture({ sharedColour = false, documentPrices } = {}) {
   const s = fixture();
   Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [] });
   s.taxonomy = defaultTaxonomy();
@@ -104,7 +104,7 @@ export function paperFixture({ sharedColour = false } = {}) {
       'documents',
       'document_publication',
       'ap_document_printing',
-      { 'bw.a4': 300, 'light.a4': 800, 'full.a4': 1500 },
+      documentPrices ?? { 'bw.a4': 300, 'light.a4': 800, 'full.a4': 1500 },
     ],
     [
       'plans',

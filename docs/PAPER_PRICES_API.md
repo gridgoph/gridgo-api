@@ -126,6 +126,10 @@ with a shop list include `paperHidden` as an array of
 `{reason, count}` for capability exclusions, without shop IDs or rates.
 Reasons are `service_off`, `size_off`, `printer_width`, `two_sided`,
 `true_scale`, `price_missing`, `scanner_width` or `scan_fee_missing`.
+A preview directory entry or signed-in sign lookup needs at least one
+usable paper and tier on the same approved listing and equipment. A saved
+rate alone is insufficient. An available Light tier may qualify by itself.
+Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
 

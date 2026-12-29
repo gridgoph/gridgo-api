@@ -25,7 +25,7 @@ export function directoryRestriction(store, supplierId, type, paper, at) {
         (item) =>
           item.supplierId === supplierId &&
           (!item.expressPricing || type === 'plans' || item.expressPricing[size]) &&
-          directoryListingOffersPaper(store, item, config, size, at),
+          directoryListingOffersPaper(store, item, config, size, at, { paperPreview: true }),
       )
     )
       return null;

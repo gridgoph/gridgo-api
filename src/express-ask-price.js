@@ -110,14 +110,27 @@ function requestOpen(view, source, supplierId, config, files, productType, clien
 
 // The directory has no artwork. Check the shop's public options and prices
 // for the selected paper without manufacturing a file or a preparation.
-export function listingOffersPaper(store, item, config, paper) {
+export function listingOffersPaper(store, item, config, paper, { paperPreview = false } = {}) {
   const supported = config.type === 'plans' ? expressPlanSizes(store.settings) : [...config.papers, ...Object.keys(config.paperVariants || {})];
   const sizes = paper ? supported.filter(size => size === paper) : supported;
   // A Documents table offers a paper with any filled tier: a light-only file
   // needs only the Light colour box (the file-aware quote checks its pages).
   const pricing = expressPricingOf(store.settings, item);
-  if (expressTableListing(store.settings, item) && config.type === 'documents')
-    return sizes.some(size => Object.values(pricing?.[size] || {}).some(positive));
+  if (expressTableListing(store.settings, item) && config.type === 'documents') {
+    if (!paperPreview) return sizes.some(size => Object.values(pricing?.[size] || {}).some(positive));
+    // A table cell can outlive an equipment change. Probe each filled tier
+    // separately against the same service and active box as a file quote.
+    return sizes.some(size => ['bw', 'light', 'full'].some(tier => {
+      if (!positive(pricing?.[size]?.[tier])) return false;
+      const print = { productType: 'documents', paper: size, colour: tier === 'bw' ? 'bw' : 'colour', sides: 'one' };
+      try {
+        return positive(expressCatalogOptions(store, item, print, { ownPrice: true, tiers: [tier], paperPreview }).rateMinor);
+      } catch (error) {
+        if (error.status) return false;
+        throw error;
+      }
+    }));
+  }
   return sizes.some(size => {
     const choices = config.type === 'plans'
       ? Object.entries(pricing?.plans || {}).flatMap(([planType, rates]) =>
@@ -145,10 +158,10 @@ export function directoryOffersPaper(store, supplierId, config, paper, at) {
     && directoryListingOffersPaper(store, item, config, paper, at));
 }
 
-export function directoryListingOffersPaper(store, item, config, paper, at) {
+export function directoryListingOffersPaper(store, item, config, paper, at, options) {
   return listingExpress(item, store.settings) && configListing(config, item)
     && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length
-    && listingOffersPaper(store, item, config, paper);
+    && listingOffersPaper(store, item, config, paper, options);
 }
 
 function productListings(store, supplierId, at) {
