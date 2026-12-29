@@ -717,3 +717,30 @@ test('Long checkout and option rates stay distinct when an incompatible first A4
   assert.deepEqual(store.catalogOptions, options);
   assert.deepEqual(rates(), [300, 500]);
 });
+
+test('plan copies and Express honor fitted and actual-size layouts on the same approved output', async () => {
+  const { store, patch, call, map } = setup();
+  const item = store.catalogItems.find(row => row.supplierServiceId === 'plans');
+  const scan = { originalSize: 'a1', printPaper: 'a1', location, sheets: 1, supplierId: 'supplier' };
+  const shops = extra => call('/scan-copy/shops', { ...scan, ...extra });
+  patch({ scanners: [{ supplierServiceId: 'plans', enabled: true, maxScanWidthMm: 610, scanFeesMinor: { a1: 1500 } }] });
+  item.printLayouts = ['actual_size_centered'];
+  hidden(await shops({ trueScale: false }), 'true_scale');
+  hidden(await shops({ layout: 'fit_to_paper' }), 'true_scale');
+  hidden(await shops({ layout: 'actual_size_original_position' }), 'true_scale');
+  assert.equal((await shops({})).shops.length, 1);
+  hidden(map({ ...plan, paper: 'a1' }), 'price_missing');
+  assert.equal(map({ ...plan, paper: 'a1', layout: 'actual_size_centered' }).shops.length, 1);
+  item.printLayouts = ['fit_to_paper'];
+  hidden(await shops({}), 'true_scale');
+  assert.equal((await shops({ trueScale: false })).shops.length, 1);
+  await call('/scan-copy/orders', { ...scan, trueScale: false }, 'fitted');
+  const order = store.orders[0];
+  assert.equal(order.scanCopy.trueScale, false);
+  assert.equal(canPrintPaperOrder(store, order, 'supplier', at), true);
+  item.printLayouts = ['actual_size_original_position'];
+  assert.equal(canPrintPaperOrder(store, order, 'supplier', at), false);
+  assert.equal((await shops({ trueScale: true })).shops.length, 1);
+  item.printLayouts = [];
+  assert.equal((await shops({ trueScale: false })).shops.length, 1);
+});

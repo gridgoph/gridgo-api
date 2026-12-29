@@ -1,7 +1,7 @@
 // Regular products use their normal catalogue price. Freeze only the paper
 // requirements for a subsequent assignment, never a shop's current switches.
 import { paperProduct, paperRestriction, paperSizes, paperTrial } from './paper-eligibility.js';
-import { isActualSizeLayout, optionPaperSize, parsePaperSize } from './print-layout.js';
+import { isActualSizeLayout, isPrintLayout, optionPaperSize, parsePaperSize } from './print-layout.js';
 import { catalogGroupsForItem, requestedWidthFeet } from './supplier-catalog.js';
 import { documentRequestSupported } from './document-capabilities.js';
 
@@ -18,6 +18,15 @@ function paperFacts(type, size) {
   });
   return { paper: paper ?? (type === 'documents' && size.pageSize === 'Legal' ? 'long' : null),
     ...(type === 'plans' ? { widthMm: width / 1000 } : {}) };
+}
+
+// A legacy listing can lack a layout declaration. Where the shop has
+// declared one, a fitted job and an actual-size job are distinct capabilities.
+export function supportsPlanLayout(item, print) {
+  if (print.productType !== 'plans' || !item.printLayouts?.length) return true;
+  if (print.layout) return item.printLayouts.includes(print.layout);
+  if (print.trueScale == null) return true;
+  return print.trueScale ? item.printLayouts.some(isActualSizeLayout) : item.printLayouts.includes('fit_to_paper');
 }
 
 export function supportsCatalogPaper(store, supplierId, print) {
@@ -50,7 +59,16 @@ export function catalogPaperCheck(store, item, request = {}) {
   const sizes = [spec.paper, spec.size, spec.paperSize, spec.dimensions].map(sizeOf).filter(Boolean);
   const print = { productType };
   if (duplex(spec.sides) || spec.duplex === true) print.sides = 'two';
-  if ([request.printLayout, spec.printLayout, spec.layout].some(isActualSizeLayout) || spec.trueScale === true) print.trueScale = true;
+  if (productType === 'plans') {
+    const layouts = [request.printLayout, spec.printLayout, spec.layout].filter(isPrintLayout);
+    if (typeof spec.trueScale === 'boolean') print.trueScale = spec.trueScale;
+    for (const layout of layouts) {
+      const actual = isActualSizeLayout(layout);
+      if ((print.layout && print.layout !== layout) || (print.trueScale != null && print.trueScale !== actual))
+        return { supported: false, facts: [] };
+      Object.assign(print, { layout, trueScale: actual });
+    }
+  }
   const alternatives = [];
   for (const group of groups) {
     const offered = [];
@@ -85,7 +103,7 @@ export function catalogPaperCheck(store, item, request = {}) {
     if (widths.length) facts.push({ ...print, widthMm: Math.max(...widths) * 304.8 });
   }
   if (!facts.length) facts.push(print);
-  const supported = facts.every(fits) && alternatives.every(group =>
+  const supported = supportsPlanLayout(item, print) && facts.every(fits) && alternatives.every(group =>
     group.some(size => fits({ ...print, ...paperFacts(productType, size) })));
   return { supported, facts };
 }

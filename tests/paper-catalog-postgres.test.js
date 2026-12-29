@@ -155,3 +155,30 @@ test('regular trial catalogue checks matching, quote, edits, checkout and stored
     assert.equal(purchase.order.totalMinor, priced.totalMinor);
     assert.equal((await loadStore(db)).orders.find(o => o.id === purchase.order.id).catalogPaper, undefined);
   });
+
+test('regular Plans retain fitted and actual layout choices when selecting a new printer', () => {
+  const { store, plans, a1 } = catalog();
+  store[PAPER_PREVIEW] = true;
+  plans.express = false;
+  const check = input => catalogPaperCheck(store, plans, { optionIds: [a1.id], ...input });
+  plans.printLayouts = ['actual_size_centered'];
+  const actual = check({ printLayout: 'actual_size_centered' });
+  assert.equal(actual.supported, true);
+  assert.equal(check({ printLayout: 'fit_to_paper' }).supported, false);
+  assert.equal(check({ structuredSpec: { trueScale: false } }).supported, false);
+  assert.equal(check({ structuredSpec: { trueScale: true }, printLayout: 'fit_to_paper' }).supported, false);
+  const accepts = ({ facts }) => canPrintPaperOrder(store, { supplierId: 'other', catalogPaper: facts }, 'supplier', at);
+  assert.equal(accepts(actual), true);
+  plans.printLayouts = ['fit_to_paper'];
+  const fitted = check({ printLayout: 'fit_to_paper' });
+  assert.equal(fitted.supported, true);
+  assert.equal(accepts(fitted), true);
+  assert.equal(accepts(actual), false);
+  assert.equal(check({ structuredSpec: { trueScale: true } }).supported, false);
+  plans.printLayouts = ['actual_size_original_position'];
+  assert.equal(accepts(fitted), false);
+  assert.equal(accepts(actual), false);
+  assert.equal(check({ structuredSpec: { trueScale: true } }).supported, true);
+  plans.printLayouts = [];
+  assert.equal(check({}).supported, true);
+});

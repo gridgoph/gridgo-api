@@ -43,7 +43,7 @@ import { operatingClockSnapshot, reviewTiming, orderReviewTiming } from './opera
 import { listingAcceptsArtwork } from "./file-formats.js";
 import { DOCX_CONTENT_TYPE } from "./docx.js";
 import { documentPagesFor } from "./document-pages.js";
-import { assertCheckoutPrintLayout, listingPrintLayouts, parseCartPrintLayout, printLayoutCheck } from "./print-layout.js";
+import { assertCheckoutPrintLayout, isPrintLayout, listingPrintLayouts, parseCartPrintLayout, printLayoutCheck } from "./print-layout.js";
 import { expressPriceSettings, expressProductSettings, listingExpress } from "./express.js";
 import { assertCheckoutCoverSpine, assertCoverFileAttached, coverSpineApplies, coverSpineRequiredSetting, coverSpineSnapshot, parseCoverSpine, publicCartCoverSpine, publicOrderCoverSpine } from "./hardbound-cover.js";
 import { artworkColorsFor, colorTargetsFor, colorTargetsSnapshot, parseColorTargets } from "./color-targets.js";
@@ -3220,6 +3220,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    if (trial && paperRestriction(store,shop.supplierId,{...input,productType})) paperUnavailable();
    const supports = (item,selection) => {
      if (!trial) return true;
+     if (isPrintLayout(input.layout) && !item.printLayouts?.includes(input.layout)) return false;
      if (input.paperStock && !selection.paperStock) return false;
      return !paperEligibility(store,item,selection.print || {
        productType, paper:input.paper, sides:input.sides, colour:input.colour, layout:input.layout,

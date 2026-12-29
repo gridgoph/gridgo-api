@@ -8,7 +8,7 @@ import { legacyBwRate } from './express-shop-pricing.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { isQuoteListing } from './quote-listings.js';
 import { documentRequestSupported } from './document-capabilities.js';
-import { supportsCatalogPaper } from './paper-catalog.js';
+import { supportsCatalogPaper, supportsPlanLayout } from './paper-catalog.js';
 import { expressProductionPrints } from './express-replacement-policy.js';
 import { paperEligibility, paperProduct, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
 
@@ -46,14 +46,10 @@ export function scanPaperQuote(store, item, request, scanner) {
     colour: request.colour,
     planType: request.planType,
     trueScale: request.trueScale,
+    layout: request.layout,
   };
   if (!tableListingTakesPartInExpress(store.settings, item)) return { reason: 'price_missing' };
-  if (
-    request.trueScale &&
-    item.printLayouts?.length &&
-    !item.printLayouts.some((layout) => ['actual_size_centered', 'actual_size_original_position'].includes(layout))
-  )
-    return { reason: 'true_scale' };
+  if (!supportsPlanLayout(item, print)) return { reason: 'true_scale' };
   const legacyRateMinor = currentOptions(store, item, {
     ...print,
     printVersion: 2,
@@ -126,7 +122,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       if (!store.catalogItems.some(item =>
         item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
         !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
-        documentRequestSupported(store, item, { structuredSpec: print }))) return false;
+        supportsPlanLayout(item, print) && documentRequestSupported(store, item, { structuredSpec: print }))) return false;
     }
   }
   const prints = order.catalogPaper ? order.catalogPaper.filter(print => print.dated) : expressProductionPrints(order, options);

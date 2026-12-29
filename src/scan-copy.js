@@ -1,5 +1,6 @@
 import { paperTrial, paperHidden, scannerWidthsMm } from './paper-eligibility.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
+import { isActualSizeLayout, isPrintLayout } from './print-layout.js';
 import { scanPaperQuote } from './paper-express.js';
 /**
  * Scan and Copy (paper-original print orders, tracker item 66.0).
@@ -343,8 +344,11 @@ function parsePrintRequest(body, at, trial) {
   const subcategoryCode = isPlanPaper ? 'blueprint_cad_plotting' : 'document_printing';
   const note = parseText(body.note, 300, 'invalid_note', { required: false });
   if (trial && ((body.trueScale != null && typeof body.trueScale !== 'boolean')
-    || (body.trueScale === false && ['actual_size_centered','actual_size_original_position'].includes(body.layout)))) fail(400,'invalid_scan_copy_request');
+    || (body.trueScale === false && isActualSizeLayout(body.layout))
+    || (isPlanPaper && body.layout != null && (!isPrintLayout(body.layout) ||
+      (body.trueScale === true && body.layout === 'fit_to_paper'))))) fail(400,'invalid_scan_copy_request');
   return {
+    ...(trial && isPlanPaper && body.layout ? {layout:body.layout} : {}),
     ...(trial ? {trueScale: isPlanPaper && (body.trueScale ?? body.layout !== 'fit_to_paper')} : {}),
     originalSize,
     originalSizeLabel: sizeSpec.label,
@@ -1560,6 +1564,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       ],
       ...(request.fulfillmentMode === 'delivery' ? { shopHandoverVersion: 2 } : {}),
       scanCopy: {
+        ...(request.layout ? { layout: request.layout } : {}),
         ...(paperTrial(store) ? {paperPreview:true,trueScale:request.trueScale,minimumScanFeeMinor:minimumScanFeeMinorOf(store.settings)} : {}),
         status: 'awaiting_payment',
         supplierServiceId: supplierService.id,

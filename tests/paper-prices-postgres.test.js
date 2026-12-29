@@ -415,3 +415,29 @@ test('only the trusted preview header changes the stored mixed-file sibling pric
     assert.deepEqual(print.pagePricing.pages.map(page => page.priceMinor), [bwMinor, 1000, 1000]);
   }
 });
+
+test('an actual-size-only Plans printer cannot book a fitted preview copy', { skip }, async t => {
+  const { api, patch, persisted } = await setup(t, store => {
+    store.catalogItems.find(item => item.supplierServiceId === 'plans').printLayouts = ['actual_size_centered'];
+  });
+  await patch({ scanners: [{ supplierServiceId: 'plans', enabled: true, maxScanWidthMm: 610, scanFeesMinor: { a1: 1500 } }] });
+  const body = { originalSize: 'a1', printPaper: 'a1', location, sheets: 1, supplierId: 'supplier' };
+  const shops = (patch, options = trial) => api('client', 'POST', '/scan-copy/shops', { ...body, ...patch }, options);
+  assert.equal(ok(await shops({ trueScale: false }, {})).shops.length, 1);
+  for (const choice of [{ trueScale: false }, { layout: 'fit_to_paper' }]) {
+    const hidden = ok(await shops(choice));
+    assert.deepEqual(hidden.shops, []);
+    assert.deepEqual(hidden.paperHidden, [{ reason: 'true_scale', count: 1 }]);
+    assert.equal(ok(await api('client', 'POST', '/scan-copy/orders', { ...body, ...choice }, trial), 409).error,
+      'scan_copy_shop_unavailable');
+  }
+  for (const choice of [{ trueScale: true, layout: 'fit_to_paper' }, { trueScale: false, layout: 'actual_size_centered' }])
+    assert.equal(ok(await shops(choice), 400).error, 'invalid_scan_copy_request');
+  assert.equal((await persisted()).orders.length, 0);
+  const layout = 'actual_size_centered';
+  const quote = ok(await shops({ layout })).shops[0].quote;
+  ok(await api('client', 'POST', '/scan-copy/orders', { ...body, layout, expectedTotalMinor: quote.totalMinor }, trial), 201);
+  const [order] = (await persisted()).orders;
+  assert.equal(order.scanCopy.trueScale, true);
+  assert.equal(order.scanCopy.layout, layout);
+});
