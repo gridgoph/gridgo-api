@@ -60,6 +60,9 @@ export function catalogPaperCheck(store, item, request = {}) {
   const print = { productType };
   if (duplex(spec.sides) || spec.duplex === true) print.sides = 'two';
   if (productType === 'plans') {
+    // Remember the listing responsible for a declared placement. An
+    // unrelated Plans listing must not override its later restrictions.
+    Object.assign(print, { sourceCatalogItemId: item.id, sourceSupplierId: item.supplierId });
     const layouts = [request.printLayout, spec.printLayout, spec.layout].filter(isPrintLayout);
     if (typeof spec.trueScale === 'boolean') print.trueScale = spec.trueScale;
     for (const layout of layouts) {

@@ -116,11 +116,14 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
   if (order.catalogPaper) {
     for (const print of order.catalogPaper) {
       if (!supportsCatalogPaper(store, supplierId, print)) return false;
-      // Regular products need a live service only on a new assignment.
-      // Dated files need the same approved print options as Express below.
-      if (print.dated || (supplierId === order.supplierId && !options?.reassignment)) continue;
+      // Dated files use the approved Express options below. A regular
+      // Plans placement is also a requirement at acceptance, even after
+      // the new recipient has already become the assigned supplier.
+      const placement = print.productType === 'plans' && (print.layout || print.trueScale != null);
+      if (print.dated || (!placement && supplierId === order.supplierId && !options?.reassignment)) continue;
       if (!store.catalogItems.some(item =>
         item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
+        (!placement || supplierId !== print.sourceSupplierId || item.id === print.sourceCatalogItemId) &&
         !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
         supportsPlanLayout(item, print) && documentRequestSupported(store, item, { structuredSpec: print }))) return false;
     }

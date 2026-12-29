@@ -4,6 +4,9 @@ import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { fixture } from './fixtures/reschedule.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+import { listingSnapshot } from '../src/catalog-review-state.js';
 import { at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
 import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
 import { catalogPaperCheck, supportsCatalogPaper } from '../src/paper-catalog.js';
@@ -182,3 +185,78 @@ test('regular Plans retain fitted and actual layout choices when selecting a new
   plans.printLayouts = [];
   assert.equal(check({}).supported, true);
 });
+
+test('regular Plans acceptance uses approved placement on the selected listing and retains scale-only legacy facts', () => {
+  const { store, plans, a1 } = catalog();
+  store[PAPER_PREVIEW] = true;
+  plans.printLayouts = ['actual_size_centered', 'actual_size_original_position'];
+  const { facts } = catalogPaperCheck(store, plans, { optionIds: [a1.id], printLayout: 'actual_size_centered' });
+  const order = { supplierId: 'supplier', catalogPaper: facts };
+  plans.approvedSnapshot = listingSnapshot(store, plans);
+  plans.reviewStatus = 'pending';
+  plans.printLayouts = ['actual_size_original_position'];
+  assertPaperAcceptance(store, order, at);
+  plans.approvedSnapshot = null;
+  plans.reviewStatus = 'approved';
+  assert.throws(() => assertPaperAcceptance(store, order, at), { code: 'paper_unavailable' });
+  const legacy = { supplierId: 'supplier', catalogPaper: [{ productType: 'plans', trueScale: true }] };
+  assertPaperAcceptance(store, legacy, at);
+  plans.printLayouts = ['fit_to_paper'];
+  assert.throws(() => assertPaperAcceptance(store, legacy, at), { code: 'paper_unavailable' });
+  plans.printLayouts = [];
+  assertPaperAcceptance(store, legacy, at);
+});
+
+for (const recipient of ['supplier', 'replacement', 'released']) {
+  test('regular Plans acceptance after layout change for ' + recipient,
+    { skip: !process.env.DATABASE_URL }, async t => {
+      const db = createDatabase(process.env);
+      t.after(() => db.close());
+      await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+      const store = fixture(), order = store.orders[0];
+      store.taxonomy = defaultTaxonomy();
+      for (const service of store.supplierServices) service.categoryCode = 'specialized_prototyping';
+      for (const item of store.catalogItems) {
+        item.subcategoryCode = 'blueprint_cad_plotting';
+        item.printLayouts = ['actual_size_centered'];
+      }
+      if (recipient !== 'released') order.catalogPaper = [{ productType: 'plans', paper: 'a1',
+        trueScale: true, layout: 'actual_size_centered', sourceSupplierId: 'supplier', sourceCatalogItemId: 'item_supplier' }];
+      order.state = 'supplier_assigned';
+      order.shopAcceptance = { status: 'pending', supplierId: 'supplier', deadlineAt: '2030-10-10T00:00:00.000Z' };
+      order.timeline = [{ state: order.state, at, by: 'ops' }];
+      order.readyBy = '2030-10-10T00:00:00.000Z';
+      order.promiseBy = '2030-10-10T01:00:00.000Z';
+      store.orderJobs[0].state = 'approved_for_production';
+      await db.transaction(() => saveStore(db, store));
+      const api = await apiForTest(t, domainClockEnv(at));
+      if (recipient === 'replacement') {
+        const cancel = await api('supplier', 'POST', '/orders/order/decline', { reason: 'Printer unavailable' });
+        assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+        const { recovery } = (await api('client', 'GET', '/orders/order/shop-recovery')).body;
+        const move = await api('client', 'POST', '/orders/order/shop-recovery/accept', { recoveryId: recovery.id });
+        assert.equal(move.status, 200, JSON.stringify(move.body));
+      }
+      const shop = recipient === 'replacement' ? 'replacement' : 'supplier';
+      const layouts = values => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE supplier_id=$2', [values, shop]);
+      const transition = state => api(shop, 'POST', '/orders/order/transition', { state });
+      await layouts(['fit_to_paper']);
+      if (recipient !== 'released') {
+        for (const state of ['payment_authorized', 'supplier_accepted']) {
+          const blocked = await transition(state);
+          assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
+          assert.equal(blocked.body.error, 'paper_unavailable');
+          assert.equal(blocked.body.message, 'paper_unavailable');
+        }
+        const saved = await loadStore(db);
+        assert.equal(saved.orders[0].shopAcceptance.status, 'pending');
+        assert.equal(saved.orders[0].supplierId, shop);
+        assert.equal(saved.orders[0].totalMinor, order.totalMinor);
+        assert.ok(!saved.notifications.some(n => n.type === 'shop_job_may_start'));
+        await layouts(['actual_size_centered']);
+      }
+      const accepted = await transition('payment_authorized');
+      assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+      assert.equal((await loadStore(db)).orders[0].totalMinor, order.totalMinor);
+    });
+}
