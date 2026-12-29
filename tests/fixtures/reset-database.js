@@ -23,6 +23,10 @@ export async function resetDatabase(database, sql) {
       await database.query('ALTER TABLE shop_codes DISABLE TRIGGER shop_code_no_truncate');
       await database.query('TRUNCATE shop_code_first_visits, shop_code_daily_scans, shop_codes');
       await database.query('ALTER TABLE shop_codes ENABLE ALWAYS TRIGGER shop_code_no_truncate');
+      // A full test reset must reproduce the same seeded registry in both
+      // save-path runs. This independent sequence has no owning column, so
+      // TRUNCATE ... RESTART IDENTITY does not reset it.
+      await database.query('ALTER SEQUENCE shop_code_number RESTART WITH 0');
     }
     for (const table of ['cash_journals','cash_entries','cash_accounts','cash_requests','cash_reservations','cash_incidents','cash_incident_resolutions']) await database.query(`ALTER TABLE ${table} DISABLE TRIGGER cash_no_truncate`);
     await database.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate');
