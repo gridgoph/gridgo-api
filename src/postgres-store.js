@@ -3258,6 +3258,22 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
   });
 }
 
+// Saved paper prices include private edits and legacy option-based prices.
+// Keep this read scoped to the selected shop, without loading orders or media.
+export async function loadShopSetupRates(database, shopId) {
+  const graph = readGraph(database);
+  const { read, loaded } = graph;
+  await read('platform_settings', 'WHERE singleton');
+  await read('supplier_scan_copy_services', 'WHERE supplier_id=$1', [shopId]);
+  await read('supplier_services', 'WHERE supplier_id=$1', [shopId]);
+  await read('supplier_catalog_items', 'WHERE supplier_id=$1', [shopId]);
+  const items = loaded.supplier_catalog_items.map(item => item.id);
+  await read('supplier_catalog_option_groups', 'WHERE catalog_item_id=ANY($1::text[])', [items]);
+  await read('supplier_catalog_options', 'WHERE option_group_id=ANY($1::text[])',
+    [loaded.supplier_catalog_option_groups.map(group => group.id)]);
+  return graph.finish();
+}
+
 // Counter signs need catalogue validity and published inclusive prices, never
 // reviewer identities, private media URLs, orders, inbox history or staff data.
 export async function loadShopCodeCatalogue(database, supplierIds) {
