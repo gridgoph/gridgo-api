@@ -257,6 +257,14 @@ A pending revision cannot overrule the approved version. Losing the chosen
 placement returns 409 `paper_unavailable` without changing the agreed price
 or recording acceptance. Older orders without paper facts remain unchanged.
 
+When the client accepts a recovery offer, the server saves the current
+compatible listing selections for the chosen shop, including for dated
+and earlier preview orders with paper facts but no source line IDs.
+An equivalent listing may replace the proposed listing after the same
+price and timing checks. The original proposal stays in recovery history.
+Acceptance checks the refreshed selection. Deadline rematches still
+require the proposed selections to match.
+
 [Paper original handoffs](SCAN_AND_COPY_API.md) recheck the scanner and
 print requirements before releasing work. A paid job that loses support
 goes to recovery. A held supplier cannot read either the list or a single

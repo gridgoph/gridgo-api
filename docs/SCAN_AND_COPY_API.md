@@ -147,10 +147,13 @@ and checks the booked original before restoring work. An incompatible
 booking returns the same 409 with the hold saved. Invalid codes, stale
 answers and unauthorized attempts cannot start recovery.
 
-During a preview paper hold, the existing supplier recipient may receive
-the `scan_copy_paper_unavailable` stop-printing warning while the assigned
-shop still has the original. Inbox and stream return only fixed safety
-copy and notice metadata. Push retains its private presentation. Neither
+During a preview paper hold, the assigned shop's active owner receives
+the `scan_copy_paper_unavailable` stop-printing warning while the shop
+still has the original. The recipient is the owner account in the active
+membership, even if a manager registered the shop under a different ID.
+Inbox and push delivery recheck that same account's current ownership and
+custody. Transferring ownership does not forward an earlier notice.
+Inbox and stream return only fixed safety copy and notice metadata. Push retains its private presentation. Neither
 includes an order link, order details, customer information or money.
 The warning requires current shop owner access in the correct shop and
 role. It grants no rights to jobs, orders, changes or files. Staff and
