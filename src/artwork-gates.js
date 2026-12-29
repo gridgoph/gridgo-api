@@ -3,6 +3,10 @@ import { reviewTiming } from './operating-hours.js';
 // only the upload's structural verdict and the Operations decision are stored.
 export function supplierArtworkReleased(order) {
   if (!order || order.expressOrder?.fileReplacementRefund) return false;
+  // A price-adjusted move has a supplier ID before the job is released.
+  if (order.shopRecovery?.holdReason === 'paper_unavailable' ||
+      (order.shopRecovery?.status === 'awaiting_payment' &&
+       (order.catalogPaper || order.expressOrder?.paperPreview || order.scanCopy?.paperPreview))) return false;
   // An accept-first offer the shop refused, or that was withdrawn, leaves its
   // queue and files; the request continues on another attempt.
   if (order.expressOrder?.acceptFlow === 2 && !['pending', 'discussing', 'accepted'].includes(order.shopAcceptance?.status)) return false;

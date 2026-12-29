@@ -1,4 +1,4 @@
-import { assertPaperAcceptance } from './paper-express.js';
+import { assertPaperAcceptance, canPrintPaperOrder } from './paper-express.js';
 import { artworkGuidanceSnapshot } from './artwork-guidance.js';
 import { catalogGroupsForItem } from './supplier-catalog.js';
 import { createHash } from 'node:crypto';
@@ -221,8 +221,17 @@ export function updateReplacementPayment(store, order, change, ctx) {
   if (change.status === 'applied') {
     row.payment.confirmedAt = ctx.at;
     if (isReviewData(order)) row.payment.confirmationSource = change.data.payment.confirmationSource;
-    row.shopAnswer = 'pending';
-    sendToShop(store, order, row, ctx);
+    // The receipt is verified. Keep it in the paid basis even if the shop
+    // lost a required option since the quote. Only a compatible job gets
+    // a shop invitation, artwork access and an answer clock.
+    if (order.expressOrder.paperPreview && !canPrintPaperOrder(store, order, order.supplierId, ctx.at, {
+      replacement: { index: row.index, print: row.print },
+    })) {
+      complete(store, order, row, 'no_shop_price', ctx);
+    } else {
+      row.shopAnswer = 'pending';
+      sendToShop(store, order, row, ctx);
+    }
   } else if (change.status === 'pending_confirmation') {
     delete order.expressOrder.fileReplacementAnswerBy;
   } else if (change.status === 'pending_payment') {

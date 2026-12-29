@@ -1,3 +1,4 @@
+import { canPrintPaperOrder } from './paper-express.js';
 import { assertSupplierPayoutAllowed } from './supplier-payout-policy.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { parseColourCorrection } from './colour-correction.js';
@@ -63,6 +64,17 @@ function completeShopMoveTopUp(store, order, row, at, id) {
   const recovery = order.shopRecovery;
   const move = (order.shopMoves || []).find((entry) => entry.id === row.data.shopMoveTopUp.moveId);
   if (move) { move.status = 'applied'; move.topUpPaidAt = at; }
+  // A paid move has already adjusted the order. As for a second failure
+  // after a priced move, hold for Operations rather than pricing it again.
+  if (!canPrintPaperOrder(store, order, order.supplierId, at, { reassignment: true })) {
+    recovery.status = 'ops_review';
+    recovery.proposal = null;
+    recovery.holdReason = 'paper_unavailable';
+    (order.timeline ||= []).push({ at, state: order.state, by: 'system',
+      note: 'Price difference received. Replacement shop cannot print the job. Operations review required.' });
+    notifyRecovery(store, order, 'ops_review', at, id);
+    return;
+  }
   recovery.status = 'accepted'; recovery.acceptedAt = at;
   (order.timeline ||= []).push({ at, state: order.state, by: 'system', note: 'Price difference received; replacement shop may start.' });
   startShopAcceptance(store, order, at);

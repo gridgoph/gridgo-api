@@ -118,7 +118,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       if (!supportsCatalogPaper(store, supplierId, print)) return false;
       // Regular products need a live service only on a new assignment.
       // Dated files need the same approved print options as Express below.
-      if (print.dated || supplierId === order.supplierId) continue;
+      if (print.dated || (supplierId === order.supplierId && !options?.reassignment)) continue;
       if (!store.catalogItems.some(item =>
         item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
         !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&

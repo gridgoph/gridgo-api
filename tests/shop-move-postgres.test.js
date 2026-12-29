@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { fixture, AT } from './fixtures/reschedule.js';
@@ -12,7 +13,7 @@ import { parityApiForTest } from './fixtures/read-parity.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const file = (fileId, ownerId, purpose) => ({ fileId, ownerId, purpose, state: 'ready', objectKey: `private/${fileId}`,
   originalFilename: 'proof.png', declaredContentType: 'image/png', detectedContentType: 'image/png', size: 100, createdAt: AT });
-async function setup(t, replacementUnitPriceMinor) {
+async function setup(t, replacementUnitPriceMinor, configure) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture(), order = store.orders[0];
@@ -21,6 +22,7 @@ async function setup(t, replacementUnitPriceMinor) {
   order.timeline = [{ at: AT, state: order.state, by: 'supplier' }];
   store.catalogItems.find((item) => item.supplierId === 'replacement').basePriceMinor = replacementUnitPriceMinor;
   store.files.push(file('refundqr', 'client', 'refund_qr'), file('topup_proof', 'client', 'payment_proof'), file('refundreceipt', 'ops', 'refund_receipt'));
+  configure?.(store, order);
   await db.transaction(() => saveStore(db, store));
   // The consent compares exact promises across requests. Keep the clock fixed
   // so a pre-opening request cannot move its promise by a few milliseconds.
@@ -120,3 +122,41 @@ test('Super Admin edits the cover with the settings version handshake; Operation
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.equal(saved.body.settings.shopMoveCoverBps, 4000);
 });
+
+test('a verified shop move stays on hold if the replacement loses a required paper before confirmation',
+  { skip: !DATABASE_URL }, async t => {
+    const { db, api, recovery } = await setup(t, 1100, (store, order) => {
+      store.taxonomy = defaultTaxonomy();
+      for (const line of store.supplierServices) line.categoryCode = 'document_publication';
+      for (const item of store.catalogItems) item.subcategoryCode = 'document_printing';
+      order.catalogPaper = [{ productType: 'documents', paper: 'a4', sides: 'one' }];
+    });
+    const path = '/orders/order/shop-recovery';
+    const consent = { recoveryId: recovery.id, acceptTopUpMinor: 500 };
+    const accepted = await api('client', 'POST', path + '/accept', consent);
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    const change = accepted.body.recovery.topUp.changeRequestId;
+    const pay = '/orders/order/change-requests/' + change + '/payment';
+    const proof = await api('client', 'POST', pay, { expectedVersion: 1, proofFileId: 'topup_proof', reference: 'MOVE-DIFFERENCE' });
+    assert.equal(proof.status, 200, JSON.stringify(proof.body));
+    await db.query('UPDATE supplier_profiles SET paper_preferences=$1 WHERE user_id=$2',
+      [{ sizes: { documents: { a4: false } } }, 'replacement']);
+    const terms = { expectedVersion: 2, amountMinor: 500, reason: 'Checked transfer' };
+    const verified = await api('ops', 'POST', pay + '/confirm', terms);
+    assert.equal(verified.status, 200, JSON.stringify(verified.body));
+    assert.equal((await api('ops', 'POST', pay + '/confirm', terms)).status, 409);
+    const stored = await loadStore(db);
+    const [order] = stored.orders;
+    assert.equal(order.shopRecovery.status, 'ops_review');
+    assert.equal(order.shopRecovery.holdReason, 'paper_unavailable');
+    assert.notEqual(order.shopAcceptance?.status, 'pending');
+    assert.deepEqual(stored.orderChangePayments.map(row => [row.changeId, row.amountMinor]), [[change, 500]]);
+    const held = (await api('client', 'GET', path)).body.recovery;
+    assert.equal(held.canPayDifference, false);
+    assert.equal(held.canRefund, true);
+    assert.equal(held.replacement, null);
+    assert.equal((await api('client', 'POST', path + '/accept', consent)).status, 409);
+    const refund = await api('client', 'POST', path + '/refund', { recoveryId: recovery.id });
+    assert.equal(refund.status, 200, JSON.stringify(refund.body));
+    assert.equal(refund.body.recovery.status, 'refund_requested');
+  });
