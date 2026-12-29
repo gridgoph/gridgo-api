@@ -28,7 +28,7 @@ const staff = user => ['ops_admin', 'super_admin'].includes(user?.role);
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const keepOriginal = "Can't replace this file yet. Keep the original file.";
 const countUnits = print => (print.pages?.printed ?? 0) * print.copies;
-const missingPrice = error => ['express_listing_unavailable', 'express_listing_configuration_required',
+const missingPrice = error => ['paper_unavailable', 'express_listing_unavailable', 'express_listing_configuration_required',
   'document_capability_unavailable', 'express_file_replacement_no_shop_price', 'express_shop_unavailable'].includes(error.code);
 const rerouteFileFields = ['fileId', 'copies', 'colour', 'paper', 'sides', 'layout', 'note', 'acceptedWarnings', 'pageRange',
   'printVersion', 'previewKey', 'colourMode', 'colourPages', 'orientation', 'planType'];

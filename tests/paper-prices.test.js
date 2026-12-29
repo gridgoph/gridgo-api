@@ -582,6 +582,24 @@ test('mixed legacy pages still need compatible B&W at checkout and acceptance wi
   assert.equal(order.totalMinor, d.quote.totalMinor);
 });
 
+test('mixed files need both inks on the selected service through acceptance', () => {
+  const { store, map, draft, send } = setup();
+  const capability = { colours: ['colour'], papers: ['a4'], duplex: true };
+  store.supplierServices.find(service => service.id === 'documents').documentCapabilities = capability;
+  hidden(map(document), 'price_missing');
+  assert.throws(() => draft(document), { code: 'express_listing_unavailable' });
+  capability.colours.push('bw');
+  const preview = draft(document);
+  send(preview);
+  const order = store.orders[0];
+  const accept = () => commitExpressAcceptance(store, order, { at, id, actorId: 'supplier' });
+  capability.colours = ['colour'];
+  assert.throws(accept, { code: 'paper_unavailable' });
+  capability.colours.push('bw');
+  accept();
+  assert.equal(order.totalMinor, preview.quote.totalMinor);
+});
+
 test('a light-only legacy matrix covers prepared light pages but not full or unmeasured colour', async () => {
   const { store, map, draft, call } = setup();
   const item = legacyPaperListing(store, 'documents');

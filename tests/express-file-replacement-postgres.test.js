@@ -354,6 +354,36 @@ test('an unpaid replacement rejected by the Plans shop opens the existing map', 
   assert.equal((await api('client', 'GET', path + 'reroute/shops')).status, 200);
 });
 
+for (const paid of [false, true]) {
+  test(`switching off a paper after placement allows ${paid ? 'paid refund' : 'unpaid reroute'} recovery`, { skip }, async t => {
+    const { post, api, path, lineId, db, orderId } = await setup(t, {
+      configure: store => { store[PAPER_PREVIEW] = true; },
+    });
+    if (paid) await payOrder(api, path);
+    const before = (await loadStore(db)).orders.find(order => order.id === orderId);
+    assert.equal(before.expressOrder.paperPreview, true);
+    await db.query('UPDATE supplier_profiles SET paper_preferences=$1 WHERE user_id=$2',
+      [{ sizes: { documents: { a4: false } } }, 'supplier']);
+    const input = replace(lineId, file('new_art', '1-2'));
+    const preview = await post('client', 'file-replacement/preview', input);
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.equal(preview.body.preview.quoteStatus, 'no_shop_price');
+    const refused = await post('client', 'file-replacement', input);
+    assert.equal(refused.body.error, 'express_file_replacement_no_shop_price');
+    const confirmed = await post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    if (paid) assert.equal(confirmed.body.expressOrder.fileReplacement.refund.amountMinor, before.payments.initial.amountMinor);
+    else {
+      assert.equal(confirmed.body.expressOrder.reroute.status, 'discussion_choice');
+      const next = await post('client', 'reroute', { action: 'find_shop' });
+      assert.equal(next.status, 200, JSON.stringify(next.body));
+      assert.equal(next.body.expressOrder.reroute.status, 'discussion_map');
+      assert.equal((await api('ops', 'GET', path + '/refund-requests')).body.refunds.length, 0);
+    }
+    assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+  });
+}
+
 test('confirming an unpriced unpaid replacement opens the map without creating a refund', { skip }, async t => {
   const { post, api, lineId, path } = await setup(t, { productType: 'plans', paper: 'a1' });
   const input = replace(lineId, file('new_art', '1-2', 'a0'));

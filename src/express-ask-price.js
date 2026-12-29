@@ -140,11 +140,11 @@ export function listingOffersPaper(store, item, config, paper, { paperPreview = 
       try {
         const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper: size };
         const rates = pricing?.[size];
-        const tier = choice.colour === 'bw' ? 'bw' : positive(rates?.full) ? 'full' : 'light';
+        const tier = choice.colour === 'bw' ? 'bw' : paperPreview && !positive(rates?.full) ? 'light' : 'full';
         const options = expressCatalogOptions(store, item, print, {
-          ownPrice: true, unpriced: config.type === 'plans', tiers: rates ? [tier] : null,
+          ownPrice: true, unpriced: config.type === 'plans', tiers: paperPreview && rates ? [tier] : null,
         });
-        return config.type === 'plans' || positive(options.rateMinor);
+        return config.type === 'plans' || positive(rates ? rates[tier] : options.rateMinor);
       } catch (error) {
         if (error.status) return false;
         throw error;
@@ -153,9 +153,9 @@ export function listingOffersPaper(store, item, config, paper, { paperPreview = 
   });
 }
 
-export function directoryOffersPaper(store, supplierId, config, paper, at) {
+export function directoryOffersPaper(store, supplierId, config, paper, at, options) {
   return store.catalogItems.some(item => item.supplierId === supplierId
-    && directoryListingOffersPaper(store, item, config, paper, at));
+    && directoryListingOffersPaper(store, item, config, paper, at, options));
 }
 
 export function directoryListingOffersPaper(store, item, config, paper, at, options) {

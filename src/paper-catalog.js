@@ -23,7 +23,9 @@ function paperFacts(type, size) {
 export function supportsCatalogPaper(store, supplierId, print) {
   if (paperRestriction(store, supplierId, print, { allowUnknownSize: true })) return false;
   const max = store.paperPreferences?.[supplierId]?.printerWidthInches;
-  return !(print.productType === 'plans' && max && print.widthMm > Math.round(max * 25.4));
+  // Paper sizes are parsed in thousandths of a millimetre. Do not round
+  // the bed to whole millimetres (36 inches is exactly 914.4 mm).
+  return !(print.productType === 'plans' && max && Math.round(print.widthMm * 1000) > max * 25400);
 }
 
 // Dated prints use the regular order workflow. Keep only the requirements

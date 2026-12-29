@@ -2384,7 +2384,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const capacityBlocked = new Set();
     const candidates = expressShopList(store, user, { ...options, includeClosed: true, forMap: true, capacityBlocked }, at);
     const approved = approvedCatalogView(store);
-    const offersPaper = shop => directoryOffersPaper(approved, shop.supplierId, config, paper, at);
+    const offersPaper = shop => directoryOffersPaper(approved, shop.supplierId, config, paper, at, { paperPreview: paperTrial(store) });
     const open = candidates.filter(shop => shop.selectable && offersPaper(shop));
     const directory = appendUnavailableExpressShops(store, user, options, at, { shops: open }, candidates, open, { capacityBlocked });
     const listed = new Set(directory.shops.map(shop => shop.supplierId));

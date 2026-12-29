@@ -85,6 +85,15 @@ export function paperEligibility(
   if (paperProduct(item) !== (print.productType || 'documents')) return 'price_missing';
   const prices = item.expressPricing;
   const tiers = print.pagePricing?.pages?.map((page) => page.tier);
+  if (print.productType !== 'plans' && tiers?.length) {
+    // The file-level colour only describes the highest tier. A mixed job
+    // still needs B&W equipment, even if a sibling listing supplies its rate.
+    const service = store.supplierServices?.find(row => row.id === item.supplierServiceId);
+    const capabilities = service?.documentCapabilities;
+    if (capabilities && tiers.some(tier => !capabilities.colours.includes(tier === 'bw' ? 'bw' : 'colour'))) {
+      return 'price_missing';
+    }
+  }
   if (
     print.productType !== 'plans' &&
     !prices &&

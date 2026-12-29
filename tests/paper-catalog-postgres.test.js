@@ -6,7 +6,7 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
 import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
-import { catalogPaperCheck } from '../src/paper-catalog.js';
+import { catalogPaperCheck, supportsCatalogPaper } from '../src/paper-catalog.js';
 import { assertPaperAcceptance, canPrintPaperOrder } from '../src/paper-express.js';
 import { matchShop } from '../src/order-match.js';
 
@@ -23,6 +23,19 @@ function catalog() {
   const docIds = groups.map(g => store.catalogOptions.find(o => o.optionGroupId === g.id).id);
   return { store, plans, documents, a1, a0, docIds };
 }
+
+test('regular plans include the full 24, 36 and 42 inch bed and reject wider requests', () => {
+  const { store, plans } = catalog();
+  store[PAPER_PREVIEW] = true;
+  for (const width of [24, 36, 42]) {
+    store.paperPreferences.supplier = { printerWidthInches: width };
+    const fits = size => catalogPaperCheck(store, plans, { structuredSpec: { size } }).supported;
+    assert.ok(fits(width === 24 ? '24x36' : width === 36 ? '36x42' : '42x48'));
+    const supports = widthMm => supportsCatalogPaper(store, 'supplier', { productType: 'plans', widthMm });
+    assert.ok(supports(width * 25.4));
+    assert.ok(!supports(width * 25.4 + 0.001));
+  }
+});
 
 test('regular paper matching checks governed options, dimensions and layout without requiring Express rates', () => {
   const { store, plans, documents, a0, a1, docIds } = catalog();

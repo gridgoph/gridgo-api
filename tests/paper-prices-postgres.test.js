@@ -338,6 +338,11 @@ test('a sparse legacy Light rate survives the approved listing and draft round t
     const analysis = store.files.find((file) => file.fileId === document.fileId).colourAnalyses[0];
     for (const page of analysis.pages) Object.assign(page, { strongColourBps: 1000, printColour: 'colour' });
   });
+  const directory = '/express/shops/locations?productType=documents&paper=a4';
+  const released = ok(await api('client', 'GET', directory));
+  assert.ok(!released.shops.some(shop => shop.supplierId === 'supplier' && shop.availability === 'open'));
+  const enrolled = ok(await api('client', 'GET', directory, null, trial));
+  assert.ok(enrolled.shops.some(shop => shop.supplierId === 'supplier' && shop.availability === 'open'));
   const body = { ...request(document), supplierId: 'supplier' };
   const card = ok(await api('client', 'POST', '/express/shops', request(document), trial)).shops[0];
   const draft = ok(await api('client', 'POST', '/express/drafts', body, trial), 201);

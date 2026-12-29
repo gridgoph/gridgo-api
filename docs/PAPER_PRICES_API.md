@@ -131,7 +131,12 @@ Reasons are `service_off`, `size_off`, `printer_width`, `two_sided`,
 `true_scale`, `price_missing`, `scanner_width` or `scan_fee_missing`.
 A preview directory entry or signed-in sign lookup needs at least one
 usable paper and tier on the same approved listing and equipment. A saved
-rate alone is insufficient. An available Light tier may qualify by itself.
+rate alone is insufficient. An available Light tier may qualify by itself
+in the trial. Released legacy matrices still need a B&W or Full rate.
+Mixed files need equipment for every ink used, even when another approved
+listing on that service supplies a rate. If the selected shop switches off
+the paper before a file replacement, the existing unpriced replacement
+confirmation, reroute and verified payment recovery apply.
 Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
@@ -141,6 +146,7 @@ and true-scale restrictions to Documents and Plans. An approved option
 binding or size label is checked even if the submitted spec omits or
 contradicts it. A recognizable unbound paper label counts regardless of the
 option group name, including Format. Unknown legacy dimensions do not supply a guessed width.
+The exact printer width fits, including 36 inches (914.4 mm).
 Regular prices still come from the listing, with no Express table required.
 The order stores the requested paper facts for assignment, recovery and
 acceptance even if the account later leaves preview. A new recipient also
