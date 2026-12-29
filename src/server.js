@@ -11,6 +11,7 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { validateDesignPreview, withDesignPreview } from './design-preview.js';
 import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
   resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
@@ -1349,7 +1350,10 @@ function publicOperationalSettings(settings, store = null, user = null) {
     pricingPaymentFeeBps: _pricingPaymentFeeBps,
     ...rest
   } = settings || {};
-  if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) delete rest.supplierOnboarding;
+  if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) {
+    delete rest.supplierOnboarding;
+    delete rest.designPreview;
+  }
   if (!['ops_admin', 'super_admin'].includes(user?.role)) {
     delete rest.officialReceiptsReleased;
     delete rest.organizationTiersEnabled;
@@ -3604,7 +3608,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.gridgoHomeUser=auth.user;
       if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
       const supplierBootstrap = shopBootstrap(req, store, auth.user, pathname);
-      if (supplierBootstrap) { res.setHeader('Cache-Control', 'private, no-store'); return send(res, 200, supplierBootstrap); }
+      if (supplierBootstrap) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        return send(res, 200, await withDesignPreview(database, auth.user, 'supplier', supplierBootstrap));
+      }
       res.setHeader('Cache-Control', 'private, no-store');
       const clerkUser = await clerkProfileForSignIn(auth.user);
       if (!clerkUser) {
@@ -3650,12 +3657,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
         if (profile) projected.riderProfile = profile;
       }
       const staff = ["ops_admin", "super_admin"].some((role) => hasRole(store, user.id, role));
-      return send(res, 200, {
+      return send(res, 200, await withDesignPreview(database, user, requestedRole || user.role, {
         user: projected,
         memberships: auth.authorization.memberships.map(membershipSummary),
         approvalCases: auth.authorization.approvalCases.map(approvalCaseSummary),
         ...(staff ? { testOperations: isTestOperationsUser(store, user.id) } : {}),
-      });
+      }));
     }
 
     const fixedAuthRole = FIXED_AUTH_ROLES.get(pathname);
@@ -3664,7 +3671,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.gridgoHomeUser=auth.user;
       if (!auth.user) return send(res, auth.status || 401, authFailureBody(auth));
       const supplierBootstrap = fixedAuthRole === 'supplier' ? shopBootstrap(req, store, auth.user, pathname) : null;
-      if (supplierBootstrap) { res.setHeader('Cache-Control', 'private, no-store'); return send(res, 200, supplierBootstrap); }
+      if (supplierBootstrap) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        return send(res, 200, await withDesignPreview(database, auth.user, 'supplier', supplierBootstrap));
+      }
       if (!contextHasMembership(auth.authorization, fixedAuthRole)) {
         if (fixedAuthRole === "supplier") {
           return send(res, 403, {
@@ -3682,7 +3692,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
       await recordStaffSignIn(req, store, { ...auth.user, role: fixedAuthRole });
       if (fixedAuthRole === 'client') store = await refreshFoundingTester(store, auth.user.id);
       res.setHeader('Cache-Control', 'private, no-store');
-      return send(res, 200, { ...fixedAuthProjection(store, auth, fixedAuthRole), ...(fixedAuthRole === 'supplier' ? { shop: shopSummary(store, selectedShop(store, auth.user, req.headers['x-gridgo-shop-id'])) } : {}) });
+      return send(res, 200, await withDesignPreview(database, auth.user, fixedAuthRole, {
+        ...fixedAuthProjection(store, auth, fixedAuthRole),
+        ...(fixedAuthRole === 'supplier' ? { shop: shopSummary(store, selectedShop(store, auth.user, req.headers['x-gridgo-shop-id'])) } : {}),
+      }));
     }
 
     if (req.method === "POST" && pathname === "/auth/clerk/client-available") {
@@ -5746,6 +5759,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       const next = {
         ...store.settings,
+        ...(Object.hasOwn(body, 'designPreview') ? {designPreview: validateDesignPreview(body.designPreview)} : {}),
         shopLeaderboard: Object.hasOwn(body,"shopLeaderboard") ? nextLeaderboardSettings(store.settings, body.shopLeaderboard) : leaderboardSettings(store.settings),
         shopMoney: Object.hasOwn(body,"shopMoney") ? {...shopMoneySettings(store.settings),...body.shopMoney,launchedAt:shopMoneySettings(store.settings).launchedAt} : shopMoneySettings(store.settings),
         supplierVerification: Object.hasOwn(body,"supplierVerification") ? body.supplierVerification : verificationSettings(store.settings),
