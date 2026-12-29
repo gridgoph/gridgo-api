@@ -1,5 +1,6 @@
 import {expressCatalogOptions,expressFail} from './express-orders.js';
-import {selectedCatalogPrice,publicCatalogItem} from './supplier-catalog.js';
+import {approvedCatalogView} from './catalog-review-state.js';
+import {publicCatalogItem} from './supplier-catalog.js';
 import {expressFlag,expressPricingOf,expressTableListing} from './add-products-express.js';
 import {priceExpressPages,resolveExpressPrintRequest,validateExpressPageSelection} from './express-print.js';
 
@@ -32,40 +33,33 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
  const requiresColour=pages?.some(p=>p.printColour==='colour')??fallbackColour==='colour';
  const colour=productType==='plans'?print.colour:requiresColour?'colour':'bw';
  const choice={...input,productType,printVersion:2,colour};
- // An Add products table needs a box for every tier the prepared pages print in, and no other.
- const table=expressTableListing(store.settings,item)&&productType==='documents';
- const tiers=table&&ready?[...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]:null;
- const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers});
+ // A prepared document requires only its applied tiers, even on a sparse legacy matrix.
+ const matrix=expressPricingOf(store.settings,item);
+ const tiers=productType!=='documents'?null:ready
+  ? [...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]
+  : [colour==='bw'?'bw':'full'];
+ const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers,ownPrice:productType==='documents'});
  let prices,rateMinor;
  if(unpriced){
   rateMinor=0;prices={bw:0,light:0,full:0};
  }else if(productType==='plans'){
-  rateMinor=expressPricingOf(store.settings,item)?.plans?.[print.planType]?.[print.paper]?.[print.ink];
+  rateMinor=matrix?.plans?.[print.planType]?.[print.paper]?.[print.ink];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }else{
-  prices=expressPricingOf(store.settings,item)?.[print.paper];
-  // A paper an Add products table leaves empty is not offered; no fallback.
-  if(!prices&&expressTableListing(store.settings,item))expressFail(409,'express_listing_configuration_required');
+  prices=matrix?.[print.paper];
+  rateMinor=standard.rateMinor;
   if(!prices){
-   const priceFor=mode=>{
-    // Older listings may share tiers as before; an Add products table never lends its rows.
-    const candidates=[item,...store.catalogItems.filter(row=>row.id!==item.id&&!expressTableListing(store.settings,row)&&row.supplierId===item.supplierId&&row.supplierServiceId===item.supplierServiceId&&expressFlag(store.settings,row)&&row.subcategoryCode==='document_printing')];
-    for(const candidate of candidates)try{
-     if(!publicCatalogItem(store,candidate,{at,express:true})||!candidate.printLayouts?.includes(input.layout))continue;
-     const options=expressCatalogOptions(store,candidate,{...choice,colour:mode});
-     if(options.paperStock!==standard.paperStock)continue;
-     return selectedCatalogPrice(store,candidate,options.optionIds).effectiveUnitPriceMinor;
-    }catch(error){if(!error.status)throw error;}
-    return null;
-   };
-   const bw=priceFor('bw'),full=priceFor('colour');prices={bw,light:full,full};
+   if(expressTableListing(store.settings,item))expressFail(409,'express_listing_configuration_required');
+   // The selected legacy option covers the file colour. Only a mixed
+   // document can also need a B&W rate from a fixed-colour sibling.
+   prices={bw:rateMinor,light:rateMinor,full:rateMinor};
+   if(colour==='colour'&&tiers.includes('bw'))prices.bw=legacyBwRate(store,item,choice,standard.paperStock,at);
   }
-  rateMinor=table?standard.rateMinor:prices[colour==='bw'?'bw':'full'];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }
  let pagePricing=null;
  if(ready&&productType==='documents') {
-  if(pages.some(p=>!Number.isSafeInteger(prices[p.printColour==='bw'?'bw':p.strongColourBps<=print.lightMaxBps?'light':'full'])))expressFail(409,'express_listing_configuration_required');
+  if(tiers.some(tier=>!Number.isSafeInteger(prices[tier])||(!unpriced&&prices[tier]<=0)))expressFail(409,'express_listing_configuration_required');
   pagePricing=priceExpressPages(pages,{...print,copies:input.copies},prices,print.lightMaxBps);
   if(pagePricing.pages.some((p,i)=>p.printColour!==pages[i].printColour))expressFail(409,'express_preview_required');
  }
@@ -74,6 +68,23 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
   ...(pagePricing?{pagePricing}:{}),
   ...(ready?{}:{fallback:{reason:analysis.error||'colour_render_failed',colour:fallbackColour,originalFile:true,
    message:analysis.error==='accepted_original_fallback'?'This request keeps the accepted original-file colour mode.':'Print preparation failed. The original file uses one colour mode; review it before sending.'}})}};
+}
+
+function legacyBwRate(store,item,choice,paperStock,at) {
+ const view=approvedCatalogView(store);
+ const siblings=view.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&
+  row.supplierServiceId===item.supplierServiceId&&row.subcategoryCode==='document_printing'&&
+  expressFlag(view.settings,row)&&!expressTableListing(view.settings,row));
+ for(const candidate of [item,...siblings]) {
+  if(!candidate.printLayouts?.includes(choice.layout))continue;
+  try{
+   if(candidate.id!==item.id&&candidate.expressPricing&&!candidate.expressPricing[choice.paper]?.bw)continue;
+   if(!publicCatalogItem(view,candidate,{at,express:true}))continue;
+   const options=expressCatalogOptions(view,candidate,{...choice,colour:'bw'},{ownPrice:true,tiers:['bw']});
+   if(options.paperStock===paperStock)return options.rateMinor;
+  }catch(error){if(!error.status)throw error;}
+ }
+ return null;
 }
 export function publicExpressPrint(print,role='client') {
  if(!print)return null;

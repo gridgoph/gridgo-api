@@ -134,6 +134,11 @@ Scan and copy uses the approved output rate from the same option selection
 that qualified it, including size and colour modifiers on a legacy document
 listing with no matrix. The scan fee remains separate from the print charge.
 
+Prepared documents use only their applied tiers on every approved matrix.
+A Light-only file needs no Full rate. Unmeasured colour still requires Full.
+A legacy colour listing borrowing B&W from a compatible sibling uses the
+sibling's approved B&W tier once a matrix exists, even if its base differs.
+
 Every file must qualify, including every prepared page tier, exact plan ink
 and size, both actual-size plan layouts, and both original and output for
 paper copies. Eligibility is rechecked on send, routing, Knock and acceptance.

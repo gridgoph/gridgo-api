@@ -126,10 +126,12 @@ export function listingOffersPaper(store, item, config, paper) {
     return choices.some(choice => {
       try {
         const print = { ...choice, productType: config.type, printVersion: 2, sides: 'one', paper: size };
-        const options = expressCatalogOptions(store, item, print, { ownPrice: true, unpriced: config.type === 'plans' });
-        if (config.type === 'plans') return true;
-        const tiers = pricing?.[size];
-        return positive(tiers ? tiers[choice.colour === 'bw' ? 'bw' : 'full'] : options.rateMinor);
+        const rates = pricing?.[size];
+        const tier = choice.colour === 'bw' ? 'bw' : positive(rates?.full) ? 'full' : 'light';
+        const options = expressCatalogOptions(store, item, print, {
+          ownPrice: true, unpriced: config.type === 'plans', tiers: rates ? [tier] : null,
+        });
+        return config.type === 'plans' || positive(options.rateMinor);
       } catch (error) {
         if (error.status) return false;
         throw error;

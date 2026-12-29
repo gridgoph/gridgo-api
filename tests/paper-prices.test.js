@@ -513,8 +513,8 @@ test('legacy preview Plans never substitute an inch size, a different ink or the
   hidden(quote(), 'price_missing');
 });
 
-test('a legacy mixed file keeps its approved sibling rate when the colour listing cannot stand alone', () => {
-  const { store, map, patch } = setup();
+test('mixed legacy pages borrow only the approved B&W tier, including after a first sibling edit', () => {
+  const { store, map, patch, draft } = setup();
   const item = legacyPaperListing(store, 'documents');
   const bw = store.catalogOptions.find((row) => row.label === 'B&W');
   const sibling = { ...item, id: id('sci'), basePriceMinor: 500, templateData: { expressAskPrice: true } };
@@ -526,9 +526,42 @@ test('a legacy mixed file keeps its approved sibling rate when the colour listin
   store.catalogItems.push(sibling);
   store.catalogOptionGroups.push(group);
   bw.optionGroupId = group.id;
-  const before = map(document).shops[0].price.totalMinor;
+  const quote = () => map(document).shops[0].quote.printingMinor;
+  assert.equal(quote(), 2500);
   assert.throws(() => patch({ listings: [{ itemId: item.id, expressPricing: { a4: { full: 2000 } } }] }), {
     code: 'paper_listing_read_only',
   });
-  assert.equal(map(document).shops[0].price.totalMinor, before);
+  patch({ listings: [{ itemId: sibling.id, expressPricing: { a4: { bw: 800 } } }] });
+  assert.equal(sibling.reviewStatus, 'pending');
+  assert.equal(quote(), 2500);
+  prepareCatalogDecision(
+    store,
+    sibling,
+    { expectedVersion: sibling.version, status: 'approved', photosUnbranded: true },
+    { ...args, req: { headers: {} }, user: actors.ops },
+  )();
+  assert.equal(sibling.basePriceMinor, 500);
+  assert.equal(quote(), 2800);
+  assert.equal(draft(document).quote.printingMinor, 2800);
+  assert.deepEqual(store.cartLines.at(-1).expressPrint.pagePricing.pages.map((p) => p.priceMinor), [800, 1000, 1000]);
+  delete sibling.expressPricing.a4;
+  hidden(map(document), 'price_missing');
+});
+
+test('a light-only legacy matrix covers prepared light pages but not full or unmeasured colour', async () => {
+  const { store, map, draft, call } = setup();
+  const item = legacyPaperListing(store, 'documents');
+  item.expressPricing = { a4: { light: 800 } };
+  const analysis = store.files.find((file) => file.fileId === document.fileId).colourAnalyses[0];
+  for (const page of analysis.pages) Object.assign(page, { strongColourBps: 1000, printColour: 'colour' });
+  assert.equal((await call('/express/shops/locations?productType=documents&paper=a4')).shops.length, 1);
+  assert.equal(map(document).shops[0].quote.printingMinor, 2400);
+  assert.equal(draft(document).quote.printingMinor, 2400);
+  assert.equal(store.cartLines.at(-1).expressPrint.rateMinor, 800);
+  analysis.pages[0].strongColourBps = 6000;
+  hidden(map(document), 'price_missing');
+  analysis.status = 'failed';
+  hidden(map(document), 'price_missing');
+  item.expressPricing.a4.full = 1200;
+  assert.equal(map(document).shops[0].quote.printingMinor, 3600);
 });

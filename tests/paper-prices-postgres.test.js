@@ -307,3 +307,20 @@ test(
     assert.deepEqual((await quote('short')).shops, []);
   },
 );
+
+test('a sparse legacy Light rate survives the approved listing and draft round trips', { skip }, async (t) => {
+  const { api, persisted } = await setup(t, (store) => {
+    const item = legacyPaperListing(store, 'documents');
+    item.expressPricing = { a4: { light: 800 } };
+    const analysis = store.files.find((file) => file.fileId === document.fileId).colourAnalyses[0];
+    for (const page of analysis.pages) Object.assign(page, { strongColourBps: 1000, printColour: 'colour' });
+  });
+  const body = { ...request(document), supplierId: 'supplier' };
+  const card = ok(await api('client', 'POST', '/express/shops', request(document), trial)).shops[0];
+  const draft = ok(await api('client', 'POST', '/express/drafts', body, trial), 201);
+  assert.equal(card.quote.printingMinor, 2400);
+  assert.equal(draft.quote.totalMinor, card.quote.totalMinor);
+  const print = (await persisted()).cartLines.find((line) => line.cartId === draft.cartId).expressPrint;
+  assert.equal(print.rateMinor, 800);
+  assert.deepEqual(print.pagePricing.pages.map((p) => [p.tier, p.priceMinor]), Array(3).fill(['light', 800]));
+});

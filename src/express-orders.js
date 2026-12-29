@@ -534,7 +534,9 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
  if(print.paper==='a3'&&!hasA3)expressFail(409,'express_listing_configuration_required');
  const priced=selectedCatalogPrice(store,item,optionIds);
  const prices=expressPricingOf(store.settings,item);
- const ownTier=prices?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
+ const tier=tiers?.length ? ['full','light','bw'].find(key=>tiers.includes(key)) : print.colour==='bw'?'bw':'full';
+ const ownTier=prices?.[print.paper]?.[tier];
+ if(!unpriced && prices?.[print.paper] && tiers?.some(key=>!prices[print.paper][key]))expressFail(409,'express_listing_configuration_required');
  const rateMinor=unpriced ? 0 : previewPlan ? paperPlanRate(prices,print)
    : ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
  if(!unpriced&&(!Number.isSafeInteger(rateMinor)||rateMinor<=0))expressFail(409,'express_listing_configuration_required');
