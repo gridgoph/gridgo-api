@@ -26,7 +26,7 @@ test.after(async () => {
 });
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
 
-async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', paperBySupplier = {}, basePriceMinor = 300, copies = 1, configure, initialFile, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
+async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4', paperBySupplier = {}, basePriceMinor = 300, copies = 1, configure, initialFile, initialFiles, askPrice = false, shareFile = false, additionalSuppliers = [] } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, resetTables);
@@ -63,7 +63,7 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
   const call = (pathname, body) => routeOrderMatch({ req: { method: 'POST' }, url: new URL(pathname, 'http://test'), store,
     user: store.users.find(row => row.id === actors.client.id), readBody: async () => body, id, now: () => startAt });
   const input = { acceptFirst: true, productType, supplierId: 'supplier', location: { lat: 7.06, lng: 125.6 }, fulfillmentMode: 'pickup',
-    files: [initialFile ?? file('discussion_art', undefined, paper, copies)] };
+    files: initialFiles ?? [initialFile ?? file('discussion_art', undefined, paper, copies)] };
   let placed;
   if (askPrice) placed = await call('/express/ask-price', { ...input, looksRight: true });
   else {
@@ -383,6 +383,85 @@ for (const paid of [false, true]) {
     assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
   });
 }
+
+for (const paid of [false, true]) {
+  test(`a blocked untouched file prevents a ${paid ? 'paid top-up' : 'resend'} and allows confirmed recovery`, { skip }, async t => {
+    const { post, api, db, orderId, path } = await setup(t, {
+      initialFiles: [file('discussion_art', '1', 'long'), file('third_art', '1')],
+      configure: store => { store[PAPER_PREVIEW] = true; },
+    });
+    if (paid) await payOrder(api, path);
+    const before = await loadStore(db);
+    const order = before.orders.find(row => row.id === orderId);
+    const line = index => before.orderLineItems.find(row => row.orderId === orderId && row.sortOrder === index).id;
+    const input = replace(line(1), file('new_art', '1-12'));
+    const preview = async body => {
+      const result = await post('client', 'file-replacement/preview', body);
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      return result.body.preview;
+    };
+    const offered = await preview(input);
+    assert.equal(offered.quoteStatus, 'priced');
+    if (paid) assert.equal(offered.requiresPayment, true);
+    const toggle = enabled => db.query('UPDATE supplier_profiles SET paper_preferences=$1 WHERE user_id=$2',
+      [{ sizes: { documents: { long: enabled } } }, 'supplier']);
+    await toggle(false);
+    const blocked = await preview(input);
+    assert.equal(blocked.quoteStatus, 'no_shop_price');
+    assert.equal(blocked.canSend, false);
+    assert.equal(blocked.requiresPayment, undefined);
+    assert.equal((await preview(replace(line(0), file('new_art', '1')))).quoteStatus, 'priced',
+      'a newly supported file may replace the disabled one');
+    const refused = await post('client', 'file-replacement', { ...input, expectedTotalMinor: offered.quotedTotalMinor });
+    assert.equal(refused.body.error, 'express_file_replacement_no_shop_price');
+    const confirm = () => post('client', 'file-replacement', { ...input, confirmNoShopPrice: true });
+    await toggle(true);
+    assert.equal((await confirm()).body.error, 'express_file_replacement_quote_changed');
+    await toggle(false);
+    const confirmed = await confirm();
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    const saved = await loadStore(db);
+    assert.equal(saved.orderChanges.length, 0);
+    assert.equal(saved.orders.length, 1);
+    assert.equal(saved.orders[0].expressOrder.fileReplacements[0].shopAnswer, 'no_shop_price');
+    assert.deepEqual(saved.orders[0].expressOrder.printSettings, order.expressOrder.printSettings);
+    assert.equal((await api('supplier', 'GET', '/files/new_art')).status, 403);
+    if (paid) {
+      assert.equal(confirmed.body.expressOrder.fileReplacement.refund.amountMinor, order.payments.initial.amountMinor);
+    } else {
+      assert.equal((await post('client', 'reroute', { action: 'find_shop' })).status, 200);
+      const map = await api('client', 'GET', path + '/express/reroute/shops');
+      assert.equal(map.status, 200, JSON.stringify(map.body));
+      const shop = map.body.shops.find(row => row.supplierId === 'replacement');
+      const moved = await post('client', 'reroute', { action: 'pick', supplierId: shop.supplierId,
+        expectedTotalMinor: shop.quote.totalMinor });
+      assert.equal(moved.status, 200, JSON.stringify(moved.body));
+      const next = (await loadStore(db)).orders.find(row => row.id === moved.body.orderId);
+      assert.deepEqual(next.expressOrder.printSettings.map(print => [print.fileId, print.paper]),
+        [['discussion_art', 'long'], ['new_art', 'a4']]);
+    }
+  });
+}
+
+test('paid replacement eligibility follows an accepted file instead of its superseded original', { skip }, async t => {
+  const { post, api, path, db, orderId } = await setup(t, {
+    initialFiles: [file('discussion_art', '1'), file('third_art', '1')],
+    configure: store => { store[PAPER_PREVIEW] = true; },
+  });
+  await payOrder(api, path);
+  const lines = (await loadStore(db)).orderLineItems.filter(row => row.orderId === orderId);
+  const line = position => lines.find(row => row.sortOrder === position).id;
+  const first = await post('client', 'file-replacement', replace(line(0), file('new_art', '1', 'long')));
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const id = first.body.expressOrder.fileReplacement.pending.id;
+  assert.equal((await post('supplier', 'file-replacement/respond', { id, decision: 'accept' })).status, 200);
+  await db.query('UPDATE supplier_profiles SET paper_preferences=$1 WHERE user_id=$2',
+    [{ sizes: { documents: { long: false } } }, 'supplier']);
+  const preview = async position => (await post('client', 'file-replacement/preview',
+    replace(line(position), file('fourth_art', '1')))).body.preview;
+  assert.equal((await preview(1)).quoteStatus, 'no_shop_price');
+  assert.equal((await preview(0)).quoteStatus, 'priced');
+});
 
 test('confirming an unpriced unpaid replacement opens the map without creating a refund', { skip }, async t => {
   const { post, api, lineId, path } = await setup(t, { productType: 'plans', paper: 'a1' });

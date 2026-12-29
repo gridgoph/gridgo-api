@@ -386,6 +386,9 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
   let proposed;
   try {
     proposed = filePrint(store, ctx.actor, order, file, ctx);
+    // Resend already rebuilds the entire draft. Preview, confirmation and
+    // paid sends must also qualify every effective line before quoting money.
+    if (e.paperPreview) assertPaperAcceptance(store, order, ctx.at, { replacement: { index, print: proposed.print } });
   } catch (error) {
     if (missingPrice(error)) return unpricedReplacement(store, order, row, file, body, ctx, { preview, paid });
     throw error;

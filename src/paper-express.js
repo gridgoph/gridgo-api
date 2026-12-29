@@ -130,6 +130,9 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
     }
   }
   const prints = order.catalogPaper ? order.catalogPaper.filter(print => print.dated) : expressProductionPrints(order, options);
+  // expressProductionPrints returns a fresh array with prior accepted files.
+  // Substitute the proposed line without mutating or repricing the order.
+  if (options?.replacement) prints[options.replacement.index] = options.replacement.print;
   if (!prints.length) return Boolean(order.catalogPaper);
   const items = store.catalogItems.filter(
     (item) =>
