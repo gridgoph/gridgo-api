@@ -32,7 +32,13 @@ export function supportsPlanLayout(item, print) {
 // Only frozen preview facts activate the extra check. A shop may have
 // several equivalents with different prices and placements.
 export function supportsPlanLine(order, line, item) {
-  if (!order.catalogPaper || paperProduct(item) !== 'plans') return true;
+  if (!order.catalogPaper) return true;
+  if (line.expressPrint) {
+    const print = line.expressPrint;
+    if (!print.dated || !print.paperPreview || print.productType !== 'plans') return true;
+    return paperProduct(item) === 'plans' && item.printLayouts?.includes(line.printLayout?.code || print.layout);
+  }
+  if (paperProduct(item) !== 'plans') return true;
   return order.catalogPaper.every(print => {
     if (print.productType !== 'plans' || print.dated) return true;
     if (print.sourceLineId) return print.sourceLineId !== line.id || supportsPlanLayout(item, print);

@@ -9,7 +9,7 @@ import { defaultTaxonomy } from '../src/taxonomy.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
 import { assertFrozenLayout, at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
 import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
-import { catalogPaperCheck, supportsCatalogPaper } from '../src/paper-catalog.js';
+import { catalogPaperCheck, supportsCatalogPaper, supportsPlanLine } from '../src/paper-catalog.js';
 import { assertPaperAcceptance, canPrintPaperOrder } from '../src/paper-express.js';
 import { matchShop } from '../src/order-match.js';
 
@@ -301,4 +301,26 @@ test('a deadline rematch checks the chosen line even when a sibling and the earl
   assertPaperAcceptance(store, order, at);
   offer.selections = [selection];
   assert.throws(() => assertPaperAcceptance(store, order, at), { code: 'paper_unavailable' });
+});
+
+test('mixed rematches bind older preview placements using immutable lines', () => {
+  const { store, plans, documents } = catalog();
+  plans.printLayouts = ['actual_size_centered'];
+  const selected = { ...plans, id: 'another_plan', printLayouts: ['fit_to_paper'] };
+  store.catalogItems.push(selected);
+  const line = { orderId: 'order', id: 'first', printLayout: { code: 'actual_size_centered', version: 1 } };
+  store.orderLineItems.push(line, { orderId: 'order', id: 'second' });
+  const order = { id: 'order', supplierId: 'supplier',
+    catalogPaper: [{ productType: 'plans', paper: 'a1', layout: 'actual_size_centered' }],
+    rescheduleRequest: { resolution: 'rematched', offer: { supplierId: 'supplier', selections: [
+      { lineId: line.id, catalogItemId: selected.id }, { lineId: 'second', catalogItemId: documents.id },
+    ] } } };
+  assert.throws(() => assertPaperAcceptance(store, order, at), { code: 'paper_unavailable' });
+  order.rescheduleRequest.offer.selections[0].catalogItemId = plans.id;
+  assertPaperAcceptance(store, order, at);
+  line.expressPrint = { dated: true, paperPreview: true, productType: 'plans' };
+  order.catalogPaper[0].dated = true;
+  assert.equal(supportsPlanLine(order, line, selected), false);
+  assert.equal(supportsPlanLine(order, line, plans), true);
+  assert.equal(supportsPlanLine({ ...order, catalogPaper: undefined }, line, selected), true);
 });

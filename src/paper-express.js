@@ -8,7 +8,7 @@ import { legacyBwRate } from './express-shop-pricing.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { isQuoteListing } from './quote-listings.js';
 import { documentRequestSupported } from './document-capabilities.js';
-import { supportsCatalogPaper, supportsPlanLayout } from './paper-catalog.js';
+import { supportsCatalogPaper, supportsPlanLayout, supportsPlanLine } from './paper-catalog.js';
 import { expressProductionPrints } from './express-replacement-policy.js';
 import { paperEligibility, paperProduct, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
 
@@ -90,16 +90,19 @@ export function currentPrintSupported(store, item, print, { at } = {}) {
 
 // A recovery can offer several shops. Bind each regular line to the
 // selection made for the recipient, including an alternative offer.
-function assignedPlanListing(order, supplierId, print) {
-  if (supplierId === print.sourceSupplierId) return print.sourceCatalogItemId;
+function assignedSelections(order, supplierId) {
   if (order.supplierId !== supplierId) return null;
   const deadline = order.rescheduleRequest;
   const offer = order.shopRecovery?.proposal;
   const selected = deadline?.resolution === 'rematched' && deadline.offer?.supplierId === supplierId
     ? deadline.offer
     : offer && [offer, ...(offer.alternatives || [])].find(row => row.supplierId === supplierId);
-  if (!selected) return null;
-  const lines = selected.selections || [];
+  return selected?.selections;
+}
+
+function assignedPlanListing(lines, supplierId, print) {
+  if (supplierId === print.sourceSupplierId) return print.sourceCatalogItemId;
+  if (!lines) return null;
   if (!print.sourceLineId) return lines.length === 1 ? lines[0].catalogItemId : null;
   // With a frozen line ID a missing selection must not fall back to a sibling.
   return lines.find(row => row.lineId === print.sourceLineId)?.catalogItemId ?? false;
@@ -132,6 +135,17 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
   if (!order.catalogPaper && !order.expressOrder?.paperPreview) return true;
   const store = approvedCatalogView(source);
   if (order.catalogPaper) {
+    const selections = assignedSelections(order, supplierId);
+    // Earlier and dated preview facts have no source line ID. Validate
+    // the immutable line's placement on each selected rematch listing.
+    if (selections && order.catalogPaper.some(print => print.productType === 'plans' && !print.sourceLineId)) {
+      for (const { lineId, catalogItemId } of selections) {
+        const line = store.orderLineItems?.find(row => row.orderId === order.id && row.id === lineId);
+        if (!line) continue;
+        const item = store.catalogItems.find(row => row.id === catalogItemId && row.supplierId === supplierId);
+        if (!item || !supportsPlanLine(order, line, item)) return false;
+      }
+    }
     for (const print of order.catalogPaper) {
       if (!supportsCatalogPaper(store, supplierId, print)) return false;
       // Dated files use the approved Express options below. A regular
@@ -139,7 +153,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       // the new recipient has already become the assigned supplier.
       const placement = print.productType === 'plans' && (print.layout || print.trueScale != null);
       if (print.dated || (!placement && supplierId === order.supplierId && !options?.reassignment)) continue;
-      const selected = placement ? assignedPlanListing(order, supplierId, print) : null;
+      const selected = placement ? assignedPlanListing(selections, supplierId, print) : null;
       if (selected === false) return false;
       if (!store.catalogItems.some(item =>
         item.supplierId === supplierId && paperProduct(item) === print.productType &&
