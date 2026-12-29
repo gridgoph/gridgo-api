@@ -54,7 +54,8 @@ export function catalogPaperCheck(store, item, request = {}) {
     const offered = [];
     let selected = false;
     for (const option of group.options) {
-      const size = optionPaperSize(option) || (/size|dimension|paper/i.test(group.name) ||
+      // Shops can name unbound size groups freely, for example "Format".
+      const size = optionPaperSize(option) || (!option.specBinding || /size|dimension|paper/i.test(group.name) ||
         item.templateData?.addProductsExpress ? sizeOf(option.label) : null);
       if (size) offered.push(size);
       if (!ids.has(option.id)) continue;

@@ -15,6 +15,7 @@ function catalog() {
   const plans = legacyPaperListing(store, 'plans');
   const documents = legacyPaperListing(store, 'documents');
   const size = store.catalogOptionGroups.find(g => g.catalogItemId === plans.id);
+  size.name = 'Format';
   const a1 = store.catalogOptions.find(o => o.optionGroupId === size.id);
   const a0 = { ...a1, id: 'wide', label: 'A0', sortOrder: 1 };
   store.catalogOptions.push(a0);
@@ -31,6 +32,7 @@ test('regular paper matching checks governed options, dimensions and layout with
     sizes: { documents: { a4: false }, plans: { '20x30': false } } };
   const supports = (item, input) => catalogPaperCheck(store, item, input).supported;
   assert.ok(supports(plans, { optionIds: [a1.id] }));
+  assert.ok(!supports(plans, { optionIds: [a0.id] }));
   assert.ok(!supports(plans, { optionIds: [a0.id], structuredSpec: { paper: 'A1' } }));
   for (const size of ['A0', '30 × 40 in', '30 by 40', '40x30', '36x42', '20x30', '800 x 1100 mm']) {
     assert.ok(!supports(plans, { structuredSpec: { size } }), size);
@@ -43,7 +45,10 @@ test('regular paper matching checks governed options, dimensions and layout with
   assert.ok(!supports(documents, { optionIds: docIds, structuredSpec: { paper: 'long' } }));
   assert.ok(!supports(documents, { structuredSpec: { paper: 'long', sides: 'duplex' } }));
   assert.ok(supports(documents, { structuredSpec: { paper: 'long' } }));
+  a0.label = '30 by 40';
+  assert.ok(!supports(plans, { optionIds: [a0.id] }));
   a0.label = 'Wide';
+  assert.ok(supports(plans, { optionIds: [a0.id] }));
   a0.specBinding = { fieldCode: 'paper_size', value: 'A0' };
   assert.ok(!supports(plans, { optionIds: [a0.id] }));
   const flyers = store.catalogItems.find(i => i.subcategoryCode === 'flyers');
