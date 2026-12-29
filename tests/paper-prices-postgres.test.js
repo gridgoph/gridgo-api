@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { formatNotificationEvent, notificationVisible } from '../src/notifications.js';
+import { deviceAcceptsNotification } from '../src/push-outbox.js';
+import { pushMessageFor } from '../src/push.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
@@ -815,5 +818,75 @@ for (const started of [false, true]) {
     assert.deepEqual(saved.notifications.filter(row => row.userId === 'supplier' &&
       row.type === 'scan_copy_paper_unavailable').map(row => row.body),
       ['Stop printing and keep the original safe. Contact Operations.']);
+    await checkCustodyNotice(context, saved);
   });
+}
+
+async function checkCustodyNotice({ api, db, path }, saved) {
+  const [order] = saved.orders;
+  const warning = saved.notifications.find(n => n.userId === 'supplier' && n.type === 'scan_copy_paper_unavailable');
+  const inbox = async (actor, options) => ok(await api(actor, 'GET', '/notifications', null, options)).notifications;
+  const visible = await inbox('supplier', team);
+  const expected = { id: warning.id, userId: 'supplier', type: warning.type, read: false, at: warning.at,
+    title: 'Pause this copy', body: 'Stop printing and keep the original safe. Contact Operations.' };
+  assert.deepEqual(visible.find(row => row.id === warning.id), expected);
+  assert.ok(!visible.some(row => row.orderId === order.id));
+  const readPath = '/notifications/' + warning.id;
+  assert.deepEqual(ok(await api('supplier', 'PATCH', readPath, { read: true }, team)).notification,
+    { ...expected, read: true });
+  for (const suffix of ['', '/change-requests']) ok(await api('supplier', 'GET', path + suffix, null, team), 403);
+  assert.ok(!ok(await api('supplier', 'GET', '/jobs', null, team)).jobs.some(job => job.orderId === order.id || job.id === order.id));
+  for (const suffix of ['', '/download-url']) ok(await api('supplier', 'GET', '/files/paper_transfer' + suffix, null, team), 403);
+  assert.ok(!(await inbox('other', team)).some(row => row.id === warning.id));
+  assert.ok(!(await inbox('replacement')).some(row => row.id === warning.id));
+  ok(await api('other', 'PATCH', readPath, { read: false }, team), 403);
+
+  const device = { userId: 'supplier', appRole: 'supplier' };
+  assert.equal(deviceAcceptsNotification(saved, device, warning, at), true);
+  for (const appRole of [null, 'client', 'rider', 'ops_admin'])
+    assert.equal(deviceAcceptsNotification(saved, { ...device, appRole }, warning, at), false);
+  const tainted = { ...warning, title: 'Private title', body: 'Private body', imageUrl: 'https://example.invalid/photo' };
+  const stream = formatNotificationEvent(tainted, order);
+  assert.deepEqual(JSON.parse(stream.split('data: ')[1]), expected);
+  const push = pushMessageFor(tainted, {});
+  assert.deepEqual(push.data, { type: warning.type, notificationId: warning.id, at: warning.at });
+  assert.equal(push.title, 'GRIDGO update');
+  assert.equal(push.body, 'Open GRIDGO for the latest update.');
+  assert.equal(push.image, undefined);
+  for (const edit of [
+    row => { row.state = 'cancelled'; },
+    row => { row.supplierId = 'replacement'; },
+    row => { row.scanCopy.originalReturnedAt = at; },
+    row => { row.scanCopy.originalReceivedAt = null; },
+    row => { row.scanCopy.paperPreview = false; },
+    row => { row.shopRecovery.originalSupplierId = 'replacement'; },
+    row => { row.shopRecovery.holdReason = 'other'; },
+    row => { row.reviewData = true; },
+  ]) {
+    const current = structuredClone(order);
+    edit(current);
+    const snapshot = { ...saved, orders: [current] };
+    assert.equal(deviceAcceptsNotification(snapshot, device, warning, at), false);
+  }
+  for (const [role, status] of [['staff', 'active'], ['owner', 'removed'], ['owner', 'pending']]) {
+    const snapshot = { ...saved, shopMemberships: [{ shopId: 'supplier', userId: 'supplier', role, status }] };
+    assert.equal(deviceAcceptsNotification(snapshot, device, warning, at), false);
+  }
+  assert.equal(notificationVisible(saved, warning, 'supplier', 'client'), false);
+  assert.equal(notificationVisible(saved, { ...warning, shopId: 'replacement' }, 'supplier', 'supplier'), false);
+  assert.equal(notificationVisible(saved, { ...warning, type: 'scan_copy_original_received' }, 'supplier', 'supplier'), false);
+
+  // A valid second shop context must not expose a personal notice from the first.
+  await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)
+    VALUES ('replacement','supplier','staff','active',$1,$1)`, [at]);
+  const anotherShop = { headers: { ...team.headers, 'X-GRIDGO-Shop-Id': 'replacement' } };
+  assert.ok(!(await inbox('supplier', anotherShop)).some(row => row.id === warning.id));
+  ok(await api('supplier', 'PATCH', readPath, { read: false }, anotherShop), 403);
+
+  const member = ok(await api('supplier', 'POST', '/me/shop-team/pin-staff', { name: 'Worker', pin: '1234' }, team), 201).member;
+  const selected = ok(await api('supplier', 'POST', '/me/shop-team/working/select',
+    { pinStaffId: member.id, pin: '1234' }, team));
+  const worker = { headers: { ...team.headers, 'X-GRIDGO-Worker-Token': selected.token } };
+  assert.equal(ok(await api('supplier', 'GET', '/notifications', null, worker), 403).error, 'shop_owner_required');
+  assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team), 403).error, 'shop_worker_locked');
 }

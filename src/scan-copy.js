@@ -55,6 +55,7 @@ import { notifyRefund } from './refund-notifications.js';
 import { isReviewData, markReviewPayment, sameReviewData } from './review-data.js';
 import {
   adminAllowsSubcategory,
+  copyCustodyWarning,
   MAX_SCAN_FEE_MINOR,
   minimumScanFeeMinorOf,
   publicScanCopyFor,
@@ -645,8 +646,9 @@ function holdUnavailableCopy(store, order, { at, id, actor, audit, trigger }) {
   if (order.state !== 'cancelled') notifyScanCopy(store, order, {
     clientType: 'scan_copy_paper_unavailable', clientTitle: 'Paper copy on hold', clientBody: paperHoldMessage,
     opsType: 'ops_scan_copy_paper_unavailable', opsTitle: 'Review unavailable paper copy',
-    ...(started ? { shopType: 'scan_copy_paper_unavailable', shopTitle: 'Pause this copy',
-      shopBody: 'Stop printing and keep the original safe. Contact Operations.' } : {}),
+    ...(started && sc.originalReceivedAt && !sc.originalReturnedAt ? {
+      shopType: copyCustodyWarning.type, shopTitle: copyCustodyWarning.title, shopBody: copyCustodyWarning.body,
+    } : {}),
   }, { at, id });
   return { status: 409, body: { error: 'paper_unavailable', message: paperHoldMessage }, mutated: true };
 }

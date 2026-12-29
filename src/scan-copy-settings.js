@@ -9,6 +9,16 @@
  * Kept import-free so operational settings can load it without a cycle.
  */
 
+// The client has its own notice with the same event type. Only the
+// supplier warning is detached from the held job in public projections.
+export const copyCustodyWarning = Object.freeze({
+  type: 'scan_copy_paper_unavailable',
+  title: 'Pause this copy',
+  body: 'Stop printing and keep the original safe. Contact Operations.',
+});
+export const isCopyCustodyNotice = notice =>
+  notice.type === copyCustodyWarning.type && notice.appRole === 'supplier';
+
 export const DEFAULT_MINIMUM_SCAN_FEE_MINOR = 500;
 export const MAX_SCAN_FEE_MINOR = 100_000_000;
 
