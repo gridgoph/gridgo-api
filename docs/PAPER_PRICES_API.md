@@ -124,6 +124,9 @@ for the trial. Only enrolled clients with the server switch on may start a
 trial request. Omit the header for released behavior. Preview discovery replies
 with a shop list include `paperHidden` as an array of
 `{reason, count}` for capability exclusions, without shop IDs or rates.
+Count each excluded shop once. While file preparation is pending, a shop
+that qualifies on a later B&W or mixed-file check is absent from the
+exclusion counts even if the first colour check failed.
 Reasons are `service_off`, `size_off`, `printer_width`, `two_sided`,
 `true_scale`, `price_missing`, `scanner_width` or `scan_fee_missing`.
 A preview directory entry or signed-in sign lookup needs at least one
@@ -136,12 +139,19 @@ requests with that shop for QR orders. A sign never bypasses eligibility.
 Regular catalogue orders apply the service, size, printer width, duplex
 and true-scale restrictions to Documents and Plans. An approved option
 binding or size label is checked even if the submitted spec omits or
-contradicts it. Unknown legacy dimensions do not supply a guessed width.
+contradicts it. A recognizable unbound paper label counts regardless of the
+option group name, including Format. Unknown legacy dimensions do not supply a guessed width.
 Regular prices still come from the listing, with no Express table required.
 The order stores the requested paper facts for assignment, recovery and
 acceptance even if the account later leaves preview. A new recipient also
 needs a live regular listing for each paper service. Other products and
 orders without those facts follow the existing rules.
+
+Dated preview Documents and Plans keep their regular order, fee, file
+review and payout rules. Checkout stores the print requirements for each
+file. Reassignment and acceptance require a shop capable of the selected
+size, stock, sides, layout and ink or applied tiers. This check never
+recalculates the agreed charge.
 
 An older plan file without `planType`, `orientation` or `printVersion` uses
 whiteprint for the exact requested size and ink. The approved rate used to
@@ -153,9 +163,15 @@ listing with no matrix. The scan fee remains separate from the print charge.
 On trial legacy Documents drafts without a matrix the selected shop option
 sets the rate, including for pay-at-checkout and group drafts. Knock and
 rerouting keep a selected paper stock. An option with another stock or
-without a stock cannot replace it.
+without a stock cannot replace it. A replacement file retains its requested
+stock when the original shop cannot price it and when a refund leads to
+another printer search.
 
-Prepared documents use only their applied tiers on every approved matrix.
+Released prepared files keep the existing catalogue option price when a
+legacy colour listing borrows B&W from a sibling. The sibling's matrix
+does not replace that option price on released requests.
+
+In preview, prepared documents use only their applied tiers on every approved matrix.
 A Light-only file needs no Full rate. Unmeasured colour still requires Full.
 A legacy colour listing borrowing B&W from a compatible sibling uses the
 sibling's approved B&W tier once a matrix exists, even if its base differs.
