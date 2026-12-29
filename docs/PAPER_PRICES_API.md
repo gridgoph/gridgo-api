@@ -167,6 +167,9 @@ An incompatible job enters replacement refund recovery without a shop
 invitation. Keep the verified collection in the refund calculation once.
 For a paid shop move that loses eligibility, hold for Operations review
 with the full refund choice available. Do not start an acceptance clock.
+An assigned shop waiting for a difference payment cannot see the job or
+artwork. Requesting or withdrawing a refund preserves this restriction.
+Release the work only once recovery is accepted.
 Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.

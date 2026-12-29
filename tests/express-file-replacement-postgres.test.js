@@ -1502,8 +1502,15 @@ for (const mode of ['verified', 'simulated', 'released']) {
       return;
     }
     assert.equal(saved.refundRequests.length, 0);
-    assert.equal((await post('ops', 'file-replacement/reconcile', { id: row.id, amountMinor: refund.amountMinor })).status, 200);
-    const candidates = async () => (await api('client', 'GET', path + '/express/reroute/shops')).body.shops;
+    const reconciled = await post('ops', 'file-replacement/reconcile', { id: row.id, amountMinor: refund.amountMinor });
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    assert.equal(reconciled.body.expressOrder.reroute.status, 'discussion_choice');
+    assert.equal((await post('client', 'reroute', { action: 'find_shop' })).status, 200);
+    const candidates = async () => {
+      const response = await api('client', 'GET', path + '/express/reroute/shops');
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      return response.body.shops;
+    };
     await toggle('replacement', false);
     assert.ok(!(await candidates()).some(shop => shop.supplierId === 'replacement' && shop.selectable));
     await toggle('replacement', true);

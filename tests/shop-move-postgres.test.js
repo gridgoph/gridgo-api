@@ -160,3 +160,41 @@ test('a verified shop move stays on hold if the replacement loses a required pap
     assert.equal(refund.status, 200, JSON.stringify(refund.body));
     assert.equal(refund.body.recovery.status, 'refund_requested');
   });
+
+test('unpaid preview moves keep artwork and jobs private through a refund request and withdrawal',
+  { skip: !DATABASE_URL }, async t => {
+    const { db, api, recovery } = await setup(t, 1100, (store, order) => {
+      store.taxonomy = defaultTaxonomy();
+      for (const line of store.supplierServices) line.categoryCode = 'document_publication';
+      for (const item of store.catalogItems) item.subcategoryCode = 'document_printing';
+      order.catalogPaper = [{ productType: 'documents', paper: 'a4', sides: 'one' }];
+      order.fileCheck = { status: 'passed' };
+      store.files.push({ ...file('moved_art', 'client', 'artwork'),
+        references: [{ type: 'order', id: 'order', field: 'line:line:artwork', attachedAt: AT, attachedBy: 'client' }] });
+      store.orderLineItems[0].artworkFileId = 'moved_art';
+      order.artworkFileIds = ['moved_art'];
+    });
+    const path = '/orders/order/shop-recovery';
+    const choose = await api('client', 'POST', path + '/accept', { recoveryId: recovery.id, acceptTopUpMinor: 500 });
+    assert.equal(choose.status, 200, JSON.stringify(choose.body));
+    const privateWhileHeld = async status => {
+      const [order] = (await loadStore(db)).orders;
+      assert.equal(order.supplierId, 'replacement');
+      assert.equal(order.shopRecovery.status, status);
+      const res = await api('replacement', 'GET', '/jobs');
+      assert.equal(res.status, 200);
+      assert.ok(!res.body.jobs.some(job => job.id === order.id || job.orderId === order.id), status);
+      for (const suffix of ['', '/download-url']) {
+        assert.equal((await api('replacement', 'GET', '/files/moved_art' + suffix)).status, 403, status);
+      }
+    };
+    await privateWhileHeld('awaiting_payment');
+    const refund = await api('client', 'POST', path + '/refund', { recoveryId: recovery.id });
+    assert.equal(refund.status, 200, JSON.stringify(refund.body));
+    await privateWhileHeld('refund_requested');
+    const [request] = (await loadStore(db)).refundRequests;
+    const cancel = await api('client', 'POST', '/refund-requests/' + request.id + '/withdraw',
+      { expectedVersion: request.version, reason: 'Continue the order' });
+    assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
+    await privateWhileHeld('awaiting_payment');
+  });
