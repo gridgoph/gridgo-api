@@ -171,6 +171,32 @@ test('a price edit updates the same table and retains its prior approved matrix 
   assert.throws(() => patch({ expectedVersion, twoSided: false }), { code: 'paper_prices_stale' });
 });
 
+test('a custom shared colour box cannot be overwritten as two independent prices', () => {
+  const store = paperFixture({ sharedColour: true });
+  const read = () => paperPrices(store, 'supplier', true);
+  const doc = read().listings.find((row) => row.productType === 'documents');
+  assert.deepEqual(doc.expressPricing.a4, { bw: 300, light: 800, full: 800 });
+  assert.equal(doc.editable, false);
+  const before = read();
+  for (const change of [{ light: 1200 }, { full: null }]) {
+    assert.throws(() => updatePaperPrices(store, 'supplier', true, {
+      expectedVersion: before.version,
+      listings: [{ itemId: doc.itemId, expressPricing: { a4: change } }],
+    }, args), { code: 'paper_listing_read_only' });
+  }
+  assert.deepEqual(read(), before);
+});
+
+test('editability tracks the actual paper and plan groups even for boxes with no saved price', () => {
+  const { store, listing } = setup();
+  const docs = store.addProductsServices.find((line) => line.express === 'documents');
+  const plans = store.addProductsServices.find((line) => line.express === 'plans');
+  docs.table.columns.find((col) => col.express.papers.includes('short')).express.papers.push('long');
+  plans.table.columns.find((col) => col.express.sizes.includes('a2')).express.sizes = ['a2'];
+  assert.equal(listing('documents').editable, false);
+  assert.equal(listing('plans').editable, false);
+});
+
 test('legacy rates remain precise, sparse edits never rewrite another tier or copy a second price list', () => {
   const { store, listing, edit, patch } = setup();
   const item = store.catalogItems.find((row) => row.id === listing('documents').itemId);

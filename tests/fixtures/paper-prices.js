@@ -86,7 +86,7 @@ function prepare(store, inputs, coverage) {
   store.files.push(file);
 }
 
-export function paperFixture() {
+export function paperFixture({ sharedColour = false } = {}) {
   const s = fixture();
   Object.assign(s, { orders: [], orderJobs: [], orderLineItems: [], orderLineItemOptions: [], orderInvoices: [] });
   s.taxonomy = defaultTaxonomy();
@@ -115,7 +115,13 @@ export function paperFixture() {
   ]) {
     s.supplierServices.push({ ...s.supplierServices[0], id: type, categoryCode });
     s.supplierServiceFileFormats.push({ supplierServiceId: type, formatCode: 'pdf' });
-    s.addProductsServices.find((service) => service.id === addProductsServiceId).scanAndCopyEnabled = true;
+    const service = s.addProductsServices.find((line) => line.id === addProductsServiceId);
+    service.scanAndCopyEnabled = true;
+    if (sharedColour && type === 'documents') {
+      service.table.rows = service.table.rows.filter((row) => row.key !== 'full');
+      service.table.rows.find((row) => row.key === 'light').express.tiers = ['light', 'full'];
+      delete prices['full.a4'];
+    }
     const item = saveAddProductsTable(
       s,
       'supplier',

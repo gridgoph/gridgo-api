@@ -90,6 +90,9 @@ Example combining several independent changes:
   Colour has two independent rates, light and full. To explicitly set both,
   send both. A null leaf clears that rate. Add products boxes stay paired
   (A2/20x30, A1/24x36, A0/36x42). Send either member or identical edits.
+  A custom table grouping other sizes or sharing a price across colours
+  returns `editable: false`. Change it in its original Add products table.
+  A direct price edit here returns 409 `paper_listing_read_only`.
   Keep at least one rate on a listing. Use size switches to pause sizes.
   Price edits use the existing listing and review path. Pending edits never
   replace approved rates before approval. Holds and listing switches still apply.

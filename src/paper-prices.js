@@ -104,6 +104,25 @@ function legacyDocumentPrices(store, item) {
   return Object.keys(prices).length ? prices : null;
 }
 
+// Both editors draw a fixed grid. Custom Add products tables can bind one
+// price to several colours or a different set of sizes, even for empty cells.
+// Compare the grouping, not the amount: two separate rates may be equal.
+function matchesPaperGrid(service) {
+  const { rows, columns } = service.table;
+  const documents = service.express === 'documents';
+  const tiers = rows.map(({ express }) =>
+    express?.tiers?.length === 1 ? [express.planType ?? null, express.tiers[0]] : []);
+  const sizes = columns.map(({ express }) => documents ? express?.papers : express?.sizes);
+  const sameGroups = (groups, expected) => groups.length === expected.length &&
+    expected.every((group) => groups.some((actual) =>
+      Array.isArray(actual) && isDeepStrictEqual([...actual].sort(), [...group].sort())));
+  const expectedTiers = documents ? [[null, 'bw'], [null, 'light'], [null, 'full']]
+    : [['whiteprint', 'bw'], ['whiteprint', 'colour'], ['blue_ink', 'blue'], ['blue_paper', 'blue']];
+  const expectedSizes = documents ? paperSizes.documents.map((size) => [size])
+    : [['a2', '20x30'], ['a1', '24x36'], ['30x40'], ['a0', '36x42']];
+  return sameGroups(tiers, expectedTiers) && sameGroups(sizes, expectedSizes);
+}
+
 function editablePrices(store, item) {
   if (item.suspendedAt || item.suspendReason || item.templateData?.shopConfirmed === false) return null;
   if (!item.templateData?.addProductsServiceId) {
@@ -118,7 +137,8 @@ function editablePrices(store, item) {
     service?.active !== false &&
     service?.status === 'open' &&
     service.express === paperProduct(item) &&
-    item.templateData.addProductsServiceVersion === service.version;
+    item.templateData.addProductsServiceVersion === service.version &&
+    matchesPaperGrid(service);
   return editable ? item.expressPricing : null;
 }
 
