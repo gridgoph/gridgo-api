@@ -1902,7 +1902,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       if (!['awaiting_dropoff', 'scanning_and_printing'].includes(sc.status) || !['payment_authorized', 'production'].includes(order.state)) {
         fail(409, 'scan_copy_correction_unavailable');
       }
-      if (sc.status === 'awaiting_dropoff' && !sc.originalVerifiedAt && !ops) {
+      if (sc.status === 'awaiting_dropoff' && !sc.originalVerifiedAt && (!ops || (sc.paperPreview && body.dropOffCode != null))) {
         const denied = verifyDropOffCodeAttempt(order, body.dropOffCode, at);
         if (denied) return denied;
         sc.originalVerifiedAt = at;
@@ -1920,13 +1920,18 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       const maxWidth = sc.paperPreview ? sc.maxScanWidthMm : scanConfig?.maxScanWidthMm ?? sc.maxScanWidthMm;
       const width = body.customWidthMm ?? (sc.paperPreview && sc.originalSize === toSize ? sc.customWidthMm : null);
       if (sc.paperPreview && toSize === 'other' && width == null) fail(400,'invalid_custom_width');
+      const rejectProposal = (code, message) => {
+        // A bad alternative alone cannot cancel the original booking.
+        if (canStartCopy(store, order, at)) fail(409, code, message);
+        return holdUnavailableCopy(store, order, { at, id, actor: user, audit, trigger: 'correction_proposal' });
+      };
       if (!widthFitsScanner(maxWidth, toSize, width, sc.paperPreview)) {
-        fail(409, 'scan_copy_width_exceeded', 'This shop’s scanner cannot fit the corrected paper size.');
+        return rejectProposal('scan_copy_width_exceeded', 'This shop’s scanner cannot fit the corrected paper size.');
       }
       const minFee = sc.paperPreview ? sc.minimumScanFeeMinor : minimumScanFeeMinorOf(store.settings);
       const toScanFeePerSheetMinor = sc.frozenScanFeesMinor?.[toSize] ?? (sc.paperPreview ? null : scanConfig?.scanFeesMinor?.[toSize]);
       if (!Number.isSafeInteger(toScanFeePerSheetMinor) || toScanFeePerSheetMinor < minFee) {
-        fail(409, 'scan_copy_size_not_priced', 'No valid scan fee is configured for the corrected paper size.');
+        return rejectProposal('scan_copy_size_not_priced', 'No valid scan fee is configured for the corrected paper size.');
       }
 
       const repriced = calculateScanCopyPrice({
@@ -1978,7 +1983,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         refundRequestId: null,
         refundStatus: null,
       };
-      if (!canStartCopy(store, order, at, correction)) fail(409, 'paper_unavailable');
+      if (!canStartCopy(store, order, at, correction)) return rejectProposal('paper_unavailable');
       sc.pendingCorrection = correction;
       sc.status = 'correction_pending';
       order.updatedAt = at;
@@ -2043,7 +2048,6 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         sc.corrections ||= [];
         sc.corrections.push(structuredClone(correction));
         sc.pendingCorrection = null;
-        sc.status = correction.previousStatus || (sc.originalReceivedAt ? 'scanning_and_printing' : 'awaiting_dropoff');
         order.updatedAt = at;
         order.timeline ||= [];
         order.timeline.push({ at, state: order.state, by: user.id, note: 'Client declined the counter size/sheet correction.' });
@@ -2055,6 +2059,10 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
           orderId: order.id,
           detail: { correctionId: correction.id },
         });
+        if (!canStartCopy(store, order, at)) {
+          return holdUnavailableCopy(store, order, { at, id, actor: user, audit, trigger: 'correction_decline' });
+        }
+        sc.status = correction.previousStatus || (sc.originalReceivedAt ? 'scanning_and_printing' : 'awaiting_dropoff');
         notifyScanCopy(store, order, {
           shopType: 'scan_copy_correction_declined',
           shopTitle: 'Client declined counter correction',

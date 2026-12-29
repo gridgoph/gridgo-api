@@ -890,3 +890,95 @@ async function checkCustodyNotice({ api, db, path }, saved) {
   assert.equal(ok(await api('supplier', 'GET', '/notifications', null, worker), 403).error, 'shop_owner_required');
   assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team), 403).error, 'shop_worker_locked');
 }
+
+for (const started of [false, true]) {
+  for (const stage of ['proposal', 'decline']) {
+    test('counter ' + stage + ' stops an incompatible booking, original received=' + started, { skip }, async t => {
+      const context = await copyHandoff(t);
+      const { api, path, confirm, receive, layoutLost, persisted, booked } = context;
+      const { dropOffCode } = ok(await confirm()).order.scanCopy;
+      if (started) ok(await receive('supplier', dropOffCode));
+      const propose = (actor, code) => api(actor, 'POST', path + '/scan-copy/correction',
+        { dropOffCode: code, sheets: 2, reason: 'Extra sheet' });
+      let blocked;
+      if (stage === 'proposal') {
+        await layoutLost();
+        ok(await propose('replacement', dropOffCode), 403);
+        if (!started) {
+          for (const actor of ['supplier', 'ops']) {
+            const wrong = ok(await propose(actor, dropOffCode === '0000' ? '1111' : '0000'), 409);
+            assert.equal(wrong.error, 'scan_copy_dropoff_code_mismatch');
+            assert.equal(wrong.message, 'The 4-digit drop-off code does not match.');
+          }
+        }
+        assert.ok(!(await persisted()).orders[0].shopRecovery);
+        blocked = ok(await propose('supplier', dropOffCode), 409);
+      } else {
+        const correction = ok(await propose('supplier', dropOffCode), 201).correction;
+        const decline = version => api('client', 'POST', path + '/scan-copy/correction/respond',
+          { decision: 'decline', correctionId: correction.id, expectedVersion: version });
+        await layoutLost();
+        assert.equal(ok(await decline(correction.version + 1), 409).error, 'scan_copy_correction_stale');
+        assert.ok(!(await persisted()).orders[0].shopRecovery);
+        blocked = ok(await decline(correction.version), 409);
+        assert.equal(ok(await decline(correction.version), 409).error, 'shop_recovery_pending');
+      }
+      assert.equal(blocked.error, 'paper_unavailable');
+      assert.equal(blocked.message, copyHoldMessage);
+      for (const [route, body] of [['/scan-copy/ready', {}], ['/transition', { state: 'ready_for_dispatch' }]]) {
+        assert.equal(ok(await api('supplier', 'POST', path + route, body), 403).error, 'forbidden');
+        assert.equal(ok(await api('ops', 'POST', path + route, body), 409).error, 'shop_recovery_pending');
+      }
+      const saved = await persisted();
+      const [order] = saved.orders;
+      assert.equal(order.totalMinor, booked.totalMinor);
+      assert.equal(order.scanCopy.status, 'ops_review');
+      assert.ok(!order.scanCopy.pendingCorrection);
+      assert.equal(order.scanCopy.sheets, 1);
+      assert.deepEqual(order.scanCopy.corrections.map(row => row.status), stage === 'decline' ? ['declined'] : []);
+      assert.equal(saved.orderChanges.length, 0);
+      assert.equal(saved.orderChangePayments.length, 0);
+      assert.ok(!saved.notifications.some(row => row.type === 'scan_copy_correction_declined'));
+      const trigger = 'correction_' + stage;
+      if (!started) return checkCopyHold(context, trigger);
+      assert.equal(order.state, 'production');
+      assert.ok(order.scanCopy.originalReceivedAt);
+      assert.equal(order.shopRecovery.status, 'ops_review');
+      assert.equal(saved.refundRequests.length, 0);
+      assert.deepEqual(saved.auditLog.filter(row => row.action === 'scan_copy.paper_unavailable')
+        .map(row => row.detail.trigger), [trigger]);
+      assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team)).notifications
+        .filter(row => row.type === 'scan_copy_paper_unavailable').length, 1);
+    });
+  }
+}
+
+for (const released of [false, true]) {
+  test('declining a correction preserves a viable booking, released=' + released, { skip }, async t => {
+    const { api, path, patch, confirm, receive, persisted, layoutLost } = await copyHandoff(t, { released });
+    const { dropOffCode } = ok(await confirm()).order.scanCopy;
+    ok(await receive('supplier', dropOffCode));
+    const propose = originalSize => api('supplier', 'POST', path + '/scan-copy/correction',
+      { originalSize, sheets: 2, reason: 'Check original' });
+    const width = maxScanWidthMm => patch({ scanners: [{ supplierServiceId: 'plans', maxScanWidthMm }] });
+    if (!released) {
+      await width(610);
+      assert.equal(ok(await propose('a0'), 409).error, 'paper_unavailable');
+      assert.equal(ok(await propose('a2'), 409).error, 'scan_copy_size_not_priced');
+      await width(914);
+    } else await layoutLost();
+    const correction = ok(await propose(released ? 'a1' : 'a0'), 201).correction;
+    const answer = decision => api('client', 'POST', path + '/scan-copy/correction/respond',
+      { decision, correctionId: correction.id, expectedVersion: correction.version });
+    if (!released) {
+      await width(610);
+      assert.equal(ok(await answer('approve'), 409).error, 'paper_unavailable');
+    }
+    assert.equal(ok(await answer('decline')).order.scanCopy.status, 'scanning_and_printing');
+    const saved = await persisted();
+    assert.ok(!saved.orders[0].shopRecovery);
+    assert.equal(saved.refundRequests.length, 0);
+    assert.ok(!saved.notifications.some(row => row.type === 'scan_copy_paper_unavailable'));
+    assert.equal(ok(await api('supplier', 'POST', path + '/scan-copy/ready', {})).order.state, 'ready_for_dispatch');
+  });
+}
