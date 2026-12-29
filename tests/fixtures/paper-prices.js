@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { actors, fixture, AT, id, audit } from './reschedule.js';
 import { defaultProductTemplates } from '../../src/product-template-data.js';
 import { defaultTaxonomy } from '../../src/taxonomy.js';
@@ -230,3 +231,15 @@ export const legacyPlanRequest = {
     },
   ],
 };
+
+// Check the actual trigger so a bad fixture or an unrelated SQL failure
+// cannot satisfy the immutability assertion.
+export function assertFrozenLayout(db, orderId) {
+  return assert.rejects(db.query(`UPDATE order_line_items
+    SET print_layout = CASE WHEN print_layout IS NULL
+      THEN '{"version":1,"code":"fit_to_paper"}'::jsonb ELSE NULL END
+    WHERE order_id=$1`, [orderId]), {
+    code: '23514', constraint: 'order_line_print_layout_immutable_check',
+    message: 'order print layout snapshots are immutable',
+  });
+}

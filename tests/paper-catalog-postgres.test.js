@@ -7,7 +7,7 @@ import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { fixture } from './fixtures/reschedule.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
-import { at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
+import { assertFrozenLayout, at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
 import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
 import { catalogPaperCheck, supportsCatalogPaper } from '../src/paper-catalog.js';
 import { assertPaperAcceptance, canPrintPaperOrder } from '../src/paper-express.js';
@@ -233,14 +233,28 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
         store.files.push({ ...file, fileId, objectKey: 'private/' + fileId });
         store.catalogItemPhotos.push({ ...photo, fileId, catalogItemId: id });
       }
-      order.state = 'supplier_assigned';
-      order.shopAcceptance = { status: 'pending', supplierId: 'supplier', deadlineAt: '2030-10-10T00:00:00.000Z' };
+      order.state = 'approved_for_matching';
+      store.orderLineItems[0].printLayout = { version: 1, code: 'actual_size_centered' };
       order.timeline = [{ state: order.state, at, by: 'ops' }];
       order.readyBy = '2030-10-10T00:00:00.000Z';
       order.promiseBy = '2030-10-10T01:00:00.000Z';
       store.orderJobs[0].state = 'approved_for_production';
       await db.transaction(() => saveStore(db, store));
       const api = await apiForTest(t, domainClockEnv(at));
+      const assign = () => api('ops', 'POST', '/orders/order/transition', { state: 'supplier_assigned' });
+      const layouts = (shop, values) => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE id=$2',
+        [values, 'item_' + shop]);
+      await layouts('supplier', ['fit_to_paper']);
+      if (recipient !== 'released') {
+        const blocked = await assign();
+        assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
+        assert.equal(blocked.body.error, 'paper_unavailable');
+        assert.equal(blocked.body.message, 'paper_unavailable');
+        assert.equal((await loadStore(db)).orders[0].state, 'approved_for_matching');
+        await layouts('supplier', ['actual_size_centered']);
+      }
+      const assigned = await assign();
+      assert.equal(assigned.status, 200, JSON.stringify(assigned.body));
       if (recipient === 'replacement') {
         const cancel = await api('supplier', 'POST', '/orders/order/decline', { reason: 'Printer unavailable' });
         assert.equal(cancel.status, 200, JSON.stringify(cancel.body));
@@ -249,9 +263,8 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
         assert.equal(move.status, 200, JSON.stringify(move.body));
       }
       const shop = recipient === 'replacement' ? 'replacement' : 'supplier';
-      const layouts = values => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE id=$2', [values, 'item_' + shop]);
       const transition = state => api(shop, 'POST', '/orders/order/transition', { state });
-      await layouts(['fit_to_paper']);
+      await layouts(shop, ['fit_to_paper']);
       if (recipient !== 'released') {
         for (const state of ['payment_authorized', 'supplier_accepted']) {
           const blocked = await transition(state);
@@ -264,7 +277,8 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
         assert.equal(saved.orders[0].supplierId, shop);
         assert.equal(saved.orders[0].totalMinor, order.totalMinor);
         assert.ok(!saved.notifications.some(n => n.type === 'shop_job_may_start'));
-        await layouts(['actual_size_centered']);
+        await assertFrozenLayout(db, order.id);
+        await layouts(shop, ['actual_size_centered']);
       }
       const accepted = await transition('payment_authorized');
       assert.equal(accepted.status, 200, JSON.stringify(accepted.body));

@@ -124,7 +124,25 @@ test('Super Admin edits the cover with the settings version handshake; Operation
   assert.equal(saved.body.settings.shopMoveCoverBps, 4000);
 });
 
-async function checkHeldChanges(api, ids) {
+function preparePrivateMove(store, order) {
+  store.taxonomy = defaultTaxonomy();
+  for (const line of store.supplierServices) line.categoryCode = 'document_publication';
+  for (const item of store.catalogItems) item.subcategoryCode = 'document_printing';
+  order.catalogPaper = [{ productType: 'documents', paper: 'a4', sides: 'one' }];
+  order.fileCheck = { status: 'passed' };
+  store.files.push({ ...file('moved_art', 'client', 'artwork'),
+    references: [{ type: 'order', id: 'order', field: 'line:line:artwork', attachedAt: AT, attachedBy: 'client' }] });
+  store.orderLineItems[0].artworkFileId = 'moved_art';
+  order.artworkFileIds = ['moved_art'];
+}
+
+async function checkHeldWork(api, ids) {
+  const res = await api('replacement', 'GET', '/jobs');
+  assert.equal(res.status, 200);
+  assert.ok(!res.body.jobs.some(job => job.id === 'order' || job.orderId === 'order'));
+  for (const suffix of ['', '/download-url']) {
+    assert.equal((await api('replacement', 'GET', '/files/moved_art' + suffix)).status, 403);
+  }
   for (const suffix of ['', ...ids.map(id => '/' + id), '/unknown']) {
     const path = '/orders/order/change-requests' + suffix;
     const response = await api('replacement', 'GET', path);
@@ -139,12 +157,7 @@ async function checkHeldChanges(api, ids) {
 
 test('a verified shop move stays on hold if the replacement loses a required paper before confirmation',
   { skip: !DATABASE_URL }, async t => {
-    const { db, api, recovery } = await setup(t, 1100, (store, order) => {
-      store.taxonomy = defaultTaxonomy();
-      for (const line of store.supplierServices) line.categoryCode = 'document_publication';
-      for (const item of store.catalogItems) item.subcategoryCode = 'document_printing';
-      order.catalogPaper = [{ productType: 'documents', paper: 'a4', sides: 'one' }];
-    });
+    const { db, api, recovery } = await setup(t, 1100, preparePrivateMove);
     const path = '/orders/order/shop-recovery';
     const consent = { recoveryId: recovery.id, acceptTopUpMinor: 500 };
     const accepted = await api('client', 'POST', path + '/accept', consent);
@@ -163,8 +176,7 @@ test('a verified shop move stays on hold if the replacement loses a required pap
     const [order] = stored.orders;
     assert.equal(order.shopRecovery.status, 'ops_review');
     assert.equal(order.shopRecovery.holdReason, 'paper_unavailable');
-    await checkHeldChanges(api, [change]);
-    assert.ok(!(await api('replacement', 'GET', '/jobs')).body.jobs.some(row => row.id === order.id));
+    await checkHeldWork(api, [change]);
     assert.notEqual(order.shopAcceptance?.status, 'pending');
     assert.deepEqual(stored.orderChangePayments.map(row => [row.changeId, row.amountMinor]), [[change, 500]]);
     const held = (await api('client', 'GET', path)).body.recovery;
@@ -175,22 +187,18 @@ test('a verified shop move stays on hold if the replacement loses a required pap
     const refund = await api('client', 'POST', path + '/refund', { recoveryId: recovery.id });
     assert.equal(refund.status, 200, JSON.stringify(refund.body));
     assert.equal(refund.body.recovery.status, 'refund_requested');
-    await checkHeldChanges(api, [change]);
+    await checkHeldWork(api, [change]);
+    const [request] = (await loadStore(db)).refundRequests;
+    const withdraw = await api('client', 'POST', '/refund-requests/' + request.id + '/withdraw',
+      { expectedVersion: request.version, reason: 'Ask Operations for help' });
+    assert.equal(withdraw.status, 200, JSON.stringify(withdraw.body));
+    assert.equal((await loadStore(db)).orders[0].shopRecovery.status, 'ops_review');
+    await checkHeldWork(api, [change]);
   });
 
 test('unpaid preview moves keep artwork and jobs private through a refund request and withdrawal',
   { skip: !DATABASE_URL }, async t => {
-    const { db, api, recovery } = await setup(t, 1100, (store, order) => {
-      store.taxonomy = defaultTaxonomy();
-      for (const line of store.supplierServices) line.categoryCode = 'document_publication';
-      for (const item of store.catalogItems) item.subcategoryCode = 'document_printing';
-      order.catalogPaper = [{ productType: 'documents', paper: 'a4', sides: 'one' }];
-      order.fileCheck = { status: 'passed' };
-      store.files.push({ ...file('moved_art', 'client', 'artwork'),
-        references: [{ type: 'order', id: 'order', field: 'line:line:artwork', attachedAt: AT, attachedBy: 'client' }] });
-      store.orderLineItems[0].artworkFileId = 'moved_art';
-      order.artworkFileIds = ['moved_art'];
-    }, async api => {
+    const { db, api, recovery } = await setup(t, 1100, preparePrivateMove, async api => {
       const path = '/orders/order/change-requests';
       const created = await api('supplier', 'POST', path, {
         lineItemId: 'line', reason: 'Check print instructions', proposedSpec: 'Private earlier instructions',
@@ -210,15 +218,9 @@ test('unpaid preview moves keep artwork and jobs private through a refund reques
     const privateWhileHeld = async status => {
       const { orders: [order], orderChanges } = await loadStore(db);
       assert.equal(orderChanges.length, 2);
-      await checkHeldChanges(api, orderChanges.map(row => row.id));
+      await checkHeldWork(api, orderChanges.map(row => row.id));
       assert.equal(order.supplierId, 'replacement');
       assert.equal(order.shopRecovery.status, status);
-      const res = await api('replacement', 'GET', '/jobs');
-      assert.equal(res.status, 200);
-      assert.ok(!res.body.jobs.some(job => job.id === order.id || job.orderId === order.id), status);
-      for (const suffix of ['', '/download-url']) {
-        assert.equal((await api('replacement', 'GET', '/files/moved_art' + suffix)).status, 403, status);
-      }
     };
     await privateWhileHeld('awaiting_payment');
     const refund = await api('client', 'POST', path + '/refund', { recoveryId: recovery.id });

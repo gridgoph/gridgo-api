@@ -7,6 +7,7 @@ import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import {
   paperFixture,
+  assertFrozenLayout,
   preparePaperFile,
   at,
   request,
@@ -233,6 +234,7 @@ test(
     const denied = ok(await accept(), 409);
     assert.equal(denied.error, 'paper_unavailable');
     assert.equal(denied.message, 'paper_unavailable');
+    await assertFrozenLayout(db, order.id);
     await patch({ services: { documents: true } });
     ok(await accept());
   },
@@ -623,7 +625,7 @@ const copyHoldMessage = 'The shop can no longer make this copy. Operations will 
 async function copyHandoff(t, { released = false, simulated = false } = {}) {
   const context = await setup(t, store => {
     if (simulated) {
-      for (const user of store.users) user.reviewData = true;
+      for (const user of store.users) if (['client', 'supplier'].includes(user.id)) user.reviewData = true;
     }
     const listing = store.catalogItems.find(item => item.supplierServiceId === 'plans');
     listing.printLayouts = ['actual_size_centered', 'actual_size_original_position', 'fit_to_paper'];
@@ -660,6 +662,7 @@ async function checkCopyHold(context, trigger, extra = 0) {
   assert.equal(order.payments.initial.amountMinor, booked.totalMinor);
   assert.equal(order.payments.initial.status, 'confirmed');
   assert.equal(order.scanCopy.status, 'ops_review');
+  await assertFrozenLayout(context.db, order.id);
   assert.equal(order.scanCopy.dropOffCode, null);
   assert.equal(order.scanCopy.dropOffDeadlineAt, null);
   assert.equal(order.scanCopy.noDropOff, null);
