@@ -901,7 +901,8 @@ async function checkCustodyNotice({ api, db, path }, saved) {
     { pinStaffId: member.id, pin: '1234' }, team));
   const worker = { headers: { ...team.headers, 'X-GRIDGO-Worker-Token': selected.token } };
   assert.equal(ok(await api('supplier', 'GET', '/notifications', null, worker), 403).error, 'shop_owner_required');
-  assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team), 403).error, 'shop_worker_locked');
+  // The worker boundary denies this route before inspecting the token.
+  assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team), 403).error, 'shop_owner_required');
 }
 
 for (const started of [false, true]) {
