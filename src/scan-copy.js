@@ -28,7 +28,7 @@ import { approvedCatalogView } from './catalog-review-state.js';
 import { expressPricingOf } from './add-products-express.js';
 import { completeHandover } from './hub-handover.js';
 import { notifyAdmins } from './domain-events.js';
-import { privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
+import { copyCustodyOwnerIds, privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 import {
   distanceMetersBetween,
   distanceZoneForDistance,
@@ -586,8 +586,9 @@ function notifyScanCopy(store, order, { clientType, clientTitle, clientBody, sho
     });
   }
   if (shopType && order.supplierId) {
-    store.notifications.push({
-      id: id('ntf'), userId: order.supplierId, appRole: 'supplier', shopId: order.supplierId, orderId: order.id,
+    const recipients = shopType === copyCustodyWarning.type ? copyCustodyOwnerIds(store, order) : [order.supplierId];
+    for (const userId of recipients) store.notifications.push({
+      id: id('ntf'), userId, appRole: 'supplier', shopId: order.supplierId, orderId: order.id,
       type: shopType, title: shopTitle, body: shopBody, read: false, at,
     });
   }

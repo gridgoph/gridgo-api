@@ -5,7 +5,7 @@ import { deviceAcceptsNotification } from '../src/push-outbox.js';
 import { pushMessageFor } from '../src/push.js';
 import { listingSnapshot } from '../src/catalog-review-state.js';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore } from '../src/postgres-store.js';
+import { loadPushDeliveryStore, loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import {
@@ -904,6 +904,82 @@ async function checkCustodyNotice({ api, db, path }, saved) {
   // The worker boundary denies this route before inspecting the token.
   assert.equal(ok(await api('supplier', 'GET', '/notifications', null, team), 403).error, 'shop_owner_required');
 }
+
+test('a registered manager and a separate owner receive only their own custody permissions', { skip }, async t => {
+  const { api, db, path, confirm, receive, layoutLost, persisted } = await copyHandoff(t);
+  const { dropOffCode } = ok(await confirm()).order.scanCopy;
+  ok(await receive('supplier', dropOffCode));
+  const correction = ok(await api('supplier', 'POST', path + '/scan-copy/correction',
+    { sheets: 2, reason: 'Extra sheet' }), 201).correction;
+
+  // The registering account still holds the supplier role. The owner has
+  // access through shop membership alone, plus Staff access at another shop.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    for (const row of store.shopMemberships.filter(row => row.shopId === 'supplier')) {
+      row.role = row.userId === 'other' ? 'owner' : 'staff';
+    }
+    store.shopTeamMemberSettings.push({ shopId: 'supplier', userId: 'supplier', manager: true, jobAlerts: true });
+    store.shopMemberships.push({ shopId: 'replacement', userId: 'other', role: 'staff',
+      status: 'active', createdAt: at, updatedAt: at });
+    for (const [userId, appRole] of [['supplier', 'supplier'], ['other', 'supplier'], ['other', 'client']]) {
+      const id = 'device_' + userId + '_' + appRole;
+      store.deviceTokens.push({ id, userId, token: id, platform: 'android', appRole, createdAt: at, updatedAt: at });
+    }
+    await saveStore(db, store);
+  });
+  await layoutLost();
+  assert.equal(ok(await api('client', 'POST', path + '/scan-copy/correction/respond',
+    { decision: 'decline', correctionId: correction.id, expectedVersion: correction.version }), 409).error,
+    'paper_unavailable');
+  const saved = await persisted();
+  const warnings = saved.notifications.filter(n => n.appRole === 'supplier' && n.type === 'scan_copy_paper_unavailable');
+  assert.deepEqual(warnings.map(n => [n.userId, n.shopId]), [['other', 'supplier']]);
+  const [warning] = warnings;
+  const readPath = '/notifications/' + warning.id;
+  const notice = async (person, options) => ok(await api(person, 'GET', '/notifications', null, options))
+    .notifications.find(n => n.id === warning.id);
+  const expected = { id: warning.id, userId: 'other', type: warning.type, read: false, at: warning.at,
+    title: 'Pause this copy', body: 'Stop printing and keep the original safe. Contact Operations.' };
+  assert.deepEqual(await notice('other', team), expected);
+  assert.equal(await notice('other', { headers: { 'X-GRIDGO-Role': 'client' } }), undefined);
+  const anotherShop = { headers: { ...team.headers, 'X-GRIDGO-Shop-Id': 'replacement' } };
+  assert.equal(await notice('other', anotherShop), undefined);
+  assert.equal(await notice('supplier', team), undefined);
+  ok(await api('other', 'PATCH', readPath, { read: true }, anotherShop), 403);
+  ok(await api('supplier', 'PATCH', readPath, { read: true }, team), 403);
+  ok(await api('other', 'GET', path, null, team), 403);
+  assert.deepEqual(ok(await api('other', 'PATCH', readPath, { read: true }, team)).notification,
+    { ...expected, read: true });
+
+  const { rows } = await db.query('SELECT notification_id,device_id,user_id FROM notification_push_outbox WHERE notification_id=$1', [warning.id]);
+  assert.deepEqual(rows, [{ notification_id: warning.id, device_id: 'device_other_supplier', user_id: 'other' }]);
+  const deliverable = async () => {
+    const delivery = await loadPushDeliveryStore(db, rows);
+    return deviceAcceptsNotification(delivery, delivery.deviceTokens[0], delivery.notifications[0], at);
+  };
+  assert.equal(await deliverable(), true);
+  for (const change of [{ accountStatus: 'suspended' }, { reviewData: true }]) {
+    const snapshot = { ...saved, users: saved.users.map(u => u.id === 'other' ? { ...u, ...change } : u) };
+    assert.equal(notificationVisible(snapshot, warning, 'other', 'supplier'), false);
+  }
+  const member = ok(await api('other', 'POST', '/me/shop-team/pin-staff', { name: 'Worker', pin: '1234' }, team), 201).member;
+  const claims = { sid: 'shared_device' };
+  const selected = ok(await api('other', 'POST', '/me/shop-team/working/select',
+    { pinStaffId: member.id, pin: '1234' }, { ...team, claims }));
+  const worker = { claims, headers: { ...team.headers, 'X-GRIDGO-Worker-Token': selected.token } };
+  assert.equal(ok(await api('other', 'GET', '/notifications', null, worker), 403).error, 'shop_owner_required');
+
+  // A queued warning neither follows a transfer nor survives demotion or removal.
+  await db.query("UPDATE shop_memberships SET role=CASE WHEN user_id='supplier' THEN 'owner' ELSE 'staff' END WHERE shop_id='supplier'");
+  assert.equal(await notice('supplier', team), undefined);
+  assert.equal(await notice('other', team), undefined);
+  ok(await api('other', 'PATCH', readPath, { read: false }, team), 403);
+  assert.equal(await deliverable(), false);
+  await db.query("UPDATE shop_memberships SET status='removed' WHERE shop_id='supplier' AND user_id='other'");
+  assert.equal(await deliverable(), false);
+  assert.equal(await notice('other', anotherShop), undefined);
+});
 
 for (const started of [false, true]) {
   for (const stage of ['proposal', 'decline']) {

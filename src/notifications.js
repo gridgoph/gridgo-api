@@ -490,6 +490,24 @@ export function canAccessOrder(store, userId, order, {role, location = false, of
 }
 const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_disagreed', 'express_price_timed_out', 'express_price_cancelled', 'express_price_rerouted', 'express_ask_price_missed']);
 
+// The shop ID can belong to a registering manager. Resolve the actual
+// owners both when addressing the stop notice and when delivering it.
+export function copyCustodyOwnerIds(store, order) {
+  const shopId = order?.supplierId, sc = order?.scanCopy, recovery = order?.shopRecovery;
+  if (!shopId || order.orderType !== 'scan_copy' || order.state !== 'production'
+    || sc?.paperPreview !== true || sc.status !== 'ops_review' || !sc.originalReceivedAt || sc.originalReturnedAt
+    || (sc.originalReceivedShopId != null && sc.originalReceivedShopId !== shopId)
+    || recovery?.originalSupplierId !== shopId || recovery.holdReason !== 'paper_unavailable'
+    || !['ops_review', 'refund_requested'].includes(recovery.status)
+    || !supplierCanWork(store, shopId) || !sameReviewData(order, store.users.find(row => row.id === shopId))) return [];
+
+  return (store.shopMemberships || []).filter(member => member.shopId === shopId
+    && member.role === 'owner' && member.status === 'active').map(member => member.userId).filter(userId => {
+      const owner = store.users.find(row => row.id === userId);
+      return owner && (owner.accountStatus ?? 'active') === 'active' && sameReviewData(order, owner);
+    });
+}
+
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;
   if (['shop_job_assigned','shop_express_offer','express_knock'].includes(notification.type)) {
@@ -569,16 +587,8 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   // cross the work hold, never another event, a job, a file or a change.
   if (isCopyCustodyNotice(notification)) {
     const order = orderFromNotification(store, notification);
-    const sc = order?.scanCopy;
-    const member = store.shopMemberships?.find(row => row.shopId === userId && row.userId === userId);
-    return Boolean(notification.shopId === userId && (!shopId || shopId === userId)
-      && (!member || (member.status === 'active' && member.role === 'owner'))
-      && supplierCanWork(store, userId) && sameReviewData(order, store.users.find(row => row.id === userId))
-      && order?.supplierId === userId && order.orderType === 'scan_copy' && order.state === 'production'
-      && sc?.paperPreview === true && sc.status === 'ops_review' && sc.originalReceivedAt && !sc.originalReturnedAt
-      && (sc.originalReceivedShopId == null || sc.originalReceivedShopId === userId)
-      && order.shopRecovery?.originalSupplierId === userId && order.shopRecovery.holdReason === 'paper_unavailable'
-      && ['ops_review', 'refund_requested'].includes(order.shopRecovery.status));
+    return notification.shopId === order?.supplierId && (!shopId || shopId === notification.shopId)
+      && copyCustodyOwnerIds(store, order).includes(userId);
   }
   // The requesting shop retains this bounded historical outcome after a replacement.
   if (requiredRole === 'supplier' && notification.type?.startsWith('order_reschedule_')
