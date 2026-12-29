@@ -17,7 +17,13 @@ export async function resetDatabase(database, sql) {
   // must be able to delete taxonomy rows), so CASCADE no longer clears them.
   if ((/\b(taxonomy_subcategories|taxonomy_categories|product_templates)\b/.test(sql) || (/\busers\b/.test(sql) && /\bplatform_settings\b/.test(sql)))
       && !/\badd_products_services\b/.test(sql)) sql = sql.replace(/TRUNCATE\s+/i, 'TRUNCATE add_products_services, ');
+  const clearSigns = /\busers\b/.test(sql) && /\bplatform_settings\b/.test(sql);
   await database.transaction(async () => {
+    if (clearSigns) {
+      await database.query('ALTER TABLE shop_codes DISABLE TRIGGER shop_code_no_truncate');
+      await database.query('TRUNCATE shop_code_first_visits, shop_code_daily_scans, shop_codes');
+      await database.query('ALTER TABLE shop_codes ENABLE ALWAYS TRIGGER shop_code_no_truncate');
+    }
     for (const table of ['cash_journals','cash_entries','cash_accounts','cash_requests','cash_reservations','cash_incidents','cash_incident_resolutions']) await database.query(`ALTER TABLE ${table} DISABLE TRIGGER cash_no_truncate`);
     await database.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate');
     await database.query('ALTER TABLE rider_commission_periods DISABLE TRIGGER rider_commission_period_no_truncate');

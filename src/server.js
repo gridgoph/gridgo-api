@@ -11,6 +11,7 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
 import { validateDesignPreview, withDesignPreview } from './design-preview.js';
 import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
@@ -1353,6 +1354,7 @@ function publicOperationalSettings(settings, store = null, user = null) {
   if (user?.role !== 'super_admin' || !contextHasMembership(authorizationContextFor(user), 'super_admin')) {
     delete rest.supplierOnboarding;
     delete rest.designPreview;
+    delete rest.shopSignPagesEnabled;
   }
   if (!['ops_admin', 'super_admin'].includes(user?.role)) {
     delete rest.officialReceiptsReleased;
@@ -3054,6 +3056,35 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (appUpdate) return send(res, 426, appUpdate);
     if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
+    }
+    if (isShopCodeRoute(pathname)) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const body = ['POST','PATCH'].includes(req.method) ? await readBody(req) : null;
+      const run = async () => {
+        let identity = null, store = null;
+        if (req.headers.authorization || req.headers['x-gridgo-worker-token']) {
+          store = await loadTesterProgramIdentityStore(database, verified?.claims?.sub || null);
+          const auth = await authenticateRequest(req, store);
+          if (!auth.user) return {status:auth.status || 401, body:authFailureBody(auth)};
+          const held = accountHoldDenial(auth.user);
+          if (held) return {status:403,body:held};
+          identity = auth.user;
+        }
+        return routeShopCode({db:database, req, path:pathname, at:now(), identity, store, body});
+      };
+      // Public scans lock only their own counters. Management uses the domain
+      // transaction, so a stale check, registry update and audit commit together.
+      const result = req.method === 'GET' ? await database.snapshot(run)
+        : pathname.startsWith('/shop-codes/') ? await database.transaction(run,{lockKey:scanLock(pathname)})
+        : await run();
+      if (result.bytes) {
+        res.writeHead(200, { 'Content-Type':result.contentType,
+          'Content-Disposition':`attachment; filename="${result.filename}"`, 'Content-Length':result.bytes.length,
+          'X-Content-Type-Options':'nosniff', 'Content-Security-Policy':"default-src 'none'; sandbox", ...res.gridgoCorsHeaders });
+        return res.end(result.bytes);
+      }
+      return send(res,result.status || 200,result.body);
     }
     if (pathname.startsWith('/legal/') && await legalResponse(req, res, url)) return;
     if (pathname === '/account-deletion-requests' || pathname === '/api/account-deletion-requests') {
@@ -5757,8 +5788,12 @@ async function handleAuditedRequest(req, res, expectContinue) {
         validateShopMoneySettings({shopMoney:body.shopMoney&&typeof body.shopMoney==='object'&&!Array.isArray(body.shopMoney)?{...shopMoneySettings(store.settings),...body.shopMoney}:body.shopMoney});
         if(Object.hasOwn(body.shopMoney,'launchedAt')&&body.shopMoney.launchedAt!==shopMoneySettings(store.settings).launchedAt)return send(res,400,{error:'shop_money_launch_immutable'});
       }
+      if (Object.hasOwn(body,'shopSignPagesEnabled') && typeof body.shopSignPagesEnabled !== 'boolean') {
+        return send(res,400,{error:'invalid_shop_sign_pages'});
+      }
       const next = {
         ...store.settings,
+        ...(Object.hasOwn(body,'shopSignPagesEnabled') ? {shopSignPagesEnabled:body.shopSignPagesEnabled} : {}),
         ...(Object.hasOwn(body, 'designPreview') ? {designPreview: validateDesignPreview(body.designPreview)} : {}),
         shopLeaderboard: Object.hasOwn(body,"shopLeaderboard") ? nextLeaderboardSettings(store.settings, body.shopLeaderboard) : leaderboardSettings(store.settings),
         shopMoney: Object.hasOwn(body,"shopMoney") ? {...shopMoneySettings(store.settings),...body.shopMoney,launchedAt:shopMoneySettings(store.settings).launchedAt} : shopMoneySettings(store.settings),
@@ -9891,6 +9926,10 @@ function dispatchRequest(req, res, expectContinue = false) {
     (req.method === 'POST' && /^\/files\/[^/]+\/(preview|preview-failure)$/.test(pathname)) ||
     (req.method === "POST" && /^\/files\/[^/]+\/attach$/.test(pathname)) ||
     (req.method === "DELETE" && /^\/(?:files|me\/files)\/[^/]+$/.test(pathname));
+  if (req.method === 'POST' && pathname.startsWith('/shop-codes/') && isShopCodeRoute(pathname)) {
+    void handleRequest(req, res);
+    return;
+  }
   // Read-only despite POST: never hold the domain lock during outbound checks.
   if (req.method === "POST" && pathname === "/artwork/link-check") {
     void handleRequest(req, res);
