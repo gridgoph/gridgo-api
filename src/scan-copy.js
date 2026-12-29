@@ -812,6 +812,7 @@ function computeReadyTimeAfterDropOff(store, order, body, at) {
 
 function beginScanningAndPrinting(store, order, { at, actor, readyBy, promiseBy, note }) {
   const sc = order.scanCopy;
+  if (sc.paperPreview && !sc.originalReceivedAt) sc.originalReceivedShopId = order.supplierId;
   sc.originalReceivedAt ||= at;
   sc.originalReceivedBy ||= actor ? actorUserId(actor) : 'system';
   sc.status = 'scanning_and_printing';

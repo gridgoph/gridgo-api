@@ -858,6 +858,7 @@ async function checkCustodyNotice({ api, db, path }, saved) {
     row => { row.supplierId = 'replacement'; },
     row => { row.scanCopy.originalReturnedAt = at; },
     row => { row.scanCopy.originalReceivedAt = null; },
+    row => { row.scanCopy.originalReceivedShopId = 'replacement'; },
     row => { row.scanCopy.paperPreview = false; },
     row => { row.shopRecovery.originalSupplierId = 'replacement'; },
     row => { row.shopRecovery.holdReason = 'other'; },
@@ -875,6 +876,18 @@ async function checkCustodyNotice({ api, db, path }, saved) {
   assert.equal(notificationVisible(saved, warning, 'supplier', 'client'), false);
   assert.equal(notificationVisible(saved, { ...warning, shopId: 'replacement' }, 'supplier', 'supplier'), false);
   assert.equal(notificationVisible(saved, { ...warning, type: 'scan_copy_original_received' }, 'supplier', 'supplier'), false);
+
+  // A request for a refund does not transfer custody, nor does withdrawal.
+  assert.equal(order.scanCopy.originalReceivedShopId, 'supplier');
+  const refund = ok(await api('client', 'POST', path + '/shop-recovery/refund',
+    { recoveryId: order.shopRecovery.id })).recovery;
+  assert.equal(refund.status, 'refund_requested');
+  assert.ok((await inbox('supplier', team)).some(row => row.id === warning.id));
+  ok(await api('client', 'POST', '/refund-requests/' + refund.refundRequestId + '/withdraw',
+    { expectedVersion: 1, reason: 'Ask Operations for assistance' }));
+  assert.equal(ok(await api('client', 'GET', path + '/shop-recovery')).recovery.status, 'ops_review');
+  assert.ok((await inbox('supplier', team)).some(row => row.id === warning.id));
+  ok(await api('supplier', 'GET', path, null, team), 403);
 
   // A valid second shop context must not expose a personal notice from the first.
   await db.query(`INSERT INTO shop_memberships(shop_id,user_id,role,status,created_at,updated_at)

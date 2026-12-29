@@ -154,7 +154,8 @@ export function recordRecoveryRefundChoice(order, refundRequestId) {
 export function restoreRecoveryAfterWithdraw(order) {
   const recovery = order.shopRecovery, move = currentMove(order);
   if (recovery.topUp && move?.status === 'refund_requested') { move.status = 'awaiting_payment'; recovery.status = 'awaiting_payment'; }
-  else if (move?.topUpPaidAt && recovery.holdReason === 'paper_unavailable') recovery.status = 'ops_review';
+  else if (recovery.holdReason === 'paper_unavailable' && (move?.topUpPaidAt ||
+    (order.scanCopy?.paperPreview && order.scanCopy.status === 'ops_review'))) recovery.status = 'ops_review';
   else recovery.status = 'awaiting_client';
   recovery.refundRequestId = null;
 }

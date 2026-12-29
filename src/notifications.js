@@ -576,6 +576,7 @@ export function notificationVisible(store, notification, userId, role, { shopId 
       && supplierCanWork(store, userId) && sameReviewData(order, store.users.find(row => row.id === userId))
       && order?.supplierId === userId && order.orderType === 'scan_copy' && order.state === 'production'
       && sc?.paperPreview === true && sc.status === 'ops_review' && sc.originalReceivedAt && !sc.originalReturnedAt
+      && (sc.originalReceivedShopId == null || sc.originalReceivedShopId === userId)
       && order.shopRecovery?.originalSupplierId === userId && order.shopRecovery.holdReason === 'paper_unavailable'
       && ['ops_review', 'refund_requested'].includes(order.shopRecovery.status));
   }

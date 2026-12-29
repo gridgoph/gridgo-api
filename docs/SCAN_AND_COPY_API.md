@@ -156,4 +156,5 @@ The warning requires current shop owner access in the correct shop and
 role. It grants no rights to jobs, orders, changes or files. Staff and
 shared PIN sessions do not inherit the owner's notice. Returning the
 original, closing the order, changing the assigned shop or losing access
-ends visibility.
+ends visibility. A refund request or its withdrawal leaves custody with
+the same shop. Withdrawal returns the held copy to Operations review.
