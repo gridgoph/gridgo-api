@@ -248,3 +248,16 @@ use the frozen preview scanner width, fees and fee minimum.
 The nullable `supplier_profiles.paper_preferences` column requires migration
 `1798570200000`. Only choices and their revision are stored there. Existing
 orders, profiles and price rows require no backfill.
+
+### Handoffs on stored terms
+
+A regular Plans order also rechecks declared placement on the current
+approved listing when the assigned shop accepts, including after a move.
+A pending revision cannot overrule the approved version. Losing the chosen
+placement returns 409 `paper_unavailable` without changing the agreed price
+or recording acceptance. Older orders without paper facts remain unchanged.
+
+[Paper original handoffs](SCAN_AND_COPY_API.md) recheck the scanner and
+print requirements before releasing work. A paid job that loses support
+goes to recovery. A held supplier cannot read either the list or a single
+[change request](ORDER_CHANGES_API.md), even with its ID.

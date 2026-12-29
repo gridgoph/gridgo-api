@@ -111,3 +111,26 @@ A preview Plans order with a chosen layout returns that exact value in
 `trueScale`. Keep `actual_size_centered`, `actual_size_original_position`
 and `fit_to_paper` distinct when printing. A scale-only choice and earlier
 orders have no inferred placement.
+
+### Preview handoff checks
+
+A stored `scanCopy.paperPreview` requires a current approved scanner and
+matching print capability at the booked shop when Operations confirms
+payment, when the original is received, and before a correction releases
+printing. This includes the precise placement, original width and output
+size. The server checks the corrected original where applicable. A price
+change never recalculates a booked charge. Turning off design preview or
+removing enrollment leaves these checks in place for stored preview jobs.
+
+If support is lost, confirmation still records the verified amount once.
+Before production the order enters shop failure recovery with
+`scanCopy.status: "ops_review"` and `shopRecovery.holdReason: "paper_unavailable"`.
+The drop-off code and deadline are cleared. No shop job is released, no
+no-show timer runs and no production instruction is sent. A real collection
+enters the existing full refund process, including any verified correction
+difference. Operations must still reconcile and record the refund. Test
+orders stay simulated. A shop or Operations handoff that detects the loss
+returns 409 `paper_unavailable` after recording the hold. Invalid code
+attempts do not trigger recovery. A pending change to work already in
+production requires Operations review and preserves recorded custody.
+Orders without stored preview terms keep the existing handoff rules.

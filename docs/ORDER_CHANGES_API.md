@@ -104,3 +104,9 @@ When supplements exist, the final `/orders/:id/milestones/:code/release` additio
 Refund accounting includes verified supplemental principal and fees, and protects released supplemental payouts. Existing available-funds policy, cumulative proportional fee refund rounding, immutable settlement and manual transfer reservation controls apply to the combined obligation. A refund settlement supersedes unpaid supplemental obligations along with unpaid original stages; do not pay them through the final milestone after a settlement. Paid supplements prevent automatic shop replacement; Operations must reconcile that exceptional recovery rather than assign the supplement to another shop.
 
 Every request, answer, proof decision and supplemental release uses append-only audit records. Current Operations **and** Super Admin memberships receive durable inbox events together with the client and assigned shop. `orders`, `jobs` and `notifications` invalidations are queued before commit; delivery runs after commit. Push payloads contain only the existing allowlisted identifiers, never notes or payment details.
+
+The assigned supplier must also have work visibility on both GET routes.
+While a preview move is awaiting payment, held for review or awaiting a
+refund, the list and each individual request return 403 `forbidden` to
+that supplier. Withdrawing a refund does not release unpaid work. Existing
+client and Operations permissions and payment verification rules still apply.
