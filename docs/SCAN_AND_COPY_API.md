@@ -136,3 +136,24 @@ when the booked job has also lost support is archived as `unavailable`.
 A pending change to work already in
 production requires Operations review and preserves recorded custody.
 Orders without stored preview terms keep the existing handoff rules.
+
+### Unavailable counter corrections and custody
+
+When a proposed correction is unavailable, the server also checks the
+booked original. Losing support for both records the same hold as a failed
+handoff and returns 409 `paper_unavailable`. Losing only the proposed
+option leaves the booking in place. A client decline records the answer
+and checks the booked original before restoring work. An incompatible
+booking returns the same 409 with the hold saved. Invalid codes, stale
+answers and unauthorized attempts cannot start recovery.
+
+During a preview paper hold, the existing supplier recipient may receive
+the `scan_copy_paper_unavailable` stop-printing warning while the assigned
+shop still has the original. Inbox and stream return only fixed safety
+copy and notice metadata. Push retains its private presentation. Neither
+includes an order link, order details, customer information or money.
+The warning requires current shop owner access in the correct shop and
+role. It grants no rights to jobs, orders, changes or files. Staff and
+shared PIN sessions do not inherit the owner's notice. Returning the
+original, closing the order, changing the assigned shop or losing access
+ends visibility.
