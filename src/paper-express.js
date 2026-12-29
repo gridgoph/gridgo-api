@@ -92,12 +92,17 @@ export function currentPrintSupported(store, item, print, { at } = {}) {
 // selection made for the recipient, including an alternative offer.
 function assignedPlanListing(order, supplierId, print) {
   if (supplierId === print.sourceSupplierId) return print.sourceCatalogItemId;
+  if (order.supplierId !== supplierId) return null;
+  const deadline = order.rescheduleRequest;
   const offer = order.shopRecovery?.proposal;
-  if (!offer || order.supplierId !== supplierId) return null;
-  const selected = [offer, ...(offer.alternatives || [])].find(row => row.supplierId === supplierId);
-  const lines = selected?.selections || [];
-  if (!print.sourceLineId && lines.length === 1) return lines[0].catalogItemId;
-  return lines.find(row => row.lineId === print.sourceLineId)?.catalogItemId;
+  const selected = deadline?.resolution === 'rematched' && deadline.offer?.supplierId === supplierId
+    ? deadline.offer
+    : offer && [offer, ...(offer.alternatives || [])].find(row => row.supplierId === supplierId);
+  if (!selected) return null;
+  const lines = selected.selections || [];
+  if (!print.sourceLineId) return lines.length === 1 ? lines[0].catalogItemId : null;
+  // With a frozen line ID a missing selection must not fall back to a sibling.
+  return lines.find(row => row.lineId === print.sourceLineId)?.catalogItemId ?? false;
 }
 
 // Check capabilities again without recalculating the agreed charge. An
@@ -134,7 +139,8 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       // the new recipient has already become the assigned supplier.
       const placement = print.productType === 'plans' && (print.layout || print.trueScale != null);
       if (print.dated || (!placement && supplierId === order.supplierId && !options?.reassignment)) continue;
-      const selected = placement && assignedPlanListing(order, supplierId, print);
+      const selected = placement ? assignedPlanListing(order, supplierId, print) : null;
+      if (selected === false) return false;
       if (!store.catalogItems.some(item =>
         item.supplierId === supplierId && paperProduct(item) === print.productType &&
         (selected ? item.id === selected : !isQuoteListing(item)) &&

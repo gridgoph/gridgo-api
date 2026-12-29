@@ -285,3 +285,20 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
       assert.equal((await loadStore(db)).orders[0].totalMinor, order.totalMinor);
     });
 }
+
+test('a deadline rematch checks the chosen line even when a sibling and the earlier recovery support the layout', () => {
+  const { store, plans } = catalog();
+  const layout = 'actual_size_original_position';
+  plans.printLayouts = [layout];
+  const selection = { lineId: 'first', catalogItemId: plans.id };
+  const offer = { supplierId: 'supplier', selections: [selection, { lineId: 'second', catalogItemId: 'changed' }] };
+  const order = { supplierId: 'supplier',
+    catalogPaper: [{ productType: 'plans', paper: 'a1', layout, sourceLineId: 'second', sourceSupplierId: 'prior' }],
+    shopRecovery: { status: 'accepted', proposal: { supplierId: 'supplier', selections: [{ ...selection, lineId: 'second' }] } },
+    rescheduleRequest: { resolution: 'rematched', offer } };
+  assert.throws(() => assertPaperAcceptance(store, order, at), { code: 'paper_unavailable' });
+  offer.selections[1].catalogItemId = plans.id;
+  assertPaperAcceptance(store, order, at);
+  offer.selections = [selection];
+  assert.throws(() => assertPaperAcceptance(store, order, at), { code: 'paper_unavailable' });
+});

@@ -1,3 +1,4 @@
+import { supportsPlanLine } from './paper-catalog.js';
 import { canPrintPaperOrder } from './paper-express.js';
 import { sameReviewData } from './review-data.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -11,6 +12,7 @@ const normalize = (text) => String(text || '').trim().toLowerCase();
 function equivalentSelection(store, order, line, item) {
   const source = store.catalogItems.find((row) => row.id === line.sourceCatalogItemId);
   if (!source || item.subcategoryCode !== source.subcategoryCode
+      || !supportsPlanLine(order, line, item)
       || normalize(item.name) !== normalize(line.itemNameSnapshot)
       || normalize(item.description) !== normalize(line.descriptionSnapshot)
       || (item.pricingUnit || 'per_unit') !== line.pricingUnitSnapshot

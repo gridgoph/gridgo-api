@@ -29,6 +29,19 @@ export function supportsPlanLayout(item, print) {
   return print.trueScale ? item.printLayouts.some(isActualSizeLayout) : item.printLayouts.includes('fit_to_paper');
 }
 
+// Only frozen preview facts activate the extra check. A shop may have
+// several equivalents with different prices and placements.
+export function supportsPlanLine(order, line, item) {
+  if (!order.catalogPaper || paperProduct(item) !== 'plans') return true;
+  return order.catalogPaper.every(print => {
+    if (print.productType !== 'plans' || print.dated) return true;
+    if (print.sourceLineId) return print.sourceLineId !== line.id || supportsPlanLayout(item, print);
+    // Earlier preview carts did not record line IDs in their paper facts.
+    if (print.sourceCatalogItemId && print.sourceCatalogItemId !== line.sourceCatalogItemId) return true;
+    return supportsPlanLayout(item, line.printLayout?.code ? { ...print, layout: line.printLayout.code } : print);
+  });
+}
+
 export function supportsCatalogPaper(store, supplierId, print) {
   if (paperRestriction(store, supplierId, print, { allowUnknownSize: true })) return false;
   const max = store.paperPreferences?.[supplierId]?.printerWidthInches;
