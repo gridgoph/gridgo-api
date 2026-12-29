@@ -1,0 +1,122 @@
+# Paper and prices (R12)
+
+## Access
+
+GET and PATCH `/me/paper-prices` use the selected supplier shop and normal shop
+headers. GET and PATCH `/ops/shops/:shopId/paper-prices` require Operations or
+Super Admin. These routes require [design preview](DESIGN_PREVIEW_API.md) for
+the authenticated person (otherwise 404). Owners and managers can edit. Staff
+with their own sign-in see and change only service switches. PIN workers cannot
+use preview. Staff never receive listing prices, fees or the audit log.
+
+## GET and successful PATCH (200)
+
+```json
+{
+  "paperPrices": {
+    "shopId": "shop-id",
+    "version": "opaque-string",
+    "canEdit": true,
+    "services": { "documents": true, "plans": false, "scanCopy": false },
+    "twoSided": true,
+    "trueScale": true,
+    "printerWidthInches": null,
+    "needsPrinterWidth": false,
+    "sizes": {
+      "documents": { "a4": true, "short": true, "long": true, "a3": true },
+      "plans": { "a2": true, "20x30": true, "a1": true, "24x36": true, "30x40": true, "a0": true, "36x42": true }
+    },
+    "listings": [
+      {
+        "itemId": "item-id", "supplierServiceId": "service-id",
+        "name": "Documents", "productType": "documents", "reviewStatus": "approved",
+        "editable": true, "table": false,
+        "expressPricing": { "a4": { "bw": 500, "light": 750, "full": 1000 } },
+        "approvedExpressPricing": { "a4": { "bw": 500, "light": 750, "full": 1000 } }
+      }
+    ],
+    "minimumScanFeeMinor": 500,
+    "scanners": [
+      { "supplierServiceId": "service-id", "enabled": false, "maxScanWidthMm": null, "scanFeesMinor": {} }
+    ]
+  }
+}
+```
+
+Staff get only the first four fields through `services`, with `canEdit:false`.
+The two price objects are nullable. The first is the editable listing, the
+second its approved rates. Plans use e.g.
+`{"plans":{"whiteprint":{"a1":{"bw":3000,"colour":4500}},"blue_ink":{"a1":{"blue":3500}},"blue_paper":{"a1":{"blue":4000}}}}`.
+Show every listing separately when they differ. Use Add products to create
+missing listings or resolve a read-only table. Existing offers with no explicit
+rates keep their original catalog pricing rules. Scanner settings belong to
+the print service line as in [Scan and copy](SCAN_AND_COPY_API.md).
+
+## PATCH
+
+Send a sparse object. Only `expectedVersion` (the exact returned string) and at
+least one edit are required. Staff send only `expectedVersion` and `services`.
+Operations and Super Admin also send a nonblank `reason` (up to 500 characters).
+Example combining several independent changes:
+
+```json
+{
+  "expectedVersion": "opaque-string",
+  "services": { "plans": true, "scanCopy": true },
+  "printerWidthInches": 24,
+  "trueScale": false,
+  "twoSided": true,
+  "sizes": { "documents": { "a3": false }, "plans": { "a1": true } },
+  "listings": [
+    { "itemId": "item-id", "expressPricing": { "a4": { "full": 1200 } } }
+  ],
+  "scanners": [
+    { "supplierServiceId": "service-id", "enabled": true, "maxScanWidthMm": 610, "scanFeesMinor": { "a4": 500, "a1": 3000 } }
+  ]
+}
+```
+
+- Omitted fields, sizes, rates and tiers are preserved. Switches and size
+  preferences never erase prices. A true size still needs a matching approved
+  rate and equipment. Printer width is 24, 36 or 42 inches. At 24, hide
+  30x40, A0 and 36x42, preserving saved choices. Null on read means unconfirmed
+  and imposes no new restriction. Prompt once when `needsPrinterWidth` is true,
+  and save the answer. No width is guessed from existing prices.
+- Rates are positive integer PHP centavos. Display exact existing values, even
+  fractional pesos. Never round-trip unchanged prices through whole pesos.
+  Colour has two independent rates, light and full. To explicitly set both,
+  send both. A null leaf clears that rate. Add products boxes stay paired
+  (A2/20x30, A1/24x36, A0/36x42). Send either member or identical edits.
+  Keep at least one filled box on a table. Use size switches to pause sizes.
+  Price edits use the existing listing and review path. Pending edits never
+  replace approved rates before approval. Holds and listing switches still apply.
+- Scanner presets are A3 (297 mm), 24 in (610), 36 in (914). Fees per original
+  sheet use a4, a3, a2, a1, a0, 20x30, 24x36, 30x40, 36x42 or other. Null
+  removes a fee. Narrowing the scanner preserves wider fees but excludes them
+  from matching. The shop switch gates all enabled scanner lines.
+- Stale writes return 409 `paper_prices_stale`. Reload before editing again.
+  Invalid patches return 400 `invalid_paper_prices`, protected listings 409
+  `paper_listing_read_only`, and existing table validation errors still apply.
+  Saves are atomic and audited as `shop.paper_prices_updated` with actor,
+  selected shop, reason and changed settings. Read the normal staff audit log
+  subject to its access controls.
+
+## Client matching
+
+On existing Express and Scan and copy routes send `X-GRIDGO-Paper-Preview: 1`
+for the trial. Only enrolled clients with the server switch on may start a
+trial request. Omit the header for released behavior. Preview discovery replies
+with a shop list include `paperHidden` as an array of
+`{reason, count}` for capability exclusions, without shop IDs or rates.
+Reasons are `service_off`, `size_off`, `printer_width`, `two_sided`,
+`true_scale`, `price_missing`, `scanner_width` or `scan_fee_missing`.
+A sign identifies the shop only. Use the same preview printer and send
+requests with that shop for QR orders. A sign never bypasses eligibility.
+
+Every file must qualify, including every prepared page tier, exact plan ink
+and size, both actual-size plan layouts, and both original and output for
+paper copies. Eligibility is rechecked on send, routing, Knock and acceptance.
+A newly incompatible offer can fail with 409 `paper_unavailable` or the
+existing route's unavailable error. The server records the trial on the
+order, independent of later headers or enrollment. Existing nontrial orders
+and accepted terms are unchanged. There is no market price fallback in R12.
