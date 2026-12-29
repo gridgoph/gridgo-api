@@ -1,7 +1,6 @@
 import { pathToFileURL } from 'node:url';
-import { appendAudit } from './audit.js';
 import { createDatabase } from './database.js';
-import { loadStore, saveStore } from './postgres-store.js';
+import { appendDirectAudit } from './postgres-store.js';
 
 export async function setDesignTester(args, database) {
   const [userId, mode, flag, ...words] = args;
@@ -10,10 +9,10 @@ export async function setDesignTester(args, database) {
     throw new Error('Usage: npm run design-preview:set -- <userId> --on|--off --reason <reason>');
   }
   return database.transaction(async () => {
-    const store = await loadStore(database);
-    const target = store.users.find(user => user.id === userId);
+    const {rows: [target]} = await database.query(
+      'SELECT account_status FROM users WHERE id=$1 FOR UPDATE', [userId]);
     const enabled = mode === '--on';
-    if (!target || (enabled && (target.accountStatus ?? 'active') !== 'active')) {
+    if (!target || (enabled && target.account_status !== 'active')) {
       throw new Error('Choose an existing, active GRIDGO account');
     }
     const {rows: [old]} = await database.query(
@@ -22,10 +21,9 @@ export async function setDesignTester(args, database) {
     await database.query(`
       INSERT INTO design_preview_accounts (user_id, enabled) VALUES ($1, $2)
       ON CONFLICT (user_id) DO UPDATE SET enabled=EXCLUDED.enabled, updated_at=now()`, [userId, enabled]);
-    appendAudit(store, {actor: {role: 'system'}, action: 'design_preview.access',
+    await appendDirectAudit(database, {actor: {role: 'system'}, action: 'design_preview.access',
       entityType: 'user', entityId: userId, reason,
-      before: {enabled: !enabled}, after: {enabled}});
-    await saveStore(database, store);
+      before: {enabled: !enabled}, after: {enabled}}, new Date().toISOString());
     return {enabled, changed: true};
   });
 }

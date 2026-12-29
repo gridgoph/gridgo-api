@@ -15,7 +15,7 @@ export function validateDesignPreview(value) {
 }
 
 export async function designPreview(database, identity, role = identity?.role) {
-  if (!identity?.id || (identity.accountStatus ?? 'active') !== 'active') return null;
+  if (!identity?.id || identity.actorPinStaffId || (identity.accountStatus ?? 'active') !== 'active') return null;
   // One indexed lookup. The short identity read does not load platform settings.
   // Recheck membership and standing, even for the unenrolled /auth/me probe.
   const {rows: [access]} = await database.query(`
@@ -34,6 +34,7 @@ export async function designPreview(database, identity, role = identity?.role) {
 }
 
 export async function withDesignPreview(database, identity, role, body) {
+  if (body.shop?.worker) return body;
   const preview = await designPreview(database, identity, role);
   if (!preview) return body;
   return {...body, user: {...body.user, designPreview: preview}};

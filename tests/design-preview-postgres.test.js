@@ -27,6 +27,7 @@ test('private opt-in follows each active identity and the live policy on every r
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture();
+  store.shopMemberships.push({shopId:'supplier', userId:'other', role:'staff', status:'active', createdAt:AT, updatedAt:AT});
   await db.transaction(() => saveStore(db, store));
   const api = await apiForTest(t, domainClockEnv(AT));
   const read = async (id, path='/auth/me', headers={}) => {
@@ -43,7 +44,10 @@ test('private opt-in follows each active identity and the live policy on every r
   assert.equal((await update('admin', {...policy, enabled: 'true'})).status, 400);
   await assert.rejects(roster(db, 'missing', '--on'));
   await assert.rejects(setDesignTester(['client','--on'],db));
+  const orderRows = async () => (await db.query('SELECT id, xmin::text AS revision FROM orders ORDER BY id')).rows;
+  const untouched = await orderRows();
   assert.deepEqual(await roster(db, 'client', '--on'), {changed: true, enabled: true});
+  assert.deepEqual(await orderRows(), untouched);
   assert.deepEqual(await roster(db, 'client', '--on'), {changed: false, enabled: true});
   assert.equal(await read('client'), undefined);
   const change = await update('admin', policy);
@@ -70,6 +74,26 @@ test('private opt-in follows each active identity and the live policy on every r
   assert.equal((await update('admin', policy)).status, 200);
   assert.equal(await read('client'), undefined);
   assert.deepEqual(await read('supplier'), access(policy.supplier));
+  const headers = {'X-GRIDGO-Role':'supplier', 'X-GRIDGO-Shop-Id':'supplier'};
+  assert.equal(await read('other','/auth/me',headers), undefined);
+  await roster(db,'other','--on');
+  for (const path of ['/auth/me','/auth/me/supplier']) {
+    assert.deepEqual(await read('other',path,headers), access(policy.supplier));
+  }
+  const pin = await api('supplier','POST','/me/shop-team/pin-staff',{name:'Worker',pin:'1234'},{headers});
+  assert.equal(pin.status,201,JSON.stringify(pin.body));
+  const picked = await api('supplier','POST','/me/shop-team/working/select',{pinStaffId:pin.body.member.id,pin:'1234'},{headers});
+  assert.equal(picked.status,200);
+  for (const path of ['/auth/me','/auth/me/supplier']) {
+    assert.equal(await read('supplier',path,{...headers,'X-GRIDGO-Worker-Token':picked.body.token}), undefined);
+  }
+  for (const status of ['suspended','removed']) {
+    const held = await api('admin','PATCH','/users/rider/account',{status,reason:'Check held accounts'});
+    assert.equal(held.status,200,JSON.stringify(held.body));
+    assert.equal(await read('rider'), undefined);
+    assert.equal(await read('rider','/auth/me/rider'), undefined);
+    await assert.rejects(roster(db,'rider','--on'));
+  }
   const persisted = await loadStore(db);
   assert.ok(persisted.users.every(user=>!Object.hasOwn(user,'designPreview')));
   const audit = persisted.auditLog.filter(row=>row.action==='design_preview.access' && row.entityId==='client');

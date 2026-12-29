@@ -13,7 +13,8 @@ The database owns both the release switch and the allowlist of GRIDGO account
 IDs. No email, app header, review-data bit, staff title, order history or
 founding tester reward enrolls a person. The default is off, with an empty
 roster. Enabling a trial does not grant membership, make a shop eligible or
-allow a PIN worker to act as an owner. The API checks the signed-in person,
+allow a PIN worker to act as an owner. A PIN worker never inherits the
+signed-in account's preview. Staff with their own sign-in need their own entry. The API checks the signed-in person,
 including when working for a shop, on every preview action. Unavailable
 preview resources answer 404. Normal role and record checks still apply.
 Disabling the switch stops new trial actions. Orders keep their stored terms.
