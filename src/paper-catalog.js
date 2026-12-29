@@ -63,6 +63,7 @@ export function catalogPaperCheck(store, item, request = {}) {
     // Remember the listing responsible for a declared placement. An
     // unrelated Plans listing must not override its later restrictions.
     Object.assign(print, { sourceCatalogItemId: item.id, sourceSupplierId: item.supplierId });
+    if (request.id) print.sourceLineId = request.id;
     const layouts = [request.printLayout, spec.printLayout, spec.layout].filter(isPrintLayout);
     if (typeof spec.trueScale === 'boolean') print.trueScale = spec.trueScale;
     for (const layout of layouts) {

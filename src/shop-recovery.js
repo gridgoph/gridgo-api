@@ -1,3 +1,4 @@
+import { supportsPlanLayout } from './paper-catalog.js';
 import { canPrintPaperOrder } from './paper-express.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { recordVerificationRecovery, hasSupplierTransferExposure } from "./supplier-verification.js";
@@ -53,6 +54,7 @@ function compatibleLines(store, order, supplierId, fault = 'shop') {
           || (item.pricingUnit || 'per_unit') !== line.pricingUnitSnapshot
           || (item.packageQty ?? null) !== (line.packageQtySnapshot ?? null)
           || (item.measureUnit || null) !== (line.structuredSpecSnapshot?.measureUnit || null)) continue;
+      if (order.catalogPaper?.some(print => print.sourceLineId === line.id && !supportsPlanLayout(item, print))) continue;
       const listing = publicCatalogItem(store, item);
       if (!listing || (line.acceptedFormatCodesSnapshot || []).some((code) => !(listing.acceptedFormats || []).some((format) => (format.code || format) === code)) || !listingFitsPrinterCap(listing, { line, measurement: line.measurement, structuredSpec: line.structuredSpecSnapshot }, store)) continue;
       const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });

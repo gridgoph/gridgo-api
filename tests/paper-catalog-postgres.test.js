@@ -221,7 +221,18 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
         item.printLayouts = ['actual_size_centered'];
       }
       if (recipient !== 'released') order.catalogPaper = [{ productType: 'plans', paper: 'a1',
-        trueScale: true, layout: 'actual_size_centered', sourceSupplierId: 'supplier', sourceCatalogItemId: 'item_supplier' }];
+        trueScale: true, layout: 'actual_size_centered', sourceLineId: 'line', sourceSupplierId: 'supplier', sourceCatalogItemId: 'item_supplier' }];
+      // A second, unrelated listing still offers the exact placement.
+      // It cannot excuse the selected listing losing that capability.
+      for (const item of [...store.catalogItems]) {
+        const id = item.id + '_unrelated';
+        store.catalogItems.push({ ...item, id, name: 'Other format' });
+        const photo = store.catalogItemPhotos.find(row => row.catalogItemId === item.id);
+        const file = store.files.find(row => row.fileId === photo.fileId);
+        const fileId = file.fileId + '_unrelated';
+        store.files.push({ ...file, fileId, objectKey: 'private/' + fileId });
+        store.catalogItemPhotos.push({ ...photo, fileId, catalogItemId: id });
+      }
       order.state = 'supplier_assigned';
       order.shopAcceptance = { status: 'pending', supplierId: 'supplier', deadlineAt: '2030-10-10T00:00:00.000Z' };
       order.timeline = [{ state: order.state, at, by: 'ops' }];
@@ -238,7 +249,7 @@ for (const recipient of ['supplier', 'replacement', 'released']) {
         assert.equal(move.status, 200, JSON.stringify(move.body));
       }
       const shop = recipient === 'replacement' ? 'replacement' : 'supplier';
-      const layouts = values => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE supplier_id=$2', [values, shop]);
+      const layouts = values => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE id=$2', [values, 'item_' + shop]);
       const transition = state => api(shop, 'POST', '/orders/order/transition', { state });
       await layouts(['fit_to_paper']);
       if (recipient !== 'released') {

@@ -88,6 +88,18 @@ export function currentPrintSupported(store, item, print, { at } = {}) {
   });
 }
 
+// A recovery can offer several shops. Bind each regular line to the
+// selection made for the recipient, including an alternative offer.
+function assignedPlanListing(order, supplierId, print) {
+  if (supplierId === print.sourceSupplierId) return print.sourceCatalogItemId;
+  const offer = order.shopRecovery?.proposal;
+  if (!offer || order.supplierId !== supplierId) return null;
+  const selected = [offer, ...(offer.alternatives || [])].find(row => row.supplierId === supplierId);
+  const lines = selected?.selections || [];
+  if (!print.sourceLineId && lines.length === 1) return lines[0].catalogItemId;
+  return lines.find(row => row.lineId === print.sourceLineId)?.catalogItemId;
+}
+
 // Check capabilities again without recalculating the agreed charge. An
 // existing approval or price is never copied into an in-flight order.
 export function canPrintPaperOrder(source, order, supplierId, at, options) {
@@ -122,9 +134,10 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       // the new recipient has already become the assigned supplier.
       const placement = print.productType === 'plans' && (print.layout || print.trueScale != null);
       if (print.dated || (!placement && supplierId === order.supplierId && !options?.reassignment)) continue;
+      const selected = placement && assignedPlanListing(order, supplierId, print);
       if (!store.catalogItems.some(item =>
-        item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
-        (!placement || supplierId !== print.sourceSupplierId || item.id === print.sourceCatalogItemId) &&
+        item.supplierId === supplierId && paperProduct(item) === print.productType &&
+        (selected ? item.id === selected : !isQuoteListing(item)) &&
         !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
         supportsPlanLayout(item, print) && documentRequestSupported(store, item, { structuredSpec: print }))) return false;
     }
