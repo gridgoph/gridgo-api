@@ -441,3 +441,38 @@ test('an actual-size-only Plans printer cannot book a fitted preview copy', { sk
   assert.equal(order.scanCopy.trueScale, true);
   assert.equal(order.scanCopy.layout, layout);
 });
+
+test('regular-only shop defaults agree across owner, staff, Operations and actual catalogue quotes', { skip }, async t => {
+  const { api, patch, read, persisted } = await setup(t, store => {
+    for (const type of ['documents', 'plans']) {
+      const item = legacyPaperListing(store, type);
+      item.express = false;
+      delete item.expressPricing;
+    }
+  });
+  const before = await read();
+  assert.equal(before.needsPrinterWidth, true);
+  assert.deepEqual(before.services, { documents: true, plans: true, scanCopy: false });
+  assert.deepEqual(ok(await api('ops', 'GET', ops)).paperPrices, before);
+  const staff = ok(await api('other', 'GET', mine, null, team)).paperPrices;
+  assert.deepEqual(staff.services, before.services);
+  assert.equal(staff.listings, undefined);
+  const store = await persisted();
+  const plans = store.catalogItems.find(row => row.supplierServiceId === 'plans');
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === plans.id);
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  const body = { catalogItemId: plans.id, optionIds: [option.id], quantity: 1, artworkFileId: 'plan', printLayout: 'fit_to_paper' };
+  const quote = (options = trial) => api('client', 'POST', '/me/catalog-quotes', body, options);
+  const released = ok(await quote({}));
+  assert.deepEqual(ok(await quote()), released);
+  const off = await patch({ services: { plans: false } });
+  assert.equal(off.needsPrinterWidth, false);
+  assert.equal(ok(await quote(), 409).error, 'paper_unavailable');
+  assert.deepEqual(ok(await quote({})), released);
+  const on = await patch({ services: { plans: true }, printerWidthInches: 24 });
+  assert.equal(on.needsPrinterWidth, false);
+  assert.deepEqual(ok(await quote()), released);
+  const stored = (await persisted()).catalogItems.find(row => row.id === plans.id);
+  assert.equal(stored.express, false);
+  assert.equal(stored.expressPricing, undefined);
+});

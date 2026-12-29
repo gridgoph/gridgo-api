@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
-import { bumpVersion, catalogGroupsForItem } from './supplier-catalog.js';
+import { bumpVersion, catalogGroupsForItem, catalogItemBlockers } from './supplier-catalog.js';
 import { expressCatalogOptions, expressRates } from './express-orders.js';
 import { queueInvalidate } from './notifications.js';
 import { expressBoxes, expressPricingFromTable, isTableExpressItem } from './add-products-express.js';
@@ -173,7 +173,12 @@ export function paperPrices(store, shopId, canEdit) {
       ]),
     )
     .digest('hex');
-  const on = (type) => items.some((item) => paperProduct(item) === type && item.express && item.active !== false);
+  // Setup covers regular catalogue work too. Use the public revision for
+  // regular listings, so a draft cannot turn a live service off or on.
+  const view = approvedCatalogView(store);
+  const offers = itemsFor(view, shopId);
+  const on = type => offers.some(item => paperProduct(item) === type && item.active !== false &&
+    (item.express || !catalogItemBlockers(view, item, { publicOnly: true }).length));
   const services = {
     documents: on('documents'),
     plans: on('plans'),
@@ -182,7 +187,7 @@ export function paperPrices(store, shopId, canEdit) {
   };
   const result = { shopId, version, canEdit, services };
   if (!canEdit) return result;
-  const approved = new Map(approvedCatalogView(store).catalogItems.map((item) => [item.id, item]));
+  const approved = new Map(view.catalogItems.map((item) => [item.id, item]));
   const declared = lines.filter((line) => line.documentCapabilities);
   return {
     ...result,

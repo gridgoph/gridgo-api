@@ -30,6 +30,7 @@ import { knockPricing } from '../src/express-knocks.js';
 import { prepareJob, shopQuotes } from '../src/order-flow-catalog.js';
 import { printerMap } from '../src/one-order-map.js';
 import { routeScanCopy } from '../src/scan-copy.js';
+import { listingSnapshot } from '../src/catalog-review-state.js';
 import { prepareCatalogDecision } from '../src/catalog-review-routes.js';
 
 function setup(trial = true) {
@@ -743,4 +744,46 @@ test('plan copies and Express honor fitted and actual-size layouts on the same a
   assert.equal((await shops({ trueScale: true })).shops.length, 1);
   item.printLayouts = [];
   assert.equal((await shops({ trueScale: false })).shops.length, 1);
+});
+
+test('approved regular listings count toward setup without enabling Express or inventing a width', () => {
+  const { store, read, patch } = setup();
+  const plans = legacyPaperListing(store, 'plans');
+  const docs = legacyPaperListing(store, 'documents');
+  plans.express = docs.express = false;
+  delete plans.expressPricing;
+  const before = read();
+  assert.deepEqual(before.services, { documents: true, plans: true, scanCopy: false });
+  assert.equal(before.needsPrinterWidth, true);
+  assert.equal(before.printerWidthInches, null);
+  assert.deepEqual(paperPrices(store, 'supplier', false).services, before.services);
+  assert.deepEqual(store.paperPreferences, {});
+  plans.active = false;
+  assert.equal(read().services.plans, false);
+  plans.active = true;
+  plans.reviewStatus = 'pending';
+  assert.equal(read().services.plans, false);
+  plans.approvedSnapshot = listingSnapshot(store, plans);
+  assert.equal(read().services.plans, true, 'the previously approved revision remains visible');
+  delete plans.approvedSnapshot;
+  plans.reviewStatus = 'approved';
+  plans.suspendReason = 'Unavailable';
+  assert.equal(read().services.plans, false);
+  delete plans.suspendReason;
+  docs.quoteRequestId = 'private';
+  assert.equal(read().services.documents, false);
+  delete docs.quoteRequestId;
+  const line = store.supplierServices.find(row => row.id === plans.supplierServiceId);
+  line.state = 'paused';
+  assert.equal(read().services.plans, false);
+  line.state = 'live';
+  const off = patch({ services: { documents: false, plans: false } });
+  assert.equal(off.needsPrinterWidth, false);
+  assert.equal(off.services.plans, false);
+  assert.equal(off.services.documents, false);
+  const on = patch({ services: { plans: true }, printerWidthInches: 36 });
+  assert.equal(on.needsPrinterWidth, false);
+  assert.equal(on.services.plans, true);
+  assert.equal(plans.express, false);
+  assert.equal(plans.expressPricing, undefined);
 });
