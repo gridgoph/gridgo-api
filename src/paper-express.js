@@ -1,0 +1,123 @@
+import { adminAllowsSubcategory, scanCopyEnabled, minimumScanFeeMinorOf } from './scan-copy-settings.js';
+import { tableListingTakesPartInExpress } from './add-products-express.js';
+import { approvedCatalogView } from './catalog-review-state.js';
+import { listingExpress, expressPriceSettings } from './express.js';
+import { catalogItemBlockers } from './supplier-catalog.js';
+import { directoryListingOffersPaper } from './express-ask-price.js';
+import { expressCatalogOptions } from './express-orders.js';
+import { expressProductionPrints } from './express-replacement-policy.js';
+import { paperEligibility, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
+
+// Called on eligible, audience-filtered candidates only. Directory reads have
+// no pages, so one supported tier suffices. Exact files use expressDraftLines.
+export function directoryRestriction(store, supplierId, type, paper, at) {
+  let reason;
+  for (const size of paper ? [paper] : paperSizes[type]) {
+    const restriction = paperRestriction(store, supplierId, { productType: type, paper: size });
+    if (restriction) {
+      reason ||= restriction;
+      continue;
+    }
+    const config = expressPriceSettings(type, size);
+    if (
+      store.catalogItems.some(
+        (item) =>
+          item.supplierId === supplierId &&
+          (!item.expressPricing || type === 'plans' || item.expressPricing[size]) &&
+          directoryListingOffersPaper(store, item, config, size, at),
+      )
+    )
+      return null;
+    reason = 'price_missing';
+  }
+  return reason;
+}
+
+// A scanner and a matching output must be available on the same service line.
+export function scanPaperRestriction(store, item, request, scanner) {
+  const print = {
+    productType: request.planType ? 'plans' : 'documents',
+    paper: request.printPaper,
+    sides: request.sides,
+    colour: request.colour,
+    planType: request.planType,
+    trueScale: request.trueScale,
+  };
+  if (!tableListingTakesPartInExpress(store.settings, item)) return 'price_missing';
+  if (
+    request.trueScale &&
+    item.printLayouts?.length &&
+    !item.printLayouts.some((layout) => ['actual_size_centered', 'actual_size_original_position'].includes(layout))
+  )
+    return 'true_scale';
+  const legacyRateMinor = currentOptionRate(store, item, {
+    ...print,
+    printVersion: 2,
+    colour: request.planType && request.planType !== 'whiteprint' ? 'blue' : print.colour,
+  });
+  if (!legacyRateMinor) return 'price_missing';
+  return paperEligibility(store, item, print, {
+    scanner,
+    originalSize: request.originalSize,
+    customWidthMm: request.customWidthMm,
+    minimumScanFeeMinor: minimumScanFeeMinorOf(store.settings),
+    legacyRateMinor,
+  });
+}
+
+function currentOptionRate(store, item, print) {
+  try {
+    const tiers = print.pagePricing?.pages?.map((page) => page.tier);
+    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers }).rateMinor;
+  } catch (error) {
+    if (!error.status) throw error;
+    return null;
+  }
+}
+
+export function currentPrintSupported(store, item, print) {
+  if (!item?.printLayouts?.includes(print.layout)) return false;
+  const legacyRateMinor = currentOptionRate(store, item, print);
+  return Boolean(legacyRateMinor && !paperEligibility(store, item, print, { legacyRateMinor }));
+}
+
+// Check capabilities again without recalculating the agreed charge. An
+// existing approval or price is never copied into an in-flight order.
+export function canPrintPaperOrder(source, order, supplierId, at, options) {
+  if (order.scanCopy?.paperPreview) {
+    const store = approvedCatalogView(source),
+      sc = order.scanCopy;
+    if (
+      !scanCopyEnabled(store.settings) ||
+      !adminAllowsSubcategory(store, sc.planType ? 'blueprint_cad_plotting' : 'document_printing')
+    )
+      return false;
+    return store.catalogItems.some((item) => {
+      if (
+        item.supplierId !== supplierId ||
+        catalogItemBlockers(store, item, { publicOnly: true, express: true, at }).length
+      )
+        return false;
+      const scanner = store.supplierScanCopyServices?.find(
+        (row) => row.supplierId === supplierId && row.supplierServiceId === item.supplierServiceId,
+      );
+      return !scanPaperRestriction(store, item, sc, scanner);
+    });
+  }
+  if (!order.expressOrder?.paperPreview) return true;
+  const store = approvedCatalogView(source);
+  const items = store.catalogItems.filter(
+    (item) =>
+      item.supplierId === supplierId &&
+      listingExpress(item, store.settings) &&
+      !catalogItemBlockers(store, item, { publicOnly: true, express: true, at }).length,
+  );
+  const prints = expressProductionPrints(order, options);
+  return (
+    prints.length > 0 && prints.every((print) => items.some((item) => currentPrintSupported(store, item, print)))
+  );
+}
+
+export function assertPaperAcceptance(store, order, at, options) {
+  if (!canPrintPaperOrder(store, order, order.supplierId, at, options)) paperUnavailable();
+}

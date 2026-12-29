@@ -1,3 +1,6 @@
+import { paperTrial, paperHidden, scannerWidthsMm } from './paper-eligibility.js';
+import { shopVisibleTo } from './shop-map-visibility.js';
+import { scanPaperRestriction } from './paper-express.js';
 /**
  * Scan and Copy (paper-original print orders, tracker item 66.0).
  *
@@ -49,6 +52,7 @@ import { changeDestination } from './refunds.js';
 import { notifyRefund } from './refund-notifications.js';
 import { isReviewData, markReviewPayment, sameReviewData } from './review-data.js';
 import {
+  adminAllowsSubcategory,
   MAX_SCAN_FEE_MINOR,
   minimumScanFeeMinorOf,
   publicScanCopyFor,
@@ -74,6 +78,11 @@ export const ORIGINAL_SIZES = Object.freeze({
   other: Object.freeze({ code: 'other', label: 'Other', widthMm: null, productType: 'documents', defaultPaper: 'a4', subcategoryCode: 'document_printing' }),
 });
 
+const trialSizes = { ...ORIGINAL_SIZES };
+for (const code of ['a2','a0','30x40','36x42']) {
+  trialSizes[code] = { code, label: code.startsWith('a') ? code.toUpperCase() : code.replace('x',' × ') + ' in',
+    widthMm: scannerWidthsMm[code], productType: 'plans', defaultPaper: code, subcategoryCode: 'blueprint_cad_plotting' };
+}
 export const ORIGINAL_SIZE_CODES = Object.freeze(Object.keys(ORIGINAL_SIZES));
 export const MIN_SCAN_WIDTH_MM = 100;
 export const MAX_SCAN_WIDTH_MM = 2000;
@@ -170,8 +179,8 @@ export function normalizeMaxScanWidthMm(body) {
   fail(400, 'invalid_max_scan_width', 'Provide maxScanWidthMm between 100 and 2000.');
 }
 
-export function requiredWidthMm(originalSize, customWidthMm = null) {
-  const spec = ORIGINAL_SIZES[originalSize];
+export function requiredWidthMm(originalSize, customWidthMm = null, trial = false) {
+  const spec = (trial ? trialSizes : ORIGINAL_SIZES)[originalSize];
   if (!spec) fail(400, 'invalid_original_size', `Choose one of: ${ORIGINAL_SIZE_CODES.join(', ')}.`);
   if (originalSize === 'other') {
     if (customWidthMm == null) return null;
@@ -180,9 +189,9 @@ export function requiredWidthMm(originalSize, customWidthMm = null) {
   return spec.widthMm;
 }
 
-export function widthFitsScanner(maxScanWidthMm, originalSize, customWidthMm = null) {
+export function widthFitsScanner(maxScanWidthMm, originalSize, customWidthMm = null, trial = false) {
   if (!Number.isSafeInteger(maxScanWidthMm) || maxScanWidthMm < MIN_SCAN_WIDTH_MM) return false;
-  const needed = requiredWidthMm(originalSize, customWidthMm);
+  const needed = requiredWidthMm(originalSize, customWidthMm, trial);
   return needed == null || maxScanWidthMm >= needed;
 }
 
@@ -276,17 +285,7 @@ export function shopHoursSummary(profile, at) {
   return { hoursLabel: `Open until ${openUntil}`, openUntil };
 }
 
-/** Check Admin per-service Scan & Copy switch on `add_products_services`. */
-export function adminAllowsSubcategory(store, subcategoryCode) {
-  const rows = (store.addProductsServices || []).filter((service) => service.active !== false && service.subcategoryCode === subcategoryCode);
-  if (!rows.length) {
-    // If no Add products services are seeded for this subcategory (e.g., minimal fixture),
-    // require at least no explicitly disabled row; if services exist at all, require explicit enable.
-    const allServices = (store.addProductsServices || []).filter((service) => service.active !== false);
-    return allServices.length === 0;
-  }
-  return rows.some((service) => service.scanAndCopyEnabled === true);
-}
+export { adminAllowsSubcategory } from './scan-copy-settings.js';
 
 /** Resolve print unit price (centavos per print) from a live approved listing. */
 function resolvePrintUnitPriceMinor(store, item, { printPaper, colour, planType }) {
@@ -309,16 +308,18 @@ function resolvePrintUnitPriceMinor(store, item, { printPaper, colour, planType 
   return null;
 }
 
-function parsePrintRequest(body, at) {
+function parsePrintRequest(body, at, trial) {
+  const sizes = trial ? trialSizes : ORIGINAL_SIZES;
   if (!isObject(body)) fail(400, 'invalid_scan_copy_request');
   const originalSize = typeof body.originalSize === 'string' ? body.originalSize.trim().toLowerCase() : '';
-  if (!Object.hasOwn(ORIGINAL_SIZES, originalSize)) {
+  if (!Object.hasOwn(sizes, originalSize)) {
     fail(400, 'invalid_original_size', `Choose one of: ${ORIGINAL_SIZE_CODES.join(', ')}.`);
   }
-  const customWidthMm = body.customWidthMm == null ? null : requiredWidthMm(originalSize, body.customWidthMm);
+  if (trial && originalSize === 'other' && body.customWidthMm == null) fail(400,'invalid_custom_width');
+  const customWidthMm = body.customWidthMm == null ? null : requiredWidthMm(originalSize, body.customWidthMm, trial);
   const sheets = safeInt(body.sheets, 1, MAX_SHEETS, 'invalid_sheets', `Sheets must be 1 to ${MAX_SHEETS}.`);
   const copies = body.copies == null ? 1 : safeInt(body.copies, 1, MAX_COPIES, 'invalid_copies', `Copies must be 1 to ${MAX_COPIES}.`);
-  const sizeSpec = ORIGINAL_SIZES[originalSize];
+  const sizeSpec = sizes[originalSize];
   const printPaper = typeof body.printPaper === 'string' && body.printPaper.trim()
     ? body.printPaper.trim().toLowerCase()
     : sizeSpec.defaultPaper;
@@ -341,7 +342,10 @@ function parsePrintRequest(body, at) {
   const timingMode = scheduledDate ? 'scheduled' : (body.timingMode === 'scheduled' ? fail(400, 'invalid_scheduled_date') : 'asap');
   const subcategoryCode = isPlanPaper ? 'blueprint_cad_plotting' : 'document_printing';
   const note = parseText(body.note, 300, 'invalid_note', { required: false });
+  if (trial && ((body.trueScale != null && typeof body.trueScale !== 'boolean')
+    || (body.trueScale === false && ['actual_size_centered','actual_size_original_position'].includes(body.layout)))) fail(400,'invalid_scan_copy_request');
   return {
+    ...(trial ? {trueScale: isPlanPaper && (body.trueScale ?? body.layout !== 'fit_to_paper')} : {}),
     originalSize,
     originalSizeLabel: sizeSpec.label,
     customWidthMm,
@@ -361,7 +365,8 @@ function parsePrintRequest(body, at) {
   };
 }
 
-function shopScanCopyCandidates(source, user, request, at) {
+function shopScanCopyCandidates(source, user, request, at, hidden = new Map()) {
+  const trial = paperTrial(source);
   const store = approvedCatalogView(source);
   const minFee = minimumScanFeeMinorOf(store.settings);
   if (!adminAllowsSubcategory(store, request.subcategoryCode)) return [];
@@ -387,7 +392,7 @@ function shopScanCopyCandidates(source, user, request, at) {
     if (profile.homePrinter || profile.supplierType === 'home') continue;
     const supplierId = profile.userId;
     const supplier = usersById.get(supplierId);
-    if (!supplier || !sameReviewData(user, supplier)) continue;
+    if (!supplier || !sameReviewData(user, supplier) || (trial && !shopVisibleTo(profile,user))) continue;
     // Scheduled dates may book a shop currently outside today's opening hours, but never suspended/blocked shops.
     const shopBlockers = blockers(supplierId, profile).filter((code) => !(request.timingMode === 'scheduled' && code === 'shop_closed'));
     if (shopBlockers.length) continue;
@@ -399,9 +404,19 @@ function shopScanCopyCandidates(source, user, request, at) {
     for (const scanConfig of scanConfigs) {
       const supplierService = servicesById.get(scanConfig.supplierServiceId);
       if (!supplierService || supplierService.state !== 'live') continue;
-      if (!widthFitsScanner(scanConfig.maxScanWidthMm, request.originalSize, request.customWidthMm)) continue;
+      if (trial && store.paperPreferences?.[supplierId]?.services?.scanCopy === false) {
+        hidden.set(supplierId,'service_off');
+        continue;
+      }
+      if (!widthFitsScanner(scanConfig.maxScanWidthMm, request.originalSize, request.customWidthMm, trial)) {
+        if (trial) hidden.set(supplierId,'scanner_width');
+        continue;
+      }
       const scanFeePerSheetMinor = scanConfig.scanFeesMinor?.[request.originalSize];
-      if (!Number.isSafeInteger(scanFeePerSheetMinor) || scanFeePerSheetMinor < minFee) continue;
+      if (!Number.isSafeInteger(scanFeePerSheetMinor) || scanFeePerSheetMinor < minFee) {
+        if (trial) hidden.set(supplierId,'scan_fee_missing');
+        continue;
+      }
 
       const listings = (store.catalogItems || []).filter((item) =>
         item.supplierId === supplierId
@@ -411,6 +426,13 @@ function shopScanCopyCandidates(source, user, request, at) {
 
       for (const item of listings) {
         const printUnitPriceMinor = resolvePrintUnitPriceMinor(store, item, request);
+        if (trial) {
+          const reason = scanPaperRestriction(store,item,request,scanConfig);
+          if (reason) {
+            hidden.set(supplierId,reason);
+            continue;
+          }
+        }
         if (printUnitPriceMinor == null) continue;
         const point = request.fulfillmentMode === 'delivery' ? request.dropoff : request.location;
         const distanceMeters = distanceMetersBetween(point, profile.shop);
@@ -444,6 +466,7 @@ function shopScanCopyCandidates(source, user, request, at) {
     }
 
     if (!bestMatch) continue;
+    hidden.delete(supplierId);
     const { distanceMeters, distanceZone, priced, scanConfig, supplierService, item } = bestMatch;
     const verified = supplierVerified(store, supplierId);
     const jobsAhead = shopJobsAhead(store, supplierId, supplier);
@@ -753,6 +776,7 @@ function beginScanningAndPrinting(store, order, { at, actor, readyBy, promiseBy,
 function applyCorrectionValues(store, order, correction, { at, actor, id, audit, readyBody = null }) {
   const sc = order.scanCopy;
   sc.originalSize = correction.toSize;
+  if (sc.paperPreview) sc.customWidthMm = correction.toCustomWidthMm;
   sc.originalSizeLabel = correction.toSizeLabel;
   sc.sheets = correction.toSheets;
   sc.totalPrints = correction.toTotalPrints;
@@ -1156,7 +1180,8 @@ function shopServiceView(store, supplierService, scanRow) {
       id: scanRow.id,
       enabled: scanRow.enabled === true,
       maxScanWidthMm: scanRow.maxScanWidthMm,
-      scanFeesMinor: structuredClone(scanRow.scanFeesMinor || {}),
+      scanFeesMinor: Object.fromEntries(Object.entries(scanRow.scanFeesMinor || {})
+        .filter(([size]) => Object.hasOwn(ORIGINAL_SIZES,size))),
       version: scanRow.version || 1,
       updatedAt: scanRow.updatedAt,
     } : {
@@ -1315,7 +1340,9 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       const before = structuredClone(existing);
       existing.enabled = body.enabled;
       existing.maxScanWidthMm = maxScanWidthMm;
-      existing.scanFeesMinor = scanFeesMinor;
+      // Older editors know only the original sizes. Keep the extra trial fees.
+      existing.scanFeesMinor = { ...Object.fromEntries(Object.entries(existing.scanFeesMinor || {})
+        .filter(([size]) => !Object.hasOwn(ORIGINAL_SIZES,size))), ...scanFeesMinor };
       existing.version += 1;
       existing.updatedAt = at;
       audit(store, {
@@ -1359,10 +1386,11 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
     if (!scanCopyEnabled(store.settings)) fail(404, 'not_found');
     if (user.role !== 'client') fail(403, 'forbidden');
     const body = await readBody(req);
-    const request = parsePrintRequest(body, at);
+    const request = parsePrintRequest(body, at, paperTrial(store));
     const sort = body.sort ?? 'nearest';
     if (!['nearest', 'top_rated', 'cheapest', 'fewest_jobs'].includes(sort)) fail(400, 'invalid_sort');
-    const candidates = shopScanCopyCandidates(store, user, request, at);
+    const hidden = new Map();
+    const candidates = shopScanCopyCandidates(store, user, request, at, hidden);
     candidates.sort((a, b) => (
       sort === 'top_rated' ? (b.rating?.average || 0) - (a.rating?.average || 0)
         : sort === 'cheapest' ? a.quote.totalMinor - b.quote.totalMinor
@@ -1374,6 +1402,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       status: 200,
       body: {
         shops,
+        ...(paperTrial(store) ? {paperHidden:paperHidden(hidden)} : {}),
         sort,
         originalSize: request.originalSize,
         originalSizeLabel: request.originalSizeLabel,
@@ -1400,7 +1429,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
     const idemKey = typeof req.headers?.['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
       ? req.headers['idempotency-key'].trim().slice(0, 120)
       : null;
-    const bodyHash = idemKey ? crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex') : null;
+    const bodyHash = idemKey ? crypto.createHash('sha256').update(paperTrial(store) ? 'paper-preview:' : '').update(JSON.stringify(body)).digest('hex') : null;
     if (idemKey) {
       store.refundCommands ||= [];
       const replay = store.refundCommands.find((r) => r.actorId === user.id && r.requestKey === idemKey);
@@ -1412,7 +1441,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       }
     }
 
-    const request = parsePrintRequest(body, at);
+    const request = parsePrintRequest(body, at, paperTrial(store));
     const supplierId = parseText(body.supplierId, 120, 'supplier_required');
     const candidate = shopScanCopyCandidates(store, user, request, at)
       .find((row) => row.supplierId === supplierId
@@ -1532,6 +1561,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       ],
       ...(request.fulfillmentMode === 'delivery' ? { shopHandoverVersion: 2 } : {}),
       scanCopy: {
+        ...(paperTrial(store) ? {paperPreview:true,trueScale:request.trueScale,minimumScanFeeMinor:minimumScanFeeMinorOf(store.settings)} : {}),
         status: 'awaiting_payment',
         supplierServiceId: supplierService.id,
         catalogItemId: item.id,
@@ -1800,7 +1830,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         sc.originalVerifiedAt = at;
       }
       const toSize = body.originalSize != null ? String(body.originalSize).trim().toLowerCase() : sc.originalSize;
-      if (!Object.hasOwn(ORIGINAL_SIZES, toSize)) fail(400, 'invalid_original_size');
+      if (!Object.hasOwn(sc.paperPreview ? trialSizes : ORIGINAL_SIZES, toSize)) fail(400, 'invalid_original_size');
       const toSheets = body.sheets != null ? safeInt(body.sheets, 1, MAX_SHEETS, 'invalid_sheets') : sc.sheets;
       if (toSize === sc.originalSize && toSheets === sc.sheets) {
         fail(400, 'scan_copy_correction_no_change', 'Provide a different size or sheet count.');
@@ -1809,12 +1839,14 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
 
       const scanConfig = (store.supplierScanCopyServices || [])
         .find((r) => r.supplierId === order.supplierId && r.supplierServiceId === sc.supplierServiceId);
-      const maxWidth = scanConfig?.maxScanWidthMm ?? sc.maxScanWidthMm;
-      if (!widthFitsScanner(maxWidth, toSize, body.customWidthMm ?? null)) {
+      const maxWidth = sc.paperPreview ? sc.maxScanWidthMm : scanConfig?.maxScanWidthMm ?? sc.maxScanWidthMm;
+      const width = body.customWidthMm ?? (sc.paperPreview && sc.originalSize === toSize ? sc.customWidthMm : null);
+      if (sc.paperPreview && toSize === 'other' && width == null) fail(400,'invalid_custom_width');
+      if (!widthFitsScanner(maxWidth, toSize, width, sc.paperPreview)) {
         fail(409, 'scan_copy_width_exceeded', 'This shop’s scanner cannot fit the corrected paper size.');
       }
-      const minFee = minimumScanFeeMinorOf(store.settings);
-      const toScanFeePerSheetMinor = sc.frozenScanFeesMinor?.[toSize] ?? scanConfig?.scanFeesMinor?.[toSize];
+      const minFee = sc.paperPreview ? sc.minimumScanFeeMinor : minimumScanFeeMinorOf(store.settings);
+      const toScanFeePerSheetMinor = sc.frozenScanFeesMinor?.[toSize] ?? (sc.paperPreview ? null : scanConfig?.scanFeesMinor?.[toSize]);
       if (!Number.isSafeInteger(toScanFeePerSheetMinor) || toScanFeePerSheetMinor < minFee) {
         fail(409, 'scan_copy_size_not_priced', 'No valid scan fee is configured for the corrected paper size.');
       }
@@ -1848,7 +1880,8 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         fromSizeLabel: sc.originalSizeLabel,
         fromSheets: sc.sheets,
         toSize,
-        toSizeLabel: ORIGINAL_SIZES[toSize].label,
+        toSizeLabel: trialSizes[toSize].label,
+        ...(sc.paperPreview ? {toCustomWidthMm:toSize === 'other' ? width : null} : {}),
         toSheets,
         toTotalPrints: repriced.totalPrints,
         fromScanFeePerSheetMinor: sc.scanFeePerSheetMinor,

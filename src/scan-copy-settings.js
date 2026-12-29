@@ -184,6 +184,7 @@ export function publicScanCopyFor(order, user, store = null) {
     copies: sc.copies,
     totalPrints: sc.totalPrints,
     printPaper: sc.printPaper,
+    ...(sc.paperPreview ? {trueScale:sc.trueScale} : {}),
     colour: sc.colour,
     sides: sc.sides,
     planType: sc.planType ?? null,
@@ -236,4 +237,16 @@ export function publicScanCopyFor(order, user, store = null) {
   }
 
   return result;
+}
+
+/** Check Admin per-service Scan & Copy switch on `add_products_services`. */
+export function adminAllowsSubcategory(store, subcategoryCode) {
+  const rows = (store.addProductsServices || []).filter((service) => service.active !== false && service.subcategoryCode === subcategoryCode);
+  if (!rows.length) {
+    // If no Add products services are seeded for this subcategory (e.g., minimal fixture),
+    // require at least no explicitly disabled row; if services exist at all, require explicit enable.
+    const allServices = (store.addProductsServices || []).filter((service) => service.active !== false);
+    return allServices.length === 0;
+  }
+  return rows.some((service) => service.scanAndCopyEnabled === true);
 }

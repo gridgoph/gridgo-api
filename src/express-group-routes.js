@@ -1,3 +1,4 @@
+import { paperTrial } from './paper-eligibility.js';
 import { documentPagesFor } from './document-pages.js';
 import { riderCanWork } from './notifications.js';
 import { createGroup, joinGroup, removeGroupMember, lookupGroupInvite, groupMembers, assertGroupHost, assertGroupMember, assertGroupEditable, openGroupCheckout, cancelGroup, groupAmounts, groupNotice, groupTracking, backupReceiver, formatGroupMinor } from './express-groups.js';
@@ -207,6 +208,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
       return {status:200,body:{group:publicGroup(store,g,user,ctx.at),cartId:draft.cartId,confirmation:draft.confirmation,quote:draft.quote,shop:draft.shop},mutated:true};
     }
     const cart=store.carts.find(c=>c.id===g.cartId&&c.state==='draft');if(!cart)fail(409,'group_preview_required');
+    if(paperTrial(store)!==store.cartLines.some(line=>line.cartId===cart.id&&line.expressPrint?.paperPreview))fail(409,'group_preview_required');
     if(b.payment?.method==='cash'&&clientCartQuote(store,cart,store.cartLines.filter(l=>l.cartId===cart.id),ctx.at).totalMinor>=150000)fail(409,'group_cash_limit_exceeded');
     const result=checkoutBasket(store,user,cart,b,id,ctx.at,req),order=store.orders.find(o=>o.id===result.order.id);
     recalculateGroup(store,g,{...ctx,draft:{lines:store.cartLines.filter(l=>l.cartId===cart.id)},order});

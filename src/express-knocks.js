@@ -495,7 +495,7 @@ export function knockBody(body) {
  * POST /express/knocks, inside the caller's transaction under the domain lock.
  * `loadStore(cartId, supplierId)` returns the scoped graph (loadKnockStore).
  */
-export async function createKnock(database, { client, body, at, id, settings, loadStore, onNotifications = null }) {
+export async function createKnock(database, { client, paperPreview = false, body, at, id, settings, loadStore, onNotifications = null }) {
   const { cartId, supplierId } = knockBody(body);
   // A knock whose wait ended is closed first, so the one-waiting rule holds.
   await expireKnocks(database, at, { clientId: client.id, limit: 1000, id, onNotifications });
@@ -505,6 +505,7 @@ export async function createKnock(database, { client, body, at, id, settings, lo
   if (!limits.knocksLeftToday) fail(409, 'knock_daily_limit', { nextKnockAt: limits.tomorrow, knocksLeftToday: 0 });
   const store = await loadStore(cartId, supplierId);
   const { cart, lines } = knockDraft(store, client, cartId);
+  if (paperPreview !== (lines[0]?.expressPrint?.paperPreview === true)) fail(409,'express_preview_required');
   const facts = knockFacts(cart, lines);
   const verdict = knockEligibility(store, { client, supplierId, productType: facts.productType, fulfillmentMode: facts.fulfillmentMode, at });
   if (!verdict.eligible) {

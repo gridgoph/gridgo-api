@@ -1,3 +1,4 @@
+import { paperEligibility } from './paper-eligibility.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
@@ -370,7 +371,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
     store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop,
     order.fulfillmentMode==='delivery'?order.dropoff:e.location),zoneSettings).key===originalZone;
   const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
-    && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at)
+    && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at,e.paperPreview)
     && sameZone(shop));
   if(replacement) {
     order.supplierId=replacement.supplierId;
@@ -396,7 +397,7 @@ export function createExpressSnapshot(cart,lines,at,{pickupPin=false}={}) {
     colour:line.expressPrint.colour,paper:line.expressPrint.paper,paperStock:line.expressPrint.paperStock,sides:line.expressPrint.sides,
     ...(line.expressPrint.productType?{productType:line.expressPrint.productType}:{}),
     ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}));
- return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
+ return {version:1,...(lines[0].expressPrint?.paperPreview===true?{paperPreview:true}:{}),originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
   ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
   ...(routing?{acceptFlow:2,routing:structuredClone(routing),
     product:expressOrderProduct(routing.productType,printSettings,lines.reduce((total,line)=>total+expressLinePrice(line).billableMilliUnits/1000,0))}:{}),
@@ -460,7 +461,7 @@ export function expressClientProjection(value) {
  return out;
 }
 
-function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
+function expressReplacementSupports(source,shop,settings,fulfillmentMode,at,trial) {
  const store=approvedCatalogView(source);
  const lines=[];
  for(const print of settings) {
@@ -468,7 +469,13 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
    const item=store.catalogItems.find(row=>row.id===itemId), listing=item&&publicCatalogItem(store,item,{express:true});
    const file=store.files.find(row=>row.fileId===print.fileId);
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
-   try { const standard=expressCatalogOptions(store,item,print);if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];return [{item,listing}]; } catch(error) {if(error.status)return [];throw error;}
+   try {
+     const tiers=trial ? print.pagePricing?.pages?.map(page=>page.tier) : null;
+     const standard=expressCatalogOptions(store,item,print,{tiers});
+     if(trial && paperEligibility(store,item,print,{legacyRateMinor:standard.rateMinor}))return [];
+     if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];
+     return [{item,listing}];
+   } catch(error) {if(error.status)return [];throw error;}
   }).sort((a,b)=>Number(expressTableListing(store.settings,b.item))-Number(expressTableListing(store.settings,a.item))||a.listing.turnaroundHours-b.listing.turnaroundHours);
   if(!compatible.length)return false;
   lines.push({catalogItemId:compatible[0].item.id,quantity:print.copies||1,expressPrint:print});

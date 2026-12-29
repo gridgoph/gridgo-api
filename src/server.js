@@ -12,7 +12,10 @@ import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
 import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
-import { validateDesignPreview, withDesignPreview } from './design-preview.js';
+import { PAPER_PREVIEW } from './paper-eligibility.js';
+import { routePaperPrices } from './paper-prices.js';
+import { assertPaperAcceptance, canPrintPaperOrder } from './paper-express.js';
+import { designPreview, validateDesignPreview, withDesignPreview } from './design-preview.js';
 import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
   resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
@@ -2747,7 +2750,7 @@ function eligibleSuppliersForOrder(store, order) {
       continue;
     }
     const reasons = [];
-    if(!supplierSupportsDocumentOrder(store,supplier.id,order)) {
+    if(!supplierSupportsDocumentOrder(store,supplier.id,order) || !canPrintPaperOrder(store,order,supplier.id,now())) {
       results.push({supplier:publicUser(supplier),eligible:false,reasons:['document_capability_unavailable'],matchingServiceIds:[],services:[]});
       continue;
     }
@@ -2993,7 +2996,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.gridgoCorsHeaders = {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, X-GRIDGO-Paper-Preview, If-Match, X-Request-Id",
         "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset, Date" + (res.requestTrace.upload ? ", Retry-After" : ""),
         "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
@@ -3407,7 +3410,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
           return send(res, 200, await readKnock(database, { id: decoded, clientId: client.id, at: now(), settings: req.gridgoKnockSettings }));
         }
         const at = now();
-        const result = await createKnock(database, { client, body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
+        const trial = req.headers['x-gridgo-paper-preview'];
+        if (trial && (trial !== '1' || !(await designPreview(database,auth.user,'client')))) return send(res,404,{error:'not_found'});
+        const result = await createKnock(database, { client, paperPreview: trial === '1', body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
           loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })),
           onNotifications: deliverDirectNotifications });
         return send(res, 201, result);
@@ -3551,7 +3556,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
       const safe = homePrinterResponse(store, body, res.gridgoHomeUser);
-      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
+      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation), ...(safe.paperHidden ? {paperHidden:safe.paperHidden} : {}) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
@@ -3970,6 +3975,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (pageStore[STAFF_LIST_PAGE]) store[STAFF_LIST_PAGE] = pageStore[STAFF_LIST_PAGE];
     }
     if (user) setAuditActor(user);
+    const paperResponse = await routePaperPrices({req,url,store,user,identity:auth.user,database,readBody,id,now,audit});
+    if (paperResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (paperResponse.mutated) await save(store);
+      return send(res,paperResponse.status,paperResponse.body);
+    }
+    if (req.headers['x-gridgo-paper-preview'] && /^(?:\/express\/|\/scan-copy\/|\/me\/(?:one-)?order-flow\/|\/me\/carts\/[^/]+\/checkout$)/.test(pathname)) {
+      if (req.headers['x-gridgo-paper-preview'] !== '1' || user?.role !== 'client' || req.headers['x-gridgo-shop-id']
+        || req.headers['x-gridgo-worker-token'] || !(await designPreview(database,auth.user,'client'))) {
+        return send(res,404,{error:'not_found'});
+      }
+      store[PAPER_PREVIEW] = true;
+    }
     const homePromotionResponse = await routeHomePromotions({ req, url, store, user, database,
       storage: objectStorage, readBody, now, id, audit });
     if (homePromotionResponse) {
@@ -8526,6 +8544,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             verificationStatus: approval?.status || supplier.verificationStatus || "unverified",
           });
         }
+        if (handingToMatchedShop) assertPaperAcceptance(store,order,now());
         const candidate = !handingToMatchedShop && eligibleSuppliersForOrder(store, order).candidates.find(
           (item) => item.supplier.id === supplier.id,
         );
@@ -8702,6 +8721,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
       }
       if (['supplier_accepted', 'payment_authorized'].includes(next) && order.shopAcceptance) {
+        if (order.shopAcceptance.status !== 'accepted') assertPaperAcceptance(store,order,now());
         order.shopAcceptance.status = 'accepted'; order.shopAcceptance.acceptedAt = now(); order.shopAcceptance.acceptedBy = actorUserId(user);
       }
       if (next === "supplier_accepted") {

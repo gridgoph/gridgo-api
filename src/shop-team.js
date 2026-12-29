@@ -54,6 +54,7 @@ export function shopSummary(store, member) {
 // Every unlisted supplier route is Owner-only, including future routes. The
 // existing handler still checks ownership, approval, artwork release and state.
 export function staffRouteAllowed(method, path) {
+  if (path === '/me/paper-prices' && ['GET','PATCH'].includes(method)) return true;
   if (method === 'GET' && ['/me/shop-team','/me/shop-team/stats','/me/shop-team/settings','/me/shop-team/working'].includes(path)) return true;
   if (method === 'POST' && ['/me/shop-team/working/select','/me/shop-team/working/lock'].includes(path)) return true;
   if (method === 'PATCH' && path === '/me/shop-team/me') return true;

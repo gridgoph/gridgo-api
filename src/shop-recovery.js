@@ -1,3 +1,4 @@
+import { canPrintPaperOrder } from './paper-express.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { recordVerificationRecovery, hasSupplierTransferExposure } from "./supplier-verification.js";
 import { startExpressAcceptance, declineExpress } from './express-orders.js';
@@ -102,6 +103,7 @@ export function rankedReplacements(store, order, at, { reserve = true, limit = M
     const supplierId = match.shop.supplierId;
     excluded.push(supplierId);
     if (onlySupplierId && supplierId !== onlySupplierId) continue;
+    if (!canPrintPaperOrder(store,order,supplierId,at)) continue;
     const selections = compatibleLines(store, order, supplierId, fault);
     if (!selections) continue;
     const { projection } = projectShopFinish(store, { supplierId, now: projectionAt,

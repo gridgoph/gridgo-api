@@ -1,3 +1,4 @@
+import { assertPaperAcceptance } from './paper-express.js';
 import { artworkGuidanceSnapshot } from './artwork-guidance.js';
 import { catalogGroupsForItem } from './supplier-catalog.js';
 import { createHash } from 'node:crypto';
@@ -284,6 +285,7 @@ function respond(store, order, body, ctx) {
   if (row.shopAnswer === 'pending') {
     if (sweepExpressReplacement(store, order, ctx)) return response(order, ctx.actor, { error: row.refundRequired ? null : replacementError.timed_out });
     if (replacementLocked(order)) fail(409, 'express_file_replacement_locked');
+    if (body.decision === 'accept') assertPaperAcceptance(store,order,ctx.at,{includePending:true});
     complete(store, order, row, body.decision === 'accept' ? 'accepted' : 'declined', ctx);
     return response(order, ctx.actor, { error: row.refundRequired ? null : replacementError[row.shopAnswer] });
   }

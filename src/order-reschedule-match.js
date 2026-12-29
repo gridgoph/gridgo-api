@@ -1,3 +1,4 @@
+import { canPrintPaperOrder } from './paper-express.js';
 import { sameReviewData } from './review-data.js';
 import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -60,6 +61,7 @@ export function findRescheduleReplacement(store, order, at, onlySupplierId = nul
     if (!selections.has(item.supplierId)) selections.set(item.supplierId, []);
   }
   for (const [supplierId] of selections) {
+    if (!canPrintPaperOrder(store,order,supplierId,at)) { selections.delete(supplierId); continue; }
     const chosen = lines.map((line) => (store.catalogItems || []).filter((item) => item.supplierId === supplierId)
       .map((item) => equivalentSelection(store, order, line, item)).filter(Boolean)
       .sort((a, b) => a.subtotalMinor - b.subtotalMinor || a.catalogItemId.localeCompare(b.catalogItemId))[0]);
