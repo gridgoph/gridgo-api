@@ -32,7 +32,14 @@ const missingPrice = error => ['express_listing_unavailable', 'express_listing_c
   'document_capability_unavailable', 'express_file_replacement_no_shop_price', 'express_shop_unavailable'].includes(error.code);
 const rerouteFileFields = ['fileId', 'copies', 'colour', 'paper', 'sides', 'layout', 'note', 'acceptedWarnings', 'pageRange',
   'printVersion', 'previewKey', 'colourMode', 'colourPages', 'orientation', 'planType'];
-const rerouteFile = file => Object.fromEntries(rerouteFileFields.filter(key => Object.hasOwn(file, key)).map(key => [key, file[key]]));
+function rerouteFile(order, file, print) {
+  const request = Object.fromEntries(rerouteFileFields.filter(key => Object.hasOwn(file, key)).map(key => [key, file[key]]));
+  // A priced replacement has an exact listing label. When the shop could
+  // not price the request, only the client's own selection is available.
+  const stock = print?.paperStock ?? file.paperStock;
+  if (order.expressOrder.paperPreview === true && stock) request.paperStock = stock;
+  return request;
+}
 
 function event(store, order, row, ctx, action, auditOrderId = order.id) {
   const { at, id, actor } = ctx;
@@ -154,7 +161,7 @@ function unpricedReplacement(store, order, row, file, body, ctx, { preview, paid
   if (preview) return { status: 200, body: { preview: { orderId: order.id, lineItemId: row.lineItemId,
     mode: paid ? 'paid_reaccept' : 'resend', quoteStatus: 'no_shop_price', product, oldUnitCount: row.oldUnitCount, newUnitCount, canSend: false } } };
   if (body.confirmNoShopPrice !== true) fail(409, 'express_file_replacement_no_shop_price', 'Confirm that you want to find another printer.');
-  Object.assign(row, { requestFile: rerouteFile(file), product, newUnitCount });
+  Object.assign(row, { requestFile: rerouteFile(order, file), product, newUnitCount });
   (source.references ||= []).push({ type: 'order', id: order.id, field: `express_replacement:${row.id}` });
   (order.expressOrder.fileReplacements ||= []).push(row);
   if (!paid) openUnpricedReplacementChoices(store, order, row, ctx);
@@ -348,6 +355,11 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
   if (prints.some(print => [print.fileId, print.sourceFileId].includes(body.file.fileId))) fail(409, 'express_file_replacement_new_file_required');
   const file = { ...body.file, note: oldPrint.note || '' };
   delete file.catalogItemId;
+  if (e.paperPreview === true && file.paperStock != null) {
+    if (typeof file.paperStock !== 'string' || !file.paperStock.trim() || file.paperStock.trim().length > 100)
+      fail(400, 'invalid_express_print');
+    file.paperStock = file.paperStock.trim();
+  }
   const row = { id: ctx.id('exreplace'), keyHash, fingerprint, index, lineItemId: body.lineItemId, at: ctx.at,
     oldUnitCount: countUnits(oldPrint), shopAnswer: 'pending', paidAttempt: paid };
   if (unpaid && !preview && body.confirmNoShopPrice !== true) {
@@ -417,7 +429,7 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
   if (increaseMinor) {
     acknowledgeReplacementRule(store.settings, order, body.fileReplacementAcknowledged, ctx.at);
   }
-  Object.assign(row, proposed, { newUnitCount: proposed.product.unitCount, requestFile: rerouteFile(file) });
+  Object.assign(row, proposed, { newUnitCount: proposed.product.unitCount, requestFile: rerouteFile(order, file, proposed.print) });
   for (const fileId of [row.print.fileId, row.print.sourceFileId].filter(Boolean)) {
     const linked = store.files.find(file => file.fileId === fileId);
     (linked.references ||= []).push({ type: 'order', id: order.id, field: `express_replacement:${row.id}` });

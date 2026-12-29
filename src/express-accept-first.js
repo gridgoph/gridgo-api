@@ -151,7 +151,11 @@ function rerouteDraft(order) {
   const e = order.expressOrder;
   const refused = e.fileReplacementRefund?.replacementId ?? e.fileReplacementChoiceId;
   const row = e.fileReplacements?.find(row => row.id === refused);
-  if (row?.requestFile) draft.files[row.index] = row.requestFile;
+  if (row?.requestFile) {
+    // Older priced preview replacements kept stock only on the print.
+    const stock = row.requestFile.paperStock ?? row.print?.paperStock;
+    draft.files[row.index] = e.paperPreview && stock ? { ...row.requestFile, paperStock: stock } : row.requestFile;
+  }
   return draft;
 }
 const replacementRefundPaid = order => order.expressOrder.fileReplacementRefund?.status === 'paid';
