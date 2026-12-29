@@ -293,3 +293,58 @@ test(
     ok(await api('admin', 'GET', desk), 404);
   },
 );
+
+test(
+  'an extended opening never overrides a closure, pause or missed-job hold for either counter',
+  { skip },
+  async (t) => {
+    const { db, api } = await setup(t);
+    const { shopCode } = ok(await api('supplier', 'GET', mine));
+    const path = '/shop-codes/' + shopCode.code;
+    const until = '2026-10-05T10:00:00.000Z';
+    for (const [isClosed, availability] of [
+      [true, {}],
+      [false, { pausedUntil: until }],
+      [false, { missedJobPause: { active: true } }],
+    ]) {
+      await db.query(
+        "UPDATE supplier_profiles SET is_closed=$1, availability=$2 WHERE user_id IN ('supplier','replacement')",
+        [isClosed, JSON.stringify({ openUntil: until, ...availability })],
+      );
+      const answer = ok(await api('client', 'GET', path));
+      assert.equal(answer.status, 'unavailable');
+      assert.equal(answer.nearest, null);
+    }
+  },
+);
+
+test(
+  'redirected arrivals follow the destination, and review traffic stays in the original audience',
+  { skip },
+  async (t) => {
+    const { db, api } = await setup(t);
+    const { shopCode } = ok(await api('supplier', 'GET', mine));
+    const path = '/shop-codes/' + shopCode.code + '/scan';
+    ok(
+      await api('admin', 'PATCH', desk + '/' + shopCode.code, {
+        expectedVersion: 1,
+        reason: 'Counter moved',
+        targetShopId: 'replacement',
+      }),
+    );
+    const destination = ok(await api('other', 'POST', path, {}));
+    assert.equal(destination.shop.supplierId, 'replacement');
+    const counts = async (actor) => ok(await api(actor, 'GET', mine)).shopCode.stats;
+    assert.equal((await counts('supplier')).newUsers, 0);
+    assert.equal((await counts('replacement')).newUsers, 1);
+    assert.equal((await counts('supplier')).scansThisWeek, 1);
+    await db.query("UPDATE users SET review_data=true WHERE id IN ('supplier','replacement','other')");
+    for (const actor of ['supplier', 'replacement'])
+      assert.deepEqual(await counts(actor), { scansThisWeek: 0, newUsers: 0, orders: 0 });
+    ok(await api('other', 'POST', path, {}));
+    assert.equal((await counts('supplier')).scansThisWeek, 1);
+    await db.query("UPDATE users SET review_data=false WHERE id IN ('supplier','replacement','other')");
+    assert.equal((await counts('supplier')).scansThisWeek, 1);
+    assert.equal((await counts('replacement')).newUsers, 1);
+  },
+);

@@ -3,7 +3,7 @@ import { designPreview } from './design-preview.js';
 import { selectedShop, assertActiveShop } from './shop-team.js';
 import { identityHasMembership } from './authorization-context.js';
 import { buildShopProfile } from './shop-profile.js';
-import { manilaDay } from './shop-availability.js';
+import { manilaDay, shopPaused } from './shop-availability.js';
 import { shopLink } from './shop-sign-qr.js';
 import { shopQrSvg, shopSignPdf, shopSignSvg } from './shop-sign.js';
 import { requestClientKey, tooManyRequests } from './support-rate-limit.js';
@@ -47,6 +47,9 @@ export function scanLock(path) {
 
 // Allowlist fields: no photos, stored coordinates, applicant details or shop net prices.
 function openCounter(store, supplierId, viewer, location, at) {
+  const shop = store.supplierProfiles.find((row) => row.userId === supplierId);
+  // A late opening may extend the published hours, never override a hold.
+  if (!shop || shop.isClosed || shopPaused(shop, at)) return null;
   const profile = buildShopProfile(store, supplierId, { viewer, location, at })?.profile;
   if (!profile || profile.printerType !== 'shop' || !profile.fulfillment.pickup || !profile.hours.isOpenNow)
     return null;
@@ -124,18 +127,19 @@ async function recordScan(db, result, client, at) {
   // a day of activation can attribute a new client once across all shops.
   await db.query(
     `
-    INSERT INTO shop_code_daily_scans(code,day,scans) VALUES($1,$2,1)
-    ON CONFLICT(code,day) DO UPDATE SET scans=shop_code_daily_scans.scans+1`,
-    [result.code, manilaDay(at)],
+    INSERT INTO shop_code_daily_scans(code,day,review_data,scans) VALUES($1,$2,$3,1)
+    ON CONFLICT(code,review_data,day) DO UPDATE SET scans=shop_code_daily_scans.scans+1`,
+    [result.code, manilaDay(at), client?.reviewData === true],
   );
   if (client && result.shop) {
     await db.query(
       `
-      INSERT INTO shop_code_first_visits(client_id,code,shop_id,visited_at)
-      SELECT id,$2,$3,$4 FROM users WHERE id=$1 AND created_at BETWEEN $4::timestamptz-interval '24 hours' AND $4
+      INSERT INTO shop_code_first_visits(client_id,code,shop_id,visited_at,review_data)
+      SELECT id,$2,$3,$4,$5 FROM users WHERE id=$1 AND review_data=$5
+        AND created_at BETWEEN $4::timestamptz-interval '24 hours' AND $4
         AND NOT EXISTS (SELECT FROM orders WHERE client_id=$1)
       ON CONFLICT (client_id) DO NOTHING`,
-      [client.id, result.code, result.shop.supplierId, at],
+      [client.id, result.code, result.shop.supplierId, at, client.reviewData === true],
     );
   }
 }
@@ -147,10 +151,12 @@ async function readCodes(db, { review, at, ownerId = null, code = null }) {
       destination.id AS "targetShopId", dest.shop_name AS "targetShopName",
       c.paused, c.version, c.sign_status AS "signStatus",
       (SELECT COALESCE(sum(scans),0)::bigint FROM shop_code_daily_scans d
-        WHERE d.code=c.code AND d.day BETWEEN date_trunc('week',$1::date::timestamp)::date AND $1::date) AS scans,
-      (SELECT count(*) FROM shop_code_first_visits v WHERE v.code=c.code AND v.shop_id=c.shop_id) AS arrivals,
+        WHERE d.code=c.code AND d.review_data=$2
+          AND d.day BETWEEN date_trunc('week',$1::date::timestamp)::date AND $1::date) AS scans,
+      (SELECT count(*) FROM shop_code_first_visits v WHERE v.review_data=$2 AND v.shop_id=c.shop_id) AS arrivals,
       (SELECT count(*) FROM orders o WHERE o.supplier_id=c.shop_id AND o.review_data=$2
-        AND o.data->'inStore'->>'shopCode'=c.code) AS orders
+        AND EXISTS (SELECT FROM shop_codes sign WHERE sign.code=o.data->'inStore'->>'shopCode')
+        AND NOT EXISTS (SELECT FROM order_removals removed WHERE removed.order_id=o.id)) AS orders
     FROM shop_codes c JOIN users u ON u.id=c.shop_id
     LEFT JOIN supplier_profiles p ON p.user_id=c.shop_id
     LEFT JOIN users destination ON destination.id=c.target_shop_id AND destination.review_data=$2

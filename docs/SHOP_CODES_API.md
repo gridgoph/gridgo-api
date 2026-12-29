@@ -72,3 +72,8 @@ Print the vector PDF or SVG at actual size. The dark QR modules span 74 mm
 inside a white four-module margin. Use the bare QR SVG for comparisons.
 Recheck a physical sample at 50 cm on a low-cost Android and iPhone before
 a print run. A decoded raster export alone does not verify print quality.
+
+Migration 1798569660000 keeps the review audience of each visit and daily
+count at the time of the scan. A redirect credits the destination for a
+first visit or an order. The printed sign keeps its scan count. An explicit
+closure, timed pause or missed-job hold also blocks a temporary late opening.
