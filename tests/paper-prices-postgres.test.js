@@ -230,7 +230,9 @@ test(
     ok(await api('client', 'POST', '/express/shops', request(document), trial), 404);
     await patch({ services: { documents: false } });
     const accept = () => api('supplier', 'POST', '/orders/' + order.id + '/express/accept', {});
-    assert.equal(ok(await accept(), 409).error, 'paper_unavailable');
+    const denied = ok(await accept(), 409);
+    assert.equal(denied.error, 'paper_unavailable');
+    assert.equal(denied.message, 'paper_unavailable');
     await patch({ services: { documents: true } });
     ok(await accept());
   },
@@ -615,3 +617,200 @@ test('scan tickets and finalized production lines distinguish both actual-size p
       }
     }
   });
+
+const copyHoldMessage = 'The shop can no longer make this copy. Operations will review the order.';
+
+async function copyHandoff(t, { released = false, simulated = false } = {}) {
+  const context = await setup(t, store => {
+    if (simulated) {
+      for (const user of store.users) user.reviewData = true;
+    }
+    const listing = store.catalogItems.find(item => item.supplierServiceId === 'plans');
+    listing.printLayouts = ['actual_size_centered', 'actual_size_original_position', 'fit_to_paper'];
+    for (const fileId of ['paper_transfer', 'paper_difference', 'paper_refund']) {
+      store.files.push({ fileId, ownerId: 'client', purpose: fileId === 'paper_refund' ? 'refund_qr' : 'payment_proof',
+        state: 'ready', objectKey: 'private/' + fileId, originalFilename: 'proof.png',
+        declaredContentType: 'image/png', detectedContentType: 'image/png', size: 100, createdAt: at, references: [] });
+    }
+  });
+  const { api, db, patch } = context;
+  await patch({ scanners: [{ supplierServiceId: 'plans', enabled: true, maxScanWidthMm: 914,
+    scanFeesMinor: { a1: 1500, a0: 2500 } }] });
+  const booking = { originalSize: 'a1', printPaper: 'a1', location, sheets: 1, supplierId: 'supplier',
+    layout: 'actual_size_original_position', paperPreview: true,
+    payment: { method: 'qr_manual', reference: 'COPY-TRANSFER', proofFileId: 'paper_transfer' } };
+  if (released) {
+    await db.query("UPDATE design_preview_accounts SET enabled=false WHERE user_id='client'");
+    assert.equal(ok(await api('client', 'POST', '/scan-copy/orders', booking, trial), 404).error, 'not_found');
+  }
+  const booked = ok(await api('client', 'POST', '/scan-copy/orders', booking, released ? {} : trial), 201).order;
+  const path = '/orders/' + booked.id;
+  const confirm = () => api('ops', 'POST', path + '/payments/initial/confirm', { note: 'Verified' });
+  const receive = (role, dropOffCode) => api(role, 'POST', path + '/scan-copy/original-received', { dropOffCode });
+  const layoutLost = () => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE supplier_service_id=$2',
+    [['actual_size_centered', 'fit_to_paper'], 'plans']);
+  return { ...context, booked, path, confirm, receive, layoutLost };
+}
+
+async function checkCopyHold(context, trigger, extra = 0) {
+  const { booked, path, api, persisted } = context;
+  const snapshot = await persisted();
+  const [order] = snapshot.orders;
+  assert.equal(order.totalMinor, booked.totalMinor);
+  assert.equal(order.payments.initial.amountMinor, booked.totalMinor);
+  assert.equal(order.payments.initial.status, 'confirmed');
+  assert.equal(order.scanCopy.status, 'ops_review');
+  assert.equal(order.scanCopy.dropOffCode, null);
+  assert.equal(order.scanCopy.dropOffDeadlineAt, null);
+  assert.equal(order.scanCopy.noDropOff, null);
+  assert.ok(!order.scanCopy.originalReceivedAt);
+  assert.ok(!order.timeline.some(row => row.state === 'production'));
+  assert.equal(order.shopRecovery.status, 'refund_requested');
+  assert.equal(order.shopRecovery.holdReason, 'paper_unavailable');
+  assert.equal(snapshot.orderJobs[0].state, 'needs_qa');
+  assert.deepEqual(snapshot.refundRequests.map(row => [row.id, row.status, row.beforeProduction]),
+    [[order.shopRecovery.refundRequestId, 'requested', true]]);
+  assert.equal(snapshot.refundPayments.length, 0);
+  assert.deepEqual(snapshot.orderChangePayments.map(row => row.amountMinor), extra ? [extra] : []);
+  assert.deepEqual(snapshot.auditLog.filter(row => row.action === 'scan_copy.paper_unavailable').map(row => row.detail.trigger), [trigger]);
+  assert.deepEqual(snapshot.notifications.filter(row => row.type === 'scan_copy_paper_unavailable' &&
+    row.userId === 'client').map(row => row.body), [copyHoldMessage]);
+  assert.ok(!snapshot.notifications.some(row => ['scan_copy_original_received', 'scan_copy_correction_applied',
+    'shop_job_in_production'].includes(row.type)));
+  const client = ok(await api('client', 'GET', path)).order;
+  assert.equal(client.scanCopy.dropOffCode, null);
+  assert.ok(!client.scanCopy.steps.some(step => step.status === 'current'));
+  assert.ok(!ok(await api('supplier', 'GET', '/jobs')).jobs.some(job => job.id === order.id || job.orderId === order.id));
+  const retry = ok(await context.confirm(), 409);
+  assert.equal(retry.error, 'shop_recovery_pending');
+  assert.equal(retry.message, 'Resolve the shop replacement or refund before continuing.');
+  const refund = '/refund-requests/' + order.shopRecovery.refundRequestId;
+  const denied = ok(await api('ops', 'POST', refund + '/reject', { expectedVersion: 1, reason: 'Attempt to close' }), 409);
+  assert.equal(denied.error, 'shop_recovery_full_refund_required');
+  assert.equal(denied.message, 'This shop failure requires a full refund.');
+  ok(await api('client', 'PATCH', refund + '/destination', { expectedVersion: 1, qrFileId: 'paper_refund',
+    provider: 'other', accountName: 'Test client', ownershipConfirmed: true }));
+  ok(await api('ops', 'POST', refund + '/review', { expectedVersion: 2, destinationVerified: true, reason: 'Checked destination' }));
+  const settlement = ok(await api('ops', 'POST', refund + '/settle', { expectedVersion: 3, workStopped: true,
+    shopAgreement: 'No work started', deliveryEvidence: 'No delivery', shopEntitlementMinor: 0, riderEntitlementMinor: 0,
+    totalMinor: booked.totalMinor + extra, reason: 'Return the verified collection' })).refund.settlement;
+  assert.equal(settlement.totalMinor, booked.totalMinor + extra);
+  const settled = await persisted();
+  assert.equal(settled.refundRequests.length, 1);
+  assert.equal(settled.orders[0].scanCopy.status, 'cancelled');
+  assert.equal(settled.orderJobs[0].state, 'cancelled');
+  assert.equal(settled.orders[0].totalMinor, booked.totalMinor);
+  assert.ok(!settled.notifications.some(row => row.userId === 'supplier' && row.type === 'order_change_applied'));
+}
+
+for (const loss of ['service', 'layout']) {
+  test('copy payment verifies once without releasing work after loss of ' + loss, { skip }, async t => {
+    const context = await copyHandoff(t);
+    if (loss === 'service') await context.patch({ services: { plans: false } });
+    else await context.layoutLost();
+    await context.db.query('UPDATE design_preview_accounts SET enabled=false');
+    const confirmed = ok(await context.confirm()).order;
+    assert.equal(confirmed.scanCopy.dropOffCode, null);
+    assert.equal(confirmed.scanCopy.status, 'ops_review');
+    const snapshot = await context.persisted();
+    assert.ok(!snapshot.notifications.some(row => ['scan_copy_paid_dropoff', 'scan_copy_awaiting_dropoff',
+      'ops_scan_copy_awaiting_dropoff', 'shop_job_may_start'].includes(row.type)));
+    assert.ok(!snapshot.auditLog.some(row => row.action === 'scan_copy.paid_dropoff_issued'));
+    await checkCopyHold(context, 'initial_payment');
+  });
+}
+
+for (const role of ['supplier', 'ops']) {
+  test('copy receipt by ' + role + ' rechecks layout and revokes a stale code without taking custody', { skip }, async t => {
+    const context = await copyHandoff(t);
+    const { dropOffCode } = ok(await context.confirm()).order.scanCopy;
+    assert.match(dropOffCode, /^\d{4}$/);
+    await context.layoutLost();
+    const wrong = ok(await context.receive('supplier', dropOffCode === '0000' ? '1111' : '0000'), 409);
+    assert.equal(wrong.error, 'scan_copy_dropoff_code_mismatch');
+    assert.equal(wrong.message, 'The 4-digit drop-off code does not match.');
+    assert.equal((await context.persisted()).refundRequests.length, 0);
+    const blocked = ok(await context.receive(role, role === 'ops' ? undefined : dropOffCode), 409);
+    assert.equal(blocked.error, 'paper_unavailable');
+    assert.equal(blocked.message, copyHoldMessage);
+    await checkCopyHold(context, 'original_received');
+  });
+}
+
+test('a verified copy correction uses the corrected width and refunds the difference once', { skip }, async t => {
+  const context = await copyHandoff(t);
+  const { api, path, patch, confirm } = context;
+  const { dropOffCode } = ok(await confirm()).order.scanCopy;
+  const correction = ok(await api('supplier', 'POST', path + '/scan-copy/correction',
+    { dropOffCode, originalSize: 'a0', sheets: 2, reason: 'Wider originals' }), 201).correction;
+  const change = ok(await api('client', 'POST', path + '/scan-copy/correction/respond',
+    { correctionId: correction.id, expectedVersion: correction.version, decision: 'approve' }));
+  const payPath = path + '/change-requests/' + change.changeRequestId + '/payment';
+  const payment = ok(await api('client', 'POST', payPath, { expectedVersion: 1, proofFileId: 'paper_difference',
+    reference: 'COPY-DIFFERENCE' })).changeRequest;
+  await patch({ scanners: [{ supplierServiceId: 'plans', maxScanWidthMm: 610 }] });
+  const verify = () => api('ops', 'POST', payPath + '/confirm', { expectedVersion: payment.version,
+    amountMinor: change.differenceMinor, reason: 'Checked transfer' }, { key: 'verify-copy-difference' });
+  const verified = ok(await verify());
+  assert.equal(verified.changeRequest.status, 'applied');
+  assert.deepEqual(ok(await verify()), verified);
+  await checkCopyHold(context, 'correction_payment', change.differenceMinor);
+});
+
+test('released copy orders ignore forged preview terms and retain their existing paid handoff', { skip }, async t => {
+  const context = await copyHandoff(t, { released: true });
+  await context.patch({ services: { plans: false, scanCopy: false } });
+  await context.layoutLost();
+  const paid = ok(await context.confirm()).order;
+  assert.equal(paid.scanCopy.status, 'awaiting_dropoff');
+  const received = ok(await context.receive('supplier', paid.scanCopy.dropOffCode)).order;
+  assert.equal(received.state, 'production');
+  const store = await context.persisted();
+  assert.ok(!store.orders[0].scanCopy.paperPreview);
+  assert.equal(store.refundRequests.length, 0);
+});
+
+test('a simulated preview copy with no scanner does not enter the real refund ledger', { skip }, async t => {
+  const context = await copyHandoff(t, { simulated: true });
+  await context.patch({ services: { scanCopy: false } });
+  ok(await context.confirm());
+  const saved = await context.persisted();
+  assert.equal(saved.orders[0].state, 'cancelled');
+  assert.equal(saved.orders[0].shopFailureRefund.simulated, true);
+  assert.ok(!saved.notifications.some(row => row.type === 'scan_copy_paper_unavailable'));
+  assert.equal(saved.orders[0].scanCopy.dropOffCode, null);
+  assert.equal(saved.refundRequests.length, 0);
+  assert.equal(saved.refundPayments.length, 0);
+});
+
+for (const started of [false, true]) {
+  test('copy approval cannot start incompatible work or erase custody, started=' + started, { skip }, async t => {
+    const context = await copyHandoff(t);
+    const { api, path, confirm, receive, layoutLost, persisted } = context;
+    const { dropOffCode } = ok(await confirm()).order.scanCopy;
+    if (started) ok(await receive('supplier', dropOffCode));
+    const correction = ok(await api('supplier', 'POST', path + '/scan-copy/correction',
+      { dropOffCode, sheets: 2, reason: 'Extra page' }), 201).correction;
+    await layoutLost();
+    const response = ok(await api('client', 'POST', path + '/scan-copy/correction/respond',
+      { correctionId: correction.id, expectedVersion: correction.version, decision: 'approve' }), 409);
+    assert.equal(response.error, 'paper_unavailable');
+    assert.equal(response.message, copyHoldMessage);
+    const saved = await persisted();
+    const [order] = saved.orders;
+    assert.equal(order.scanCopy.pendingCorrection, null);
+    assert.equal(order.scanCopy.corrections.at(-1).status, 'unavailable');
+    assert.equal(order.scanCopy.sheets, 1);
+    assert.equal(saved.orderChanges.length, 0);
+    assert.equal(saved.orderChangePayments.length, 0);
+    if (!started) return checkCopyHold(context, 'correction_approval');
+    assert.equal(order.state, 'production');
+    assert.ok(order.scanCopy.originalReceivedAt);
+    assert.equal(order.scanCopy.status, 'ops_review');
+    assert.equal(order.shopRecovery.status, 'ops_review');
+    assert.equal(saved.refundRequests.length, 0);
+    assert.deepEqual(saved.notifications.filter(row => row.userId === 'supplier' &&
+      row.type === 'scan_copy_paper_unavailable').map(row => row.body),
+      ['Stop printing and keep the original safe. Contact Operations.']);
+  });
+}

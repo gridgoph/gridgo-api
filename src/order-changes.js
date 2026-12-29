@@ -36,7 +36,7 @@ function event(store, order, row, kind, user, at, id, audit, reason) {
   audit(store, { actor: user, action: `order.change_${kind}`, entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { changeId: row.id, version: row.version, status: row.status, terms: publicChange(store, row, 'ops_admin') }, reason });
   const recipients = [{ userId: order.clientId, role: 'client' },
-    ...(!row.data.expressReplacement ? [{ userId: row.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
+    ...(!row.data.expressReplacement && supplierArtworkReleased(order) ? [{ userId: row.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
   for (const { userId, role } of recipients) store.notifications.push({ id: id('ntf'), userId, appRole: role, orderId: order.id,
     type: `order_change_${row.status === 'applied' ? 'applied' : kind}`, title: 'Order change request',
     body: 'An order change request was updated. Open the order to review its terms and status.', read: false, at });

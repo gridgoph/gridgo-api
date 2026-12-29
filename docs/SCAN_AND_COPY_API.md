@@ -125,12 +125,14 @@ removing enrollment leaves these checks in place for stored preview jobs.
 If support is lost, confirmation still records the verified amount once.
 Before production the order enters shop failure recovery with
 `scanCopy.status: "ops_review"` and `shopRecovery.holdReason: "paper_unavailable"`.
-The drop-off code and deadline are cleared. No shop job is released, no
-no-show timer runs and no production instruction is sent. A real collection
+The server clears the drop-off code and deadline, stops the no-show
+timer and withholds the job and production instructions. A real collection
 enters the existing full refund process, including any verified correction
 difference. Operations must still reconcile and record the refund. Test
 orders stay simulated. A shop or Operations handoff that detects the loss
 returns 409 `paper_unavailable` after recording the hold. Invalid code
-attempts do not trigger recovery. A pending change to work already in
+attempts do not trigger recovery. A correction that cannot be approved
+when the booked job has also lost support is archived as `unavailable`.
+A pending change to work already in
 production requires Operations review and preserves recorded custody.
 Orders without stored preview terms keep the existing handoff rules.

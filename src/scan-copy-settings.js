@@ -59,7 +59,7 @@ export function scanCopyStepsFor(order) {
   const returned = Boolean(sc.originalReturnedAt);
   const cancelled = order.state === 'cancelled';
 
-  const statusOf = (done, active) => (done ? 'done' : cancelled ? 'cancelled' : active ? 'current' : 'pending');
+  const statusOf = (done, active) => (done ? 'done' : cancelled ? 'cancelled' : active && sc.status !== 'ops_review' ? 'current' : 'pending');
   return [
     { key: 'paid', label: 'Paid', status: statusOf(paid, !paid) },
     { key: 'drop_off', label: 'Drop off your original', status: statusOf(droppedOff, paid && !droppedOff) },

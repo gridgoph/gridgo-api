@@ -1,7 +1,8 @@
 import { paperTrial, paperHidden, scannerWidthsMm } from './paper-eligibility.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
 import { isActualSizeLayout, isPrintLayout } from './print-layout.js';
-import { scanPaperQuote } from './paper-express.js';
+import { canPrintPaperOrder, scanPaperQuote } from './paper-express.js';
+import { requestShopFailureRefund } from './shop-failure-refund.js';
 /**
  * Scan and Copy (paper-original print orders, tracker item 66.0).
  *
@@ -600,13 +601,68 @@ function notifyScanCopy(store, order, { clientType, clientTitle, clientBody, sho
   queueOrderInvalidate(store, order, ['orders', 'jobs', 'notifications']);
 }
 
+// Always use the server's stored facts at a handoff, even after withdrawal
+// from the trial. A correction changes only the proposed original.
+function canStartCopy(store, order, at, correction) {
+  if (!order.scanCopy.paperPreview) return true;
+  const terms = correction ? { ...order, scanCopy: { ...order.scanCopy,
+    originalSize: correction.toSize, customWidthMm: correction.toCustomWidthMm,
+  } } : order;
+  return canPrintPaperOrder(store, terms, order.supplierId, at, { bookedCopy: true });
+}
+
+const paperHoldMessage = 'The shop can no longer make this copy. Operations will review the order.';
+
+// A verified receipt must survive a capability change. Use the established
+// hold and refund records, never a second charge or a missed-drop-off fee.
+function holdUnavailableCopy(store, order, { at, id, actor, audit, trigger }) {
+  const sc = order.scanCopy;
+  const started = productionStarted(order);
+  sc.status = 'ops_review';
+  sc.dropOffCode = null;
+  sc.dropOffDeadlineAt = null;
+  sc.noDropOff = null;
+  order.updatedAt = at;
+  const event = { id: id('shop_event'), supplierId: order.supplierId, kind: 'gridgo', fault: 'gridgo',
+    stage: order.state, reason: paperHoldMessage, reasonCode: 'paper_unavailable', at,
+    actorId: actor ? actorUserId(actor) : null };
+  (order.shopFailureEvents ||= []).push(event);
+  order.shopRecovery = { id: event.id, kind: event.kind, fault: event.fault, stage: order.state,
+    originalSupplierId: order.supplierId, createdAt: at, status: 'ops_review',
+    holdReason: event.reasonCode, proposal: null };
+  (order.timeline ||= []).push({ at, state: order.state, by: 'system', note: paperHoldMessage });
+  if (!started) {
+    for (const job of store.orderJobs || []) {
+      if (job.orderId === order.id) Object.assign(job, { state: 'needs_qa', updatedAt: at });
+    }
+    requestShopFailureRefund(store, order, { at, id, actor, kind: event.reasonCode });
+    if (order.state === 'cancelled') sc.status = 'cancelled';
+  }
+  audit?.(store, { actor, action: 'scan_copy.paper_unavailable', entityType: 'order', entityId: order.id,
+    orderId: order.id, detail: { trigger, recoveryId: event.id, originalSize: sc.originalSize,
+      printPaper: sc.printPaper, refundRequestId: order.shopRecovery.refundRequestId ?? null } });
+  // Simulated cancellation already has a final notice from the refund path.
+  if (order.state !== 'cancelled') notifyScanCopy(store, order, {
+    clientType: 'scan_copy_paper_unavailable', clientTitle: 'Paper copy on hold', clientBody: paperHoldMessage,
+    opsType: 'ops_scan_copy_paper_unavailable', opsTitle: 'Review unavailable paper copy',
+    ...(started ? { shopType: 'scan_copy_paper_unavailable', shopTitle: 'Pause this copy',
+      shopBody: 'Stop printing and keep the original safe. Contact Operations.' } : {}),
+  }, { at, id });
+  return { status: 409, body: { error: 'paper_unavailable', message: paperHoldMessage }, mutated: true };
+}
+
 /** Called when initial payment is confirmed on a scan_copy order. */
 export function onScanCopyPaymentConfirmed(store, order, { at, id, audit, actor }) {
   if (order?.orderType !== 'scan_copy' || !order.scanCopy) return false;
   const sc = order.scanCopy;
   if (sc.paidAt) return false;
-  sc.dropOffCode = generateDropOffCode(store, order.supplierId);
   sc.paidAt = at;
+  if (!canStartCopy(store, order, at)) {
+    order.state = 'payment_authorized';
+    holdUnavailableCopy(store, order, { at, id, actor, audit, trigger: 'initial_payment' });
+    return true;
+  }
+  sc.dropOffCode = generateDropOffCode(store, order.supplierId);
   const deadlineAt = new Date(Date.parse(at) + DROP_OFF_EXPIRY_DAYS * DAY_MS).toISOString();
   sc.dropOffDeadlineAt = deadlineAt;
   sc.noDropOff = { deadlineAt, reminder1SentAt: null, reminder2SentAt: null, autoCancelledAt: null, refundRequestId: null };
@@ -675,6 +731,7 @@ export function isScanCopyNoDropOffRefund(order, request) {
 export function markScanCopyScanDeleted(store, order, { at, id, actor = null, audit = null } = {}) {
   if (order?.orderType !== 'scan_copy' || !order.scanCopy) return false;
   const sc = order.scanCopy;
+  if (sc.status === 'ops_review' && order.state === 'cancelled') sc.status = 'cancelled';
   if (sc.scanDeletedAt) return false;
   sc.scanDeletedAt = at;
   sc.scanDeletionRequired = true;
@@ -796,6 +853,13 @@ function applyCorrectionValues(store, order, correction, { at, actor, id, audit,
   sc.corrections ||= [];
   sc.corrections.push(structuredClone(correction));
   sc.pendingCorrection = null;
+
+  // The separate change-payment ledger has already recorded the exact
+  // verified difference. Never throw it away or release incompatible work.
+  if (!canStartCopy(store, order, at)) {
+    holdUnavailableCopy(store, order, { at, id, actor, audit, trigger: 'correction_payment' });
+    return;
+  }
 
   // Update the snapshot line item description/quantity metadata without rewriting immutable committed order totals.
   const line = (store.orderLineItems || []).find((row) => row.orderId === order.id);
@@ -1803,6 +1867,9 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         const denied = verifyDropOffCodeAttempt(order, body.dropOffCode, at);
         if (denied) return denied;
       }
+      if (!canStartCopy(store, order, at)) {
+        return holdUnavailableCopy(store, order, { at, id, actor: user, audit, trigger: 'original_received' });
+      }
       const timing = computeReadyTimeAfterDropOff(store, order, body, at);
       sc.originalVerifiedAt ||= at;
       beginScanningAndPrinting(store, order, { at, actor: user, ...timing });
@@ -1909,6 +1976,7 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
         refundRequestId: null,
         refundStatus: null,
       };
+      if (!canStartCopy(store, order, at, correction)) fail(409, 'paper_unavailable');
       sc.pendingCorrection = correction;
       sc.status = 'correction_pending';
       order.updatedAt = at;
@@ -1955,6 +2023,15 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       if (body.expectedVersion != null && body.expectedVersion !== correction.version) fail(409, 'scan_copy_correction_stale');
       if (!['approve', 'decline'].includes(body.decision)) fail(400, 'invalid_decision', 'Choose approve or decline.');
 
+      if (body.decision === 'approve' && !canStartCopy(store, order, at, correction)) {
+        // A proposed original alone cannot cancel an otherwise viable order.
+        if (canStartCopy(store, order, at)) fail(409, 'paper_unavailable');
+        correction.status = 'unavailable';
+        correction.version += 1;
+        (sc.corrections ||= []).push(structuredClone(correction));
+        sc.pendingCorrection = null;
+        return holdUnavailableCopy(store, order, { at, id, actor: user, audit, trigger: 'correction_approval' });
+      }
       correction.answeredAt = at;
       correction.answeredBy = user.id;
 

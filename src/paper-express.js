@@ -102,6 +102,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
     return store.catalogItems.some((item) => {
       if (
         item.supplierId !== supplierId ||
+        (options?.bookedCopy && (item.supplierServiceId !== sc.supplierServiceId || item.id !== sc.catalogItemId)) ||
         catalogItemBlockers(store, item, { publicOnly: true, express: true, at }).length
       )
         return false;
