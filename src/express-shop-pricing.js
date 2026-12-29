@@ -1,6 +1,6 @@
 import {expressCatalogOptions,expressFail} from './express-orders.js';
 import {approvedCatalogView} from './catalog-review-state.js';
-import {publicCatalogItem} from './supplier-catalog.js';
+import {publicCatalogItem,selectedCatalogPrice} from './supplier-catalog.js';
 import {expressFlag,expressPricingOf,expressTableListing} from './add-products-express.js';
 import {priceExpressPages,resolveExpressPrintRequest,validateExpressPageSelection} from './express-print.js';
 
@@ -25,7 +25,7 @@ export function expressPreviewState(store,file,input,productType,{allowPendingOu
  if(analysis.status==='ready'&&!ready)expressFail(409,'express_preview_required');
  return {request,key,analysis,output,ready};
 }
-export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false,allowPendingOutput=false,allowUnseenStage2Failure=false,previewState=null}={}) {
+export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false,allowPendingOutput=false,allowUnseenStage2Failure=false,previewState=null,paperPreview=false}={}) {
  const {request,key,analysis,output,ready}=previewState ?? expressPreviewState(store,file,input,productType,{allowPendingOutput,allowUnseenStage2Failure});
  const print=request.express;
  const fallbackColour=productType==='plans'?print.ink:print.colourMode==='all_bw'?'bw':'colour';
@@ -33,12 +33,16 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
  const requiresColour=pages?.some(p=>p.printColour==='colour')??fallbackColour==='colour';
  const colour=productType==='plans'?print.colour:requiresColour?'colour':'bw';
  const choice={...input,productType,printVersion:2,colour};
- // A prepared document requires only its applied tiers, even on a sparse legacy matrix.
+ // Only the trial broadens applied-tier pricing to sparse legacy matrices.
+ const table=productType==='documents'&&expressTableListing(store.settings,item);
  const matrix=expressPricingOf(store.settings,item);
- const tiers=productType!=='documents'?null:ready
-  ? [...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]
-  : [colour==='bw'?'bw':'full'];
- const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers,ownPrice:productType==='documents'});
+ let tiers=null;
+ if(productType==='documents' && (paperPreview || (table&&ready))) {
+  tiers=ready
+   ? [...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]
+   : [colour==='bw'?'bw':'full'];
+ }
+ const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers,ownPrice:paperPreview&&productType==='documents'});
  let prices,rateMinor;
  if(unpriced){
   rateMinor=0;prices={bw:0,light:0,full:0};
@@ -50,16 +54,24 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
   rateMinor=standard.rateMinor;
   if(!prices){
    if(expressTableListing(store.settings,item))expressFail(409,'express_listing_configuration_required');
-   // The selected legacy option covers the file colour. Only a mixed
-   // document can also need a B&W rate from a fixed-colour sibling.
-   prices={bw:rateMinor,light:rateMinor,full:rateMinor};
-   if(colour==='colour'&&tiers.includes('bw'))prices.bw=legacyBwRate(store,item,choice,standard.paperStock,at);
+   if(paperPreview) {
+    prices={bw:rateMinor,light:rateMinor,full:rateMinor};
+    if(colour==='colour'&&tiers.includes('bw'))prices.bw=legacyBwRate(store,item,choice,standard.paperStock,at);
+   } else {
+    const rate=mode=>legacyOptionRate(store,item,{...choice,colour:mode},standard.paperStock,at,false);
+    const full=rate('colour');
+    prices={bw:rate('bw'),light:full,full};
+   }
   }
+  if(!paperPreview&&!table)rateMinor=prices[colour==='bw'?'bw':'full'];
   if(!Number.isSafeInteger(rateMinor)||rateMinor<=0)expressFail(409,'express_listing_configuration_required');
  }
  let pagePricing=null;
  if(ready&&productType==='documents') {
-  if(tiers.some(tier=>!Number.isSafeInteger(prices[tier])||(!unpriced&&prices[tier]<=0)))expressFail(409,'express_listing_configuration_required');
+  const missing=paperPreview
+   ? tiers.some(tier=>!Number.isSafeInteger(prices[tier])||(!unpriced&&prices[tier]<=0))
+   : pages.some(p=>!Number.isSafeInteger(prices[p.printColour==='bw'?'bw':p.strongColourBps<=print.lightMaxBps?'light':'full']));
+  if(missing)expressFail(409,'express_listing_configuration_required');
   pagePricing=priceExpressPages(pages,{...print,copies:input.copies},prices,print.lightMaxBps);
   if(pagePricing.pages.some((p,i)=>p.printColour!==pages[i].printColour))expressFail(409,'express_preview_required');
  }
@@ -71,17 +83,23 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
 }
 
 export function legacyBwRate(store,item,choice,paperStock,at) {
- const view=approvedCatalogView(store);
+ return legacyOptionRate(store,item,{...choice,paperStock,colour:'bw'},paperStock,at,true);
+}
+
+function legacyOptionRate(store,item,choice,paperStock,at,previewBw) {
+ const view=previewBw?approvedCatalogView(store):store;
  const siblings=view.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&
   row.supplierServiceId===item.supplierServiceId&&row.subcategoryCode==='document_printing'&&
   expressFlag(view.settings,row)&&!expressTableListing(view.settings,row));
  for(const candidate of [item,...siblings]) {
   if(!candidate.printLayouts?.includes(choice.layout))continue;
   try{
-   if(candidate.id!==item.id&&candidate.expressPricing&&!candidate.expressPricing[choice.paper]?.bw)continue;
+   if(previewBw&&candidate.id!==item.id&&candidate.expressPricing&&!candidate.expressPricing[choice.paper]?.bw)continue;
    if(!publicCatalogItem(view,candidate,{at,express:true}))continue;
-   const options=expressCatalogOptions(view,candidate,{...choice,paperStock,colour:'bw'},{ownPrice:true,tiers:['bw']});
-   if(options.paperStock===paperStock)return options.rateMinor;
+   const options=expressCatalogOptions(view,candidate,choice,previewBw?{ownPrice:true,tiers:['bw']}:{});
+   if(options.paperStock!==paperStock)continue;
+   // Released orders borrow the catalogue option, even on a sibling with a matrix.
+   return previewBw?options.rateMinor:selectedCatalogPrice(view,candidate,options.optionIds).effectiveUnitPriceMinor;
   }catch(error){if(!error.status)throw error;}
  }
  return null;

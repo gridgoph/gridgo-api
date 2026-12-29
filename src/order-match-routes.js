@@ -3227,7 +3227,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    };
    const selections=new Map();
    const select=item=>v2
-     ? expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
+     ? expressV2Selection(store,item,input,productType,source,at,{paperPreview:trial,unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
      : expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst||trial,unpriced:Boolean(askPriceShop),paperPreview:trial});
    const prices=i=>{
      try{

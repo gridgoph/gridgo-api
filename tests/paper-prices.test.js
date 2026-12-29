@@ -612,3 +612,30 @@ test('a light-only legacy matrix covers prepared light pages but not full or unm
   item.expressPricing.a4.full = 1200;
   assert.equal(map(document).shops[0].quote.printingMinor, 3600);
 });
+
+test('released prepared mixed files retain the sibling option price even with a higher approved matrix', () => {
+  for (const trial of [false, true]) {
+    const { store, map, draft, send } = setup(trial);
+    const { sibling } = splitLegacyColours(store);
+    sibling.expressPricing = { a4: { bw: 800 } };
+    const file = { ...document, paperPreview: !trial };
+    const expected = trial ? 2800 : 2500;
+    assert.equal(map(file).shops[0].quote.printingMinor, expected);
+    const preview = draft(file);
+    assert.equal(preview.quote.printingMinor, expected);
+    const print = store.cartLines.at(-1).expressPrint;
+    assert.deepEqual(print.pagePricing.pages.map(p => p.priceMinor), [trial ? 800 : 500, 1000, 1000]);
+    send(preview);
+    assert.equal(store.orders.at(-1).supplierSubtotalMinor, expected);
+  }
+});
+
+test('a released host request keeps legacy prepared pricing even when the acting member is in preview', () => {
+  const { store } = setup();
+  const { sibling } = splitLegacyColours(store);
+  sibling.expressPricing = { a4: { bw: 800 } };
+  const body = { ...request(document), [PAPER_PREVIEW]: false, supplierId: 'supplier' };
+  const draft = createExpressDraft(store, actors.client, body, id, at).body;
+  assert.equal(draft.quote.printingMinor, 2500);
+  assert.equal(store.cartLines[0].expressPrint.paperPreview, undefined);
+});
