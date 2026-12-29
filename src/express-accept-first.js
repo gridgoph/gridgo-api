@@ -122,6 +122,7 @@ export function draftBody(order) {
     ...(order.fulfillmentMode === 'delivery' ? { dropoff: { lat: order.dropoff.lat, lng: order.dropoff.lng, label: order.dropoff.label } } : {}),
     productType: r.productType ?? e.product?.type ?? e.printSettings[0]?.productType, sort: r.sort, shopsOnly: r.shopsOnly === true, verifiedOnly: r.verifiedOnly === true,
     files: expressProductionPrints(order).map(print => ({ fileId: print.sourceFileId || print.fileId, copies: print.copies, colour: print.colour, paper: print.paper, sides: print.sides,
+      ...(e.paperPreview && print.paperStock ? { paperStock: print.paperStock } : {}),
       // The shop receives a prepared PDF; re-price from its private original so
       // selected pages and layout are applied exactly once at every attempt.
       ...(print.printVersion === 2 ? { printVersion:2, previewKey:print.analysisKey, [EXPRESS_ACCEPTED_ORIGINAL]:print.renderStatus==='fallback', colourMode:print.colourMode, colourPages:print.colourPages,

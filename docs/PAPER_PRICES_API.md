@@ -136,6 +136,11 @@ Scan and copy uses the approved output rate from the same option selection
 that qualified it, including size and colour modifiers on a legacy document
 listing with no matrix. The scan fee remains separate from the print charge.
 
+On trial legacy Documents drafts without a matrix the selected shop option
+sets the rate, including for pay-at-checkout and group drafts. Knock and
+rerouting keep a selected paper stock. An option with another stock or
+without a stock cannot replace it.
+
 Prepared documents use only their applied tiers on every approved matrix.
 A Light-only file needs no Full rate. Unmeasured colour still requires Full.
 A legacy colour listing borrowing B&W from a compatible sibling uses the

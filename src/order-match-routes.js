@@ -3203,14 +3203,20 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    const previewState=v2?(previewStates?.get(input)??expressPreviewState(store,source,input,productType,{allowPendingOutput,allowUnseenStage2Failure})):null;
    const trial = paperTrial(store,body);
    if (trial && paperRestriction(store,shop.supplierId,{...input,productType})) paperUnavailable();
-   const supports = (item,selection) => !trial || !paperEligibility(store,item,selection.print || {
-     productType, paper:input.paper, sides:input.sides, colour:input.colour, layout:input.layout,
-   },{legacyRateMinor:selection.rateMinor,
-     legacyBwRateMinor:selection.print?.pagePricing?.pages.find(page=>page.tier==='bw')?.priceMinor});
+   const supports = (item,selection) => {
+     if (!trial) return true;
+     if (input.paperStock && !selection.paperStock) return false;
+     return !paperEligibility(store,item,selection.print || {
+       productType, paper:input.paper, sides:input.sides, colour:input.colour, layout:input.layout,
+     },{
+       legacyRateMinor:selection.rateMinor,
+       legacyBwRateMinor:selection.print?.pagePricing?.pages.find(page=>page.tier==='bw')?.priceMinor,
+     });
+   };
    const selections=new Map();
    const select=item=>v2
      ? expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
-     : expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop),paperPreview:trial});
+     : expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst||trial,unpriced:Boolean(askPriceShop),paperPreview:trial});
    const prices=i=>{
      try{
        const res=select(i);
