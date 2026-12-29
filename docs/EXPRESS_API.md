@@ -3393,3 +3393,7 @@ Migrations `1796286000000_express_file_replacement`,
 An application rollback leaves them applied. Any corrective migration must
 preserve signed collections, system-opened refund records, file references,
 and audit history.
+
+## Paper and prices preview
+
+Enrolled clients can opt into the [Paper and prices checks](PAPER_PRICES_API.md) for discovery through checkout. The server stores the choice on the Express order and uses it again on reroutes, replacements, Knock and acceptance. Released requests keep the existing selection and Ask price rules.

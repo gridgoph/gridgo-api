@@ -137,3 +137,14 @@ Uploads spool to `$PWD/.tmp/uploads`; the image must keep it writable by uid 100
 - Public issue reports from the landing `/report` page live in `issue_reports` / `issue_report_screenshots` (`src/issue-reports.js`, contract `docs/ISSUE_REPORTS_API.md`). Filing is public; reading and marking use the Clerk support desk gate (`/issue-reports`) or an Operations / Super Admin Clerk session (`/ops/issue-reports`, the dashboard); firstmate uses `/firstmate/issue-reports` with the `FIRSTMATE_TRACKER_TOKEN` bearer to mark reports `tracked` with a `trackerIssueUrl` (it files the GitHub issue itself).
 - Do not add JSON persistence, a JSON importer, local auth fallback, seeded users, or file blobs in PostgreSQL.
 - For local live-data experiments, use an isolated database and free high API port. Never target another lane or use broad process-kill commands.
+
+## Paper and prices preview
+
+[Contract](docs/PAPER_PRICES_API.md). The sparse editor in
+`src/paper-prices.js` delegates table edits to Add products. Capability
+switches and width live separately from rates. For a new matching path, call
+`paperRestriction` before pricing and `paperEligibility` on each approved
+listing and prepared print. `paperMarketOptIn` is a guard for a future resolver.
+No resolver runs here. `src/paper-express.js` adapts directory, scanner and
+order checks. Only an authenticated preview request can set the in-memory
+symbol. Later order actions derive the decision from stored server terms.

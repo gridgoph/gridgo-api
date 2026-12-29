@@ -91,3 +91,7 @@ Client projections receive fee-inclusive totals (`clientItemSubtotalMinor`, `tot
 6. **Automated lifecycle sweeps**:
    - **No drop-off (3 days from `paidAt`)**: reminders on day 1 and day 2; day 3 auto-cancels the order and opens a non-rejectable, full-collection pre-production refund request (`shopEntitlementMinor = 0`, `riderEntitlementMinor = 0`).
    - **Unclaimed originals (30 days from `readyAt`)**: client reminders on day 7 and day 21; day 30 notifies client, shop, and Operations without forfeiting the order.
+
+## Paper and prices preview
+
+The [Paper and prices preview](PAPER_PRICES_API.md) shares service-line scanner rows with these routes. The preview adds A2, A0, 30x40 and 36x42 originals and checks the requested output against approved rates and equipment. Older scanner editors preserve the extra fees.

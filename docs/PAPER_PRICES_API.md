@@ -84,10 +84,12 @@ Example combining several independent changes:
   and save the answer. No width is guessed from existing prices.
 - Rates are positive integer PHP centavos. Display exact existing values, even
   fractional pesos. Never round-trip unchanged prices through whole pesos.
+  New print rates follow the catalog whole-peso rule (multiples of 100).
+  Scan fees can include centavos.
   Colour has two independent rates, light and full. To explicitly set both,
   send both. A null leaf clears that rate. Add products boxes stay paired
   (A2/20x30, A1/24x36, A0/36x42). Send either member or identical edits.
-  Keep at least one filled box on a table. Use size switches to pause sizes.
+  Keep at least one rate on a listing. Use size switches to pause sizes.
   Price edits use the existing listing and review path. Pending edits never
   replace approved rates before approval. Holds and listing switches still apply.
 - Scanner presets are A3 (297 mm), 24 in (610), 36 in (914). Fees per original
@@ -120,3 +122,20 @@ A newly incompatible offer can fail with 409 `paper_unavailable` or the
 existing route's unavailable error. The server records the trial on the
 order, independent of later headers or enrollment. Existing nontrial orders
 and accepted terms are unchanged. There is no market price fallback in R12.
+
+Use the header consistently on directory, quotes, drafts, cart or group
+checkout, Knock, signed-in sign lookups and Express jobs in the order flows.
+A checkout or Knock cannot switch modes on an existing draft. File replacement,
+rerouting and shop responses follow the stored order flag. A disabled switch
+or withdrawn enrollment prevents new preview requests. A preview service edit
+invalidates open maps for enrolled clients in the same review audience.
+
+On preview Scan and copy searches and sends, include `trueScale: false` for
+a fitted plan. Plan copies otherwise default to true scale. The original and
+output can differ. For an `other` original send `customWidthMm`. Scan and copy
+uses its existing upfront payment and drop-off process. Order corrections
+use the frozen preview scanner width, fees and fee minimum.
+
+The nullable `supplier_profiles.paper_preferences` column requires migration
+`1798570200000`. Only choices and their revision are stored there. Existing
+orders, profiles and price rows require no backfill.
