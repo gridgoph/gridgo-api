@@ -148,3 +148,10 @@ listing and prepared print. `paperMarketOptIn` is a guard for a future resolver.
 No resolver runs here. `src/paper-express.js` adapts directory, scanner and
 order checks. Only an authenticated preview request can set the in-memory
 symbol. Later order actions derive the decision from stored server terms.
+
+Check legacy option prices separately on each first paper row, including
+on partial matrices. Review must compare pending conversions against the
+current fallback terms before replacing an approved snapshot. A confirmed
+top-up is a collection even when the shop can no longer print the job.
+Recheck stored terms before dispatch and use the existing refund or
+Operations hold. Scan tickets preserve placement as well as scale.

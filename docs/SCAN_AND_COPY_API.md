@@ -105,3 +105,9 @@ For documents with no Express matrix, the print unit price includes the
 selected catalogue option modifiers. A zero scan fee is valid when the
 minimum is zero. Removing a fee makes that original unavailable. These
 checks leave the frozen print price and scan fees of existing orders intact.
+
+A preview Plans order with a chosen layout returns that exact value in
+`scanCopy.layout` and the line's `structuredSpecSnapshot.layout`, alongside
+`trueScale`. Keep `actual_size_centered`, `actual_size_original_position`
+and `fit_to_paper` distinct when printing. A scale-only choice and earlier
+orders have no inferred placement.

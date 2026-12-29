@@ -115,6 +115,18 @@ Example combining several independent changes:
   released output rate. A single matrix would change an untouched price.
   Use the original catalogue editor in that case. Existing matrices keep
   sparse edits. An unchanged rate alone does not create a matrix or open review.
+  For a partially priced listing, a first row for one paper retires option
+  pricing for that paper alone. The editor returns optional `conversionPrices`
+  for representable fallback rates, separate from stored `expressPricing`.
+  Only the edited paper converts on a partial matrix. A missing row in
+  `readOnlySizes` with reason `legacy_option_price_conflict` cannot convert
+  safely. A whole listing with this conflict returns `readOnlyReason`.
+  Unsafe writes return 409 `paper_listing_read_only` with `reason` and, for
+  a single row, `paper`. Clearing an existing legacy B&W or Full rate or
+  the last tier for a size can revive other prices or disable prepared files
+  (`legacy_fallback_change`). Pause that size instead. Operations must return
+  a pending conversion for revision if fallback terms change before approval
+  (`legacy_conversion_changed`). Approved prices stay in force.
 - Scanner presets are A3 (297 mm), 24 in (610), 36 in (914). Fees per original
   sheet use a4, a3, a2, a1, a0, 20x30, 24x36, 30x40, 36x42 or other. Null
   removes a fee. Narrowing the scanner preserves wider fees but excludes them
@@ -150,6 +162,11 @@ replacement can be sent or a difference charged, check the proposed file
 and all other effective files, including previously accepted replacements.
 A blocked file anywhere in that set triggers the same unpriced recovery.
 The replaced file itself no longer needs to qualify.
+Repeat this check on top-up confirmation using the stored order terms.
+An incompatible job enters replacement refund recovery without a shop
+invitation. Keep the verified collection in the refund calculation once.
+For a paid shop move that loses eligibility, hold for Operations review
+with the full refund choice available. Do not start an acceptance clock.
 Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
@@ -219,7 +236,8 @@ invalidates open maps for enrolled clients in the same review audience.
 On preview Scan and copy searches and sends, include `trueScale: false` for
 a fitted plan. Plan copies otherwise default to true scale. Where the
 listing declares layouts, fitted copies require `fit_to_paper` and true-scale
-copies require an actual-size layout. Conflicting choices are invalid. The original and
+copies require an actual-size layout. The order ticket and structured line
+snapshot keep the exact requested layout alongside `trueScale`. Conflicting choices are invalid. The original and
 output can differ. For an `other` original send `customWidthMm`. Scan and copy
 uses its existing upfront payment and drop-off process. Order corrections
 use the frozen preview scanner width, fees and fee minimum.

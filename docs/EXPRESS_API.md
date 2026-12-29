@@ -3406,3 +3406,10 @@ For preview requests using the older Plans file shape (paper, colour and
 sides only), the server matches whiteprint and charges the approved matrix
 rate for that exact size and ink. It never substitutes the listing base or
 a paired size. The file still follows the original-file production path.
+
+When Operations verifies a preview replacement difference, the server
+records the verified amount and checks all effective files again before
+inviting the shop. If any file no longer qualifies, the replacement
+ends with `no_shop_price` and enters `replacement_refund_pending`. The
+refund covers the verified difference too. Replaying the confirmation
+cannot collect it twice. The normal reconciliation and reroute rules apply.
