@@ -192,6 +192,21 @@ export function legacyPaperListing(store, type) {
   return item;
 }
 
+export function splitLegacyColours(store) {
+  const item = legacyPaperListing(store, 'documents');
+  const bw = store.catalogOptions.find((row) => row.label === 'B&W');
+  const sibling = { ...item, id: id('sci'), basePriceMinor: 500, templateData: { expressAskPrice: true } };
+  const group = {
+    ...store.catalogOptionGroups.find((row) => row.id === bw.optionGroupId),
+    id: id('cog'),
+    catalogItemId: sibling.id,
+  };
+  store.catalogItems.push(sibling);
+  store.catalogOptionGroups.push(group);
+  bw.optionGroupId = group.id;
+  return { item, sibling };
+}
+
 export const legacyPlanRequest = {
   ...request(plan),
   supplierId: 'supplier',

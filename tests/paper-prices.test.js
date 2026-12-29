@@ -10,6 +10,7 @@ import {
   request,
   location,
   legacyPaperListing,
+  splitLegacyColours,
   legacyPlanRequest,
 } from './fixtures/paper-prices.js';
 import { paperPrices, updatePaperPrices } from '../src/paper-prices.js';
@@ -513,21 +514,6 @@ test('legacy preview Plans never substitute an inch size, a different ink or the
   store.catalogOptions.find((row) => row.label === 'A1').label = '24x36';
   hidden(quote(), 'price_missing');
 });
-
-function splitLegacyColours(store) {
-  const item = legacyPaperListing(store, 'documents');
-  const bw = store.catalogOptions.find((row) => row.label === 'B&W');
-  const sibling = { ...item, id: id('sci'), basePriceMinor: 500, templateData: { expressAskPrice: true } };
-  const group = {
-    ...store.catalogOptionGroups.find((row) => row.id === bw.optionGroupId),
-    id: id('cog'),
-    catalogItemId: sibling.id,
-  };
-  store.catalogItems.push(sibling);
-  store.catalogOptionGroups.push(group);
-  bw.optionGroupId = group.id;
-  return { item, sibling };
-}
 
 test('mixed legacy pages borrow only the approved B&W tier, including after a first sibling edit', () => {
   const { store, map, patch, draft } = setup();

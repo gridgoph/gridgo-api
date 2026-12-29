@@ -12,6 +12,7 @@ import {
   document,
   location,
   legacyPaperListing,
+  splitLegacyColours,
   legacyPlanRequest,
 } from './fixtures/paper-prices.js';
 
@@ -362,4 +363,22 @@ test('the pending preview map counts a B&W-only printer once and only hides it o
   const disabled = await map();
   assert.deepEqual(disabled.shops, []);
   assert.deepEqual(disabled.paperHidden, [{ reason: 'service_off', count: 1 }]);
+});
+
+test('only the trusted preview header changes the stored mixed-file sibling price for an enrolled buyer', { skip }, async t => {
+  const { api, persisted } = await setup(t, store => {
+    const { sibling } = splitLegacyColours(store);
+    sibling.name = 'Black and white documents';
+    sibling.expressPricing = { a4: { bw: 800 } };
+  });
+  for (const [options, bwMinor] of [[{}, 500], [trial, 800]]) {
+    const body = { ...request(document), paperPreview: true };
+    const map = ok(await api('client', 'POST', '/express/shops', body, options));
+    assert.equal(map.shops[0].quote.printingMinor, bwMinor + 2000);
+    const draft = ok(await api('client', 'POST', '/express/drafts', { ...body, supplierId: 'supplier' }, options), 201);
+    assert.equal(draft.quote.printingMinor, bwMinor + 2000);
+    const print = (await persisted()).cartLines.find(line => line.cartId === draft.cartId).expressPrint;
+    assert.equal(print.paperPreview === true, options === trial);
+    assert.deepEqual(print.pagePricing.pages.map(page => page.priceMinor), [bwMinor, 1000, 1000]);
+  }
 });
