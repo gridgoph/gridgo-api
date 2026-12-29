@@ -659,3 +659,21 @@ test('dated documents retain each applied tier and require every file on reassig
   assert.equal(supports(), false);
   assert.equal(canPrintPaperOrder(store, { supplierId: 'other' }, 'supplier', at), true);
 });
+
+test('a successful pending B&W probe clears earlier colour refusals for open and closed map pins', () => {
+  const store = paperFixture({ documentPrices: { 'bw.a4': 300 } });
+  store[PAPER_PREVIEW] = true;
+  store.settings.closedShopPrice = { enabled: true };
+  store.files.find(file => file.fileId === document.fileId).colourAnalyses = [];
+  const map = (time, file = document) => quotedExpressPrinters(store, actors.client,
+    { ...request(file), includeUnavailable: true, allowPendingPreviews: true }, time, { forMap: true });
+  for (const time of [at, '2026-10-05T12:00:00.000Z']) {
+    const pending = map(time);
+    assert.equal(pending.pricesPending, true);
+    assert.deepEqual(pending.shops.map(shop => shop.supplierId), ['supplier']);
+    assert.equal(pending.shops[0].pricePending, true);
+    assert.equal(pending.shops[0].selectable, time === at);
+    assert.deepEqual(pending.paperHidden, []);
+    hidden(map(time, { ...document, paper: 'long' }), 'price_missing');
+  }
+});

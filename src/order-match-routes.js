@@ -3365,6 +3365,8 @@ function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPrevi
   if(pendingPreviews.length) {
    const offered=pendingPreviewOffer(store,user,{...body,selection:undefined,supplierId:shop.supplierId},at,pendingPreviews,shopRows,{allowClosedKnock,recordRefusal});
    if(!offered)return null;
+   // A colour probe can fail before a B&W or mixed-file quote succeeds.
+   paperRefusals?.delete(shop.supplierId);
    return {...shop,pricePending:true,quote:null,price:null,paymentTiming:offered.paymentTiming,
     deliveryMinimumMet:body.fulfillmentMode==='delivery'?null:true,deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)};
   }

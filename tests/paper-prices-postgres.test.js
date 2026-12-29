@@ -346,3 +346,20 @@ test('a sparse legacy Light rate survives the approved listing and draft round t
   assert.equal(print.rateMinor, 800);
   assert.deepEqual(print.pagePricing.pages.map((p) => [p.tier, p.priceMinor]), Array(3).fill(['light', 800]));
 });
+
+test('the pending preview map counts a B&W-only printer once and only hides it on a real refusal', { skip }, async t => {
+  const { api, patch } = await setup(t, store => {
+    store.files.find(file => file.fileId === document.fileId).colourAnalyses = [];
+    store.supplierServices.find(service => service.id === 'documents').documentCapabilities =
+      { papers: ['a4'], colours: ['bw'], duplex: false };
+  });
+  const body = { ...request(document), includeUnavailable: true, allowPendingPreviews: true };
+  const map = async () => ok(await api('client', 'POST', '/express/shops', body, trial));
+  const result = await map();
+  assert.deepEqual(result.shops.map(shop => [shop.supplierId, shop.pricePending]), [['supplier', true]]);
+  assert.deepEqual(result.paperHidden, []);
+  await patch({ services: { documents: false } });
+  const disabled = await map();
+  assert.deepEqual(disabled.shops, []);
+  assert.deepEqual(disabled.paperHidden, [{ reason: 'service_off', count: 1 }]);
+});
