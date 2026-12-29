@@ -70,7 +70,7 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
    message:analysis.error==='accepted_original_fallback'?'This request keeps the accepted original-file colour mode.':'Print preparation failed. The original file uses one colour mode; review it before sending.'}})}};
 }
 
-function legacyBwRate(store,item,choice,paperStock,at) {
+export function legacyBwRate(store,item,choice,paperStock,at) {
  const view=approvedCatalogView(store);
  const siblings=view.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&
   row.supplierServiceId===item.supplierServiceId&&row.subcategoryCode==='document_printing'&&
@@ -80,7 +80,7 @@ function legacyBwRate(store,item,choice,paperStock,at) {
   try{
    if(candidate.id!==item.id&&candidate.expressPricing&&!candidate.expressPricing[choice.paper]?.bw)continue;
    if(!publicCatalogItem(view,candidate,{at,express:true}))continue;
-   const options=expressCatalogOptions(view,candidate,{...choice,colour:'bw'},{ownPrice:true,tiers:['bw']});
+   const options=expressCatalogOptions(view,candidate,{...choice,paperStock,colour:'bw'},{ownPrice:true,tiers:['bw']});
    if(options.paperStock===paperStock)return options.rateMinor;
   }catch(error){if(!error.status)throw error;}
  }

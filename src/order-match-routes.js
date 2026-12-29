@@ -1927,7 +1927,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
       if (!line.expressPrint.paperPreview) continue;
       const item = store.catalogItems.find(row => row.id === line.catalogItemId);
       const print = {...line.expressPrint,layout:line.printLayout};
-      if (!currentPrintSupported(store,item,print)) paperUnavailable();
+      if (!currentPrintSupported(store,item,print,{at})) paperUnavailable();
     }
     const permission=lines[0]?.expressPrint?.selection;
     if(permission) {
@@ -3205,7 +3205,8 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    if (trial && paperRestriction(store,shop.supplierId,{...input,productType})) paperUnavailable();
    const supports = (item,selection) => !trial || !paperEligibility(store,item,selection.print || {
      productType, paper:input.paper, sides:input.sides, colour:input.colour, layout:input.layout,
-   },{legacyRateMinor:selection.rateMinor});
+   },{legacyRateMinor:selection.rateMinor,
+     legacyBwRateMinor:selection.print?.pagePricing?.pages.find(page=>page.tier==='bw')?.priceMinor});
    const selections=new Map();
    const select=item=>v2
      ? expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})

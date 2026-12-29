@@ -4,6 +4,7 @@ import { approvedCatalogView } from './catalog-review-state.js';
 import { listingExpress, expressPriceSettings } from './express.js';
 import { catalogItemBlockers } from './supplier-catalog.js';
 import { directoryListingOffersPaper } from './express-ask-price.js';
+import { legacyBwRate } from './express-shop-pricing.js';
 import { expressCatalogOptions } from './express-orders.js';
 import { expressProductionPrints } from './express-replacement-policy.js';
 import { paperEligibility, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
@@ -50,11 +51,11 @@ export function scanPaperQuote(store, item, request, scanner) {
     !item.printLayouts.some((layout) => ['actual_size_centered', 'actual_size_original_position'].includes(layout))
   )
     return { reason: 'true_scale' };
-  const legacyRateMinor = currentOptionRate(store, item, {
+  const legacyRateMinor = currentOptions(store, item, {
     ...print,
     printVersion: 2,
     colour: request.planType && request.planType !== 'whiteprint' ? 'blue' : print.colour,
-  });
+  })?.rateMinor;
   if (!legacyRateMinor) return { reason: 'price_missing' };
   const reason = paperEligibility(store, item, print, {
     scanner,
@@ -66,20 +67,26 @@ export function scanPaperQuote(store, item, request, scanner) {
   return reason ? { reason } : { rateMinor: legacyRateMinor };
 }
 
-function currentOptionRate(store, item, print) {
+function currentOptions(store, item, print) {
   try {
     const tiers = print.pagePricing?.pages?.map((page) => page.tier);
-    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers, paperPreview: true }).rateMinor;
+    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers, paperPreview: true });
   } catch (error) {
     if (!error.status) throw error;
     return null;
   }
 }
 
-export function currentPrintSupported(store, item, print) {
+export function currentPrintSupported(store, item, print, { at } = {}) {
   if (!item?.printLayouts?.includes(print.layout)) return false;
-  const legacyRateMinor = currentOptionRate(store, item, print);
-  return Boolean(legacyRateMinor && !paperEligibility(store, item, print, { legacyRateMinor }));
+  const options = currentOptions(store, item, print);
+  if (!options || (print.paperStock && !options.paperStock)) return false;
+  const mixed = !item.expressPricing && print.colour === 'colour' &&
+    print.pagePricing?.pages.some((page) => page.tier === 'bw');
+  return !paperEligibility(store, item, print, {
+    legacyRateMinor: options.rateMinor,
+    legacyBwRateMinor: mixed ? legacyBwRate(store, item, print, options.paperStock, at) : null,
+  });
 }
 
 // Check capabilities again without recalculating the agreed charge. An
@@ -115,7 +122,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
   );
   const prints = expressProductionPrints(order, options);
   return (
-    prints.length > 0 && prints.every((print) => items.some((item) => currentPrintSupported(store, item, print)))
+    prints.length > 0 && prints.every((print) => items.some((item) => currentPrintSupported(store, item, print, { at })))
   );
 }
 

@@ -436,13 +436,6 @@ export async function routePaperPrices({ req, url, store, user, identity, databa
     } catch {
       fail(404, 'shop_not_found');
     }
-    if (
-      !sameReviewData(
-        identity,
-        store.users.find((row) => row.id === shopId),
-      )
-    )
-      fail(404, 'shop_not_found');
   } else {
     if (user.role !== 'supplier') fail(403, 'forbidden');
     const member = selectedShop(store, identity, selected);
@@ -451,7 +444,10 @@ export async function routePaperPrices({ req, url, store, user, identity, databa
     shopId = member.shopId;
     canEdit = ['owner', 'manager'].includes(user.shopRole ?? member.role);
   }
-  if (!store.supplierProfiles.some((row) => row.userId === shopId)) fail(404, 'shop_not_found');
+  // The supplier actor can represent the shop. Check the person who signed in.
+  const shop = store.users.find((row) => row.id === shopId);
+  if (!shop || !sameReviewData(identity, shop) || !store.supplierProfiles.some((row) => row.userId === shopId))
+    fail(404, 'shop_not_found');
   if (!['GET', 'PATCH'].includes(req.method)) fail(405, 'method_not_allowed');
   const mutated = req.method === 'PATCH';
   const data = mutated

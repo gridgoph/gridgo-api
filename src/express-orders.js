@@ -1,4 +1,5 @@
-import { paperEligibility, paperPlanRate } from './paper-eligibility.js';
+import { currentPrintSupported } from './paper-express.js';
+import { paperPlanRate } from './paper-eligibility.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
@@ -470,10 +471,11 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at,tria
    const file=store.files.find(row=>row.fileId===print.fileId);
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
    try {
-     const tiers=trial ? print.pagePricing?.pages?.map(page=>page.tier) : null;
-     const standard=expressCatalogOptions(store,item,print,{tiers,paperPreview:trial});
-     if(trial && paperEligibility(store,item,print,{legacyRateMinor:standard.rateMinor}))return [];
-     if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];
+     if(trial && !currentPrintSupported(store,item,print,{at}))return [];
+     if(!trial || print.paper==='a3') {
+       const standard=expressCatalogOptions(store,item,print,{paperPreview:trial});
+       if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];
+     }
      return [{item,listing}];
    } catch(error) {if(error.status)return [];throw error;}
   }).sort((a,b)=>Number(expressTableListing(store.settings,b.item))-Number(expressTableListing(store.settings,a.item))||a.listing.turnaroundHours-b.listing.turnaroundHours);

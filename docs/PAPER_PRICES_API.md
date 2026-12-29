@@ -7,7 +7,9 @@ headers. GET and PATCH `/ops/shops/:shopId/paper-prices` require Operations or
 Super Admin. These routes require [design preview](DESIGN_PREVIEW_API.md) for
 the authenticated person (otherwise 404). Owners and managers can edit. Staff
 with their own sign-in see and change only service switches. PIN workers cannot
-use preview. Staff never receive listing prices, fees or the audit log.
+use preview. The signed-in person and shop must belong to the same review
+audience, including for active team members and transferred owners. A mismatch
+returns 404 `shop_not_found`. Staff never receive listing prices, fees or the audit log.
 
 ## GET and successful PATCH (200)
 
@@ -138,6 +140,9 @@ Prepared documents use only their applied tiers on every approved matrix.
 A Light-only file needs no Full rate. Unmeasured colour still requires Full.
 A legacy colour listing borrowing B&W from a compatible sibling uses the
 sibling's approved B&W tier once a matrix exists, even if its base differs.
+On checkout, routing and acceptance the same service must still offer B&W
+for the selected stock, size, sides and layout. A changed rate never replaces
+a stored page charge.
 
 Every file must qualify, including every prepared page tier, exact plan ink
 and size, both actual-size plan layouts, and both original and output for

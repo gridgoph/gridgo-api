@@ -103,6 +103,28 @@ test(
   },
 );
 
+test('active shop roles cannot read or write across review audiences', { skip }, async (t) => {
+  const { db, api, read, persisted } = await setup(t);
+  const expectedVersion = (await read()).version;
+  for (const role of ['staff', 'manager', 'owner']) {
+    await db.query("UPDATE shop_memberships SET role=$1 WHERE user_id='other' AND shop_id='supplier'",
+      [role === 'owner' ? 'owner' : 'staff']);
+    await db.query("UPDATE shop_team_member_settings SET manager=$1 WHERE user_id='other'", [role === 'manager']);
+    for (const review of [true, false]) {
+      await db.query("UPDATE users SET review_data=$1 WHERE id IN ('supplier','other')", [review]);
+      assert.equal(ok(await api('other', 'GET', mine, null, team)).paperPrices.canEdit, role !== 'staff');
+      await db.query("UPDATE users SET review_data=$1 WHERE id='other'", [!review]);
+      const body = { expectedVersion, services: { documents: false } };
+      for (const method of ['GET', 'PATCH']) {
+        const response = await api('other', method, mine, method === 'PATCH' ? body : null, team);
+        assert.equal(ok(response, 404).error, 'shop_not_found');
+      }
+    }
+  }
+  assert.equal((await read()).services.documents, true);
+  assert.ok(!(await persisted()).auditLog.some((row) => row.action === 'shop.paper_prices_updated'));
+});
+
 test(
   'one writer wins, multi-field validation rolls back and the existing SQL matrix remains the only price list',
   { skip },

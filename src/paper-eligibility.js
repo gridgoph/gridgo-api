@@ -63,7 +63,7 @@ export function paperEligibility(
   store,
   item,
   print,
-  { scanner, originalSize, customWidthMm, minimumScanFeeMinor = 0, legacyRateMinor } = {},
+  { scanner, originalSize, customWidthMm, minimumScanFeeMinor = 0, legacyRateMinor, legacyBwRateMinor } = {},
 ) {
   const supplierId = item.supplierId;
   const reason = paperRestriction(store, supplierId, print);
@@ -83,15 +83,19 @@ export function paperEligibility(
   }
   if (paperProduct(item) !== (print.productType || 'documents')) return 'price_missing';
   const prices = item.expressPricing;
+  const tiers = print.pagePricing?.pages?.map((page) => page.tier);
   if (
     print.productType !== 'plans' &&
     !prices &&
     !item.templateData?.addProductsExpress &&
     positive(legacyRateMinor)
-  )
-    return null;
+  ) {
+    // A successful colour selection alone cannot qualify a mixed legacy file.
+    return tiers?.includes('bw') && tiers.some((tier) => tier !== 'bw') && !positive(legacyBwRateMinor)
+      ? 'price_missing'
+      : null;
+  }
   if (print.productType === 'plans') return positive(paperPlanRate(prices, print)) ? null : 'price_missing';
-  const tiers = print.pagePricing?.pages?.map((page) => page.tier);
   const needed = tiers?.length ? tiers : [print.colour === 'bw' || print.colourMode === 'all_bw' ? 'bw' : 'full'];
   return needed.every((tier) => positive(prices?.[print.paper]?.[tier])) ? null : 'price_missing';
 }

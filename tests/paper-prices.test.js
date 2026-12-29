@@ -513,8 +513,7 @@ test('legacy preview Plans never substitute an inch size, a different ink or the
   hidden(quote(), 'price_missing');
 });
 
-test('mixed legacy pages borrow only the approved B&W tier, including after a first sibling edit', () => {
-  const { store, map, patch, draft } = setup();
+function splitLegacyColours(store) {
   const item = legacyPaperListing(store, 'documents');
   const bw = store.catalogOptions.find((row) => row.label === 'B&W');
   const sibling = { ...item, id: id('sci'), basePriceMinor: 500, templateData: { expressAskPrice: true } };
@@ -526,6 +525,12 @@ test('mixed legacy pages borrow only the approved B&W tier, including after a fi
   store.catalogItems.push(sibling);
   store.catalogOptionGroups.push(group);
   bw.optionGroupId = group.id;
+  return { item, sibling };
+}
+
+test('mixed legacy pages borrow only the approved B&W tier, including after a first sibling edit', () => {
+  const { store, map, patch, draft } = setup();
+  const { item, sibling } = splitLegacyColours(store);
   const quote = () => map(document).shops[0].quote.printingMinor;
   assert.equal(quote(), 2500);
   assert.throws(() => patch({ listings: [{ itemId: item.id, expressPricing: { a4: { full: 2000 } } }] }), {
@@ -546,6 +551,48 @@ test('mixed legacy pages borrow only the approved B&W tier, including after a fi
   assert.deepEqual(store.cartLines.at(-1).expressPrint.pagePricing.pages.map((p) => p.priceMinor), [800, 1000, 1000]);
   delete sibling.expressPricing.a4;
   hidden(map(document), 'price_missing');
+});
+
+test('mixed legacy pages still need compatible B&W at checkout and acceptance without repricing', () => {
+  const { store, map, draft, send } = setup();
+  const { item, sibling } = splitLegacyColours(store);
+  const option = (listing, name, label) => {
+    const group = { id: id('cog'), catalogItemId: listing.id, name, kind: 'spec', required: true };
+    const row = { id: id('cop'), optionGroupId: group.id, label, active: true, priceModifierMinor: 0 };
+    store.catalogOptionGroups.push(group);
+    store.catalogOptions.push(row);
+    return row;
+  };
+  option(item, 'Stock', '80 gsm');
+  const stock = option(sibling, 'Stock', '80 gsm');
+  const size = option(sibling, 'Size', 'A4');
+  const sides = option(sibling, 'Sides', 'Two sides');
+  const file = { ...document, sides: 'two' };
+  const d = draft(file);
+  sibling.active = false;
+  hidden(map(file), 'price_missing');
+  assert.equal(knockPricing(store, actors.client, store.carts[0], store.cartLines, 'supplier', at), null);
+  assert.throws(() => send(d), { code: 'paper_unavailable' });
+  sibling.active = true;
+  send(d);
+  const order = store.orders[0];
+  const terms = structuredClone(order.expressOrder.printSettings);
+  const accept = () => commitExpressAcceptance(store, order, { at, id, actorId: 'supplier' });
+  sibling.active = false;
+  assert.throws(accept, { code: 'paper_unavailable' });
+  sibling.active = true;
+  for (const [row, incompatible] of [[stock, '60 gsm'], [size, 'Long'], [sides, 'One side']]) {
+    const original = row.label;
+    row.label = incompatible;
+    hidden(map(file), 'price_missing');
+    assert.throws(accept, { code: 'paper_unavailable' });
+    row.label = original;
+  }
+  sibling.basePriceMinor = 900;
+  accept();
+  assert.deepEqual(order.expressOrder.printSettings, terms);
+  assert.equal(order.supplierSubtotalMinor, 2500);
+  assert.equal(order.totalMinor, d.quote.totalMinor);
 });
 
 test('a light-only legacy matrix covers prepared light pages but not full or unmeasured colour', async () => {
