@@ -10,6 +10,7 @@ import {
   request,
   location,
   legacyPaperListing,
+  compatibleLegacyDocuments,
   splitLegacyColours,
   legacyPlanRequest,
 } from './fixtures/paper-prices.js';
@@ -401,7 +402,7 @@ test('a legacy scan quote and order use the same option surcharge only in previe
 
 test('approving a first sparse document edit preserves options, Long and both colour tiers', () => {
   const { store, edit, map, listing } = setup();
-  const item = legacyPaperListing(store, 'documents');
+  const item = compatibleLegacyDocuments(store);
   const before = map(document).shops[0].price.totalMinor;
   const options = structuredClone(store.catalogOptions);
   edit('documents', { a4: { bw: 600 } });
@@ -415,15 +416,15 @@ test('approving a first sparse document edit preserves options, Long and both co
   )();
   assert.deepEqual(store.catalogOptions, options);
   assert.deepEqual(item.expressPricing, {
-    a4: { bw: 600, light: 1000, full: 1000 },
-    long: { bw: 500, light: 1200, full: 1200 },
+    a4: { bw: 600, light: 500, full: 500 },
+    long: { bw: 300, light: 500, full: 500 },
   });
   assert.ok(map(document).shops[0].price.totalMinor > before);
   for (const [paper, colour, rate] of [
     ['a4', 'bw', 600],
-    ['a4', 'colour', 1000],
-    ['long', 'bw', 500],
-    ['long', 'colour', 1200],
+    ['a4', 'colour', 500],
+    ['long', 'bw', 300],
+    ['long', 'colour', 500],
   ]) {
     const file = { ...legacyPlanRequest.files[0], fileId: 'pages', paper, colour };
     createExpressDraft(store, actors.client, { ...request(file), supplierId: 'supplier' }, id, at);
@@ -461,7 +462,7 @@ test('zero is a configured scan fee only at a zero minimum, null still clears th
 
 test('a first sparse edit respects inactive options, capability limits and paused sizes', () => {
   const { store, edit, patch } = setup();
-  const item = legacyPaperListing(store, 'documents');
+  const item = compatibleLegacyDocuments(store);
   const line = store.supplierServices.find((row) => row.id === 'documents');
   line.documentCapabilities = { papers: ['a4', 'long'], colours: ['bw', 'colour'], duplex: false };
   store.catalogOptions.find((row) => row.label === 'Colour').active = false;
@@ -472,13 +473,13 @@ test('a first sparse edit respects inactive options, capability limits and pause
   assert.equal(item.expressPricing, undefined);
   assert.equal(item.reviewStatus, 'approved');
   edit('documents', { a4: { bw: 600 } });
-  assert.deepEqual(item.expressPricing, { a4: { bw: 600 }, long: { bw: 500 } });
+  assert.deepEqual(item.expressPricing, { a4: { bw: 600 }, long: { bw: 300 } });
 });
 
 test('legacy option rates that a matrix cannot preserve stay read-only and are never rounded', () => {
   for (const kind of ['fractional', 'Sides', 'Paper stock']) {
     const { store, edit, listing } = setup();
-    const item = legacyPaperListing(store, 'documents');
+    const item = compatibleLegacyDocuments(store);
     if (kind === 'fractional') item.basePriceMinor = 355;
     else {
       const group = store.catalogOptionGroups.find((row) => row.catalogItemId === item.id);
@@ -517,6 +518,7 @@ test('legacy preview Plans never substitute an inch size, a different ink or the
 
 test('mixed legacy pages borrow only the approved B&W tier, including after a first sibling edit', () => {
   const { store, map, patch, draft } = setup();
+  store.settings.expressRates = { bwMinor: 500, colourMinor: 1000 };
   const { item, sibling } = splitLegacyColours(store);
   const quote = () => map(document).shops[0].quote.printingMinor;
   assert.equal(quote(), 2500);
@@ -680,4 +682,38 @@ test('a successful pending B&W probe clears earlier colour refusals for open and
     assert.deepEqual(pending.paperHidden, []);
     hidden(map(time, { ...document, paper: 'long' }), 'price_missing');
   }
+});
+
+test('first matrix eligibility follows changes to platform rates and enabled scanner output pricing', () => {
+  const { store, read, listing, patch, edit } = setup();
+  const item = compatibleLegacyDocuments(store);
+  const version = read().version;
+  assert.equal(listing('documents').editable, true);
+  store.settings.expressRates = { bwMinor: 350, colourMinor: 500 };
+  assert.equal(listing('documents').editable, false);
+  assert.throws(() => patch({ expectedVersion: version, services: { plans: false } }), { code: 'paper_prices_stale' });
+  store.settings.expressRates.bwMinor = 300;
+  patch({ scanners: [{ supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297, scanFeesMinor: { a4: 500 } }] });
+  assert.equal(listing('documents').editable, false);
+  assert.throws(() => edit('documents', { a4: { bw: 600 } }), { code: 'paper_listing_read_only' });
+  assert.equal(item.expressPricing, undefined);
+});
+
+test('Long checkout and option rates stay distinct when an incompatible first A4 edit is refused', () => {
+  const { store, edit, listing } = setup();
+  const item = legacyPaperListing(store, 'documents');
+  const file = { ...legacyPlanRequest.files[0], fileId: document.fileId, paper: 'long' };
+  const rates = () => [false, true].map(preview => {
+    const body = { ...request(file), [PAPER_PREVIEW]: preview, acceptFirst: false, supplierId: 'supplier' };
+    createExpressDraft(store, actors.client, body, id, at);
+    return store.cartLines.at(-1).expressPrint.rateMinor;
+  });
+  const options = structuredClone(store.catalogOptions);
+  assert.deepEqual(rates(), [300, 500]);
+  assert.equal(listing('documents').editable, false);
+  assert.throws(() => edit('documents', { a4: { bw: 600 } }), { code: 'paper_listing_read_only' });
+  assert.equal(item.expressPricing, undefined);
+  assert.equal(item.reviewStatus, 'approved');
+  assert.deepEqual(store.catalogOptions, options);
+  assert.deepEqual(rates(), [300, 500]);
 });

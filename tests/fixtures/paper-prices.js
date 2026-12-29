@@ -192,6 +192,14 @@ export function legacyPaperListing(store, type) {
   return item;
 }
 
+// Both option sizes match the released platform rates on first conversion.
+export function compatibleLegacyDocuments(store) {
+  const item = legacyPaperListing(store, 'documents');
+  store.catalogOptions.find(row => row.label === 'Long').priceModifierMinor = 0;
+  store.catalogOptions.find(row => row.label === 'Colour').priceModifierMinor = 200;
+  return item;
+}
+
 export function splitLegacyColours(store) {
   const item = legacyPaperListing(store, 'documents');
   const bw = store.catalogOptions.find((row) => row.label === 'B&W');

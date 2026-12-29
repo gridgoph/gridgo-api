@@ -12,6 +12,7 @@ import {
   document,
   location,
   legacyPaperListing,
+  compatibleLegacyDocuments,
   splitLegacyColours,
   legacyPlanRequest,
 } from './fixtures/paper-prices.js';
@@ -275,7 +276,7 @@ test(
 );
 
 test(
-  'legacy colour copies with free scans and a sparse document approval survive SQL round trips',
+  'a conflicting first matrix cannot replace released Long or scan prices after a sparse A4 edit',
   { skip },
   async (t) => {
     const { api, read, patch, persisted } = await setup(t, (store) => {
@@ -309,27 +310,54 @@ test(
     assert.equal(frozen.scanTotalMinor, 0);
     assert.equal(frozen.printUnitPriceMinor, 1000);
     assert.equal(frozen.printTotalMinor, 10000);
-    await patch({ listings: [{ itemId, expressPricing: { a4: { bw: 600 } } }] });
-    const pending = (await persisted()).catalogItems.find((item) => item.id === itemId);
-    assert.equal(pending.reviewStatus, 'pending');
-    assert.equal(pending.approvedSnapshot.item.expressPricing, undefined);
-    ok(
-      await api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision', {
-        status: 'approved',
-        expectedVersion: pending.version,
-        photosUnbranded: true,
-      }),
-    );
-    const approved = (await read()).listings.find((row) => row.itemId === itemId);
-    assert.deepEqual(approved.approvedExpressPricing, {
-      a4: { bw: 600, light: 1000, full: 1000 },
-      long: { bw: 500, light: 1200, full: 1200 },
-    });
+    const rate = async options => {
+      const file = { ...legacyPlanRequest.files[0], fileId: document.fileId, paper: 'long' };
+      const body = { ...request(file), acceptFirst: false, supplierId: 'supplier' };
+      const draft = ok(await api('client', 'POST', '/express/drafts', body, options), 201);
+      return (await persisted()).cartLines.find(line => line.cartId === draft.cartId).expressPrint.rateMinor;
+    };
+    assert.equal(await rate({}), 300);
+    assert.equal(await rate(trial), 500);
+    assert.equal(settings.listings.find(row => row.itemId === itemId).editable, false);
+    const reply = await api('supplier', 'PATCH', mine, { expectedVersion: settings.version,
+      services: { documents: false }, listings: [{ itemId, expressPricing: { a4: { bw: 600 } } }] });
+    assert.equal(ok(reply, 409).error, 'paper_listing_read_only');
+    assert.deepEqual(await read(), settings);
+    assert.equal(await rate({}), 300);
+    assert.equal(await rate(trial), 500);
     assert.equal((await quote('a4')).shops[0].quote.totalMinor, before.totalMinor);
     assert.equal((await quote('long')).shops[0].quote.totalMinor, long.totalMinor);
     assert.deepEqual((await quote('short')).shops, []);
   },
 );
+
+test('compatible first matrix approval and a second sparse edit preserve untouched released rates', { skip }, async t => {
+  const { api, read, patch, persisted } = await setup(t, compatibleLegacyDocuments);
+  const itemId = (await read()).listings.find(row => row.productType === 'documents').itemId;
+  const released = async () => {
+    const file = { ...legacyPlanRequest.files[0], fileId: document.fileId, paper: 'long' };
+    const body = { ...request(file), acceptFirst: false, supplierId: 'supplier' };
+    const draft = ok(await api('client', 'POST', '/express/drafts', body), 201);
+    return (await persisted()).cartLines.find(line => line.cartId === draft.cartId).expressPrint.rateMinor;
+  };
+  assert.equal(await released(), 300);
+  const approve = async expressPricing => {
+    await patch({ listings: [{ itemId, expressPricing }] });
+    const pending = (await persisted()).catalogItems.find(item => item.id === itemId);
+    assert.equal(pending.reviewStatus, 'pending');
+    assert.equal(await released(), 300);
+    ok(await api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision', {
+      status: 'approved', expectedVersion: pending.version, photosUnbranded: true,
+    }));
+    assert.equal(await released(), 300);
+  };
+  await approve({ a4: { bw: 600 } });
+  await approve({ long: { light: 800 } });
+  assert.deepEqual((await read()).listings.find(row => row.itemId === itemId).approvedExpressPricing, {
+    a4: { bw: 600, light: 500, full: 500 },
+    long: { bw: 300, light: 800, full: 500 },
+  });
+});
 
 test('a sparse legacy Light rate survives the approved listing and draft round trips', { skip }, async (t) => {
   const { api, persisted } = await setup(t, (store) => {

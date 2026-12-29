@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
 import { catalogReviewNotice } from './catalog-review-routes.js';
 import { bumpVersion, catalogGroupsForItem } from './supplier-catalog.js';
-import { expressCatalogOptions } from './express-orders.js';
+import { expressCatalogOptions, expressRates } from './express-orders.js';
 import { queueInvalidate } from './notifications.js';
 import { expressBoxes, expressPricingFromTable, isTableExpressItem } from './add-products-express.js';
 import { saveAddProductsTable, tableOptions } from './add-products-save.js';
@@ -65,6 +65,7 @@ function legacyDocumentPrices(store, item) {
     catalogOptionGroups: groups,
     catalogOptions: groups.flatMap((group) => group.options),
   };
+  const scanner = scannerFor(store, item.supplierId, item.supplierServiceId);
   const prices = {};
   for (const paper of paperSizes.documents) {
     for (const colour of ['bw', 'colour']) {
@@ -73,6 +74,10 @@ function legacyDocumentPrices(store, item) {
         const print = { productType: 'documents', paper, colour, sides };
         try {
           const { rateMinor } = expressCatalogOptions(view, item, print, { ownPrice: true });
+          // A new matrix takes precedence on released checkouts too. All
+          // three pricing paths must agree before seeding untouched cells.
+          if (expressCatalogOptions(view, item, print).rateMinor !== rateMinor ||
+              (scanner?.enabled && item.basePriceMinor !== rateMinor)) return null;
           if (rateMinor % 100 || (rate != null && rate !== rateMinor)) return null;
           rate = rateMinor;
         } catch (error) {
@@ -155,6 +160,8 @@ export function paperPrices(store, shopId, canEdit) {
         shopId,
         prefs.version || 0,
         minimumScanFeeMinor,
+        expressRates(store.settings).bwMinor,
+        expressRates(store.settings).colourMinor,
         lines.map((row) => [row.id, row.version]),
         scanners.map((row) => row?.version),
         items.map((item) => [
@@ -386,9 +393,13 @@ export function updatePaperPrices(store, shopId, canEdit, body, args) {
       if (typeof body[key] !== 'boolean') fail();
       prefs[key] = body[key];
     }
-  if ('listings' in body) eachPatch(body.listings, 'itemId', (patch) => saveListing(store, shopId, patch, args));
   if ('scanners' in body)
     eachPatch(body.scanners, 'supplierServiceId', (patch) => saveScanner(store, shopId, patch, args));
+  // A scanner enabled in the same atomic edit must also be protected.
+  if ('listings' in body) eachPatch(body.listings, 'itemId', (patch) => {
+    if (before.listings.some(row => row.itemId === patch?.itemId && !row.editable)) readOnly();
+    saveListing(store, shopId, patch, args);
+  });
   prefs.version = (prefs.version || 0) + 1;
   (store.paperPreferences ||= {})[shopId] = prefs;
   const after = paperPrices(store, shopId, canEdit);
