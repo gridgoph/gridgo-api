@@ -13,7 +13,7 @@ import { parityApiForTest } from './fixtures/read-parity.js';
 const DATABASE_URL = process.env.DATABASE_URL;
 const file = (fileId, ownerId, purpose) => ({ fileId, ownerId, purpose, state: 'ready', objectKey: `private/${fileId}`,
   originalFilename: 'proof.png', declaredContentType: 'image/png', detectedContentType: 'image/png', size: 100, createdAt: AT });
-async function setup(t, replacementUnitPriceMinor, configure) {
+async function setup(t, replacementUnitPriceMinor, configure, beforeCancel) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   const store = fixture(), order = store.orders[0];
@@ -27,6 +27,7 @@ async function setup(t, replacementUnitPriceMinor, configure) {
   // The consent compares exact promises across requests. Keep the clock fixed
   // so a pre-opening request cannot move its promise by a few milliseconds.
   const api = await parityApiForTest(t, false, Date.parse(AT));
+  await beforeCancel?.(api);
   const cancelled = await api('supplier', 'POST', '/orders/order/shop-cancel', { reason: 'Press broke down' });
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
   const recovery = (await api('client', 'GET', '/orders/order/shop-recovery')).body.recovery;
@@ -123,6 +124,19 @@ test('Super Admin edits the cover with the settings version handshake; Operation
   assert.equal(saved.body.settings.shopMoveCoverBps, 4000);
 });
 
+async function checkHeldChanges(api, ids) {
+  for (const suffix of ['', ...ids.map(id => '/' + id), '/unknown']) {
+    const path = '/orders/order/change-requests' + suffix;
+    const response = await api('replacement', 'GET', path);
+    assert.equal(response.status, 403, JSON.stringify(response.body));
+    assert.equal(response.body.error, 'forbidden');
+    assert.ok(!response.body.changeRequests && !response.body.changeRequest);
+    if (suffix !== '/unknown') {
+      for (const actor of ['client', 'ops']) assert.equal((await api(actor, 'GET', path)).status, 200);
+    }
+  }
+}
+
 test('a verified shop move stays on hold if the replacement loses a required paper before confirmation',
   { skip: !DATABASE_URL }, async t => {
     const { db, api, recovery } = await setup(t, 1100, (store, order) => {
@@ -149,6 +163,8 @@ test('a verified shop move stays on hold if the replacement loses a required pap
     const [order] = stored.orders;
     assert.equal(order.shopRecovery.status, 'ops_review');
     assert.equal(order.shopRecovery.holdReason, 'paper_unavailable');
+    await checkHeldChanges(api, [change]);
+    assert.ok(!(await api('replacement', 'GET', '/jobs')).body.jobs.some(row => row.id === order.id));
     assert.notEqual(order.shopAcceptance?.status, 'pending');
     assert.deepEqual(stored.orderChangePayments.map(row => [row.changeId, row.amountMinor]), [[change, 500]]);
     const held = (await api('client', 'GET', path)).body.recovery;
@@ -159,6 +175,7 @@ test('a verified shop move stays on hold if the replacement loses a required pap
     const refund = await api('client', 'POST', path + '/refund', { recoveryId: recovery.id });
     assert.equal(refund.status, 200, JSON.stringify(refund.body));
     assert.equal(refund.body.recovery.status, 'refund_requested');
+    await checkHeldChanges(api, [change]);
   });
 
 test('unpaid preview moves keep artwork and jobs private through a refund request and withdrawal',
@@ -173,12 +190,27 @@ test('unpaid preview moves keep artwork and jobs private through a refund reques
         references: [{ type: 'order', id: 'order', field: 'line:line:artwork', attachedAt: AT, attachedBy: 'client' }] });
       store.orderLineItems[0].artworkFileId = 'moved_art';
       order.artworkFileIds = ['moved_art'];
+    }, async api => {
+      const path = '/orders/order/change-requests';
+      const created = await api('supplier', 'POST', path, {
+        lineItemId: 'line', reason: 'Check print instructions', proposedSpec: 'Private earlier instructions',
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const row = created.body.changeRequest;
+      assert.equal((await api('supplier', 'GET', path + '/' + row.id)).body.changeRequest.proposedSpec,
+        'Private earlier instructions');
+      const declined = await api('client', 'POST', path + '/' + row.id + '/answer', {
+        expectedVersion: row.version, answer: 'decline',
+      });
+      assert.equal(declined.status, 200, JSON.stringify(declined.body));
     });
     const path = '/orders/order/shop-recovery';
     const choose = await api('client', 'POST', path + '/accept', { recoveryId: recovery.id, acceptTopUpMinor: 500 });
     assert.equal(choose.status, 200, JSON.stringify(choose.body));
     const privateWhileHeld = async status => {
-      const [order] = (await loadStore(db)).orders;
+      const { orders: [order], orderChanges } = await loadStore(db);
+      assert.equal(orderChanges.length, 2);
+      await checkHeldChanges(api, orderChanges.map(row => row.id));
       assert.equal(order.supplierId, 'replacement');
       assert.equal(order.shopRecovery.status, status);
       const res = await api('replacement', 'GET', '/jobs');

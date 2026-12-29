@@ -1,3 +1,4 @@
+import { supplierArtworkReleased } from './artwork-gates.js';
 import { canPrintPaperOrder } from './paper-express.js';
 import { assertSupplierPayoutAllowed } from './supplier-payout-policy.js';
 import { supplierCanWork } from './supplier-verification.js';
@@ -104,6 +105,9 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
   const supplier = user.role === 'supplier' && user.id === order.supplierId && supplierCanWork(store, user.id);
   const client = user.role === 'client' && user.id === order.clientId;
   if (!staff(user) && !supplier && !client) fail(403, 'forbidden');
+  // A held move already has the new supplier ID. Check work visibility
+  // before selecting a change, including when the caller knows its ID.
+  if (supplier && req.method === 'GET' && !supplierArtworkReleased(order)) fail(403, 'forbidden');
   const rows = changesFor(store, order).filter(row => !supplier || !row.data.expressReplacement || row.status === 'applied');
   const row = match[2] ? rows.find(r => r.id === match[2]) : null;
   const reviewReplacement = isReviewData(order) && row?.data.expressReplacement;
