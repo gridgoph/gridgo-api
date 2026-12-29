@@ -48,6 +48,13 @@ export function paperMarketOptIn(store, supplierId, print) {
 
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 
+// Released Plans files omit the type. The trial prices them as whiteprint.
+export function paperPlanRate(prices, print) {
+  const type = print.planType || 'whiteprint';
+  const ink = type === 'whiteprint' ? print.colour : 'blue';
+  return prices?.plans?.[type]?.[print.paper]?.[ink];
+}
+
 // Pass a public approved listing, never a private revision. Only a successful
 // legacy option quote can supply a rate where no Express matrix ever existed.
 // A future market resolver must run AFTER both equipment gates and never fill
@@ -72,7 +79,7 @@ export function paperEligibility(
     const width = originalSize === 'other' ? customWidthMm : scannerWidthsMm[originalSize];
     if (!positive(width) || !(scanner.maxScanWidthMm >= width)) return 'scanner_width';
     const fee = scanner.scanFeesMinor?.[originalSize];
-    if (!positive(fee) || fee < minimumScanFeeMinor) return 'scan_fee_missing';
+    if (!Number.isSafeInteger(fee) || fee < 0 || fee < minimumScanFeeMinor) return 'scan_fee_missing';
   }
   if (paperProduct(item) !== (print.productType || 'documents')) return 'price_missing';
   const prices = item.expressPricing;
@@ -83,11 +90,7 @@ export function paperEligibility(
     positive(legacyRateMinor)
   )
     return null;
-  if (print.productType === 'plans') {
-    const type = print.planType || 'whiteprint';
-    const ink = type === 'whiteprint' ? print.colour : 'blue';
-    return positive(prices?.plans?.[type]?.[print.paper]?.[ink]) ? null : 'price_missing';
-  }
+  if (print.productType === 'plans') return positive(paperPlanRate(prices, print)) ? null : 'price_missing';
   const tiers = print.pagePricing?.pages?.map((page) => page.tier);
   const needed = tiers?.length ? tiers : [print.colour === 'bw' || print.colourMode === 'all_bw' ? 'bw' : 'full'];
   return needed.every((tier) => positive(prices?.[print.paper]?.[tier])) ? null : 'price_missing';

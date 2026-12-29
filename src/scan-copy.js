@@ -1,6 +1,6 @@
 import { paperTrial, paperHidden, scannerWidthsMm } from './paper-eligibility.js';
 import { shopVisibleTo } from './shop-map-visibility.js';
-import { scanPaperRestriction } from './paper-express.js';
+import { scanPaperQuote } from './paper-express.js';
 /**
  * Scan and Copy (paper-original print orders, tracker item 66.0).
  *
@@ -425,13 +425,12 @@ function shopScanCopyCandidates(source, user, request, at, hidden = new Map()) {
         && !catalogItemBlockers(store, item, { publicOnly: true, at, express: true }).length);
 
       for (const item of listings) {
-        const printUnitPriceMinor = resolvePrintUnitPriceMinor(store, item, request);
-        if (trial) {
-          const reason = scanPaperRestriction(store,item,request,scanConfig);
-          if (reason) {
-            hidden.set(supplierId,reason);
-            continue;
-          }
+        const { reason, rateMinor: printUnitPriceMinor } = trial
+          ? scanPaperQuote(store, item, request, scanConfig)
+          : { rateMinor: resolvePrintUnitPriceMinor(store, item, request) };
+        if (reason) {
+          hidden.set(supplierId,reason);
+          continue;
         }
         if (printUnitPriceMinor == null) continue;
         const point = request.fulfillmentMode === 'delivery' ? request.dropoff : request.location;

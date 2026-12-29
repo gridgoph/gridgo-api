@@ -4,7 +4,16 @@ import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
-import { paperFixture, at, request, plan, document, location } from './fixtures/paper-prices.js';
+import {
+  paperFixture,
+  at,
+  request,
+  plan,
+  document,
+  location,
+  legacyPaperListing,
+  legacyPlanRequest,
+} from './fixtures/paper-prices.js';
 
 const skip = !process.env.DATABASE_URL;
 const mine = '/me/paper-prices',
@@ -15,7 +24,7 @@ function ok(response, status = 200) {
   assert.equal(response.status, status, JSON.stringify(response.body));
   return response.body;
 }
-async function setup(t) {
+async function setup(t, configure) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(
@@ -23,6 +32,7 @@ async function setup(t) {
     'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE',
   );
   const store = paperFixture();
+  configure?.(store);
   store.shopMemberships.push({
     shopId: 'supplier',
     userId: 'other',
@@ -222,3 +232,78 @@ test('paper copies need both a priced scan and a compatible output before order 
   assert.equal(frozen.scanFeePerSheetMinor, 4550);
   assert.equal(frozen.printUnitPriceMinor, 3000);
 });
+
+test(
+  'legacy whiteprint uses the approved size rate in preview and the original rate without the preview header',
+  { skip },
+  async (t) => {
+    const { api, persisted } = await setup(t, (store) => legacyPaperListing(store, 'plans'));
+    const preview = ok(await api('client', 'POST', '/express/shops', legacyPlanRequest, trial)).shops[0];
+    const draft = ok(await api('client', 'POST', '/express/drafts', legacyPlanRequest, trial), 201);
+    assert.equal(preview.quote.totalMinor, draft.quote.totalMinor);
+    const released = ok(
+      await api('client', 'POST', '/express/drafts', { ...legacyPlanRequest, paperPreview: true }),
+      201,
+    );
+    const { cartLines } = await persisted();
+    assert.equal(cartLines.find((line) => line.cartId === draft.cartId).expressPrint.rateMinor, 7500);
+    assert.equal(cartLines.find((line) => line.cartId === released.cartId).expressPrint.rateMinor, 3000);
+  },
+);
+
+test(
+  'legacy colour copies with free scans and a sparse document approval survive SQL round trips',
+  { skip },
+  async (t) => {
+    const { api, read, patch, persisted } = await setup(t, (store) => {
+      legacyPaperListing(store, 'documents');
+      store.settings.scanAndCopy.minimumScanFeeMinor = 0;
+    });
+    await patch({
+      scanners: [{ supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297, scanFeesMinor: { a4: 0 } }],
+    });
+    const settings = await read();
+    assert.equal(settings.scanners.find((row) => row.supplierServiceId === 'documents').scanFeesMinor.a4, 0);
+    const { itemId } = settings.listings.find((row) => row.productType === 'documents');
+    const scan = {
+      originalSize: 'a4',
+      printPaper: 'a4',
+      colour: 'colour',
+      location,
+      sheets: 2,
+      copies: 5,
+      supplierId: 'supplier',
+    };
+    const quote = async (printPaper) =>
+      ok(await api('client', 'POST', '/scan-copy/shops', { ...scan, printPaper }, trial));
+    const before = (await quote('a4')).shops[0].quote;
+    const long = (await quote('long')).shops[0].quote;
+    const order = ok(
+      await api('client', 'POST', '/scan-copy/orders', { ...scan, expectedTotalMinor: before.totalMinor }, trial),
+      201,
+    ).order;
+    const frozen = (await persisted()).orders.find((row) => row.id === order.id).scanCopy;
+    assert.equal(frozen.scanTotalMinor, 0);
+    assert.equal(frozen.printUnitPriceMinor, 1000);
+    assert.equal(frozen.printTotalMinor, 10000);
+    await patch({ listings: [{ itemId, expressPricing: { a4: { bw: 600 } } }] });
+    const pending = (await persisted()).catalogItems.find((item) => item.id === itemId);
+    assert.equal(pending.reviewStatus, 'pending');
+    assert.equal(pending.approvedSnapshot.item.expressPricing, undefined);
+    ok(
+      await api('ops', 'POST', '/ops/catalog-reviews/' + itemId + '/decision', {
+        status: 'approved',
+        expectedVersion: pending.version,
+        photosUnbranded: true,
+      }),
+    );
+    const approved = (await read()).listings.find((row) => row.itemId === itemId);
+    assert.deepEqual(approved.approvedExpressPricing, {
+      a4: { bw: 600, light: 1000, full: 1000 },
+      long: { bw: 500, light: 1200, full: 1200 },
+    });
+    assert.equal((await quote('a4')).shops[0].quote.totalMinor, before.totalMinor);
+    assert.equal((await quote('long')).shops[0].quote.totalMinor, long.totalMinor);
+    assert.deepEqual((await quote('short')).shops, []);
+  },
+);

@@ -1,4 +1,4 @@
-import { paperEligibility } from './paper-eligibility.js';
+import { paperEligibility, paperPlanRate } from './paper-eligibility.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
@@ -471,7 +471,7 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at,tria
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
    try {
      const tiers=trial ? print.pagePricing?.pages?.map(page=>page.tier) : null;
-     const standard=expressCatalogOptions(store,item,print,{tiers});
+     const standard=expressCatalogOptions(store,item,print,{tiers,paperPreview:trial});
      if(trial && paperEligibility(store,item,print,{legacyRateMinor:standard.rateMinor}))return [];
      if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];
      return [{item,listing}];
@@ -495,7 +495,10 @@ function expressPlanSizeMatches(label, paper) {
 }
 
 /** Express offers only its standard print controls, never custom paid add-ons. */
-export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null}={}) {
+export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null,paperPreview=false}={}) {
+ const previewPlan=paperPreview&&print.productType==='plans';
+ // Match exact size, type and ink without turning a legacy file into a prepared PDF.
+ if(previewPlan)print={...print,printVersion:2,planType:print.planType||'whiteprint',ink:print.colour};
  assertDocumentRequest(store,item,{expressPrint:print});
  // An Add products table prices only from the boxes the shop filled.
  if(expressTableListing(store.settings,item))return tableExpressOptions(store,item,print,{unpriced,tiers});
@@ -530,8 +533,10 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
  }
  if(print.paper==='a3'&&!hasA3)expressFail(409,'express_listing_configuration_required');
  const priced=selectedCatalogPrice(store,item,optionIds);
- const ownTier=expressPricingOf(store.settings,item)?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
- const rateMinor=unpriced?0:ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
+ const prices=expressPricingOf(store.settings,item);
+ const ownTier=prices?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
+ const rateMinor=unpriced ? 0 : previewPlan ? paperPlanRate(prices,print)
+   : ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
  if(!unpriced&&(!Number.isSafeInteger(rateMinor)||rateMinor<=0))expressFail(409,'express_listing_configuration_required');
  return {optionIds,paperStock,rateMinor};
 }

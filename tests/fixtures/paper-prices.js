@@ -145,3 +145,59 @@ export function paperFixture() {
   s.notifications = [];
   return s;
 }
+
+// Replace the fixture's table with a reviewed, option-priced catalogue listing.
+export function legacyPaperListing(store, type) {
+  const item = store.catalogItems.find((row) => row.supplierServiceId === type);
+  const { groupId } = item.templateData;
+  delete item.templateData;
+  item.unitName = null;
+  const fileId = 'photo_' + type;
+  const photo = store.files.find((file) => file.fileId === 'photo_supplier');
+  store.files.push({ ...photo, fileId, objectKey: 'private/' + fileId, references: [] });
+  store.catalogItemPhotos.push({ catalogItemId: item.id, fileId, sortOrder: 0, createdAt: at });
+  const size = store.catalogOptionGroups.find((row) => row.id === groupId);
+  size.name = 'Size';
+  store.catalogOptions = store.catalogOptions.filter((row) => row.optionGroupId !== groupId);
+  function option(group, label, priceModifierMinor, sortOrder) {
+    store.catalogOptions.push({
+      id: id('cop'),
+      optionGroupId: group.id,
+      label,
+      priceModifierMinor,
+      active: true,
+      sortOrder,
+      createdAt: at,
+      updatedAt: at,
+    });
+  }
+  if (type === 'plans') {
+    option(size, 'A1', 0, 0);
+    item.expressPricing = { plans: { whiteprint: { a1: { bw: 7500 } } } };
+  } else {
+    delete item.expressPricing;
+    option(size, 'A4', 0, 0);
+    option(size, 'Long', 200, 1);
+    const colour = { ...size, id: id('cog'), name: 'Colour', sortOrder: 1 };
+    store.catalogOptionGroups.push(colour);
+    option(colour, 'B&W', 0, 0);
+    option(colour, 'Colour', 700, 1);
+  }
+  return item;
+}
+
+export const legacyPlanRequest = {
+  ...request(plan),
+  supplierId: 'supplier',
+  files: [
+    {
+      fileId: 'plan',
+      paper: 'a1',
+      colour: 'bw',
+      copies: 1,
+      sides: 'one',
+      layout: 'fit_to_paper',
+      acceptedWarnings: [],
+    },
+  ],
+};

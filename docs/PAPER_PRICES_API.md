@@ -82,16 +82,25 @@ Example combining several independent changes:
   30x40, A0 and 36x42, preserving saved choices. Null on read means unconfirmed
   and imposes no new restriction. Prompt once when `needsPrinterWidth` is true,
   and save the answer. No width is guessed from existing prices.
-- Rates are positive integer PHP centavos. Display exact existing values, even
+- Print rates are positive integer PHP centavos. Display exact existing values, even
   fractional pesos. Never round-trip unchanged prices through whole pesos.
   New print rates follow the catalog whole-peso rule (multiples of 100).
-  Scan fees can include centavos.
+  Scan fees are integer centavos at or above `minimumScanFeeMinor`. Zero is a
+  configured free scan when the minimum is zero. A missing fee never qualifies.
   Colour has two independent rates, light and full. To explicitly set both,
   send both. A null leaf clears that rate. Add products boxes stay paired
   (A2/20x30, A1/24x36, A0/36x42). Send either member or identical edits.
   Keep at least one rate on a listing. Use size switches to pause sizes.
   Price edits use the existing listing and review path. Pending edits never
   replace approved rates before approval. Holds and listing switches still apply.
+- On a legacy Documents listing without an Express matrix, the first price
+  change carries forward only rates its active options and service capabilities
+  can quote. Light and full each start at the existing colour price. Paused
+  sizes retain their rates. An unsupported option cannot be added by this edit.
+  If one matrix cannot preserve the prices (for example fractional pesos,
+  different stock or duplex charges, or a mixed file relying on another
+  listing), the listing is read-only here. The original options stay intact.
+  An unchanged rate alone does not create a matrix or open review.
 - Scanner presets are A3 (297 mm), 24 in (610), 36 in (914). Fees per original
   sheet use a4, a3, a2, a1, a0, 20x30, 24x36, 30x40, 36x42 or other. Null
   removes a fee. Narrowing the scanner preserves wider fees but excludes them
@@ -114,6 +123,13 @@ Reasons are `service_off`, `size_off`, `printer_width`, `two_sided`,
 `true_scale`, `price_missing`, `scanner_width` or `scan_fee_missing`.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
+
+An older plan file without `planType`, `orientation` or `printVersion` uses
+whiteprint for the exact requested size and ink. The approved rate used to
+qualify it is also the per-sheet charge. A missing rate excludes the shop.
+Scan and copy uses the approved output rate from the same option selection
+that qualified it, including size and colour modifiers on a legacy document
+listing with no matrix. The scan fee remains separate from the print charge.
 
 Every file must qualify, including every prepared page tier, exact plan ink
 and size, both actual-size plan layouts, and both original and output for

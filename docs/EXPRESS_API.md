@@ -3397,3 +3397,8 @@ and audit history.
 ## Paper and prices preview
 
 Enrolled clients can opt into the [Paper and prices checks](PAPER_PRICES_API.md) for discovery through checkout. The server stores the choice on the Express order and uses it again on reroutes, replacements, Knock and acceptance. Released requests keep the existing selection and Ask price rules.
+
+For preview requests using the older Plans file shape (paper, colour and
+sides only), the server matches whiteprint and charges the approved matrix
+rate for that exact size and ink. It never substitutes the listing base or
+a paired size. The file still follows the original-file production path.

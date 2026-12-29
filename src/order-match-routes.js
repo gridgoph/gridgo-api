@@ -3207,11 +3207,12 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
      productType, paper:input.paper, sides:input.sides, colour:input.colour, layout:input.layout,
    },{legacyRateMinor:selection.rateMinor});
    const selections=new Map();
+   const select=item=>v2
+     ? expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
+     : expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop),paperPreview:trial});
    const prices=i=>{
      try{
-       const res=v2
-         ? expressV2Selection(store,i,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState})
-         : expressCatalogOptions(store,i,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)});
+       const res=select(i);
        if (!supports(i,res)) return false;
        selections.set(i.id,res);
        return true;
@@ -3225,7 +3226,7 @@ export function expressDraftLines(store,user,shop,body,{cartId,id,at,productType
    if(!v2&&(!['bw','colour'].includes(input.colour)||!(productType==='plans'?['a4','a3','a2','a1','a0','30x40']:['a4','short','long','a3']).includes(input.paper)||!['one','two'].includes(input.sides))) fail(400,'invalid_express_print','Choose colour, paper and sides.');
    if(!Array.isArray(input.acceptedWarnings)||input.acceptedWarnings.length>20||input.acceptedWarnings.some(w=>!['paper_size_mismatch','rgb_colour'].includes(w))) fail(400,'invalid_express_warnings','Send accepted warning codes.');
    if(input.optionIds != null)fail(400,'express_options_managed','Express selects standard print options from the print settings.');
-   const standard=selections.get(item.id) ?? (v2?expressV2Selection(store,item,input,productType,source,at,{unpriced:Boolean(askPriceShop),allowPendingOutput,allowUnseenStage2Failure,previewState}):expressCatalogOptions(store,item,{...input,productType},{ownPrice:acceptFirst,unpriced:Boolean(askPriceShop)}));
+   const standard=selections.get(item.id) ?? select(item);
    if (!supports(item,standard)) paperUnavailable();
    const line={id:id('line'),cartId,supplierId:shop.supplierId,catalogItemId:item.id,quantity:positiveInteger(input.copies,'copies'),
      optionIds:standard.optionIds,artworkFileId:input.fileId,printLayout:parseCartPrintLayout(item,input.layout,fail),sortOrder:index,createdAt:at,updatedAt:at,

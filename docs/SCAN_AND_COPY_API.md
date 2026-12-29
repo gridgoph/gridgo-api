@@ -95,3 +95,9 @@ Client projections receive fee-inclusive totals (`clientItemSubtotalMinor`, `tot
 ## Paper and prices preview
 
 The [Paper and prices preview](PAPER_PRICES_API.md) shares service-line scanner rows with these routes. The preview adds A2, A0, 30x40 and 36x42 originals and checks the requested output against approved rates and equipment. Older scanner editors preserve the extra fees.
+
+In preview, discovery and booking use the same approved output selection.
+For documents with no Express matrix, the print unit price includes the
+selected catalogue option modifiers. A zero scan fee is valid when the
+minimum is zero. Removing a fee makes that original unavailable. These
+checks leave the frozen print price and scan fees of existing orders intact.

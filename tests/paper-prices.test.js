@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { actors, id } from './fixtures/reschedule.js';
-import { paperFixture, at, args, document, plan, request, location } from './fixtures/paper-prices.js';
+import {
+  paperFixture,
+  at,
+  args,
+  document,
+  plan,
+  request,
+  location,
+  legacyPaperListing,
+  legacyPlanRequest,
+} from './fixtures/paper-prices.js';
 import { paperPrices, updatePaperPrices } from '../src/paper-prices.js';
 import { PAPER_PREVIEW, paperEligibility, paperRestriction, paperMarketOptIn } from '../src/paper-eligibility.js';
 import { canPrintPaperOrder } from '../src/paper-express.js';
@@ -17,6 +27,7 @@ import { knockPricing } from '../src/express-knocks.js';
 import { prepareJob, shopQuotes } from '../src/order-flow-catalog.js';
 import { printerMap } from '../src/one-order-map.js';
 import { routeScanCopy } from '../src/scan-copy.js';
+import { prepareCatalogDecision } from '../src/catalog-review-routes.js';
 
 function setup(trial = true) {
   const store = paperFixture();
@@ -308,4 +319,190 @@ test('the order-flow map and printer step suppress disabled pins on Express jobs
   patch({ services: { documents: false } });
   hidden(pins(), 'service_off');
   assert.equal(shopQuotes(store, job, location, id).length, 0);
+});
+
+test('a legacy preview plan quotes and freezes the approved whiteprint rate, including named listings', () => {
+  for (const trial of [true, false]) {
+    const { store, send } = setup(trial);
+    const item = legacyPaperListing(store, 'plans');
+    const rate = trial ? 7500 : 3000;
+    const card = quotedExpressPrinters(store, actors.client, legacyPlanRequest, at).shops[0];
+    const body = { ...legacyPlanRequest, files: [{ ...legacyPlanRequest.files[0], catalogItemId: item.id }] };
+    const draft = createExpressDraft(store, actors.client, body, id, at).body;
+    assert.equal(store.cartLines[0].expressPrint.rateMinor, rate);
+    assert.equal(card.quote.totalMinor, draft.quote.totalMinor);
+    assert.equal(
+      knockPricing(store, actors.client, store.carts[0], store.cartLines, 'supplier', at).listPriceMinor,
+      rate,
+    );
+    send(draft);
+    const order = store.orders[0];
+    assert.equal(order.supplierSubtotalMinor, rate);
+    item.expressPricing.plans.whiteprint.a1.bw = 9200;
+    commitExpressAcceptance(store, order, { at, id, actorId: 'supplier' });
+    assert.equal(order.supplierSubtotalMinor, rate);
+  }
+});
+
+test('a legacy scan quote and order use the same option surcharge only in preview', async () => {
+  for (const trial of [true, false]) {
+    const { store, call, patch } = setup(trial);
+    legacyPaperListing(store, 'documents');
+    patch({
+      scanners: [
+        { supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297, scanFeesMinor: { a4: 500 } },
+      ],
+    });
+    const scan = {
+      originalSize: 'a4',
+      printPaper: 'a4',
+      colour: 'colour',
+      location,
+      sheets: 2,
+      copies: 5,
+      supplierId: 'supplier',
+    };
+    const quote = (await call('/scan-copy/shops', scan)).shops[0].quote;
+    await call('/scan-copy/orders', { ...scan, expectedTotalMinor: quote.totalMinor }, 'legacy-copy');
+    const order = store.orders[0];
+    assert.equal(order.scanCopy.printUnitPriceMinor, trial ? 1000 : 300);
+    assert.equal(order.scanCopy.printTotalMinor, trial ? 10000 : 3000);
+    assert.equal(order.totalMinor, quote.totalMinor);
+  }
+});
+
+test('approving a first sparse document edit preserves options, Long and both colour tiers', () => {
+  const { store, edit, map, listing } = setup();
+  const item = legacyPaperListing(store, 'documents');
+  const before = map(document).shops[0].price.totalMinor;
+  const options = structuredClone(store.catalogOptions);
+  edit('documents', { a4: { bw: 600 } });
+  assert.equal(map(document).shops[0].price.totalMinor, before);
+  assert.equal(listing('documents').reviewStatus, 'pending');
+  prepareCatalogDecision(
+    store,
+    item,
+    { expectedVersion: item.version, status: 'approved', photosUnbranded: true },
+    { ...args, req: { headers: {} }, user: actors.ops },
+  )();
+  assert.deepEqual(store.catalogOptions, options);
+  assert.deepEqual(item.expressPricing, {
+    a4: { bw: 600, light: 1000, full: 1000 },
+    long: { bw: 500, light: 1200, full: 1200 },
+  });
+  assert.ok(map(document).shops[0].price.totalMinor > before);
+  for (const [paper, colour, rate] of [
+    ['a4', 'bw', 600],
+    ['a4', 'colour', 1000],
+    ['long', 'bw', 500],
+    ['long', 'colour', 1200],
+  ]) {
+    const file = { ...legacyPlanRequest.files[0], fileId: 'pages', paper, colour };
+    createExpressDraft(store, actors.client, { ...request(file), supplierId: 'supplier' }, id, at);
+    assert.equal(store.cartLines.at(-1).expressPrint.rateMinor, rate);
+  }
+  for (const paper of ['short', 'a3'])
+    hidden(map({ ...legacyPlanRequest.files[0], fileId: 'pages', paper }), 'price_missing');
+});
+
+test('zero is a configured scan fee only at a zero minimum, null still clears the fee', async () => {
+  const { store, call, patch, read } = setup();
+  const scanner = (a4) =>
+    patch({
+      scanners: [{ supplierServiceId: 'documents', enabled: true, maxScanWidthMm: 297, scanFeesMinor: { a4 } }],
+    });
+  const scan = { originalSize: 'a4', printPaper: 'a4', location, sheets: 2, supplierId: 'supplier' };
+  const shops = () => call('/scan-copy/shops', scan);
+  assert.throws(() => scanner(0), { code: 'invalid_paper_prices' });
+  store.settings.scanAndCopy.minimumScanFeeMinor = 0;
+  scanner(0);
+  assert.equal(read().scanners.find((row) => row.supplierServiceId === 'documents').scanFeesMinor.a4, 0);
+  assert.equal((await shops()).shops.length, 1);
+  await call('/scan-copy/orders', scan, 'free-scan');
+  const order = store.orders[0];
+  assert.equal(order.scanCopy.scanTotalMinor, 0);
+  assert.equal(order.scanCopy.printTotalMinor, 600);
+  assert.equal(canPrintPaperOrder(store, order, 'supplier', at), true);
+  store.settings.scanAndCopy.minimumScanFeeMinor = 1;
+  hidden(await shops(), 'scan_fee_missing');
+  store.settings.scanAndCopy.minimumScanFeeMinor = 0;
+  scanner(null);
+  hidden(await shops(), 'scan_fee_missing');
+  assert.throws(() => scanner(-1), { code: 'invalid_paper_prices' });
+});
+
+test('a first sparse edit respects inactive options, capability limits and paused sizes', () => {
+  const { store, edit, patch } = setup();
+  const item = legacyPaperListing(store, 'documents');
+  const line = store.supplierServices.find((row) => row.id === 'documents');
+  line.documentCapabilities = { papers: ['a4', 'long'], colours: ['bw', 'colour'], duplex: false };
+  store.catalogOptions.find((row) => row.label === 'Colour').active = false;
+  patch({ sizes: { documents: { long: false } } });
+  for (const rates of [{ a4: { full: 900 } }, { short: { bw: 900 } }])
+    assert.throws(() => edit('documents', rates), { code: 'invalid_paper_prices' });
+  edit('documents', { a4: { bw: 300 } });
+  assert.equal(item.expressPricing, undefined);
+  assert.equal(item.reviewStatus, 'approved');
+  edit('documents', { a4: { bw: 600 } });
+  assert.deepEqual(item.expressPricing, { a4: { bw: 600 }, long: { bw: 500 } });
+});
+
+test('legacy option rates that a matrix cannot preserve stay read-only and are never rounded', () => {
+  for (const kind of ['fractional', 'Sides', 'Paper stock']) {
+    const { store, edit, listing } = setup();
+    const item = legacyPaperListing(store, 'documents');
+    if (kind === 'fractional') item.basePriceMinor = 355;
+    else {
+      const group = store.catalogOptionGroups.find((row) => row.catalogItemId === item.id);
+      const extra = { ...group, id: id('cog'), name: kind, sortOrder: 2 };
+      store.catalogOptionGroups.push(extra);
+      for (const [index, label] of ['One', 'Two'].entries()) {
+        store.catalogOptions.push({
+          id: id('cop'),
+          optionGroupId: extra.id,
+          label,
+          active: true,
+          priceModifierMinor: index * 500,
+          sortOrder: index,
+        });
+      }
+    }
+    assert.equal(listing('documents').editable, false);
+    assert.throws(() => edit('documents', { a4: { bw: 600 } }), { code: 'paper_listing_read_only' });
+    assert.equal(item.expressPricing, undefined);
+    assert.equal(item.reviewStatus, 'approved');
+  }
+});
+
+test('legacy preview Plans never substitute an inch size, a different ink or the base price', () => {
+  const { store } = setup();
+  const item = legacyPaperListing(store, 'plans');
+  const prices = item.expressPricing.plans.whiteprint;
+  const quote = () => quotedExpressPrinters(store, actors.client, legacyPlanRequest, at);
+  prices.a1 = { colour: 8900 };
+  prices['24x36'] = { bw: 7500 };
+  hidden(quote(), 'price_missing');
+  prices.a1.bw = 7500;
+  store.catalogOptions.find((row) => row.label === 'A1').label = '24x36';
+  hidden(quote(), 'price_missing');
+});
+
+test('a legacy mixed file keeps its approved sibling rate when the colour listing cannot stand alone', () => {
+  const { store, map, patch } = setup();
+  const item = legacyPaperListing(store, 'documents');
+  const bw = store.catalogOptions.find((row) => row.label === 'B&W');
+  const sibling = { ...item, id: id('sci'), basePriceMinor: 500, templateData: { expressAskPrice: true } };
+  const group = {
+    ...store.catalogOptionGroups.find((row) => row.id === bw.optionGroupId),
+    id: id('cog'),
+    catalogItemId: sibling.id,
+  };
+  store.catalogItems.push(sibling);
+  store.catalogOptionGroups.push(group);
+  bw.optionGroupId = group.id;
+  const before = map(document).shops[0].price.totalMinor;
+  assert.throws(() => patch({ listings: [{ itemId: item.id, expressPricing: { a4: { full: 2000 } } }] }), {
+    code: 'paper_listing_read_only',
+  });
+  assert.equal(map(document).shops[0].price.totalMinor, before);
 });

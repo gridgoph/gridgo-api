@@ -34,7 +34,7 @@ export function directoryRestriction(store, supplierId, type, paper, at) {
 }
 
 // A scanner and a matching output must be available on the same service line.
-export function scanPaperRestriction(store, item, request, scanner) {
+export function scanPaperQuote(store, item, request, scanner) {
   const print = {
     productType: request.planType ? 'plans' : 'documents',
     paper: request.printPaper,
@@ -43,32 +43,33 @@ export function scanPaperRestriction(store, item, request, scanner) {
     planType: request.planType,
     trueScale: request.trueScale,
   };
-  if (!tableListingTakesPartInExpress(store.settings, item)) return 'price_missing';
+  if (!tableListingTakesPartInExpress(store.settings, item)) return { reason: 'price_missing' };
   if (
     request.trueScale &&
     item.printLayouts?.length &&
     !item.printLayouts.some((layout) => ['actual_size_centered', 'actual_size_original_position'].includes(layout))
   )
-    return 'true_scale';
+    return { reason: 'true_scale' };
   const legacyRateMinor = currentOptionRate(store, item, {
     ...print,
     printVersion: 2,
     colour: request.planType && request.planType !== 'whiteprint' ? 'blue' : print.colour,
   });
-  if (!legacyRateMinor) return 'price_missing';
-  return paperEligibility(store, item, print, {
+  if (!legacyRateMinor) return { reason: 'price_missing' };
+  const reason = paperEligibility(store, item, print, {
     scanner,
     originalSize: request.originalSize,
     customWidthMm: request.customWidthMm,
     minimumScanFeeMinor: minimumScanFeeMinorOf(store.settings),
     legacyRateMinor,
   });
+  return reason ? { reason } : { rateMinor: legacyRateMinor };
 }
 
 function currentOptionRate(store, item, print) {
   try {
     const tiers = print.pagePricing?.pages?.map((page) => page.tier);
-    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers }).rateMinor;
+    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers, paperPreview: true }).rateMinor;
   } catch (error) {
     if (!error.status) throw error;
     return null;
@@ -101,7 +102,7 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       const scanner = store.supplierScanCopyServices?.find(
         (row) => row.supplierId === supplierId && row.supplierServiceId === item.supplierServiceId,
       );
-      return !scanPaperRestriction(store, item, sc, scanner);
+      return !scanPaperQuote(store, item, sc, scanner).reason;
     });
   }
   if (!order.expressOrder?.paperPreview) return true;
