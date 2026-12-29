@@ -64,6 +64,15 @@ Late-production warnings, the Super Admin deductions gate (off by default), net 
 Hub QR claims, invited `staff` memberships/configurable role profiles, handout logs, delivery OTPs, unclaimed reminders and private supplier invoice scans: `docs/HUB_HANDOVER_API.md`. Never bypass a governed handover through the legacy collection or transition routes; issued credentials are immutable and ordinary order projections must omit them.
 Organization discounts and non-tax statements: `docs/ORGANIZATION_MONEY_API.md`. Discounts reduce only each shop group's service fee; order discount snapshots are immutable.
 
+## Permanent shop codes
+
+The [counter sign contract](docs/SHOP_CODES_API.md) covers the separate
+permanent registry, sign downloads and scan counts. Approval assigns the
+code by trigger. Keep sign data outside whole-store saves. Public lookups
+only use the approved client catalogue and require their own switch.
+Check the authenticated [design preview](docs/DESIGN_PREVIEW_API.md) on
+every sign management action, even for staff and signed-in shop owners.
+
 ## Geography
 
 Orders snapshot `pickup` and `dropoff`; supplier users may have a shop point. Existing order pickup/money never changes when a shop moves. Rider pings are authorized to the assigned/related parties. Rider location and Operations map contracts: `docs/OPERATIONAL_MODEL_V2_API.md#rider-location`.

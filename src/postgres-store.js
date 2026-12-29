@@ -3258,6 +3258,18 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
   });
 }
 
+// Counter signs need catalogue validity and published inclusive prices, never
+// reviewer identities, private media URLs, orders, inbox history or staff data.
+export async function loadShopCodeCatalogue(database, supplierIds) {
+  return database.snapshot(async () => {
+    const graph = readGraph(database);
+    await graph.read('add_products_services', '');
+    await readCatalogueGraph(graph, [], { supplierIds, ratings:false, recoveryOnly:true,
+      includeShopMedia:false, publishedOnly:true });
+    return graph.finish();
+  });
+}
+
 /**
  * Lock-free scoped read for `GET /shops/:supplierId/profile` (gridgo-client#560):
  * loads only the calling identity, the single target shop's profile/catalogue/
