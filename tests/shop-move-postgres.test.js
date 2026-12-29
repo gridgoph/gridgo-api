@@ -124,6 +124,65 @@ test('Super Admin edits the cover with the settings version handshake; Operation
   assert.equal(saved.body.settings.shopMoveCoverBps, 4000);
 });
 
+for (const kind of ['dated', 'earlier']) {
+  test(kind + ' preview recovery refreshes an equivalent Plans listing without changing the offer',
+    { skip: !DATABASE_URL }, async t => {
+      const layout = 'actual_size_centered';
+      const { db, api, recovery } = await setup(t, 1000, (store, order) => {
+        store.taxonomy = defaultTaxonomy();
+        for (const service of store.supplierServices) service.categoryCode = 'specialized_prototyping';
+        for (const item of store.catalogItems) {
+          item.subcategoryCode = 'blueprint_cad_plotting';
+          item.printLayouts = [layout];
+          item.express = true;
+          item.expressPricing = { plans: { whiteprint: { a1: { bw: 1000 } } } };
+        }
+        const original = store.catalogItems.find(item => item.id === 'item_replacement');
+        store.catalogItems.push({ ...original, id: 'equivalent', printLayouts: ['fit_to_paper'] });
+        store.files.push(file('equivalent_photo', 'replacement', 'catalog_item_photo'));
+        store.catalogItemPhotos.push({ catalogItemId: 'equivalent', fileId: 'equivalent_photo', sortOrder: 0, createdAt: AT });
+        const line = store.orderLineItems[0];
+        line.printLayout = { version: 1, code: layout };
+        const facts = { productType: 'plans', paper: 'a1', layout };
+        if (kind === 'dated') {
+          Object.assign(facts, { dated: true, colour: 'bw', sides: 'one', planType: 'whiteprint' });
+          line.expressPrint = { ...facts, paperPreview: true, printVersion: 2 };
+        } else facts.trueScale = true;
+        order.catalogPaper = [facts];
+      });
+      const before = await loadStore(db);
+      const [booked] = before.orders;
+      const offer = booked.shopRecovery.proposal;
+      assert.equal(offer.selections[0].catalogItemId, 'item_replacement');
+      // Keep one exact match available. Swap which listing can do the job.
+      const select = id => db.query(`UPDATE supplier_catalog_items
+        SET print_layouts=CASE WHEN id=$1 THEN $2::text[] ELSE $3::text[] END
+        WHERE supplier_id='replacement'`, [id, [layout], ['fit_to_paper']]);
+      await select('equivalent');
+      const accepted = await api('client', 'POST', '/orders/order/shop-recovery/accept', { recoveryId: recovery.id });
+      assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+      const moved = await loadStore(db);
+      const [order] = moved.orders;
+      assert.deepEqual(order.shopRecoveryHistory.at(-1).proposal, offer);
+      assert.deepEqual(order.shopRecovery.proposal, { ...offer,
+        selections: [{ ...offer.selections[0], catalogItemId: 'equivalent' }] });
+      assert.deepEqual([order.supplierId, order.readyBy, order.promiseBy], [offer.supplierId, offer.readyBy, offer.promiseBy]);
+      assert.deepEqual(order.catalogPaper, booked.catalogPaper);
+      assert.deepEqual(moved.orderLineItems, before.orderLineItems);
+      assert.deepEqual([order.totalMinor, stageNet(order), order.payments.initial.amountMinor],
+        [booked.totalMinor, stageNet(booked), booked.payments.initial.amountMinor]);
+      const acceptJob = () => api('replacement', 'POST', '/orders/order/transition', { state: 'payment_authorized' });
+      await select('item_replacement');
+      const stale = await acceptJob();
+      assert.equal(stale.status, 409, JSON.stringify(stale.body));
+      assert.equal(stale.body.error, 'paper_unavailable');
+      assert.equal((await loadStore(db)).orders[0].shopAcceptance.status, 'pending');
+      await select('equivalent');
+      const started = await acceptJob();
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+    });
+}
+
 function preparePrivateMove(store, order) {
   store.taxonomy = defaultTaxonomy();
   for (const line of store.supplierServices) line.categoryCode = 'document_publication';
