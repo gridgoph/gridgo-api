@@ -9,7 +9,7 @@ import { expressListingForFile } from "./add-products-express.js";
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
 import { shopPaused } from './shop-availability.js';
-import { catalogPaperCheck } from './paper-catalog.js';
+import { catalogPaperCheck, datedPaperFacts } from './paper-catalog.js';
 import { assertDocumentRequest } from './document-capabilities.js';
 import { pingPrinterDemand } from './printer-demand.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -1423,6 +1423,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     if (isQuoteListing(item)) assertQuoteCheckout(store, item, { user, cart, line, at });
     const paper = assertPrinterCap(store, item, { line, optionIds: line.optionIds, measurement: line.measurement, structuredSpec: line.structuredSpec });
     if (paper) (order.catalogPaper ||= []).push(...paper);
+    if (line.expressPrint?.dated && line.expressPrint.paperPreview === true) {
+      (order.catalogPaper ||= []).push(datedPaperFacts(line));
+    }
     assertListingArtwork(store, item, line);
     syncDocumentPages(store, item, line, {}, { required: !!line.expressPrint || !item.pricedByColour });
     if (item.pricedByColour && !line.expressPrint) {

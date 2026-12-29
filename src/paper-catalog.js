@@ -26,6 +26,16 @@ export function supportsCatalogPaper(store, supplierId, print) {
   return !(print.productType === 'plans' && max && print.widthMm > Math.round(max * 25.4));
 }
 
+// Dated prints use the regular order workflow. Keep only the requirements
+// from the server's prepared line, without copying page prices or file data.
+export function datedPaperFacts(line) {
+  const { productType = 'documents', paper, colour, sides, planType, paperStock, pagePricing } = line.expressPrint;
+  const tiers = new Set(pagePricing?.pages.map(page => page.tier));
+  return { dated: true, productType, paper, colour, sides, layout: line.printLayout,
+    ...(planType && { planType }), ...(paperStock && { paperStock }),
+    ...(tiers.size && { pagePricing: { pages: Array.from(tiers, tier => ({ tier })) } }) };
+}
+
 // null means this request uses only the released checks. In particular, a
 // JSON property named paperPreview cannot enroll a cart or forge an order.
 export function catalogPaperCheck(store, item, request = {}) {

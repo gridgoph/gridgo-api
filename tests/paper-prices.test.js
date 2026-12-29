@@ -14,6 +14,7 @@ import {
 } from './fixtures/paper-prices.js';
 import { paperPrices, updatePaperPrices } from '../src/paper-prices.js';
 import { PAPER_PREVIEW, paperEligibility, paperRestriction, paperMarketOptIn } from '../src/paper-eligibility.js';
+import { datedPaperFacts } from '../src/paper-catalog.js';
 import { canPrintPaperOrder } from '../src/paper-express.js';
 import {
   routeOrderMatch,
@@ -638,4 +639,23 @@ test('a released host request keeps legacy prepared pricing even when the acting
   const draft = createExpressDraft(store, actors.client, body, id, at).body;
   assert.equal(draft.quote.printingMinor, 2500);
   assert.equal(store.cartLines[0].expressPrint.paperPreview, undefined);
+});
+
+test('dated documents retain each applied tier and require every file on reassignment without copying prices', () => {
+  const { store, draft } = setup();
+  draft(document);
+  const print = datedPaperFacts(store.cartLines.find(line => line.artworkFileId === document.fileId));
+  assert.deepEqual(print.pagePricing, { pages: [{ tier: 'bw' }, { tier: 'light' }, { tier: 'full' }] });
+  const order = { supplierId: 'other', catalogPaper: [print] };
+  const supports = () => canPrintPaperOrder(store, order, 'supplier', at);
+  assert.equal(supports(), true);
+  const item = store.catalogItems.find(row => row.supplierServiceId === 'documents');
+  delete item.expressPricing.a4.light;
+  assert.equal(supports(), false);
+  item.expressPricing.a4.light = 900;
+  assert.equal(supports(), true);
+  order.catalogPaper.push({ ...print, sides: 'two' });
+  store.paperPreferences.supplier = { twoSided: false };
+  assert.equal(supports(), false);
+  assert.equal(canPrintPaperOrder(store, { supplierId: 'other' }, 'supplier', at), true);
 });

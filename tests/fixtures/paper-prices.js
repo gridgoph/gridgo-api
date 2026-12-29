@@ -40,7 +40,7 @@ export const request = (file) => ({
   files: [file],
 });
 
-function prepare(store, inputs, coverage) {
+export function preparePaperFile(store, inputs, coverage) {
   const fileId = inputs[0].fileId;
   const file = {
     fileId,
@@ -136,8 +136,8 @@ export function paperFixture({ sharedColour = false, documentPrices } = {}) {
     Object.assign(item, { reviewStatus: 'approved', reviewedAt: AT, reviewedBy: 'ops' });
     item.templateData.priceCheck.required = false;
   }
-  prepare(s, [document, { ...document, sides: 'two' }], [0, 1000, 6000]);
-  prepare(
+  preparePaperFile(s, [document, { ...document, sides: 'two' }], [0, 1000, 6000]);
+  preparePaperFile(
     s,
     [
       plan,

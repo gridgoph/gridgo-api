@@ -115,29 +115,29 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       return !scanPaperQuote(store, item, sc, scanner).reason;
     });
   }
-  if (order.catalogPaper) {
-    if (!order.catalogPaper.every(print => supportsCatalogPaper(source, supplierId, print))) return false;
-    // A recipient needs the service. Do not reprice an existing assignment
-    // or require the original listing to remain on sale after purchase.
-    if (supplierId === order.supplierId) return true;
-    const store = approvedCatalogView(source);
-    return order.catalogPaper.every(print => store.catalogItems.some(item =>
-      item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
-      !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
-      documentRequestSupported(store, item, { structuredSpec: print })));
-  }
-  if (!order.expressOrder?.paperPreview) return true;
+  if (!order.catalogPaper && !order.expressOrder?.paperPreview) return true;
   const store = approvedCatalogView(source);
+  if (order.catalogPaper) {
+    for (const print of order.catalogPaper) {
+      if (!supportsCatalogPaper(store, supplierId, print)) return false;
+      // Regular products need a live service only on a new assignment.
+      // Dated files need the same approved print options as Express below.
+      if (print.dated || supplierId === order.supplierId) continue;
+      if (!store.catalogItems.some(item =>
+        item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
+        !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
+        documentRequestSupported(store, item, { structuredSpec: print }))) return false;
+    }
+  }
+  const prints = order.catalogPaper ? order.catalogPaper.filter(print => print.dated) : expressProductionPrints(order, options);
+  if (!prints.length) return Boolean(order.catalogPaper);
   const items = store.catalogItems.filter(
     (item) =>
       item.supplierId === supplierId &&
       listingExpress(item, store.settings) &&
       !catalogItemBlockers(store, item, { publicOnly: true, express: true, at }).length,
   );
-  const prints = expressProductionPrints(order, options);
-  return (
-    prints.length > 0 && prints.every((print) => items.some((item) => currentPrintSupported(store, item, print, { at })))
-  );
+  return prints.every((print) => items.some((item) => currentPrintSupported(store, item, print, { at })));
 }
 
 export function assertPaperAcceptance(store, order, at, options) {
