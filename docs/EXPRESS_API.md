@@ -3126,6 +3126,10 @@ change the product code and its manual selection policy.
   `requiresPayment: true` for a positive difference. Payment unavailable
   returns `canSend: false` and `error`. If the shop has no price, the quote
   instead has `quoteStatus: "no_shop_price"`, both counts, and `canSend: false`.
+  On a [Paper and prices](PAPER_PRICES_API.md) trial order this also applies
+  when another effective file fails the current shop's paper checks.
+  Preview and send check the whole proposed job before offering a top-up
+  or resend. Untouched lines retain their agreed payment basis.
   An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
   with the order, line and original count. The shop prices it in the existing
   Ask price flow. Preview writes no order state and reserves no price. Send

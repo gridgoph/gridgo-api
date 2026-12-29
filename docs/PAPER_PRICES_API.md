@@ -45,6 +45,11 @@ returns 404 `shop_not_found`. Staff never receive listing prices, fees or the au
 }
 ```
 
+Without an explicit service switch, live regular Documents and Plans count
+alongside Express listings. A regular Plans shop with no recorded width also
+gets the width prompt. A saved switch always wins. These defaults do not
+enable an Express listing or add a rate.
+
 Staff get only the first four fields through `services`, with `canEdit:false`.
 The two price objects are nullable. The first is the editable listing, the
 second its approved rates. Plans use e.g.
@@ -105,7 +110,11 @@ Example combining several independent changes:
   If one matrix cannot preserve the prices (for example fractional pesos,
   different stock or duplex charges, or a mixed file relying on another
   listing), the listing is read-only here. The original options stay intact.
-  An unchanged rate alone does not create a matrix or open review.
+  The editor also refuses a first conversion when a shop option price
+  differs from the released pay-at-checkout rate or an enabled scanner's
+  released output rate. A single matrix would change an untouched price.
+  Use the original catalogue editor in that case. Existing matrices keep
+  sparse edits. An unchanged rate alone does not create a matrix or open review.
 - Scanner presets are A3 (297 mm), 24 in (610), 36 in (914). Fees per original
   sheet use a4, a3, a2, a1, a0, 20x30, 24x36, 30x40, 36x42 or other. Null
   removes a fee. Narrowing the scanner preserves wider fees but excludes them
@@ -136,13 +145,19 @@ in the trial. Released legacy matrices still need a B&W or Full rate.
 Mixed files need equipment for every ink used, even when another approved
 listing on that service supplies a rate. If the selected shop switches off
 the paper before a file replacement, the existing unpriced replacement
-confirmation, reroute and verified payment recovery apply.
+confirmation, reroute and verified payment recovery apply. Before a
+replacement can be sent or a difference charged, check the proposed file
+and all other effective files, including previously accepted replacements.
+A blocked file anywhere in that set triggers the same unpriced recovery.
+The replaced file itself no longer needs to qualify.
 Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
 
 Regular catalogue orders apply the service, size, printer width, duplex
-and true-scale restrictions to Documents and Plans. An approved option
+and true-scale restrictions to Documents and Plans. Declared plan layouts
+must support the selected fit or actual-size mode, including at reassignment.
+An approved option
 binding or size label is checked even if the submitted spec omits or
 contradicts it. A recognizable unbound paper label counts regardless of the
 option group name, including Format. Unknown legacy dimensions do not supply a guessed width.
@@ -202,7 +217,9 @@ or withdrawn enrollment prevents new preview requests. A preview service edit
 invalidates open maps for enrolled clients in the same review audience.
 
 On preview Scan and copy searches and sends, include `trueScale: false` for
-a fitted plan. Plan copies otherwise default to true scale. The original and
+a fitted plan. Plan copies otherwise default to true scale. Where the
+listing declares layouts, fitted copies require `fit_to_paper` and true-scale
+copies require an actual-size layout. Conflicting choices are invalid. The original and
 output can differ. For an `other` original send `customWidthMm`. Scan and copy
 uses its existing upfront payment and drop-off process. Order corrections
 use the frozen preview scanner width, fees and fee minimum.

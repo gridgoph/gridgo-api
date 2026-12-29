@@ -96,7 +96,11 @@ Client projections receive fee-inclusive totals (`clientItemSubtotalMinor`, `tot
 
 The [Paper and prices preview](PAPER_PRICES_API.md) shares service-line scanner rows with these routes. The preview adds A2, A0, 30x40 and 36x42 originals and checks the requested output against approved rates and equipment. Older scanner editors preserve the extra fees.
 
-In preview, discovery and booking use the same approved output selection.
+In preview, discovery, booking and assignment use the same approved output
+selection. For Plans with declared layouts, a fitted copy requires
+`fit_to_paper` and a true-scale copy needs an actual-size layout. A conflict
+between `trueScale` and `layout` returns 400 `invalid_scan_copy_request`.
+Older listings with no layout declaration keep their existing eligibility.
 For documents with no Express matrix, the print unit price includes the
 selected catalogue option modifiers. A zero scan fee is valid when the
 minimum is zero. Removing a fee makes that original unavailable. These
