@@ -184,7 +184,7 @@ export function publicScanCopyFor(order, user, store = null) {
     copies: sc.copies,
     totalPrints: sc.totalPrints,
     printPaper: sc.printPaper,
-    ...(sc.paperPreview ? {trueScale:sc.trueScale} : {}),
+    ...(sc.paperPreview ? { trueScale: sc.trueScale, ...(sc.layout ? { layout: sc.layout } : {}) } : {}),
     colour: sc.colour,
     sides: sc.sides,
     planType: sc.planType ?? null,

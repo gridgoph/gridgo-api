@@ -571,3 +571,47 @@ for (const oldDraft of [false, true]) {
       assert.equal(await releasedLongRate(api, persisted), 300);
     });
 }
+
+test('scan tickets and finalized production lines distinguish both actual-size placements, fit and scale alone',
+  { skip }, async t => {
+    const layouts = ['actual_size_centered', 'actual_size_original_position', 'fit_to_paper'];
+    const { api, patch, persisted } = await setup(t, store => {
+      store.catalogItems.find(item => item.supplierServiceId === 'plans').printLayouts = layouts;
+      for (let i = 0; i < 5; i++) {
+        const fileId = 'scan_proof_' + i;
+        store.files.push({ fileId, ownerId: 'client', purpose: 'payment_proof', state: 'ready',
+          objectKey: 'private/' + fileId, originalFilename: 'proof.png', declaredContentType: 'image/png',
+          detectedContentType: 'image/png', size: 100, createdAt: at, references: [] });
+      }
+    });
+    await patch({ scanners: [{ supplierServiceId: 'plans', enabled: true, maxScanWidthMm: 610, scanFeesMinor: { a1: 1500 } }] });
+    const body = { supplierId: 'supplier', originalSize: 'a1', printPaper: 'a1', location, sheets: 1 };
+    const choices = [...layouts.map(layout => ({ layout })), { trueScale: true }, { layout: layouts[1], paperPreview: true }];
+    for (const [i, choice] of choices.entries()) {
+      const released = i === 4;
+      const options = released ? {} : trial;
+      const expectedLayout = released ? undefined : choice.layout;
+      const expectedScale = released ? undefined : choice.layout !== 'fit_to_paper';
+      const input = { ...body, ...choice };
+      const quote = ok(await api('client', 'POST', '/scan-copy/shops', input, options)).shops[0].quote;
+      const booked = ok(await api('client', 'POST', '/scan-copy/orders', { ...input,
+        expectedTotalMinor: quote.totalMinor, payment: { method: 'qr_manual', reference: 'SCAN-LAYOUT-' + i,
+          proofFileId: 'scan_proof_' + i } }, options), 201).order;
+      assert.equal(booked.scanCopy.layout, expectedLayout);
+      const path = '/orders/' + booked.id;
+      ok(await api('ops', 'POST', path + '/payments/initial/confirm', { note: 'Verified' }));
+      const line = (await persisted()).orderLineItems.find(entry => entry.orderId === booked.id);
+      assert.equal(line.printLayout?.code, expectedLayout);
+      assert.equal(line.structuredSpecSnapshot.layout, expectedLayout);
+      assert.equal(line.structuredSpecSnapshot.trueScale, expectedScale);
+      for (const role of ['client', 'supplier', 'ops']) {
+        const view = ok(await api(role, 'GET', path)).order;
+        assert.equal(view.scanCopy.layout, expectedLayout);
+        assert.equal(view.scanCopy.trueScale, expectedScale);
+        assert.equal(view.productionItems[0].printLayout, expectedLayout ?? null);
+        assert.equal(view.productionItems[0].structuredSpec.layout, expectedLayout);
+        assert.equal(view.productionItems[0].structuredSpec.trueScale, expectedScale);
+        if (role === 'supplier') assert.equal(view.scanCopy.dropOffCode, undefined);
+      }
+    }
+  });

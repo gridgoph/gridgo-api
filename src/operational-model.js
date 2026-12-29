@@ -1303,6 +1303,10 @@ function productionItemsFor(store, order, user) {
         unit: ["mm", "cm", "m", "in", "ft"].includes(spec.measureUnit) ? spec.measureUnit : null,
       } : null;
       const production = ["client", "supplier", "ops_admin", "super_admin"].includes(user?.role);
+      // Early preview orders stored placement only on the ticket. Project
+      // those frozen instructions without rewriting finalized lines.
+      const scanPlan = order.scanCopy?.paperPreview && order.scanCopy.planType ? order.scanCopy : null;
+      const layout = scanPlan ? (production ? scanPlan.layout : null) : line.printLayout?.code;
       return {
         id: line.id, itemName: line.itemNameSnapshot || "", quantity: line.quantity,
         ...(order.groupOrder&&['supplier','ops_admin','super_admin'].includes(user?.role)?{groupMember:{id:line.expressPrint?.groupMemberId,name:line.expressPrint?.groupMemberName}}:{}),
@@ -1330,11 +1334,14 @@ function productionItemsFor(store, order, user) {
           ...(() => { const change = changesFor(store, order).filter(r => r.status === 'applied' && r.lineItemId === line.id && r.data.colourCorrection).at(-1);
             return change ? { agreedColourCorrection: { id: change.id, appliedAt: change.data.appliedAt, ...publicColourChange(store,order,change,user.role) } } : {}; })(),
         } : {}),
-        structuredSpec: Object.fromEntries(
-          ["size", "material", "finish", "colorMode", "colourMode", "sides", "bleed", "layout", "binding", "instructions", "notes", "specialInstructions"]
-            .filter((key) => ["string", "number", "boolean"].includes(typeof spec[key]))
-            .map((key) => [key, spec[key]]),
-        ),
+        structuredSpec: {
+          ...Object.fromEntries(
+            ["size", "material", "finish", "colorMode", "colourMode", "sides", "bleed", "layout", "binding", "instructions", "notes", "specialInstructions"]
+              .filter((key) => !(scanPlan && key === "layout") && ["string", "number", "boolean"].includes(typeof spec[key]))
+              .map((key) => [key, spec[key]]),
+          ),
+          ...(scanPlan && production ? { trueScale: scanPlan.trueScale, ...(layout ? { layout } : {}) } : {}),
+        },
         ...(["ops_admin", "super_admin"].includes(user?.role) ? {
           effectiveUnitPriceMinor: line.effectiveUnitPriceMinor ?? null,
           lineSubtotalMinor: line.lineSubtotalMinor ?? null,
@@ -1348,7 +1355,7 @@ function productionItemsFor(store, order, user) {
         artworkPreviewFileId: artworkPreviewFileId(store, line),
         // The client's layout and the fit they were shown. Null on products
         // without a layout choice and on older orders.
-        printLayout: line.printLayout?.code ?? null,
+        printLayout: layout ?? null,
         printLayoutCheck: structuredClone(line.printLayout?.check ?? null),
         // What the uploaded files measured against the product type, and which
         // warnings the client accepted at checkout. Null on older orders.

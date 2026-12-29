@@ -1669,8 +1669,13 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
       effectiveUnitPriceMinor: priced.supplierSubtotalMinor,
       lineSubtotalMinor: priced.supplierSubtotalMinor,
       acceptedFormatCodesSnapshot: ['pdf'],
+      ...(request.layout ? { printLayout: { version: 1, code: request.layout } } : {}),
       structuredSpecSnapshot: {
         paperOriginal: true,
+        ...(order.scanCopy.paperPreview && request.planType ? {
+          trueScale: request.trueScale,
+          ...(request.layout ? { layout: request.layout } : {}),
+        } : {}),
         originalSize: request.originalSize,
         sheets: priced.sheets,
         copies: priced.copies,
