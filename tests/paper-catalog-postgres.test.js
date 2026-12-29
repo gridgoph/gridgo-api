@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createDatabase } from '../src/database.js';
+import { loadStore, saveStore } from '../src/postgres-store.js';
+import { resetDatabase } from './fixtures/reset-database.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { at, legacyPaperListing, paperFixture } from './fixtures/paper-prices.js';
+import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
+import { catalogPaperCheck } from '../src/paper-catalog.js';
+import { assertPaperAcceptance, canPrintPaperOrder } from '../src/paper-express.js';
+import { matchShop } from '../src/order-match.js';
+
+function catalog() {
+  const store = paperFixture();
+  const plans = legacyPaperListing(store, 'plans');
+  const documents = legacyPaperListing(store, 'documents');
+  const size = store.catalogOptionGroups.find(g => g.catalogItemId === plans.id);
+  const a1 = store.catalogOptions.find(o => o.optionGroupId === size.id);
+  const a0 = { ...a1, id: 'wide', label: 'A0', sortOrder: 1 };
+  store.catalogOptions.push(a0);
+  const groups = store.catalogOptionGroups.filter(g => g.catalogItemId === documents.id);
+  const docIds = groups.map(g => store.catalogOptions.find(o => o.optionGroupId === g.id).id);
+  return { store, plans, documents, a1, a0, docIds };
+}
+
+test('regular paper matching checks governed options, dimensions and layout without requiring Express rates', () => {
+  const { store, plans, documents, a0, a1, docIds } = catalog();
+  store[PAPER_PREVIEW] = true;
+  delete plans.expressPricing;
+  store.paperPreferences.supplier = { printerWidthInches: 24, trueScale: false, twoSided: false,
+    sizes: { documents: { a4: false }, plans: { '20x30': false } } };
+  const supports = (item, input) => catalogPaperCheck(store, item, input).supported;
+  assert.ok(supports(plans, { optionIds: [a1.id] }));
+  assert.ok(!supports(plans, { optionIds: [a0.id], structuredSpec: { paper: 'A1' } }));
+  for (const size of ['A0', '30 × 40 in', '30 by 40', '40x30', '36x42', '20x30', '800 x 1100 mm']) {
+    assert.ok(!supports(plans, { structuredSpec: { size } }), size);
+  }
+  assert.ok(supports(plans, { structuredSpec: { size: '24x36' } }));
+  assert.ok(!supports(plans, { widthFeet: 2.5 }));
+  assert.ok(!supports(plans, { structuredSpec: { widthFeet: 1 }, measurement: { width: 30000, unit: 'in' } }));
+  assert.ok(!supports(plans, { printLayout: 'actual_size_original_position' }));
+  assert.ok(!supports(plans, { structuredSpec: { layout: 'actual_size_centered' } }));
+  assert.ok(!supports(documents, { optionIds: docIds, structuredSpec: { paper: 'long' } }));
+  assert.ok(!supports(documents, { structuredSpec: { paper: 'long', sides: 'duplex' } }));
+  assert.ok(supports(documents, { structuredSpec: { paper: 'long' } }));
+  a0.label = 'Wide';
+  a0.specBinding = { fieldCode: 'paper_size', value: 'A0' };
+  assert.ok(!supports(plans, { optionIds: [a0.id] }));
+  const flyers = store.catalogItems.find(i => i.subcategoryCode === 'flyers');
+  assert.equal(catalogPaperCheck(store, flyers, { structuredSpec: { size: 'A0' } }), null);
+  assert.doesNotThrow(() => matchShop(store, { subcategoryCode: 'flyers', now: at, ranking: ['quality','speed','cost','distance'] }));
+  delete store[PAPER_PREVIEW];
+  assert.equal(catalogPaperCheck(store, plans, { paperPreview: true, optionIds: [a0.id] }), null);
+});
+
+test('regular trial catalogue checks matching, quote, edits, checkout and stored assignment without changing released orders',
+  { skip: !process.env.DATABASE_URL }, async t => {
+    const db = createDatabase(process.env);
+    t.after(() => db.close());
+    await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats, product_templates, add_products_services RESTART IDENTITY CASCADE');
+    const { store, plans, documents, a1, a0, docIds } = catalog();
+    store.paperPreferences.supplier = { version: 1, services: { documents: false }, printerWidthInches: 24 };
+    for (const fileId of ['proof', 'ordinary-proof']) store.files.push({
+      fileId, ownerId: 'client', purpose: 'payment_proof', state: 'ready',
+      objectKey: 'private/' + fileId + '.pdf', originalFilename: fileId + '.pdf', size: 100, createdAt: at, references: [],
+      declaredContentType: 'application/pdf', detectedContentType: 'application/pdf' });
+    await db.transaction(() => saveStore(db, store));
+    await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true),('supplier',true)");
+    const api = await apiForTest(t, domainClockEnv(at));
+    const trial = { headers: { 'X-GRIDGO-Paper-Preview': '1' } };
+    const call = async (path, body, status = 200, options = trial, method = body ? 'POST' : 'GET') => {
+      const response = await api('client', method, path, body, options);
+      assert.equal(response.status, status, path + ' ' + JSON.stringify(response.body));
+      return response.body;
+    };
+    const prefs = async patch => {
+      const path = '/me/paper-prices';
+      const { version } = (await api('supplier', 'GET', path)).body.paperPrices;
+      const response = await api('supplier', 'PATCH', path, { expectedVersion: version, ...patch });
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+    };
+    const match = { subcategoryCode: plans.subcategoryCode, structuredSpec: { size: 'A0' },
+      ranking: ['quality', 'speed', 'cost', 'distance'] };
+    assert.equal((await call('/me/matches', match, 404)).error, 'match_not_found');
+    assert.equal((await call('/me/matches/next', { ...match, excludedSupplierIds: ['replacement'] }, 404)).error, 'match_not_found');
+    await call('/me/matches', { ...match, paperPreview: true }, 200, {});
+    const line = { catalogItemId: plans.id, optionIds: [a0.id], quantity: 1, artworkFileId: 'plan', printLayout: 'fit_to_paper' };
+    const doc = { catalogItemId: documents.id, optionIds: docIds, quantity: 1, measurement: { pages: 3 } };
+    assert.equal((await call('/me/catalog-quotes', doc, 409)).error, 'paper_unavailable');
+    assert.equal((await api('other', 'POST', '/me/catalog-quotes', doc, trial)).status, 404);
+    await call('/me/catalog-quotes', doc, 200, {});
+    const original = await call('/me/catalog-quotes', line, 200, {});
+    assert.equal((await call('/me/catalog-quotes', line, 409)).error, 'paper_unavailable');
+    const delivery = { fulfillmentMode: 'delivery', defaultDropoff: { lat: 7.07, lng: 125.61, label: 'Gate' } };
+    const { cart } = await call('/me/carts', delivery, 201);
+    const path = '/me/carts/' + cart.id;
+    assert.equal((await call(path + '/lines', line, 409)).error, 'paper_unavailable');
+    const added = await call(path + '/lines', { ...line, optionIds: [a1.id] }, 201);
+    const change = status => call(path + '/lines/' + added.cart.lines[0].id, { optionIds: [a0.id] }, status, trial, 'PATCH');
+    assert.equal((await change(409)).error, 'paper_unavailable');
+    await prefs({ printerWidthInches: 36 });
+    assert.deepEqual(await call('/me/catalog-quotes', line), original);
+    await change(200);
+    const priced = (await call(path + '/quote')).quote;
+    assert.equal(priced.status, 'priced');
+    await prefs({ printerWidthInches: 24 });
+    const stale = (await call(path + '/quote')).quote;
+    assert.equal(stale.status, 'incomplete');
+    assert.equal(stale.totalMinor, null);
+    assert.equal(stale.reasons[0].code, 'paper_unavailable');
+    assert.equal((await call(path)).cart.lines[0].unavailable.code, 'paper_unavailable');
+    const payment = { payment: { method: 'qr_manual', proofFileId: 'proof', reference: 'PAPER-CATALOG' } };
+    assert.equal((await call(path + '/checkout', payment, 409)).error, 'paper_unavailable');
+    assert.equal((await loadStore(db)).orders.length, 0);
+    await prefs({ printerWidthInches: 36 });
+    const { order } = await call(path + '/checkout', payment, 201);
+    assert.equal(order.totalMinor, priced.totalMinor);
+    await prefs({ services: { plans: false } });
+    const saved = await loadStore(db);
+    const placed = saved.orders.find(o => o.id === order.id);
+    assert.equal(placed.catalogPaper[0].paper, 'a0');
+    assert.equal((await call('/orders/' + order.id, null, 200, {})).order.catalogPaper, undefined);
+    assert.throws(() => assertPaperAcceptance(saved, placed, at), { code: 'paper_unavailable' });
+    assert.equal(canPrintPaperOrder(saved, { ...placed, catalogPaper: undefined }, 'supplier', at), true);
+    saved.paperPreferences.replacement = { printerWidthInches: 24 };
+    assert.equal(canPrintPaperOrder(saved, placed, 'replacement', at), false);
+    saved.paperPreferences.replacement.printerWidthInches = 36;
+    assert.equal(canPrintPaperOrder(saved, placed, 'replacement', at), false, 'no Plans service');
+    assert.equal(placed.totalMinor, priced.totalMinor);
+
+    const ordinary = (await call('/me/carts', delivery, 201, {})).cart;
+    const released = '/me/carts/' + ordinary.id;
+    await call(released + '/lines', { ...line, paperPreview: true }, 201, {});
+    const purchase = await call(released + '/checkout', {
+      payment: { method: 'qr_manual', proofFileId: 'ordinary-proof', reference: 'ORDINARY-CATALOG' },
+    }, 201, {});
+    assert.equal(purchase.order.totalMinor, priced.totalMinor);
+    assert.equal((await loadStore(db)).orders.find(o => o.id === purchase.order.id).catalogPaper, undefined);
+  });

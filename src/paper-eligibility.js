@@ -15,11 +15,12 @@ export const paperProduct = (item) =>
 
 // No guessed width or service default can narrow an existing listing.
 // The ordinary listing, review, service-line and equipment gates still apply.
-export function paperRestriction(store, supplierId, print) {
+export function paperRestriction(store, supplierId, print, { allowUnknownSize = false } = {}) {
   const prefs = store.paperPreferences?.[supplierId];
   const type = print.productType || 'documents';
   if (prefs?.services?.[type] === false) return 'service_off';
-  if (!paperSizes[type]?.includes(print.paper) || prefs?.sizes?.[type]?.[print.paper] === false) return 'size_off';
+  if (!(allowUnknownSize && print.paper == null) &&
+      (!paperSizes[type]?.includes(print.paper) || prefs?.sizes?.[type]?.[print.paper] === false)) return 'size_off';
   if (print.sides === 'two' && (type === 'plans' || prefs?.twoSided === false)) return 'two_sided';
   if (type === 'plans') {
     if (prefs?.printerWidthInches && planWidthsMm[print.paper] > Math.round(prefs.printerWidthInches * 25.4))

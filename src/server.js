@@ -3981,7 +3981,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (paperResponse.mutated) await save(store);
       return send(res,paperResponse.status,paperResponse.body);
     }
-    if (req.headers['x-gridgo-paper-preview'] && /^(?:\/express\/|\/scan-copy\/|\/me\/(?:one-)?order-flow\/|\/me\/carts\/[^/]+\/checkout$)/.test(pathname)) {
+    if (req.headers['x-gridgo-paper-preview'] && /^(?:\/express\/|\/scan-copy\/|\/me\/(?:one-)?order-flow\/|\/me\/(?:matches(?:\/next)?|catalog-quotes|deadline-days|print-layout-check|sample-batches\/[^/]+\/cart)$|\/me\/carts(?:\/|$))/.test(pathname)) {
       if (req.headers['x-gridgo-paper-preview'] !== '1' || user?.role !== 'client' || req.headers['x-gridgo-shop-id']
         || req.headers['x-gridgo-worker-token'] || !(await designPreview(database,auth.user,'client'))) {
         return send(res,404,{error:'not_found'});

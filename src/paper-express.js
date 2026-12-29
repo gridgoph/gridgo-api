@@ -6,8 +6,11 @@ import { catalogItemBlockers } from './supplier-catalog.js';
 import { directoryListingOffersPaper } from './express-ask-price.js';
 import { legacyBwRate } from './express-shop-pricing.js';
 import { expressCatalogOptions } from './express-orders.js';
+import { isQuoteListing } from './quote-listings.js';
+import { documentRequestSupported } from './document-capabilities.js';
+import { supportsCatalogPaper } from './paper-catalog.js';
 import { expressProductionPrints } from './express-replacement-policy.js';
-import { paperEligibility, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
+import { paperEligibility, paperProduct, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
 
 // Called on eligible, audience-filtered candidates only. Directory reads have
 // no pages, so one supported tier suffices. Exact files use expressDraftLines.
@@ -111,6 +114,17 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
       );
       return !scanPaperQuote(store, item, sc, scanner).reason;
     });
+  }
+  if (order.catalogPaper) {
+    if (!order.catalogPaper.every(print => supportsCatalogPaper(source, supplierId, print))) return false;
+    // A recipient needs the service. Do not reprice an existing assignment
+    // or require the original listing to remain on sale after purchase.
+    if (supplierId === order.supplierId) return true;
+    const store = approvedCatalogView(source);
+    return order.catalogPaper.every(print => store.catalogItems.some(item =>
+      item.supplierId === supplierId && paperProduct(item) === print.productType && !isQuoteListing(item) &&
+      !catalogItemBlockers(store, item, { publicOnly: true, at }).length &&
+      documentRequestSupported(store, item, { structuredSpec: print })));
   }
   if (!order.expressOrder?.paperPreview) return true;
   const store = approvedCatalogView(source);

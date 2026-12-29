@@ -1403,6 +1403,7 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.shopName;
   delete publicRecord.logo;
   delete publicRecord.expressOrder;
+  delete publicRecord.catalogPaper;
   delete publicRecord.groupOrder;
   delete publicRecord.oneOrderFlow;
   delete publicRecord.bigOrder;

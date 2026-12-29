@@ -9,6 +9,7 @@ import { expressListingForFile } from "./add-products-express.js";
 import { homeProfile, snapshotHomePrinter, homePrinterResponse } from './home-printers.js';
 import { assertVerifiedCashShop } from "./supplier-verification.js";
 import { shopPaused } from './shop-availability.js';
+import { catalogPaperCheck } from './paper-catalog.js';
 import { assertDocumentRequest } from './document-capabilities.js';
 import { pingPrinterDemand } from './printer-demand.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -640,6 +641,7 @@ function sampleFirstCartKind(lines) {
  */
 function cartLineOptionsRefusal(store, item, line) {
   if (!item) return null;
+  if (catalogPaperCheck(store, item, line)?.supported === false) return { code: 'paper_unavailable', optionIds: [] };
   try {
     selectedCatalogPrice(store, item, line.optionIds || []);
     return null;
@@ -695,7 +697,9 @@ function publicCartListingStub(store, item, optionIds, { refused = false } = {})
 
 function assertPrinterCap(store, item, request) {
   assertDocumentRequest(store,item,request.line||request);
-  if (listingFitsPrinterCap(item, request, store)) return;
+  const paper = catalogPaperCheck(store, item, request.line || request);
+  if (paper?.supported === false) paperUnavailable();
+  if (listingFitsPrinterCap(item, request, store)) return paper?.facts;
   fail(409, "printer_cap_exceeded", "This shop's printer cannot print that width.", {
     field: "printerMaxWidthFeet",
     printerMaxWidthFeet: item.printerMaxWidthFeet,
@@ -883,7 +887,12 @@ export function clientCartQuote(store, cart, lines, at) {
     const unavailable = !item || item.supplierId !== line.supplierId || !profile?.shop || profile.isClosed || shopPaused(profile, at)
       || catalogItemBlockers(store, item, { publicOnly: true, express: Boolean(line.expressPrint) }).length;
     const amount = unavailable ? null : cartLineSubtotal(store, line);
-    if (amount == null) reasons.push({ lineId: line.id, code: unavailable || cartLineOptionsRefusal(store, item, line) ? "catalog_item_stale" : "line_unpriced" });
+    if (amount == null) {
+      const refusal = !unavailable && cartLineOptionsRefusal(store, item, line);
+      const code = refusal?.code === 'paper_unavailable' ? refusal.code
+        : unavailable || refusal ? 'catalog_item_stale' : 'line_unpriced';
+      reasons.push({ lineId: line.id, code });
+    }
     return amount;
   });
 
@@ -1412,7 +1421,8 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
       fail(409, "catalog_item_stale", "A cart listing changed or is no longer public. Refresh the cart before checkout.", { lineId: line.id });
     }
     if (isQuoteListing(item)) assertQuoteCheckout(store, item, { user, cart, line, at });
-    assertPrinterCap(store, item, { line, optionIds: line.optionIds, measurement: line.measurement, structuredSpec: line.structuredSpec });
+    const paper = assertPrinterCap(store, item, { line, optionIds: line.optionIds, measurement: line.measurement, structuredSpec: line.structuredSpec });
+    if (paper) (order.catalogPaper ||= []).push(...paper);
     assertListingArtwork(store, item, line);
     syncDocumentPages(store, item, line, {}, { required: !!line.expressPrint || !item.pricedByColour });
     if (item.pricedByColour && !line.expressPrint) {
@@ -2469,7 +2479,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const measurement = item.pricingUnit === "per_page" && body.measurement?.pages != null
       ? { pages: positiveInteger(body.measurement.pages, "measurement.pages") } : measurementFor(item, body);
     const structuredSpec = body.structuredSpec == null ? {} : record(body.structuredSpec, "structuredSpec");
-    assertPrinterCap(store, item, { optionIds, measurement, structuredSpec });
+    assertPrinterCap(store, item, { optionIds, measurement, structuredSpec, printLayout: body.printLayout });
     const { selectedOptions } = selectedCatalogPrice(store, item, optionIds);
     let colourPricing = null;
     if (item.pricedByColour || item.oneColour) {
@@ -2632,7 +2642,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
         : groupLine ? groupDeadline(matchCart, cartLines.filter(line => sameDelivery(line, groupLine))) : matchCart?.deadline ?? null,
       deliveryKey: groupLine ? lineDeliveryKey(groupLine) : null, separateDelivery,
       units: body.units == null ? undefined : positiveInteger(body.units, "units"),
-      now: at, measurement: body.measurement, structuredSpec: body.structuredSpec,
+      now: at, measurement: body.measurement, structuredSpec: body.structuredSpec, printLayout: body.printLayout,
       optionIds: body.optionIds, widthFeet: body.widthFeet, cartLines: cartLines.map(line => ({ ...line, deadline: lineDeadline(matchCart, line) })),
     };
     const offered = new Map();
@@ -2745,6 +2755,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     }
     if (batch.artworkLinks?.length) line.artworkLinks = structuredClone(batch.artworkLinks);
     if (batch.specialInstructions) line.specialInstructions = batch.specialInstructions;
+    if (catalogPaperCheck(store, item, line)?.supported === false) paperUnavailable();
     for (const fileId of artworkFileIdsFor(line)) fileFor(store, user, fileId, "artwork", "artworkFileId");
     listingTiming(store, item, line);
     assertCartLinePriceable(store, item, line);
@@ -2786,6 +2797,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     if (fileIds.length > 10) fail(400, "invalid_request", "Check at most ten files at once.", { field: "fileIds" });
     for (const fileId of fileIds) fileFor(store, user, fileId, "artwork", "fileIds");
     const layout = parseCartPrintLayout(item, url.searchParams.get("layout") || null, fail);
+    if (catalogPaperCheck(store, item, { optionIds, printLayout: layout })?.supported === false) paperUnavailable();
     return { status: 200, mutated: false, body: { check: printLayoutCheck(store, item, { optionIds, fileIds, layout }) } };
   }
 
@@ -2984,7 +2996,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     }
     const measurement = measurementFor(item, body);
     const structuredSpec = body.structuredSpec == null ? {} : structuredClone(record(body.structuredSpec, "structuredSpec"));
-    assertPrinterCap(store, item, { measurement, structuredSpec, optionIds: body.optionIds });
+    assertPrinterCap(store, item, { measurement, structuredSpec, optionIds: body.optionIds, printLayout: body.printLayout });
     const line = {
       id: id("cline"), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
       optionIds: [...body.optionIds], quantity: positiveInteger(body.quantity, "quantity"),

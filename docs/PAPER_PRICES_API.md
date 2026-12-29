@@ -119,7 +119,7 @@ Example combining several independent changes:
 
 ## Client matching
 
-On existing Express and Scan and copy routes send `X-GRIDGO-Paper-Preview: 1`
+On Express, Scan and copy and [regular matching and cart](ORDER_MATCH_API.md) routes send `X-GRIDGO-Paper-Preview: 1`
 for the trial. Only enrolled clients with the server switch on may start a
 trial request. Omit the header for released behavior. Preview discovery replies
 with a shop list include `paperHidden` as an array of
@@ -132,6 +132,16 @@ rate alone is insufficient. An available Light tier may qualify by itself.
 Ask price cannot substitute for a missing preview option.
 A sign identifies the shop only. Use the same preview printer and send
 requests with that shop for QR orders. A sign never bypasses eligibility.
+
+Regular catalogue orders apply the service, size, printer width, duplex
+and true-scale restrictions to Documents and Plans. An approved option
+binding or size label is checked even if the submitted spec omits or
+contradicts it. Unknown legacy dimensions do not supply a guessed width.
+Regular prices still come from the listing, with no Express table required.
+The order stores the requested paper facts for assignment, recovery and
+acceptance even if the account later leaves preview. A new recipient also
+needs a live regular listing for each paper service. Other products and
+orders without those facts follow the existing rules.
 
 An older plan file without `planType`, `orientation` or `printVersion` uses
 whiteprint for the exact requested size and ink. The approved rate used to
@@ -163,7 +173,8 @@ and accepted terms are unchanged. There is no market price fallback in R12.
 
 Use the header consistently on directory, quotes, drafts, cart or group
 checkout, Knock, signed-in sign lookups and Express jobs in the order flows.
-A checkout or Knock cannot switch modes on an existing draft. File replacement,
+An Express checkout or Knock cannot switch modes on an existing draft.
+Regular carts use the header on each request through checkout. File replacement,
 rerouting and shop responses follow the stored order flag. A disabled switch
 or withdrawn enrollment prevents new preview requests. A preview service edit
 invalidates open maps for enrolled clients in the same review audience.
