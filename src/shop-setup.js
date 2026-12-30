@@ -2,12 +2,13 @@ import { supplierArtworkReleased } from './artwork-gates.js';
 import { designPreview } from './design-preview.js';
 import { listingOffersPaper } from './express-ask-price.js';
 import { expressPriceSettings } from './express.js';
-import { expressProductListing } from './express-orders.js';
+import { expressProductListing, expressRates } from './express-orders.js';
 import { readyPayoutQr } from './payout-qr.js';
 import { appendDirectAudit, loadShopSetupRates, readFileRecord } from './postgres-store.js';
 import { isQuoteListing } from './quote-listings.js';
 import { manilaDay } from './shop-availability.js';
 import { assertActiveShop, selectedShop } from './shop-team.js';
+import { catalogGroupsForItem } from './supplier-catalog.js';
 
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 export const isShopSetupRoute = path => ['/me/shop-setup', '/me/shop-setup/snooze'].includes(path);
@@ -33,24 +34,35 @@ export async function setupOwner(db, req, store, user) {
     shopRole: 'owner', actorUserId: identity.id, hours: Boolean(profile.schedule?.week?.length) };
 }
 
-// Single integration point for the Paper and prices reader. Never infer an
-// owner rate from a marketplace quote or a regular product's base price.
+// Legacy signup created fixed size/colour variants alongside the service.
+// Only those variants started at platform prices, with zero option modifiers.
+// A3 always required a shop price, as did later ordinary catalogue listings.
+function generatedSignupRate(store, item) {
+  const service = store.supplierServices.find(row => row.id === item.supplierServiceId);
+  const capability = service?.documentCapabilities;
+  if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
+    || item.createdAt !== service.createdAt) return false;
+  const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
+  const size = groups.flatMap(group => group.options).find(option => option.specBinding?.fieldCode === 'size');
+  if (!size || String(size.specBinding.value).toLowerCase() === 'a3') return false;
+  if (groups.some(group => group.kind !== 'addon' && group.options.some(option => option.priceModifierMinor !== 0)))
+    return false;
+  const colour = groups.find(group => /colou?r/i.test(group.name))?.options[0]?.label;
+  const rates = store.signupRates?.get(service.id) ?? expressRates(store.settings);
+  return item.basePriceMinor === (/black|b&w|b\/?w|monochrome/i.test(colour) ? rates.bwMinor : rates.colourMinor);
+}
+
 export function hasOwnPaperPrices(store) {
   if (store.supplierScanCopyServices.some(row => row.enabled
     && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate >= 0))) return true;
-  return store.catalogItems.some(item => {
+  // Quote the saved revision, even while clients still see its approved snapshot.
+  const saved = { ...store, catalogItems: store.catalogItems.map(item =>
+    item.approvedSnapshot ? { ...item, approvedSnapshot: null } : item) };
+  return saved.catalogItems.some(item => {
     if (isQuoteListing(item)) return false;
     const type = ['documents', 'plans'].find(type => expressProductListing(item, type));
-    if (!type) return false;
-    // The old document signup generated a positive base price from platform
-    // rates even when the owner supplied no prices. Only A3 required a rate.
-    const capability = store.supplierServices.find(row => row.id === item.supplierServiceId)?.documentCapabilities;
-    if (type === 'documents' && capability && !capability.pricesMinor && !item.expressPricing
-      && !item.templateData?.expressAskPrice) {
-      return Object.values(capability.a3PricesMinor || {}).some(rate => Number.isSafeInteger(rate) && rate > 0)
-        && listingOffersPaper(store, item, expressPriceSettings(type), 'a3');
-    }
-    return listingOffersPaper(store, item, expressPriceSettings(type));
+    if (!type || (type === 'documents' && generatedSignupRate(saved, item))) return false;
+    return listingOffersPaper(saved, item, expressPriceSettings(type));
   });
 }
 
@@ -83,8 +95,14 @@ export function waitingAssignment(order, at) {
   if (order.shopRecovery && order.shopRecovery.status !== 'accepted'
     && order.shopRecovery.originalSupplierId === order.supplierId) return false;
   if (!acceptance || (acceptance.supplierId && acceptance.supplierId !== order.supplierId)) return true;
-  return acceptance.status === 'discussing' || (acceptance.status === 'pending'
-    && !(Date.parse(acceptance.deadlineAt) <= Date.parse(at)));
+  if (acceptance.status === 'discussing') {
+    // The discussion has its own deadline. Once the shop sends a price,
+    // the client has the next decision.
+    const discussion = order.expressOrder?.priceDiscussion;
+    return order.expressOrder?.priceMode !== 'fixed' && discussion?.status === 'discussing'
+      && Date.parse(discussion.deadlineAt) > Date.parse(at);
+  }
+  return acceptance.status === 'pending' && !(Date.parse(acceptance.deadlineAt) <= Date.parse(at));
 }
 
 export async function routeShopSetup({ db, req, path, at, identity, store, body }) {

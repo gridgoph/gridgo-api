@@ -27,13 +27,19 @@ midnight, across devices. Repeating it the same day keeps the deadline.
 The server also suppresses the reminder while an assignment awaits the shop,
 an unexpired knock is waiting or a shop request needs a reply. This includes
 the acceptance window before an order exists. A future window, an expired
-request or an offer awaiting the client does not hide setup. Snoozing never
-marks a step done.
+request or an offer awaiting the client does not hide setup. During an Express
+price discussion, only `priceDiscussion.status = discussing` before its own
+`deadlineAt` hides setup. A sent price or the exact deadline ends that wait.
+Snoozing never marks a step done.
 
 - hours requires a saved weekly schedule from /me/shop-hours.
 - prices checks for shop-set paper rates in the catalogue, including legacy
   document options, plans and enabled scan fees (including a saved zero).
-  Platform rates alone do not count. The separate market banner can still apply to mixed prices.
+  Generated signup defaults alone do not count, even if platform rates later
+  change. A saved base or option price change and separately priced listings
+  on that service count, including edits awaiting review. Setup leaves the
+  approved catalogue and existing orders unchanged. The separate market
+  banner can still apply to mixed prices.
 - payoutQr checks the shop's ready receiving QR from /me/payout-account.
   No account details or payout authorization are returned.
 - photo counts the existing ready shop cover. A logo alone does not count.

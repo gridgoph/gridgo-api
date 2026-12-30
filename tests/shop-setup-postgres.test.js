@@ -17,7 +17,7 @@ const check = (response, expected = 200) => {
   return response.body.setup;
 };
 
-async function setup(t) {
+async function setup(t, { legacy = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -25,8 +25,10 @@ async function setup(t) {
   store.settings.designPreview = { enabled: true };
   store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
   store.taxonomy = defaultTaxonomy();
-  createSignupDocuments(store, 'supplier', { papers: ['a4'], colours: ['bw', 'colour'],
-    pricesMinor: { a4: { bw: 200, light: 400, full: 600 } }, duplex: true, finishing: {} }, { id, at: AT });
+  const documents = { papers: ['a4'], colours: ['bw', 'colour'], duplex: true, finishing: {} };
+  if (!legacy) documents.pricesMinor = { a4: { bw: 200, light: 400, full: 600 } };
+  const [service] = createSignupDocuments(store, 'supplier', documents, { id, at: '2026-10-04T00:00:00.000Z' });
+  const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
   for (const [fileId, purpose] of [['qr', 'supplier_payout_qr'], ['logo', 'supplier_shop_image']]) {
     store.files.push({ ...store.files[0], fileId, purpose, objectKey: 'private/' + fileId });
   }
@@ -34,7 +36,7 @@ async function setup(t) {
   store.supplierPayoutAccounts.push({ supplierId: 'supplier', provider: 'other', accountName: 'Private', qrFileId: 'qr', updatedAt: AT });
   await db.transaction(() => saveStore(db, store));
   await db.query("INSERT INTO design_preview_accounts(user_id,enabled) SELECT id,true FROM users WHERE id <> 'replacement'");
-  return { db, api: await apiForTest(t, domainClockEnv(AT)) };
+  return { db, item, api: await apiForTest(t, domainClockEnv(AT)) };
 }
 
 test('setup reflects saved facts, skips steps and never leaks payment or job data', { skip }, async t => {
@@ -59,6 +61,43 @@ test('setup reflects saved facts, skips steps and never leaks payment or job dat
   const busy = check(await api('supplier', 'GET', path));
   assert.equal(busy.jobWaiting, true);
   assert.equal(busy.show, false);
+});
+
+test('setup reads owner rates on the original and additional legacy service listings', { skip }, async t => {
+  const { api, item, db } = await setup(t, { legacy: true });
+  const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;
+  assert.equal(await priced(), false);
+  const { version } = (await api('admin', 'GET', '/settings')).body;
+  check(await api('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Update platform rates',
+    expressRates: { bwMinor: 400, colourMinor: 600 } }));
+  assert.equal(await priced(), false);
+  const extra = await api('supplier', 'POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,
+    subcategoryCode: 'document_printing', pricingUnit: 'per_page', name: 'Separate print', basePriceMinor: 786 });
+  check(extra, 201);
+  assert.equal(await priced(), true);
+  const { rows: [original] } = await db.query('SELECT base_price_minor FROM supplier_catalog_items WHERE id=$1', [item.id]);
+  assert.equal(original.base_price_minor, 300);
+  check(await api('supplier', 'DELETE', '/me/catalog-items/' + extra.body.item.id, { expectedVersion: extra.body.item.version }));
+  assert.equal(await priced(), false);
+  check(await api('supplier', 'PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor: 987 }));
+  assert.equal(await priced(), true);
+});
+
+test('assigned Express discussions hide setup only before the shop sends its price or time runs out', { skip }, async t => {
+  const { api, db } = await setup(t);
+  const future = new Date(Date.parse(AT) + 60_000).toISOString();
+  const checkDiscussion = async (status, deadlineAt, waiting) => {
+    await db.query(`UPDATE orders SET state='supplier_assigned', data=data || $1::jsonb WHERE id='order'`, [{
+      shopAcceptance: { status: 'discussing', supplierId: 'supplier', deadlineAt: AT },
+      expressOrder: { acceptFlow: 2, priceDiscussion: { supplierId: 'supplier', status, deadlineAt } },
+    }]);
+    const result = check(await api('supplier', 'GET', path));
+    assert.equal(result.jobWaiting, waiting);
+    assert.equal(result.show, !waiting);
+  };
+  await checkDiscussion('discussing', future, true);
+  await checkDiscussion('price_sent', future, false);
+  await checkDiscussion('discussing', AT, false);
 });
 
 test('active shop requests take precedence before an assigned order exists', { skip }, async t => {

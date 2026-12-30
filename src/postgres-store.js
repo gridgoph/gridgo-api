@@ -3265,13 +3265,24 @@ export async function loadShopSetupRates(database, shopId) {
   const { read, loaded } = graph;
   await read('platform_settings', 'WHERE singleton');
   await read('supplier_scan_copy_services', 'WHERE supplier_id=$1', [shopId]);
-  await read('supplier_services', 'WHERE supplier_id=$1', [shopId]);
+  // The first settings update after signup records the rates in force then.
+  // Read only that pair, so a platform change cannot turn defaults into owner edits.
+  await read('supplier_services', 'WHERE supplier_id=$1', [shopId], {
+    select: ['supplier_services.*', `CASE WHEN data ? 'documentCapabilities'
+      AND data #> '{documentCapabilities,pricesMinor}' IS NULL THEN (
+        SELECT COALESCE(a.data #> '{before,expressRates}', a.data #> '{detail,previous,expressRates}')
+        FROM audit_log a WHERE a.action='settings.operational_update' AND a.at>supplier_services.created_at
+        ORDER BY a.at, a.id LIMIT 1
+      ) END AS signup_rates`],
+  });
   await read('supplier_catalog_items', 'WHERE supplier_id=$1', [shopId]);
   const items = loaded.supplier_catalog_items.map(item => item.id);
   await read('supplier_catalog_option_groups', 'WHERE catalog_item_id=ANY($1::text[])', [items]);
   await read('supplier_catalog_options', 'WHERE option_group_id=ANY($1::text[])',
     [loaded.supplier_catalog_option_groups.map(group => group.id)]);
-  return graph.finish();
+  const store = graph.finish();
+  store.signupRates = new Map(loaded.supplier_services.map(row => [row.id, row.signup_rates]));
+  return store;
 }
 
 // Counter signs need catalogue validity and published inclusive prices, never
