@@ -41,3 +41,5 @@ The operation writes one audit entry per change under the domain lock. Both
 the switch and that account must be enabled. Disabling the switch leaves the
 roster intact. No role, entitlement or review-data flag is changed. Migration
 1798569000000 creates the empty table, with no changes to existing accounts.
+
+See [shop team messages](TEAM_CHATS_API.md) for gated group and private conversations and foreground presence.

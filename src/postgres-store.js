@@ -3262,6 +3262,13 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
   });
 }
 
+// Called in the authenticated inbox snapshot, only for the selected shop.
+export async function loadShopChatStore(database, shopId) {
+  const graph = readGraph(database);
+  await readIdentityPolicy(graph, [shopId]);
+  return readShopHomeGraph(database, graph, [shopId]);
+}
+
 // Counter signs need catalogue validity and published inclusive prices, never
 // reviewer identities, private media URLs, orders, inbox history or staff data.
 export async function loadShopCodeCatalogue(database, supplierIds) {

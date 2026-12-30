@@ -429,6 +429,7 @@ import {
 } from "./qa-review.js";
 import { isPickupChatRoute, pickupChatUnread, pickupChatUnreadCounts, purgeClosedPickupChats, routePickupChat } from "./pickup-chat.js";
 import { routeClientShopChat, isClientShopChatRoute } from './client-shop-chat-routes.js';
+import { routeTeamChats } from './team-chats.js';
 import { prepareOrganizationLogo } from './organization-logo.js';
 import { sanitizeChatUpload } from './chat-image-sanitizer.js';
 import { purgeClosedDeliveryChats, routeDeliveryChat } from "./delivery-chat.js";
@@ -3059,6 +3060,24 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (appUpdate) return send(res, 426, appUpdate);
     if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
+    }
+    if (pathname === '/me/team-chats' || pathname.startsWith('/me/team-chats/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const body = req.method === 'POST' ? await readBody(req) : null;
+      // GET uses a single snapshot for membership, clients and deliveries.
+      // Credentialed POSTs already hold the domain lock through commit.
+      const run = async () => {
+        const store = await loadShopKnockAuthStore(database, verified?.claims?.sub || null);
+        const auth = await authenticateRequest(req, store);
+        if (!auth.user) return {status: auth.status || 401, body: authFailureBody(auth)};
+        if (req.headers['x-gridgo-role'] !== 'supplier' || !req.headers['x-gridgo-shop-id']
+          || req.headers['x-gridgo-worker-token']) return {status: 403, body: {error: 'forbidden'}};
+        const user = requestActor(req, store, auth.user, 'supplier');
+        return routeTeamChats({db: database, user, identity: auth.user, req, url, body, at: now()});
+      };
+      const result = req.method === 'GET' ? await database.snapshot(run) : await run();
+      return send(res, result.status ?? 200, result.body);
     }
     if (isShopCodeRoute(pathname)) {
       res.setHeader('Cache-Control', 'private, no-store');
