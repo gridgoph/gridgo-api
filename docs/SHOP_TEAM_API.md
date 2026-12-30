@@ -755,3 +755,5 @@ production end-to-end acceptance remain separate from this API change.
 ## Paper and prices preview
 
 With individual [preview enrollment](DESIGN_PREVIEW_API.md), owners and managers can edit [Paper and prices](PAPER_PRICES_API.md). Staff have a service-switch-only projection and write allowlist. Shared PIN sessions cannot use this preview.
+
+See [shop team messages](TEAM_CHATS_API.md) for the preview inbox. Its access requires an individual account and an active shop membership.

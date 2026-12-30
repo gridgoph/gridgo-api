@@ -180,6 +180,67 @@ test('hand-over needs the right PIN, waits after five wrong tries and locks afte
   assert.equal(clientNotificationDraft(order).title, 'Picked up');
 });
 
+test('guarded pickup PIN reset requires the exact locked client order and current Operations membership', async () => {
+  const { store, client, order, call } = setup();
+  await call('accept', shop);
+  move(order, 'ready_for_dispatch', 'shop_a', later(20));
+  await call('on-my-way', client, {}, later(21));
+  const pin = order.expressOrder.pickupPin;
+  const reset = (expectedUpdatedAt, actor = ops) => call('pickup-pin/reset', actor,
+    { reason: 'Client verified', expectedUpdatedAt }, later(25));
+  const changed = { status: 409, code: 'express_pickup_pin_changed' };
+  const snapshot = () => structuredClone([order, store.notifications, store.auditLog]);
+  const unlocked = snapshot();
+  await assert.rejects(reset(order.updatedAt), changed);
+  assert.deepEqual(snapshot(), unlocked);
+
+  pin.lockedAt = order.updatedAt = later(24);
+  pin.totalFailedAttempts = 10;
+  const locked = snapshot();
+  for (const actor of [client, shop, staff, rider, { id: ops.id, role: 'super_admin' }]) {
+    await assert.rejects(reset('stale', actor), { status: 403, code: 'forbidden' });
+  }
+  for (const value of [undefined, null, false, 0, {}, [order.updatedAt], '', 'bad', later(23),
+    order.updatedAt.replace('.000Z', 'Z'), ' ' + order.updatedAt]) {
+    await assert.rejects(reset(value), changed);
+  }
+  await assert.rejects(call('pickup-pin/reset', ops, { expectedUpdatedAt: order.updatedAt }), { code: 'reason_required' });
+  assert.deepEqual(snapshot(), locked);
+  const expected = order.updatedAt;
+  const { body } = await reset(expected);
+  assert.deepEqual([body.orderId, body.state, body.expressOrder.pickupPinLocked, body.expressOrder.pickupPinIssued],
+    [order.id, 'ready_for_dispatch', false, true]);
+  assert.equal(body.expressOrder.pickupPin, undefined);
+  assert.equal(order.updatedAt, later(25));
+  const after = snapshot();
+  await assert.rejects(reset(expected), changed);
+  await assert.rejects(reset(order.updatedAt), changed);
+  assert.deepEqual(snapshot(), after);
+  assert.equal(store.auditLog.filter(row => row.action === 'express.pickup_pin_reset').length, 1);
+  assert.equal(store.notifications.filter(row => row.type === 'order_pickup_pin_reset').length, 1);
+  // An older authorized caller can still rotate an unlocked PIN.
+  assert.equal((await call('pickup-pin/reset', ops, { reason: 'Lost access' }, later(26))).status, 200);
+});
+
+test('guarded pickup PIN reset cannot target a missing, completed or rider PIN', async () => {
+  const { store, order, call } = setup();
+  order.updatedAt = AT;
+  const body = { expectedUpdatedAt: AT, reason: 'Verified' };
+  const changed = { status: 409, code: 'express_pickup_pin_changed' };
+  await assert.rejects(call('pickup-pin/reset', ops, body), changed);
+  order.expressOrder.pickupPin = { lockedAt: AT, totalFailedAttempts: 10 };
+  order.expressOrder.pickedUpAt = AT;
+  order.state = 'issue_window_open';
+  await assert.rejects(call('pickup-pin/reset', ops, body), changed);
+  assert.equal(store.auditLog.some(row => row.action === 'express.pickup_pin_reset'), false);
+  const delivery = setup({ fulfillmentMode: 'delivery' });
+  delivery.order.updatedAt = AT;
+  delivery.order.expressOrder.riderPin = { riderId: rider.id, lockedAt: AT, totalFailedAttempts: 10 };
+  await assert.rejects(delivery.call('pickup-pin/reset', ops, { ...body, pin: 'rider' }), changed);
+  assert.equal(delivery.order.expressOrder.riderPin.lockedAt, AT);
+  assert.equal((await delivery.call('pickup-pin/reset', ops, { pin: 'rider', reason: 'Verified' })).status, 200);
+});
+
 test('cash at pickup uses the accept-first cashReceived confirmation on the same PIN hand-over', async () => {
   const { store, client, order, call } = setup();
   await call('accept', shop);

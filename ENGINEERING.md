@@ -163,3 +163,19 @@ current fallback terms before replacing an approved snapshot. A confirmed
 top-up is a collection even when the shop can no longer print the job.
 Recheck stored terms before dispatch and use the existing refund or
 Operations hold. Scan tickets preserve placement as well as scale.
+
+## Shop team messages
+
+[Team chats](docs/TEAM_CHATS_API.md) use a selected supplier session, the
+signed-in person's preview enrollment, a current enrolled owner and actual
+memberships in an approved shop. The original business ID can outlive
+ownership. PIN sessions and unrelated roles have no access. Recheck every
+participant on each request. GET uses one repeatable-read snapshot. POST
+uses the domain transaction. Keep content and activity out of the domain
+serializer, assignment records, support tools, notifications and push.
+
+Use the delivery rows for history, unread counts and cursor checks. They
+record the audience at send time. A direct thread ID is only a lookup key.
+Only its current pair can use it. Presence is a shop-specific foreground
+heartbeat, never the general sign-in timestamp. Client rows share the
+existing shop inbox query and projection before merging and paging.

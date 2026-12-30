@@ -65,6 +65,14 @@ export async function shopChatInbox(database, store, user, search, at, mapMessag
   const limit = Number(search.get('limit') || 50), offset = Number(search.get('offset') || 0);
   if (!['all', 'needs_reply', 'mine'].includes(filter) || !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0)
     throw Object.assign(new Error('invalid_chat_filter'), { status: 400, code: 'invalid_chat_filter' });
+  const {rows, unreadCount, project} = await clientInboxRows(database, store, user, filter, at, mapMessage);
+  return { threads: rows.slice(offset, offset + limit).map(project), unreadCount,
+    nextOffset: rows.length > offset + limit ? offset + limit : null };
+}
+
+// Both inboxes apply the same order access, assignment and unanswered-message
+// rules before pagination. Only project attachments for rows on this page.
+export async function clientInboxRows(database, store, user, filter, at, mapMessage) {
   const result = await database.query(`SELECT o.id,t.owner_worker_key,t.owner_first_name,
       COALESCE(last_message.created_at,t.updated_at,o.created_at) AS activity_at,
       to_jsonb(last_message.*) AS last_message,
@@ -85,7 +93,7 @@ export async function shopChatInbox(database, store, user, search, at, mapMessag
   const accessible = result.rows.filter(row => clientShopChatParty(user, store.orders.find(order => order.id === row.id), store) === 'supplier');
   const rows = accessible
     .filter(row => filter !== 'needs_reply' || row.unanswered_since);
-  return { threads: rows.slice(offset, offset + limit).map(row => {
+  const project = row => {
     const order = store.orders.find(o => o.id === row.id);
     return { orderId: order.id, orderNumber: order.orderNumber || order.id, status: order.state,
       clientFirstName: firstName(store.users.find(u => u.id === order.clientId)?.name),
@@ -94,5 +102,6 @@ export async function shopChatInbox(database, store, user, search, at, mapMessag
       owner: row.owner_worker_key ? { firstName: row.owner_first_name, mine: row.owner_worker_key === chatWorkerKey(user) } : null,
       followedUpBy: (row.handlers || []).filter(h => h.workerKey !== row.owner_worker_key).map(h => ({ firstName: h.firstName })),
       lastMessage: row.last_message ? mapMessage(row.last_message, user, store) : null };
-  }), unreadCount: accessible.reduce((n, row) => n + row.unread, 0), nextOffset: rows.length > offset + limit ? offset + limit : null };
+  };
+  return { rows, project, unreadCount: accessible.reduce((n, row) => n + row.unread, 0) };
 }

@@ -196,7 +196,18 @@ export function resetPickupPin(store, order, body, { at, id, audit, user }) {
   const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
   if (!reason || reason.length > 2000) fail(400, 'reason_required');
   const kind = body?.pin === 'rider' ? 'rider' : 'client';
-  const pin = kind === 'rider' ? order.expressOrder.riderPin : order.expressOrder.pickupPin;
+  const pin = kind === 'rider' ? order.expressOrder?.riderPin : order.expressOrder?.pickupPin;
+  if (Object.hasOwn(body, 'expectedUpdatedAt')) {
+    // The domain transaction serializes resets. A successful reset can share
+    // the lock's timestamp, so the timestamp alone cannot detect a replay.
+    const expected = body.expectedUpdatedAt;
+    if (typeof expected !== 'string' || expected !== order.updatedAt || !Number.isFinite(Date.parse(expected))
+        || kind !== 'client' || !pickupPinOrder(order) || order.fulfillmentMode !== 'pickup'
+        || order.state !== READY_STATE || order.cancelledAt || !pin?.lockedAt
+        || order.expressOrder.pickedUpAt || order.expressOrder.pickupHandover) {
+      fail(409, 'express_pickup_pin_changed');
+    }
+  }
   if (!pin || (kind === 'rider' ? pin.verifiedAt : order.expressOrder.pickedUpAt)) fail(409, 'express_pickup_pin_not_active');
   if (kind === 'client') assertVoucherCashAllowed(order);
   const before = { lockedAt: pin.lockedAt || null, totalFailedAttempts: pin.totalFailedAttempts || 0 };
