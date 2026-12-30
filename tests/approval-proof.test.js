@@ -223,6 +223,32 @@ test('released shop approval-proof JSON and PDF mask preview Ask contacts while 
   const regularProof = record(regularStore, approvalFor(regularStore, 'drawn'));
   const regularShop = await call(regularStore, actors.supplier);
   assert.deepEqual(regularShop.body.approvalProofs[0].snapshot, regularProof.snapshot);
+
+  // Adjacent/obfuscated vulgar-fraction contact edge cases mask contacts while preserving 3½ ft and 2x3 sizes.
+  const edgeStore = proofFixture();
+  const edgeLine = edgeStore.orderLineItems[0];
+  edgeLine.structuredSpecSnapshot = {
+    quoteRequestId: 'qreq_ask_edge',
+    quoteOption: 'A',
+    productSelection: {
+      productId: 'prod_1', version: 1, name: 'Custom banner', mode: 'ask', quantity: 1,
+      choices: [{ id: 'c1', group: 'Finish', name: 'Matte' }],
+    },
+    size: '3½0917 000 0000 / 0917 000 0000½ / 3½ ft / 2x3',
+    placement: 'outdoor',
+    use: '0917½000½0000',
+    recommendedOptions: `3½ft.${syntheticEmail}`,
+  };
+  record(edgeStore, approvalFor(edgeStore, 'drawn'));
+  const edgeRead = await call(edgeStore, actors.supplier);
+  const edgeSpec = edgeRead.body.approvalProofs[0].snapshot.items[0].structuredSpecSnapshot;
+  assert.equal(edgeSpec.size, '3½[contact hidden] / [contact hidden]½ / 3½ ft / 2x3');
+  assert.equal(edgeSpec.use, '[contact hidden]');
+  assert.equal(edgeSpec.recommendedOptions, '3½[contact hidden]');
+  const edgePdf = (await call(edgeStore, actors.supplier, '/download')).pdf.toString();
+  for (const leaked of ['0917 000 0000', '0917', syntheticEmail, '31\\\\u20442']) {
+    assert.equal(edgePdf.includes(leaked), false, `PDF leaked ${leaked}`);
+  }
 });
 
 for (const actor of [actors.other, actors.replacement, actors.rider, { id: 'staff', role: 'staff' }, { id: 'unknown', role: 'unknown' }, null]) {

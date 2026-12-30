@@ -1,16 +1,11 @@
 import { maskChatContacts } from './chat-contact-masking.js';
 
 const PRODUCT_SELECTION_MODES = new Set(['each', 'table', 'pack', 'area', 'length', 'unit', 'job', 'ask']);
-const VULGAR_FRACTIONS = new Map([
-  ['1\u20444', '¼'], ['1\u20442', '½'], ['3\u20444', '¾'],
-  ['1\u20447', '⅐'], ['1\u20449', '⅑'], ['1\u204410', '⅒'],
-  ['1\u20443', '⅓'], ['2\u20443', '⅔'],
-  ['1\u20445', '⅕'], ['2\u20445', '⅖'], ['3\u20445', '⅗'], ['4\u20445', '⅘'],
-  ['1\u20446', '⅙'], ['5\u20446', '⅚'],
-  ['1\u20448', '⅛'], ['3\u20448', '⅜'], ['5\u20448', '⅝'], ['7\u20448', '⅞'],
-  ['0\u20443', '↉'],
-]);
-const VULGAR_FRACTION_NFKC = /1\u204410|[0-7]\u2044[2-9]/g;
+const VULGAR_FRACTION_RE = /[¼½¾⅐-⅞↉]/g;
+const HAS_VULGAR_FRACTION = /[¼½¾⅐-⅞↉]/;
+const PUA_BASE = 0xE000;
+const PUA_LIMIT = 0xF8FF - PUA_BASE;
+const PUA_RE = /[\uE000-\uF8FF]/g;
 
 export function publicProductSelection(selection) {
   if (!selection || typeof selection !== 'object' || Array.isArray(selection)) return null;
@@ -51,9 +46,28 @@ export function publicProductSelection(selection) {
 
 export function maskPreviewText(value, maskContacts) {
   if (!maskContacts || typeof value !== 'string' || !value) return value;
-  const masked = maskChatContacts(value);
-  if (!masked.contactAttempt) return value;
-  return /[¼½¾⅐-⅞↉]/.test(value)
-    ? masked.text.replace(VULGAR_FRACTION_NFKC, (match) => VULGAR_FRACTIONS.get(match) ?? match)
-    : masked.text;
+  if (!HAS_VULGAR_FRACTION.test(value)) {
+    const masked = maskChatContacts(value);
+    return masked.contactAttempt ? masked.text : value;
+  }
+  // Guard each vulgar fraction with a distinct non-word PUA slot so NFKC cannot
+  // turn 3½ into 31⁄2 (breaking adjacent phone boundaries or email spans).
+  if (PUA_RE.test(value)) {
+    PUA_RE.lastIndex = 0;
+    const masked = maskChatContacts(value.replace(VULGAR_FRACTION_RE, ' '));
+    return masked.contactAttempt ? masked.text : value;
+  }
+  const fractions = [];
+  const guarded = value.replace(VULGAR_FRACTION_RE, (char) => {
+    if (fractions.length >= PUA_LIMIT) return ' ';
+    const slot = String.fromCharCode(PUA_BASE + fractions.length);
+    fractions.push(char);
+    return slot;
+  });
+  const first = maskChatContacts(guarded);
+  // Second pass catches contacts obfuscated by using vulgar fractions as separators (e.g. 0917½000½0000).
+  const second = maskChatContacts(first.text.replace(PUA_RE, ' '));
+  if (!first.contactAttempt && !second.contactAttempt) return value;
+  if (second.contactAttempt) return second.text;
+  return first.text.replace(PUA_RE, (slot) => fractions[slot.charCodeAt(0) - PUA_BASE] ?? '');
 }

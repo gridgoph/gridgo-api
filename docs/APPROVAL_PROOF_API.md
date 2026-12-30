@@ -181,8 +181,9 @@ preview Ask free-text snapshot fields (`size`, `placement`, `use`,
 `recommendedOptions`, and the order-level `specification.size` echo) while
 preserving print dimensions (such as `3½ × 2½ ft`). The shop receives approval
 facts, agreed specification, evidence references and the specification
-fingerprint. These role projections never change the immutable stored record or
-its `snapshotSha256`.
+fingerprint. These role projections never change the immutable stored record;
+`snapshotSha256` always covers the canonical stored snapshot before any
+role-based masking.
 
 The immutable snapshot is built from existing agreed order-line and quote
 snapshots. It includes uploaded artwork references and hashes/metadata, external
