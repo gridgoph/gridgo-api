@@ -778,6 +778,22 @@ client's PIN is hidden until reset. Operations or Super Admin unlocks with
 `"pin": "rider"`): it issues a new PIN, clears the counters, audits the reason
 and tells the client (`order_pickup_pin_reset`). The old PIN stops working.
 
+For a locked **client** pickup PIN, Operations and Super Admin should send
+`{ "reason": "…", "expectedUpdatedAt": "2026-10-05T00:00:30.000Z" }`.
+Copy the exact `order.updatedAt` string from a fresh `GET /orders/:id` where
+`order.expressOrder.pickupPinLocked` is true. The server checks the timestamp
+and the active client PIN lock together in the reset transaction. An invalid
+or stale timestamp, an unavailable or unlocked client PIN, or a rider target
+with this field returns `409 express_pickup_pin_changed`. No PIN, order,
+notification or audit entry changes on conflict. Refresh the order and
+require a new decision. Do not retry automatically or omit the precondition
+on retry.
+
+Success returns `200` with `orderId`, `state` and `expressOrder`, including
+`pickupPinIssued: true` and `pickupPinLocked: false`. The PIN remains private
+to the client. Omitting `expectedUpdatedAt` preserves the existing authorized
+reset behavior for both client and rider PINs.
+
 Success records `expressOrder.pickedUpAt` and `expressOrder.pickupHandover`
 `{at, method:"pickup_pin", byUserId, cashReceived}`, then uses the same
 handover completion as version 1 (issue window, job delivered, payouts and their
