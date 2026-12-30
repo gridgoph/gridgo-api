@@ -128,6 +128,11 @@ attempting to edit hours or extensions returns `403 forbidden`. A trimmed
 nonempty reason, maximum 2,000 characters, is required (`400 reason_required`).
 Suppliers may supply an optional reason. Unknown fields are rejected.
 
+Temporary closure and extension changes keep the same schedule response
+and calculation. If a shop has never set its week, saving the fallback hours
+this way leaves the weekly step open in [shop setup](SHOP_SETUP_API.md).
+Saving the weekly schedule explicitly completes the step.
+
 ## Same-day extensions
 
 PATCH `/me/shop-hours` with `{ "expectedVersion": 2, "extension": {

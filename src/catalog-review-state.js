@@ -4,6 +4,7 @@ import { canonicalColourPricing } from './colour-pricing.js';
 import { inheritQuoteViewer } from './quote-listings.js';
 import { orphanedBoxes, withoutOrphanedBoxes } from './add-products-orphans.js';
 import { isReadOnlyStore } from './read-only-stores.js';
+
 export const CATALOG_REVIEW_TABLES = [
   "catalogItems", "catalogOptionGroups", "catalogOptions", "catalogItemPhotos",
   "catalogPriceTiers", "catalogSpeedTiers", "catalogItemFileFormats",
