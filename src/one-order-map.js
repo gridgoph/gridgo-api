@@ -1,3 +1,4 @@
+import { paperHidden, paperRestriction } from './paper-eligibility.js';
 import { approvalSnapshotSha256 as hash } from './approval-proof.js';
 import { flowChoices, listingChoicesForDate, calendarFacts, closedReason, dayStart } from './one-order-calendar.js';
 import { fail } from './order-flow-catalog.js';
@@ -63,7 +64,7 @@ export function printerMap(store, job, body, id, excluded = new Set(), { allowPe
   const filteredJob = { ...job, listings: visible };
   const dated = flowChoices(store, filteredJob, id, origin, true, { allowPendingOutput });
   const choices = mode === 'now' && job.print.express ? flowChoices(store, filteredJob, id, origin, false, { allowPendingOutput }) : dated;
-  const candidates = new Map(), disabled = new Map();
+  const candidates = new Map(), disabled = new Map(), hidden = new Map();
   function difference(a, b) {
     return ranking.find(key => a[key] !== b[key]);
   }
@@ -79,6 +80,14 @@ export function printerMap(store, job, body, id, excluded = new Set(), { allowPe
     const { supplierId } = item;
     const verified = supplierVerified(store, supplierId);
     const options = choices.filter(c => c.selection.itemId === item.id);
+    if (job.paperPreview && !options.length) {
+      const specs = job.job.specs;
+      const box = item.templateData.expressBoxes?.[specs.box];
+      const paper = (box?.sizes || box?.papers)?.[0];
+      const reason = paper && paperRestriction(store,supplierId,{...specs,paper,productType:job.print.express});
+      hidden.set(supplierId,reason || 'price_missing');
+      continue;
+    }
     const meets = listingChoicesForDate(options, date);
     const canPrintNow = mode !== 'now' || job.print.express;
     if (!canPrintNow || !meets.length) {
@@ -108,5 +117,7 @@ export function printerMap(store, job, body, id, excluded = new Set(), { allowPe
     reasons: pickReasons(sorted, ranking, mode) } : null;
   const shops = sorted.map(c => c.card).concat([...disabled.values()].filter(c => !candidates.has(c.supplierId)));
   const { earliestDay, earliestSecuredDay } = calendarFacts(store, job, dated);
-  return { candidates, date, body: { shops, pick, ranking, earliestDay, earliestSecuredDay } };
+  for (const shop of shops) hidden.delete(shop.supplierId);
+  return { candidates, date, body: { shops, pick, ranking, earliestDay, earliestSecuredDay,
+    ...(job.paperPreview ? {paperHidden:paperHidden(hidden)} : {}) } };
 }

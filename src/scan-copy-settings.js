@@ -9,6 +9,16 @@
  * Kept import-free so operational settings can load it without a cycle.
  */
 
+// The client has its own notice with the same event type. Only the
+// supplier warning is detached from the held job in public projections.
+export const copyCustodyWarning = Object.freeze({
+  type: 'scan_copy_paper_unavailable',
+  title: 'Pause this copy',
+  body: 'Stop printing and keep the original safe. Contact Operations.',
+});
+export const isCopyCustodyNotice = notice =>
+  notice.type === copyCustodyWarning.type && notice.appRole === 'supplier';
+
 export const DEFAULT_MINIMUM_SCAN_FEE_MINOR = 500;
 export const MAX_SCAN_FEE_MINOR = 100_000_000;
 
@@ -59,7 +69,7 @@ export function scanCopyStepsFor(order) {
   const returned = Boolean(sc.originalReturnedAt);
   const cancelled = order.state === 'cancelled';
 
-  const statusOf = (done, active) => (done ? 'done' : cancelled ? 'cancelled' : active ? 'current' : 'pending');
+  const statusOf = (done, active) => (done ? 'done' : cancelled ? 'cancelled' : active && sc.status !== 'ops_review' ? 'current' : 'pending');
   return [
     { key: 'paid', label: 'Paid', status: statusOf(paid, !paid) },
     { key: 'drop_off', label: 'Drop off your original', status: statusOf(droppedOff, paid && !droppedOff) },
@@ -184,6 +194,7 @@ export function publicScanCopyFor(order, user, store = null) {
     copies: sc.copies,
     totalPrints: sc.totalPrints,
     printPaper: sc.printPaper,
+    ...(sc.paperPreview ? { trueScale: sc.trueScale, ...(sc.layout ? { layout: sc.layout } : {}) } : {}),
     colour: sc.colour,
     sides: sc.sides,
     planType: sc.planType ?? null,
@@ -236,4 +247,16 @@ export function publicScanCopyFor(order, user, store = null) {
   }
 
   return result;
+}
+
+/** Check Admin per-service Scan & Copy switch on `add_products_services`. */
+export function adminAllowsSubcategory(store, subcategoryCode) {
+  const rows = (store.addProductsServices || []).filter((service) => service.active !== false && service.subcategoryCode === subcategoryCode);
+  if (!rows.length) {
+    // If no Add products services are seeded for this subcategory (e.g., minimal fixture),
+    // require at least no explicitly disabled row; if services exist at all, require explicit enable.
+    const allServices = (store.addProductsServices || []).filter((service) => service.active !== false);
+    return allServices.length === 0;
+  }
+  return rows.some((service) => service.scanAndCopyEnabled === true);
 }

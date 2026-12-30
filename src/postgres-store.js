@@ -2,6 +2,7 @@ import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { noteCompleteStoreLoad } from "./request-timing.js";
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { expressRates } from './express-orders.js';
 import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
@@ -100,7 +101,7 @@ const TABLES = [
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
-  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
+  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "week_from_default", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version", "paper_preferences"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
   { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
@@ -129,7 +130,7 @@ const TABLES = [
   { name: "supplier_service_file_formats", keys: ["supplier_service_id", "format_code"], columns: ["supplier_service_id", "format_code"] },
   ...quoteRequestTables,
   { name: 'order_flow_requests', keys: ['id'], columns: ['id', 'client_id', 'supplier_id', 'version', 'status', 'offer_minor', 'unit_minor', 'order_id', 'created_at', 'updated_at', 'data'] },
-  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "quote_request_id", "quote_client_id", "unit_name", "ready_by_close"] },
+  { name: "supplier_catalog_items", keys: ["id"], columns: ["id", "supplier_id", "supplier_service_id", "subcategory_code", "name", "description", "base_price_minor", "pricing_unit", "package_qty", "measure_unit", "minimum_width_milli", "minimum_height_milli", "minimum_length_milli", "minimum_order_quantity", "printer_max_width_feet", "print_layouts", "priced_by_colour", "one_colour", "express", "sample_available", "sample_price_minor", "production_time_review_reasons", "turnaround_mode", "turnaround_hours", "turnaround_days", "turnaround_minutes", "minimum_turnaround_hours", "minimum_turnaround_days", "minimum_turnaround_minutes", "file_format_mode", "active", "suspend_reason", "suspended_at", "suspended_by", "sort_order", "version", "created_at", "updated_at", "review_status", "review_reason", "reviewed_at", "reviewed_by", "approved_snapshot", "template_data", "signup_document_standard", "shop_base_price_set", "quote_request_id", "quote_client_id", "unit_name", "ready_by_close"] },
   { name: "supplier_catalog_express_prices", keys: ["catalog_item_id", "paper_size", "plan_type", "tier_code"], columns: ["catalog_item_id", "paper_size", "plan_type", "tier_code", "price_minor"] },
   { name: "supplier_catalog_colour_sizes", keys: ["catalog_item_id", "size_key"], columns: ["catalog_item_id", "size_key", "paper_size", "width_milli", "height_milli", "tier_set"] },
   { name: "supplier_catalog_colour_prices", keys: ["catalog_item_id", "size_key", "tier_code"], columns: ["catalog_item_id", "size_key", "tier_code", "price_minor"] },
@@ -200,6 +201,7 @@ export function emptyStore() {
   return {
     ...emptyStaffStore(),
     ...emptyShopTeam(),
+    paperPreferences: {},
     expressGroups: [],
     expressGroupMembers: [],
     supplierVerificationLedger: [],
@@ -404,8 +406,8 @@ function rowsFromStore(store) {
   }
   for (const profile of (store.supplierProfiles || [])) {
     const visibility = shopMapVisibility(profile);
-    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
-      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version });
+    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, week_from_default: profile.weekFromDefault === true, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
+      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version, paper_preferences: store.paperPreferences?.[profile.userId] ?? null });
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
   rows.supplier_payout_policies=(store.supplierPayoutPolicies||[]).map(p=>({supplier_id:p.supplierId,holder:p.holder??null,consent:p.consent??null,paused_until:p.pausedUntil??null,updated_at:p.updatedAt}));
@@ -570,6 +572,7 @@ function rowsFromStore(store) {
       id: item.id, supplier_id: item.supplierId, supplier_service_id: item.supplierServiceId,
       template_data: item.templateData ?? null,
       signup_document_standard: item.signupDocumentStandard === true,
+      shop_base_price_set: item.shopBasePriceSet === true,
       review_status: item.reviewStatus || "approved", review_reason: item.reviewReason ?? null,
       reviewed_at: item.reviewedAt ?? null, reviewed_by: item.reviewedBy ?? null, approved_snapshot: item.approvedSnapshot ?? null,
       subcategory_code: item.subcategoryCode, name: item.name, description: item.description || "",
@@ -2312,7 +2315,8 @@ export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.tes
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
 export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
-export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
+const paperPricePath = /^\/(?:me|ops\/shops\/([^/]+))\/paper-prices$/;
+export const isTeamReadPath = pathname => paperPricePath.test(pathname) || TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
@@ -3258,6 +3262,49 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
     await read('supplier_profiles', 'WHERE user_id=ANY($1::text[])', [shopIds]);
     return graph.finish();
   });
+}
+
+// Called in the authenticated inbox snapshot, only for the selected shop.
+export async function loadShopChatStore(database, shopId) {
+  const graph = readGraph(database);
+  await readIdentityPolicy(graph, [shopId]);
+  return readShopHomeGraph(database, graph, [shopId]);
+}
+
+// Saved paper prices include private edits and legacy option-based prices.
+// Keep this read scoped to the selected shop, without loading orders or media.
+export async function loadShopSetupRates(database, shopId) {
+  const graph = readGraph(database);
+  const { read, loaded } = graph;
+  await read('platform_settings', 'WHERE singleton');
+  await read('supplier_scan_copy_services', 'WHERE supplier_id=$1', [shopId]);
+  // The first settings update after signup records the rates in force then.
+  // Default inside the subquery. A settings snapshot without rates used
+  // implicit defaults, while no later settings update leaves the pair null.
+  await read('supplier_services', 'WHERE supplier_id=$1', [shopId, expressRates()], {
+    select: ['supplier_services.*', `CASE WHEN data ? 'documentCapabilities'
+      AND data #>> '{documentCapabilities,pricesMinor}' IS NULL THEN (
+        SELECT COALESCE(NULLIF(a.data #> '{before,expressRates}', 'null'::jsonb),
+          NULLIF(a.data #> '{detail,previous,expressRates}', 'null'::jsonb), $2::jsonb)
+        FROM audit_log a WHERE a.action='settings.operational_update' AND a.at>supplier_services.created_at
+        ORDER BY a.at, a.id LIMIT 1
+      ) END AS signup_rates`],
+  });
+  await read('supplier_catalog_items', 'WHERE supplier_id=$1', [shopId]);
+  const items = loaded.supplier_catalog_items.map(item => item.id);
+  const colourItems = loaded.supplier_catalog_items.filter(item => item.priced_by_colour).map(item => item.id);
+  for (const name of ['supplier_catalog_option_groups', 'supplier_catalog_price_tiers', 'supplier_catalog_speed_tiers']) {
+    await read(name, 'WHERE catalog_item_id=ANY($1::text[])', [items]);
+  }
+  if (colourItems.length) {
+    await read('supplier_catalog_colour_sizes', 'WHERE catalog_item_id=ANY($1::text[])', [colourItems]);
+    await read('supplier_catalog_colour_prices', 'WHERE catalog_item_id=ANY($1::text[])', [colourItems]);
+  }
+  await read('supplier_catalog_options', 'WHERE option_group_id=ANY($1::text[])',
+    [loaded.supplier_catalog_option_groups.map(group => group.id)]);
+  const store = graph.finish();
+  store.signupRates = new Map(loaded.supplier_services.map(row => [row.id, row.signup_rates]));
+  return store;
 }
 
 // Counter signs need catalogue validity and published inclusive prices, never
@@ -4294,6 +4341,22 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
+    const paper = paperPricePath.exec(pathname);
+    if (paper) {
+      await readUploadIdentity(graph, clerkSubject, { includeTeam: true });
+      const actors = loaded.users.map(row => row.id);
+      const caller = loaded.users.find(row => row.clerk_user_id === clerkSubject);
+      if (!caller) return graph.finish();
+      let shops = actors;
+      if (paper[1]) {
+        if (!loaded.user_role_memberships.some(row => row.user_id === caller.id && ['ops_admin','super_admin'].includes(row.role))) return graph.finish();
+        try { shops = [decodeURIComponent(paper[1])]; } catch { return graph.finish(); }
+        if (shops[0].includes('\0')) return graph.finish();
+      }
+      await readCatalogueGraph(graph,actors,{supplierIds:shops,ratings:false,includeShopMedia:false});
+      await read('supplier_scan_copy_services','WHERE supplier_id=ANY($1::text[])',[shops]);
+      return graph.finish();
+    }
     if (isDispatchLocationRead(pathname)) {
       // Resolve the caller, shop and bound worker in this same snapshot.
       // Location never grants access through an offer or secondary job.
@@ -4897,6 +4960,9 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     ...(row.deleted_at ? { deletedAt: row.deleted_at } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at,
   }));
+  // Keep private equipment settings out of the shared profile projections.
+  store.paperPreferences = Object.fromEntries(loaded.supplier_profiles.filter(row => row.paper_preferences)
+    .map(row => [row.user_id, row.paper_preferences]));
   store.supplierProfiles = orderedBy(loaded.supplier_profiles, "user_id").map((row) => {
     const item = { userId: row.user_id, shopName: row.shop_name, contactName: row.contact_name, shop: { lat: row.shop_lat, lng: row.shop_lng, label: row.shop_label }, pickupAvailable: row.pickup_available, expressEnabled: row.express_enabled !== false, version: row.version || 1, updatedAt: row.updated_at };
     if (row.map_visibility_version > 1 || row.visible_to_clients === false || row.visible_to_shops === false || row.visible_to_riders === false) item.mapVisibility = {
@@ -4910,6 +4976,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     // Absent means the shop has not set its own hours and is scheduled against
     // the platform default -- never "open at all times".
     if (row.schedule) item.schedule = row.schedule;
+    if (row.week_from_default) item.weekFromDefault = true;
     return item;
   });
   store.supplierSignups=loaded.supplier_signups.map(s=>({clerkUserId:s.clerk_user_id,supplierId:s.supplier_id,version:s.version,steps:s.steps,updatedAt:s.updated_at}));
@@ -5042,6 +5109,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
       colourPricing: colourPricingFromRows(loaded,row.id),
       express: row.express === true,
       ...(row.signup_document_standard ? {signupDocumentStandard:true} : {}),
+      ...(row.shop_base_price_set ? { shopBasePriceSet: true } : {}),
       sampleAvailable: row.sample_available === true,
       samplePriceMinor: row.sample_price_minor ?? null,
       productionTimeReviewReasons: row.production_time_review_reasons || [],

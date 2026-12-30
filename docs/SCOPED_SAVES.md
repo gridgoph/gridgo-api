@@ -156,3 +156,7 @@ eligible upload and its background colour work. `PERF_SOURCE=scoped` measures
 only the new path; `PERF_BASELINE_ONLY_1X=1` limits the expensive actual-dev
 baseline to the first population. These measurements include multipart intake,
 local checks and mocked object transfer, not real mobile-network/MinIO latency.
+
+## Paper and prices
+
+PATCH [Paper and prices](PAPER_PRICES_API.md) uses the locked domain writer. A single save can change a supplier profile, scanner rows, listing review snapshots, options, Express rates, notifications and the audit log. Scoped profile writers hydrate the nullable preference column and preserve it on unrelated saves.

@@ -1,3 +1,4 @@
+import { isCopyCustodyNotice } from './scan-copy-settings.js';
 import { productShownSoon, waitingCapacity } from './clients-waiting.js';
 import { expressKnockCopy } from './express-knock-copy.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
@@ -42,6 +43,7 @@ function clientBrowserAccepts(store, device, notification) {
 }
 
 export function deviceAcceptsNotification(store, device, notification, at) {
+  if (isCopyCustodyNotice(notification) && device.appRole !== 'supplier') return false;
   if (device.endpoint && device.appRole === 'client' && !clientBrowserAccepts(store, device, notification)) return false;
   if (notification.type === 'clients_waiting_recap') {
     const profile = store.supplierProfiles?.find(p => p.userId === notification.shopId);

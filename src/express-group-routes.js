@@ -1,3 +1,4 @@
+import { PAPER_PREVIEW, paperTrial } from './paper-eligibility.js';
 import { documentPagesFor } from './document-pages.js';
 import { riderCanWork } from './notifications.js';
 import { createGroup, joinGroup, removeGroupMember, lookupGroupInvite, groupMembers, assertGroupHost, assertGroupMember, assertGroupEditable, openGroupCheckout, cancelGroup, groupAmounts, groupNotice, groupTracking, backupReceiver, formatGroupMinor } from './express-groups.js';
@@ -17,6 +18,13 @@ function filesInput(files) {
   });
 }
 function hostUser(store,g) {return {...store.users.find(u=>u.id===g.hostId),role:'client'};}
+// Before groups saved their mode, only prepared lines recorded it. A guest
+// joining or changing files never supplies the host's pricing context.
+function groupPaperTrial(store, group) {
+  return group.paperPreview ?? Boolean(group.cartId && store.cartLines.some(
+    line => line.cartId === group.cartId && line.expressPrint?.paperPreview === true));
+}
+
 // Internal owner map is constructed exclusively from active membership-owned inputs.
 export function buildGroupDraft(store,g,{supplierId=null,id,at,preview=false}={}) {
   const host=hostUser(store,g),members=groupMembers(store,g),owners=new Map(),fileMembers=[];
@@ -28,7 +36,7 @@ export function buildGroupDraft(store,g,{supplierId=null,id,at,preview=false}={}
     owners.set(f.fileId,{id:m.userId});fileMembers.push(m);return f;
   }));
   if(!files.length)fail(409,'group_files_required');
-  const view=approvedCatalogView(store);
+  const view={...approvedCatalogView(store),[PAPER_PREVIEW]:groupPaperTrial(store,g)};
   const shops=expressShopList(view,host,{location:g.fulfillmentMode==='delivery'?g.dropoff:g.location,fulfillmentMode:g.fulfillmentMode},at);
   if(g.fulfillmentMode==='pickup'&&!supplierId&&!preview)fail(400,'group_pickup_shop_required');
   const candidates=supplierId?shops.filter(s=>s.supplierId===supplierId):shops;
@@ -126,7 +134,9 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
   const read=async()=>{const body=await readBody(req);if(!body||typeof body!=='object'||Array.isArray(body))fail(400,'invalid_request');return body;};
   if(path==='/me/express-groups'&&req.method==='GET')return {status:200,body:{groups:(store.expressGroups||[]).filter(g=>groupMembers(store,g).some(m=>m.userId===user.id)).map(g=>publicGroup(store,g,user,ctx.at))}};
   if(path==='/express/groups'&&req.method==='POST') {
-    const g=createGroup(store,user,await read(),ctx);recalculateGroup(store,g,ctx);
+    const g=createGroup(store,user,await read(),ctx);
+    g.paperPreview=paperTrial(store);
+    recalculateGroup(store,g,ctx);
     return {status:201,body:{group:publicGroup(store,g,user,ctx.at),inviteToken:g.inviteToken},mutated:true};
   }
   const invite=/^\/express\/groups\/invites\/([^/]+)(\/join)?$/.exec(path);
@@ -200,6 +210,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
   }
   if(['prepare','checkout'].includes(action)) {
     if(g.state!=='checkout_open'||Date.parse(ctx.at)>=Date.parse(g.payBy))fail(409,'group_locked');
+    if(paperTrial(store)!==groupPaperTrial(store,g))fail(409,'group_preview_required');
     const b=await read();
     if(action==='prepare') {
       const draft=buildGroupDraft(store,g,{...ctx,supplierId:g.fulfillmentMode==='pickup'?b.supplierId:null});
@@ -207,6 +218,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
       return {status:200,body:{group:publicGroup(store,g,user,ctx.at),cartId:draft.cartId,confirmation:draft.confirmation,quote:draft.quote,shop:draft.shop},mutated:true};
     }
     const cart=store.carts.find(c=>c.id===g.cartId&&c.state==='draft');if(!cart)fail(409,'group_preview_required');
+    if(paperTrial(store)!==store.cartLines.some(line=>line.cartId===cart.id&&line.expressPrint?.paperPreview))fail(409,'group_preview_required');
     if(b.payment?.method==='cash'&&clientCartQuote(store,cart,store.cartLines.filter(l=>l.cartId===cart.id),ctx.at).totalMinor>=150000)fail(409,'group_cash_limit_exceeded');
     const result=checkoutBasket(store,user,cart,b,id,ctx.at,req),order=store.orders.find(o=>o.id===result.order.id);
     recalculateGroup(store,g,{...ctx,draft:{lines:store.cartLines.filter(l=>l.cartId===cart.id)},order});

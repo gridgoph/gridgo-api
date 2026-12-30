@@ -244,6 +244,15 @@ The server resolves the listing/shop; omit `catalogItemId` (if supplied it must 
 
 Token selection copies the match drop-off onto the line and refuses a conflicting drop-off. A null match drop-off leaves existing cart/drop-off behavior intact. The match deadline is saved on the line; selection rechecks current availability, price/options, quantity, printer cap, and promise. Checkout revalidates prices and the full cart's queue/capacity promise against all saved match deadlines, returning `409 deadline_not_met` if it no longer fits. This is a live estimate, not a queue or price reservation. A different shop in an already populated cart still returns `409 cart_belongs_to_another_shop`; start a separate order. QR payment and escrow belong to that cart's one selected shop exactly as before.
 
+For [paper preview](PAPER_PRICES_API.md), send the authenticated
+`X-GRIDGO-Paper-Preview: 1` header on matches, next, deadline days,
+catalogue quotes, layout checks and every regular cart call including
+checkout. A disabled or incompatible paper listing drops out of matching.
+A stale draft stays editable with `paper_unavailable` on the affected line,
+an incomplete quote and no total. A direct write or checkout can return
+409 `paper_unavailable`. Removing the line or choosing a supported size is
+still possible. Regular catalogue pricing and payment rules remain in force.
+
 Legacy add-line by `catalogItemId` without a token remains supported and does not acquire a match deadline. Both paths use the same existing pricing, drop-off/delivery fee and checkout rules. Use tokens for this redesigned flow to carry the matching deadline through checkout.
 
 | Status | error | Recovery |

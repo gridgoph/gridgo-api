@@ -368,3 +368,7 @@ and overwrote old hour columns; the new migration cannot guess those original
 values. [The reviewed recovery procedure](PRODUCTION_TIME_CORRECTION.md) handles
 report 39853344 separately and is dry-run by default. New deployments never
 execute the recovery script automatically.
+
+## Paper and prices preview
+
+[Paper and prices](PAPER_PRICES_API.md) edits the same listing Express rates. Add products tables keep their option IDs, paired plan sizes and review policy. Service and size switches leave the rates intact.

@@ -1,3 +1,4 @@
+import { isCopyCustodyNotice } from './scan-copy-settings.js';
 import { expressOfferCopy } from './express-offers.js';
 /**
  * Firebase Cloud Messaging (HTTP v1) push delivery.
@@ -543,6 +544,11 @@ export function pushMessageFor(notification, env = process.env, { at = notificat
   const presentation = pushPresentation(notification);
   const publicMessage = ["announcement", "season_window"].includes(notification.type);
   const reviewPrefix = notification.reviewData === true ? "[Review data] " : "";
+  if (isCopyCustodyNotice(notification)) return {
+    title: reviewPrefix + 'GRIDGO update', body: 'Open GRIDGO for the latest update.',
+    data: { notificationId: data.notificationId, type: data.type, at: data.at },
+    androidChannelId: presentation.androidChannelId, sound: presentation.sound,
+  };
   if (notification.type === "shop_express_offer" && notification.expressOffer) {
     const copy = expressOfferCopy(notification.expressOffer, at);
     return {

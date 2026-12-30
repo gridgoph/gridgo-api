@@ -1,3 +1,4 @@
+import { PAPER_PREVIEW, paperTrial } from './paper-eligibility.js';
 // Category ordering uses the approved Add products table, including its stable
 // box keys. Never accept a listing ID, price, page count or file type from a job.
 import { sizedServices, previewControls, previewOptionIds, previewFacts, previewDimensions } from './one-order-preview.js';
@@ -157,7 +158,7 @@ export function prepareJob(store, client, input, at, one = false) {
   // product's subcategory for the same piece limit as basket checkout.
   const custom = entry.listings.find(r => r.custom && r.options.has(specs.box));
   const limit = evaluateBigOrder(store, [custom ? { item: custom.item, quantity: units } : { serviceId, quantity: units }]);
-  return { ...entry, limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
+  return { ...entry, paperPreview: Boolean(print.express && paperTrial(store)), limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
 }
 
 function expressFiles(job, box) {
@@ -209,7 +210,7 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
   if (print.express) {
     const box = item.templateData.expressBoxes?.[specs.box];
     if (!box) fail('express_listing_unavailable');
-    const body = { acceptFirst: true, supplierId: item.supplierId, productType: print.express,
+    const body = { [PAPER_PREVIEW]: ctx.paperPreview === true, acceptFirst: true, supplierId: item.supplierId, productType: print.express,
       location: destination.origin, fulfillmentMode, dropoff,
       files: expressFiles(job, box).map(input => ({ ...input, catalogItemId: item.id })),
     };

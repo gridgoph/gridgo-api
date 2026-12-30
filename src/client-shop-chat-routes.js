@@ -19,7 +19,7 @@ const REPORT_REASONS = new Set(['contact_sharing', 'inappropriate', 'change_requ
 const iso = value => value instanceof Date ? value.toISOString() : value;
 export const isClientShopChatRoute = pathname => ROUTE.test(pathname);
 const invalid = error => Object.assign(new Error(error), { status: 400, code: error });
-function mapMessage(row, user, store) {
+export function mapMessage(row, user, store) {
   const files = new Map((store.files || []).map(file => [file.fileId, file]));
   const offer = row.system_event === 'price_offer' ? priceDiscussion(store.orders.find(order => order.id === row.order_id) ?? {})?.offer : null;
   const change = row.system_event === 'price_lowered' && !['staff', 'manager'].includes(user?.shopRole)

@@ -10,6 +10,14 @@ Group orders keep this flow and the bracket service fee. Accept-first Express
 is for one client's request, and a group draft that sends it returns
 `409 express_accept_first_unavailable`.
 
+The host chooses the [paper preview](PAPER_PRICES_API.md) at group creation
+with the authenticated trial header. Every member change uses that group's
+mode, regardless of the member's headers or enrollment. No group request
+body can set it. The host must use the same mode at prepare and checkout
+(409 `group_preview_required` on mismatch). Groups predating this field keep
+their prepared cart's mode, otherwise they use released pricing. Orders
+continue to use their saved terms.
+
 The group contains at most 15 people including its host. A person can belong to
 only one open or checkout-open group. Invite tokens contain 256 random bits;
 only SHA-256 digests persist. The token expires at `closesAt` and refuses full,

@@ -301,3 +301,7 @@ The probe returns **84 → 84** rows in 16 queries; the complete reader returns
 idle tick held the write lock for two complete reads before this change and
 holds it for none now. `EXPLAIN (ANALYZE, BUFFERS)` at 10× used
 `notifications_order_type_idx` (two buffers, 0.054 ms).
+
+## Paper and prices
+
+GET `/me/paper-prices` loads the signed-in account and its shop membership graph, including worker bindings, plus the associated catalogs and scanner rows. The Operations route limits the catalog and scanners to the requested shop after verifying admin membership. Both use the catalog read that includes private and approved Express rates.

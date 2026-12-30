@@ -137,3 +137,37 @@ Uploads spool to `$PWD/.tmp/uploads`; the image must keep it writable by uid 100
 - Public issue reports from the landing `/report` page live in `issue_reports` / `issue_report_screenshots` (`src/issue-reports.js`, contract `docs/ISSUE_REPORTS_API.md`). Filing is public; reading and marking use the Clerk support desk gate (`/issue-reports`) or an Operations / Super Admin Clerk session (`/ops/issue-reports`, the dashboard); firstmate uses `/firstmate/issue-reports` with the `FIRSTMATE_TRACKER_TOKEN` bearer to mark reports `tracked` with a `trackerIssueUrl` (it files the GitHub issue itself).
 - Do not add JSON persistence, a JSON importer, local auth fallback, seeded users, or file blobs in PostgreSQL.
 - For local live-data experiments, use an isolated database and free high API port. Never target another lane or use broad process-kill commands.
+
+## Paper and prices preview
+
+[Contract](docs/PAPER_PRICES_API.md). The sparse editor in
+`src/paper-prices.js` delegates table edits to Add products. Capability
+switches and width live separately from rates. For a new matching path, call
+`paperRestriction` before pricing and `paperEligibility` on each approved
+listing and prepared print. `paperMarketOptIn` is a guard for a future resolver.
+No resolver runs here. `src/paper-express.js` adapts directory, scanner and
+order checks. Only an authenticated preview request can set the in-memory
+symbol. Later order actions derive the decision from stored server terms.
+
+Check legacy option prices separately on each first paper row, including
+on partial matrices. Review must compare pending conversions against the
+current fallback terms before replacing an approved snapshot. A confirmed
+top-up is a collection even when the shop can no longer print the job.
+Recheck stored terms before dispatch and use the existing refund or
+Operations hold. Scan tickets preserve placement as well as scale.
+
+## Shop team messages
+
+[Team chats](docs/TEAM_CHATS_API.md) use a selected supplier session, the
+signed-in person's preview enrollment, a current enrolled owner and actual
+memberships in an approved shop. The original business ID can outlive
+ownership. PIN sessions and unrelated roles have no access. Recheck every
+participant on each request. GET uses one repeatable-read snapshot. POST
+uses the domain transaction. Keep content and activity out of the domain
+serializer, assignment records, support tools, notifications and push.
+
+Use the delivery rows for history, unread counts and cursor checks. They
+record the audience at send time. A direct thread ID is only a lookup key.
+Only its current pair can use it. Presence is a shop-specific foreground
+heartbeat, never the general sign-in timestamp. Client rows share the
+existing shop inbox query and projection before merging and paging.

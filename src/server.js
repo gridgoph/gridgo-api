@@ -11,8 +11,13 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { isShopPhotoRoute, prepareShopPhoto, routeShopPhotos } from './shop-photos.js';
+import { isShopSetupRoute, routeShopSetup, setupOwner } from './shop-setup.js';
 import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
-import { validateDesignPreview, withDesignPreview } from './design-preview.js';
+import { PAPER_PREVIEW } from './paper-eligibility.js';
+import { routePaperPrices } from './paper-prices.js';
+import { assertPaperAcceptance, canPrintPaperOrder } from './paper-express.js';
+import { designPreview, validateDesignPreview, withDesignPreview } from './design-preview.js';
 import { routeShopMapVisibility } from './shop-map-visibility-routes.js';
 import { riderVerification, requestRiderReupload, notifyRiderReview, riderDocumentReview, startRiding, remindRider,
   resubmitRejectedRider, RIDER_DOCUMENT_STATUSES } from './rider-onboarding.js';
@@ -426,6 +431,7 @@ import {
 } from "./qa-review.js";
 import { isPickupChatRoute, pickupChatUnread, pickupChatUnreadCounts, purgeClosedPickupChats, routePickupChat } from "./pickup-chat.js";
 import { routeClientShopChat, isClientShopChatRoute } from './client-shop-chat-routes.js';
+import { routeTeamChats } from './team-chats.js';
 import { prepareOrganizationLogo } from './organization-logo.js';
 import { sanitizeChatUpload } from './chat-image-sanitizer.js';
 import { purgeClosedDeliveryChats, routeDeliveryChat } from "./delivery-chat.js";
@@ -2747,7 +2753,7 @@ function eligibleSuppliersForOrder(store, order) {
       continue;
     }
     const reasons = [];
-    if(!supplierSupportsDocumentOrder(store,supplier.id,order)) {
+    if(!supplierSupportsDocumentOrder(store,supplier.id,order) || !canPrintPaperOrder(store,order,supplier.id,now())) {
       results.push({supplier:publicUser(supplier),eligible:false,reasons:['document_capability_unavailable'],matchingServiceIds:[],services:[]});
       continue;
     }
@@ -2993,7 +2999,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.gridgoCorsHeaders = {
         "Access-Control-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, If-Match, X-Request-Id",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Last-Event-ID, Idempotency-Key, X-GRIDGO-Role, X-GRIDGO-Shop-Id, X-GRIDGO-Worker-Token, X-GRIDGO-Device-Id, X-GRIDGO-App, X-GRIDGO-Paper-Preview, If-Match, X-Request-Id",
         "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing, X-Next-Offset, Date" + (res.requestTrace.upload ? ", Retry-After" : ""),
         "Timing-Allow-Origin": requestOrigin,
         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
@@ -3057,7 +3063,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
     }
-    if (isShopCodeRoute(pathname)) {
+    const previewRoute = isShopCodeRoute(pathname) ? routeShopCode
+      : isShopSetupRoute(pathname) ? routeShopSetup : isShopPhotoRoute(pathname) ? routeShopPhotos : null;
+    if (previewRoute) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
       const body = ['POST','PATCH'].includes(req.method) ? await readBody(req) : null;
@@ -3071,7 +3079,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (held) return {status:403,body:held};
           identity = auth.user;
         }
-        return routeShopCode({db:database, req, path:pathname, at:now(), identity, store, body});
+        return previewRoute({db:database, req, path:pathname, at:now(), identity, store, body,
+          sign: key => objectStorage.presignGet(key, { maxTtlSeconds: 300, privateFinancial: true })});
       };
       // Public scans lock only their own counters. Management uses the domain
       // transaction, so a stale check, registry update and audit commit together.
@@ -3085,6 +3094,24 @@ async function handleAuditedRequest(req, res, expectContinue) {
         return res.end(result.bytes);
       }
       return send(res,result.status || 200,result.body);
+    }
+    if (pathname === '/me/team-chats' || pathname.startsWith('/me/team-chats/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const body = req.method === 'POST' ? await readBody(req) : null;
+      // GET uses a single snapshot for membership, clients and deliveries.
+      // Credentialed POSTs already hold the domain lock through commit.
+      const run = async () => {
+        const store = await loadShopKnockAuthStore(database, verified?.claims?.sub || null);
+        const auth = await authenticateRequest(req, store);
+        if (!auth.user) return {status: auth.status || 401, body: authFailureBody(auth)};
+        if (req.headers['x-gridgo-role'] !== 'supplier' || !req.headers['x-gridgo-shop-id']
+          || req.headers['x-gridgo-worker-token']) return {status: 403, body: {error: 'forbidden'}};
+        const user = requestActor(req, store, auth.user, 'supplier');
+        return routeTeamChats({db: database, user, identity: auth.user, req, url, body, at: now()});
+      };
+      const result = req.method === 'GET' ? await database.snapshot(run) : await run();
+      return send(res, result.status ?? 200, result.body);
     }
     if (pathname.startsWith('/legal/') && await legalResponse(req, res, url)) return;
     if (pathname === '/account-deletion-requests' || pathname === '/api/account-deletion-requests') {
@@ -3407,7 +3434,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
           return send(res, 200, await readKnock(database, { id: decoded, clientId: client.id, at: now(), settings: req.gridgoKnockSettings }));
         }
         const at = now();
-        const result = await createKnock(database, { client, body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
+        const trial = req.headers['x-gridgo-paper-preview'];
+        if (trial && (trial !== '1' || !(await designPreview(database,auth.user,'client')))) return send(res,404,{error:'not_found'});
+        const result = await createKnock(database, { client, paperPreview: trial === '1', body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
           loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })),
           onNotifications: deliverDirectNotifications });
         return send(res, 201, result);
@@ -3551,7 +3580,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (personalRead && originalDomainStore(store)) hotRead = false;
     res.gridgoHomePrivacy = body => {
       const safe = homePrinterResponse(store, body, res.gridgoHomeUser);
-      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation) } : safe;
+      return printerDirectory && Array.isArray(safe?.shops) ? { shops: safe.shops.map(publicExpressLocation), ...(safe.paperHidden ? {paperHidden:safe.paperHidden} : {}) } : safe;
     };
     // Files and these order subresources use their own persisted facts.
     // Cash wallets serve only cashCovered (dispatch offers, rider accept);
@@ -3970,6 +3999,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (pageStore[STAFF_LIST_PAGE]) store[STAFF_LIST_PAGE] = pageStore[STAFF_LIST_PAGE];
     }
     if (user) setAuditActor(user);
+    const paperResponse = await routePaperPrices({req,url,store,user,identity:auth.user,database,readBody,id,now,audit});
+    if (paperResponse) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (paperResponse.mutated) await save(store);
+      return send(res,paperResponse.status,paperResponse.body);
+    }
+    if (req.headers['x-gridgo-paper-preview'] && /^(?:\/express\/|\/scan-copy\/|\/me\/(?:one-)?order-flow\/|\/me\/(?:matches(?:\/next)?|catalog-quotes|deadline-days|print-layout-check|sample-batches\/[^/]+\/cart)$|\/me\/carts(?:\/|$))/.test(pathname)) {
+      if (req.headers['x-gridgo-paper-preview'] !== '1' || user?.role !== 'client' || req.headers['x-gridgo-shop-id']
+        || req.headers['x-gridgo-worker-token'] || !(await designPreview(database,auth.user,'client'))) {
+        return send(res,404,{error:'not_found'});
+      }
+      store[PAPER_PREVIEW] = true;
+    }
     const homePromotionResponse = await routeHomePromotions({ req, url, store, user, database,
       storage: objectStorage, readBody, now, id, audit });
     if (homePromotionResponse) {
@@ -4899,9 +4941,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
       let continued = false;
-      const authorizePurpose = purpose => {
+      let photoOwner;
+      const authorizePurpose = async purpose => {
         assertStaffFile(user, store, null, { upload: true, purpose });
         authorizeFileUpload(user, purpose);
+        if (purpose === 'shop_photo') {
+          res.setHeader('Cache-Control', 'private, no-store');
+          photoOwner ??= await setupOwner(database, req, store, user);
+        }
       };
       const { fields, file } = await timeRequestPhase('receive', () =>
         parseMultipartStream(req, req.headers["content-type"], {
@@ -4937,7 +4984,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           );
         }
         const purpose = String(fields.purpose || "");
-        authorizePurpose(purpose);
+        await authorizePurpose(purpose);
         if (fields.saveToMyFiles !== undefined && !['true', 'false'].includes(fields.saveToMyFiles)) {
           throw new AttachmentError(400, 'invalid_saved_file_choice', 'Send saveToMyFiles as true or false.');
         }
@@ -4952,6 +4999,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         ])).digest('hex');
         const pending = await timeRequestPhase('check', async () => {
           let detectedContentType = await validateUploadFromDisk(file, purpose);
+          if (purpose === 'shop_photo') detectedContentType = await prepareShopPhoto(file);
           if (purpose === 'organization_logo') detectedContentType = await prepareOrganizationLogo(file);
           if (purpose === 'client_shop_chat_attachment') detectedContentType = await sanitizeChatUpload(file, detectedContentType);
           if (storageInitializing) {
@@ -4964,6 +5012,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           const objectKey = `${purpose}/${datePath}/${fileId}${extension}`;
           const detected = await readArtworkMeasurements(file, detectedContentType, purpose);
           const record = createPendingFile({ fileId, objectKey, user, purpose, file, detectedContentType, detected, at: createdAt });
+          if (purpose === 'shop_photo') record.shopPhotoReviewData = photoOwner.reviewData;
           if (purpose === 'client_shop_chat_attachment') {
             if (detectedContentType.startsWith('image/')) record.metadataSanitizedAt = createdAt;
             record.chatSafety = await scanChatMedia(file.tempPath, detectedContentType);
@@ -4978,14 +5027,19 @@ async function handleAuditedRequest(req, res, expectContinue) {
         // its owner's upload lock, not behind every domain mutation's
         // complete-store save. File positions are taken under the counter's
         // row lock. Uploads that append audit rows (My files, supplier invoice
-        // scans) or check the shared saved-files quota keep the domain lock.
-        const uploadLock = saveToMyFiles || purpose === 'supplier_invoice' ? undefined : uploadMetadataLock(pending.ownerId);
+        // scans), depend on preview access or check the shared quota keep the domain lock.
+        const uploadLock = saveToMyFiles || purpose === 'supplier_invoice' || purpose === 'shop_photo' ? undefined : uploadMetadataLock(pending.ownerId);
         const uploadTransaction = (work) => timeRequestPhase('meta', () => database.transaction(async () => {
           // Domain-locked uploads also take the owner's upload lock (always in
           // this order), so one idempotency key is never checked concurrently.
           if (!uploadLock) await database.query('SELECT pg_advisory_xact_lock(hashtext($1))', [uploadMetadataLock(pending.ownerId)]);
           const latestStore = await loadUploadMetadataStore(database, clerkSubject, { ...clientContext, purpose });
           const latestUser = requestActor(req, latestStore, (await authenticateRequest(req, latestStore)).user, eventRole);
+          if (purpose === 'shop_photo') {
+            const owner = await setupOwner(database, req, latestStore, latestUser);
+            if (owner.id !== pending.ownerId || owner.reviewData !== photoOwner.reviewData
+              || owner.actorUserId !== photoOwner.actorUserId) throw new AttachmentError(403, 'forbidden', 'Shop changed.');
+          }
           if (purpose === 'organization_logo' && latestUser && !partnerFor(latestStore, latestUser.id)) {
             throw new AttachmentError(403, 'organization_partner_required', 'Only a partner officer can upload a logo.');
           }
@@ -5009,6 +5063,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
             .update(JSON.stringify([key, latestUser.actorPinStaffId ?? null])).digest('hex');
           if (keyHash) {
             const prior = await readUploadReplay(database, pending.ownerId, pending.createdByUserId, purpose, keyHash);
+            if (purpose === 'shop_photo' && prior && prior.file.shopPhotoReviewData !== photoOwner.reviewData)
+              throw new AttachmentError(409, 'idempotency_file_unavailable', 'Use a new upload key.');
             if (prior && prior.requestHash !== requestHash) {
               throw new AttachmentError(409, 'idempotency_key_conflict', 'Use a new Idempotency-Key for a different upload.');
             }
@@ -5046,7 +5102,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             sha256: file.sha256,
             contentType: detectedContentType,
             size: file.size,
-            privateFinancial: purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
+            privateFinancial: purpose === "shop_photo" || purpose.startsWith("cash_") || ["refund_qr", "refund_receipt", "refund_evidence", "supplier_invoice", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(purpose),
           }));
           let photoVariants = null;
           if (makePhotoVariants) {
@@ -8526,6 +8582,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
             verificationStatus: approval?.status || supplier.verificationStatus || "unverified",
           });
         }
+        if (handingToMatchedShop) assertPaperAcceptance(store,order,now());
         const candidate = !handingToMatchedShop && eligibleSuppliersForOrder(store, order).candidates.find(
           (item) => item.supplier.id === supplier.id,
         );
@@ -8702,6 +8759,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
       }
       if (['supplier_accepted', 'payment_authorized'].includes(next) && order.shopAcceptance) {
+        if (order.shopAcceptance.status !== 'accepted') assertPaperAcceptance(store,order,now());
         order.shopAcceptance.status = 'accepted'; order.shopAcceptance.acceptedAt = now(); order.shopAcceptance.acceptedBy = actorUserId(user);
       }
       if (next === "supplier_accepted") {

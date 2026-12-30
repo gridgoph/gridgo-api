@@ -1,3 +1,5 @@
+import { currentPrintSupported } from './paper-express.js';
+import { paperPlanRate } from './paper-eligibility.js';
 import { shouldRefundShopFailure, requestShopFailureRefund } from './shop-failure-refund.js';
 import { EXPRESS_REPLACEMENT_LIMIT, expressProductionPrints, paidReplacementTotals, pendingReplacement, replacementAwaitingPayment, replacementCount,
   replacementHistory, replacementLocked, replacementPaidBasis, replacementPaymentView, replacementSummary } from './express-replacement-policy.js';
@@ -11,7 +13,7 @@ import { homePrinterStatus, recordHomeOffer, snapshotHomePrinter, homeDistance, 
 import { groupExpressMoved, cancelGroupExpressOrder } from './group-express-recovery.js';
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { staffExpressProjection } from './shop-staff-order.js';
-import { assertDocumentRequest } from './document-capabilities.js';
+import { assertDocumentRequest, documentColourCode } from './document-capabilities.js';
 import { expressPricingOf, expressTableListing, readyByCloseListing, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
@@ -370,7 +372,7 @@ export function declineExpress(store,order,{at,id,kind='declined',actorId=null,r
     store.supplierProfiles.find(profile=>profile.userId===shop.supplierId).shop,
     order.fulfillmentMode==='delivery'?order.dropoff:e.location),zoneSettings).key===originalZone;
   const replacement=!manual&&(kind==='given_back'||e.declines<3) && expressShopList(store,client,{location:order.fulfillmentMode==='delivery'?order.dropoff:e.location,fulfillmentMode:order.fulfillmentMode},at).find(shop=>!e.declinedSupplierIds.includes(shop.supplierId)
-    && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at)
+    && expressReplacementSupports(store,shop,e.printSettings||[],order.fulfillmentMode,at,e.paperPreview)
     && sameZone(shop));
   if(replacement) {
     order.supplierId=replacement.supplierId;
@@ -396,7 +398,7 @@ export function createExpressSnapshot(cart,lines,at,{pickupPin=false}={}) {
     colour:line.expressPrint.colour,paper:line.expressPrint.paper,paperStock:line.expressPrint.paperStock,sides:line.expressPrint.sides,
     ...(line.expressPrint.productType?{productType:line.expressPrint.productType}:{}),
     ...(!routing&&(line.expressPrint.paper==='a3'||line.expressPrint.productType==='plans')?{rateMinor:line.expressPrint.rateMinor}:{}),layout:line.printLayout,note:line.specialInstructions||'',acceptedWarnings:structuredClone(line.expressPrint.acceptedWarnings)}));
- return {version:1,originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
+ return {version:1,...(lines[0].expressPrint?.paperPreview===true?{paperPreview:true}:{}),originalSupplierId:lines[0].supplierId,location:structuredClone(cart.expressLocation),declines:0,declinedSupplierIds:[],
   ...(lines[0].expressPrint?.deliveryMinimumMinor!=null?{deliveryMinimumMinor:lines[0].expressPrint.deliveryMinimumMinor}:{}),
   ...(routing?{acceptFlow:2,routing:structuredClone(routing),
     product:expressOrderProduct(routing.productType,printSettings,lines.reduce((total,line)=>total+expressLinePrice(line).billableMilliUnits/1000,0))}:{}),
@@ -460,7 +462,7 @@ export function expressClientProjection(value) {
  return out;
 }
 
-function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
+function expressReplacementSupports(source,shop,settings,fulfillmentMode,at,trial) {
  const store=approvedCatalogView(source);
  const lines=[];
  for(const print of settings) {
@@ -468,7 +470,14 @@ function expressReplacementSupports(source,shop,settings,fulfillmentMode,at) {
    const item=store.catalogItems.find(row=>row.id===itemId), listing=item&&publicCatalogItem(store,item,{express:true});
    const file=store.files.find(row=>row.fileId===print.fileId);
    if(!listing || !(item.printLayouts||[]).includes(print.layout) || !listingAcceptsArtwork(listing.acceptedFormats,file?.detectedContentType))return [];
-   try { const standard=expressCatalogOptions(store,item,print);if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];return [{item,listing}]; } catch(error) {if(error.status)return [];throw error;}
+   try {
+     if(trial && !currentPrintSupported(store,item,print,{at}))return [];
+     if(!trial || print.paper==='a3') {
+       const standard=expressCatalogOptions(store,item,print,{paperPreview:trial});
+       if(print.paper==='a3'&&standard.rateMinor!==print.rateMinor)return [];
+     }
+     return [{item,listing}];
+   } catch(error) {if(error.status)return [];throw error;}
   }).sort((a,b)=>Number(expressTableListing(store.settings,b.item))-Number(expressTableListing(store.settings,a.item))||a.listing.turnaroundHours-b.listing.turnaroundHours);
   if(!compatible.length)return false;
   lines.push({catalogItemId:compatible[0].item.id,quantity:print.copies||1,expressPrint:print});
@@ -488,7 +497,10 @@ function expressPlanSizeMatches(label, paper) {
 }
 
 /** Express offers only its standard print controls, never custom paid add-ons. */
-export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null}={}) {
+export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=false,tiers=null,paperPreview=false}={}) {
+ const previewPlan=paperPreview&&print.productType==='plans';
+ // Match exact size, type and ink without turning a legacy file into a prepared PDF.
+ if(previewPlan)print={...print,printVersion:2,planType:print.planType||'whiteprint',ink:print.colour};
  assertDocumentRequest(store,item,{expressPrint:print});
  // An Add products table prices only from the boxes the shop filled.
  if(expressTableListing(store.settings,item))return tableExpressOptions(store,item,print,{unpriced,tiers});
@@ -501,8 +513,8 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
      chosen=group.options.find(o=>normalize(o.label).replaceAll(' ','_')===print.planType);
    } else if(/colou?r/.test(name)) {
      chosen=group.options.find(option=>{
-       const label=normalize(option.label), bw=/black|b&w|b\/?w|monochrome/.test(label);
-       return print.colour==='blue'?/blue/.test(label):print.colour==='bw'?bw:/colou?r/.test(label)&&!bw;
+       const label=normalize(option.label);
+       return print.colour==='blue'?/blue/.test(label):documentColourCode(label)===(print.colour==='bw'?'bw':'colour');
      });
    } else if(/size/.test(name)||group.options.some(o=>o.specBinding?.fieldCode==='size')) {
      const pattern={a4:/\ba4\b/,a3:/\ba3\b/,a2:/\ba2\b|20x30/,a1:/\ba1\b|24x36/,a0:/\ba0\b/,'30x40':/30x40/,short:/short|letter|8[.]5.*11/,long:/long|folio|legal|8[.]5.*13/}[print.paper];
@@ -523,8 +535,12 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
  }
  if(print.paper==='a3'&&!hasA3)expressFail(409,'express_listing_configuration_required');
  const priced=selectedCatalogPrice(store,item,optionIds);
- const ownTier=expressPricingOf(store.settings,item)?.[print.paper]?.[print.colour==='bw'?'bw':'full'];
- const rateMinor=unpriced?0:ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
+ const prices=expressPricingOf(store.settings,item);
+ const tier=tiers?.length ? ['full','light','bw'].find(key=>tiers.includes(key)) : print.colour==='bw'?'bw':'full';
+ const ownTier=prices?.[print.paper]?.[tier];
+ if(!unpriced && prices?.[print.paper] && tiers?.some(key=>!prices[print.paper][key]))expressFail(409,'express_listing_configuration_required');
+ const rateMinor=unpriced ? 0 : previewPlan ? paperPlanRate(prices,print)
+   : ownTier??(ownPrice||print.paper==='a3'||print.productType==='plans'?priced.effectiveUnitPriceMinor:expressRates(store.settings)[print.colour==='bw'?'bwMinor':'colourMinor']);
  if(!unpriced&&(!Number.isSafeInteger(rateMinor)||rateMinor<=0))expressFail(409,'express_listing_configuration_required');
  return {optionIds,paperStock,rateMinor};
 }

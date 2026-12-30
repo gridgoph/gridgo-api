@@ -54,6 +54,7 @@ export function shopSummary(store, member) {
 // Every unlisted supplier route is Owner-only, including future routes. The
 // existing handler still checks ownership, approval, artwork release and state.
 export function staffRouteAllowed(method, path) {
+  if (path === '/me/paper-prices' && ['GET','PATCH'].includes(method)) return true;
   if (method === 'GET' && ['/me/shop-team','/me/shop-team/stats','/me/shop-team/settings','/me/shop-team/working'].includes(path)) return true;
   if (method === 'POST' && ['/me/shop-team/working/select','/me/shop-team/working/lock'].includes(path)) return true;
   if (method === 'PATCH' && path === '/me/shop-team/me') return true;
@@ -70,6 +71,8 @@ export function staffRouteAllowed(method, path) {
   if (method === 'POST' && /^\/orders\/[^/]+\/(transition|decline|production-finished|production-progress|scan-copy\/(original-received|correction|ready|handover|confirm-scan-deleted)|express\/(accept|decline|pickup|price-discussion|price-offer|file-replacement\/respond|ask-price(?:\/not-now)?)|files\/[^/]+\/access)$/.test(path)) return true;
   if (method === 'PATCH' && /^\/orders\/[^/]+\/express\/extras$/.test(path)) return true;
   if (method === 'GET' && path === '/me/shop-chats') return true;
+  if (method === 'GET' && /^\/me\/team-chats(?:\/[^/]+)?$/.test(path)) return true;
+  if (method === 'POST' && /^\/me\/team-chats\/(?:presence|[^/]+\/(?:messages|read))$/.test(path)) return true;
   if (method === 'POST' && /^\/orders\/[^/]+\/client-shop-chat\/(typing|calls)$/.test(path)) return true;
   if (['GET', 'POST'].includes(method) && /^\/orders\/[^/]+\/(client-shop-chat|pickup-chat)(?:\/messages(?:\/[^/]+\/reports)?)?$/.test(path)) return true;
   if (method === 'POST' && path === '/files') return true;

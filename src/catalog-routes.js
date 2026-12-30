@@ -13,6 +13,7 @@ import { parseColourListing } from './colour-pricing.js';
 import { parseSampleListing } from './sample-first.js';
 import { routeShopHours } from './shop-hours.js';
 import { productionDuration, productionProjection, shopProductionDayMinutes } from "./production-days.js";
+import { legacySignupCapability, rememberShopBasePrice } from "./signup-document-prices.js";
 import { listingSnapshot, sensitiveSnapshot, startListingReview, retainApprovedPhotos } from "./catalog-review-state.js";
 import { parsePrintLayouts, PRINT_LAYOUTS } from "./print-layout.js";
 import { documentExpressNeedsLayout } from "./express.js";
@@ -618,7 +619,7 @@ function itemReferenced(store, itemId) {
 // Phone and email live on the account, not the shop record, but the app shows
 // them on one details screen, so both reads answer with the joined view.
 function privateSupplierProfile(store, profile, owner) {
-  const { availability, ...visibleProfile } = profile;
+  const { availability, weekFromDefault, ...visibleProfile } = profile;
   return {
     ...visibleProfile,
     phone: owner?.phone ?? null,
@@ -734,6 +735,9 @@ export async function routeSupplierCatalog(args) {
   const response = await routeSupplierCatalogExisting(visible === store ? args : {...args, store: visible});
   const item = snapshot && (store.catalogItems || []).find(row => row.id === itemId);
   if (response?.mutated) assertGridUnchanged(store, item, gridBefore, { allowFinishing });
+  // A group version changes even on a cosmetic save. Preserve evidence
+  // from the untouched variant before losing it, including on a first draft.
+  if (response?.mutated && groupWrite && item) rememberShopBasePrice(store, item, snapshot);
   const pricingChanged = response?.mutated && item && sensitiveSnapshot(snapshot) !== sensitiveSnapshot(listingSnapshot(store, item));
   if (pricingChanged) {
     if (item.templateData?.managed) item.templateData.priceOnly = false;
@@ -1148,6 +1152,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (!Array.isArray(store.catalogOptionGroups)) store.catalogOptionGroups = [];
     if (!Array.isArray(store.catalogOptions)) store.catalogOptions = [];
     if (!Array.isArray(store.catalogItemFileFormats)) store.catalogItemFileFormats = [];
+    if (item.basePriceMinor > 0 && legacySignupCapability(store, item)) item.shopBasePriceSet = true;
     store.catalogItems.push(item);
     catalogReviewNotice(store, item, { id, now }, "catalog_review_pending");
     if (starter) copyStarterIntoItem(store, starter, item, id, at);
@@ -1198,7 +1203,12 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     }
     if (body.name != null) item.name = requiredText(body.name, "name", 120);
     if (body.description != null) item.description = optionalText(body.description, "description", 4000);
-    if (body.basePriceMinor != null) item.basePriceMinor = moneyMinor(body.basePriceMinor, "basePriceMinor");
+    if (body.basePriceMinor != null) {
+      const price = moneyMinor(body.basePriceMinor, "basePriceMinor");
+      // Editors can echo an untouched signup price with cosmetic changes.
+      if (price !== item.basePriceMinor && legacySignupCapability(store, item)) item.shopBasePriceSet = price > 0;
+      item.basePriceMinor = price;
+    }
     if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;
     const turnaround = readyTimeKey(item);
     Object.assign(item, pricingFields(body, item, shopProductionDayMinutes(store, item.supplierId)));
@@ -1210,7 +1220,12 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     // Which layouts the shop prints, replaced as a set like the tiers below.
     if (writesLayouts) item.printLayouts = printLayouts;
     Object.assign(item, parseColourListing(body, item));
-    if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing, { allowPartialPlanRates: Boolean(item.templateData?.expressAskPrice) });
+    if (Object.hasOwn(body,'expressPricing')) {
+      // A deliberate full catalogue replacement supersedes the grid's
+      // carry-forward rates, including a conversion returned for revision.
+      item.expressPricing=parseExpressPricing(body.expressPricing, { allowPartialPlanRates: Boolean(item.templateData?.expressAskPrice) });
+      if (item.approvedSnapshot) delete item.approvedSnapshot.paperConversions;
+    }
     // Tiers are small ordered sets a shop edits as a whole -- add a break,
     // change a price, drop a speed -- so they are replaced wholesale rather
     // than through six more routes each with its own version check.

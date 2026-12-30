@@ -231,7 +231,13 @@ builds never accept an above-cap offer.
   (`POST /orders/:id/change-requests/:changeId/payment`) and Operations confirms or rejects
   it there. The supplement has `feeMinor: 0` (frozen zero-rate schedule) and the shop
   receives it at its final stage like any supplement. Confirmation sets the recovery to
-  `accepted` and starts the new shop's acceptance hour. Answering the supplement is
+  `accepted` and starts the new shop's acceptance hour. For a
+  [paper preview order](PAPER_PRICES_API.md), the server rechecks the whole
+  job before releasing work. If the shop no longer qualifies, the verified
+  supplement stays applied once. Recovery becomes `ops_review` with no new
+  offer or acceptance hour. The client can choose a full refund. Withdrawing
+  it restores Operations review without a second payment request.
+  Answering the supplement is
   refused (`409 shop_move_top_up_use_recovery`).
 - **Cancel for a full refund** — `POST /orders/:id/shop-recovery/refund` as above, also
   available from `awaiting_payment` (the unpaid supplement then closes). Withdrawing that

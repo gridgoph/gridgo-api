@@ -177,6 +177,9 @@ export async function routeShopRecovery({ req, url, store, user, readBody, now, 
         fail(409, 'shop_move_top_up_consent_required');
       }
       (order.shopRecoveryHistory ||= []).push({ ...structuredClone(recovery), payoutMilestones: structuredClone(order.payoutMilestones || []) });
+      // Bind acceptance to the compatible listings checked at consent.
+      // Dated and earlier preview facts have no source line ID.
+      if (order.catalogPaper?.length) chosen.selections = fresh.selections;
       order.supplierId = fresh.supplierId; order.pickup = fresh.pickup;
       clearUnpaidCashChoice(order);
       order.readyBy = chosen.readyBy; order.promiseBy = chosen.promiseBy;
