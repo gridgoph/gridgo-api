@@ -145,6 +145,30 @@ test('pure price formula and width fit rules', () => {
   assert.equal(priced.totalMinor, 52400);
 });
 
+test('paper configuration requires current membership even with no role header and the switch off', { skip }, async (t) => {
+  const { api } = await setup(t, store => {
+    for (const row of store.userRoleMemberships) {
+      if (['ops', 'admin'].includes(row.userId)) row.role = 'client';
+      if (row.userId === 'other') row.role = 'rider';
+    }
+    store.users.find(row => row.id === 'rider').role = 'supplier';
+  });
+  const path = '/ops/scan-copy/services';
+  for (const actor of ['ops', 'admin']) {
+    for (const resource of [path, '/ops/scan-copy/orders', '/ops/shops/supplier/scan-copy-services']) {
+      ok(await api(actor, 'GET', resource), 403);
+    }
+    ok(await api(actor, 'PATCH', path + '/svc_docs', {
+      expectedVersion: 1, scanAndCopyEnabled: true, reason: 'Check service membership',
+    }), 403);
+  }
+  ok(await api('rider', 'GET', '/me/scan-copy-services'), 403);
+  ok(await api('rider', 'PUT', '/me/scan-copy-services/svc_replacement_docs', {}), 403);
+  ok(await api('other', 'POST', '/scan-copy/shops', {}), 403);
+  ok(await api('other', 'POST', '/scan-copy/orders', {}), 403);
+  ok(await api('supplier', 'GET', '/me/scan-copy-services'));
+});
+
 test('switch off leaves client routes 404, admin/shop config enforces minimum scan fee & width filter', { skip }, async (t) => {
   const { api } = await setup(t);
 
