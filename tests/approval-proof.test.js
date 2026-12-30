@@ -249,6 +249,33 @@ test('released shop approval-proof JSON and PDF mask preview Ask contacts while 
   for (const leaked of ['0917 000 0000', '0917', syntheticEmail, '31\\\\u20442']) {
     assert.equal(edgePdf.includes(leaked), false, `PDF leaked ${leaked}`);
   }
+
+  // Existing private-use bullets (Word U+F0B7) and mixed fraction + fraction-disguised phone keep fractions outside matched ranges.
+  const mixedFractionStore = proofFixture();
+  mixedFractionStore.orderLineItems[0].structuredSpecSnapshot = {
+    quoteRequestId: 'qreq_ask_mixed_frac',
+    quoteOption: 'A',
+    productSelection: {
+      productId: 'prod_1', version: 1, name: 'Custom banner', mode: 'ask', quantity: 1,
+      choices: [{ id: 'c1', group: 'Finish', name: 'Matte' }],
+    },
+    size: '\uF0B7 3½ ft, call 0917 000 0000',
+    placement: 'outdoor',
+    use: '3½ ft, 0917½000½0000',
+    recommendedOptions: '\uF0B7 3½ × 2½ ft',
+  };
+  record(mixedFractionStore, approvalFor(mixedFractionStore, 'drawn'));
+  const mixedRead = await call(mixedFractionStore, actors.supplier);
+  const mixedSpec = mixedRead.body.approvalProofs[0].snapshot.items[0].structuredSpecSnapshot;
+  assert.equal(mixedSpec.size, '\uF0B7 3½ ft, call [contact hidden]');
+  assert.equal(mixedSpec.use, '3½ ft, [contact hidden]');
+  assert.equal(mixedSpec.recommendedOptions, '\uF0B7 3½ × 2½ ft');
+  const mixedPdf = (await call(mixedFractionStore, actors.supplier, '/download')).pdf.toString();
+  assert.ok(mixedPdf.includes('\\\\uf0b7 3\\\\u00bd ft, call [contact hidden]'));
+  assert.ok(mixedPdf.includes('3\\\\u00bd ft, [contact hidden]'));
+  for (const leaked of ['0917 000 0000', '0917', '31\\\\u20442']) {
+    assert.equal(mixedPdf.includes(leaked), false, `mixed PDF leaked ${leaked}`);
+  }
 });
 
 for (const actor of [actors.other, actors.replacement, actors.rider, { id: 'staff', role: 'staff' }, { id: 'unknown', role: 'unknown' }, null]) {

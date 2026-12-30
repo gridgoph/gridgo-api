@@ -3,9 +3,10 @@ import { maskChatContacts } from './chat-contact-masking.js';
 const PRODUCT_SELECTION_MODES = new Set(['each', 'table', 'pack', 'area', 'length', 'unit', 'job', 'ask']);
 const VULGAR_FRACTION_RE = /[¼½¾⅐-⅞↉]/g;
 const HAS_VULGAR_FRACTION = /[¼½¾⅐-⅞↉]/;
-const PUA_BASE = 0xE000;
-const PUA_LIMIT = 0xF8FF - PUA_BASE;
-const PUA_RE = /[\uE000-\uF8FF]/g;
+const PUA_START = 0xE000;
+const PUA_END = 0xF8FF;
+const MASK_TOKEN = '[contact hidden]';
+const countMasks = (text) => text.split(MASK_TOKEN).length - 1;
 
 export function publicProductSelection(selection) {
   if (!selection || typeof selection !== 'object' || Array.isArray(selection)) return null;
@@ -50,24 +51,45 @@ export function maskPreviewText(value, maskContacts) {
     const masked = maskChatContacts(value);
     return masked.contactAttempt ? masked.text : value;
   }
-  // Guard each vulgar fraction with a distinct non-word PUA slot so NFKC cannot
-  // turn 3½ into 31⁄2 (breaking adjacent phone boundaries or email spans).
-  if (PUA_RE.test(value)) {
-    PUA_RE.lastIndex = 0;
-    const masked = maskChatContacts(value.replace(VULGAR_FRACTION_RE, ' '));
-    return masked.contactAttempt ? masked.text : value;
-  }
-  const fractions = [];
+  // Allocate distinct PUA slots not present in value (preserving existing PUA
+  // characters such as Word bullets U+F0B7) so NFKC cannot expand vulgar
+  // fractions into digits that alter adjacent contact boundaries.
+  const used = new Set(value);
+  const slotToFraction = new Map();
+  let nextCode = PUA_START;
+  const allocateSlot = () => {
+    while (nextCode <= PUA_END && used.has(String.fromCharCode(nextCode))) nextCode++;
+    if (nextCode > PUA_END) return null;
+    const slot = String.fromCharCode(nextCode++);
+    used.add(slot);
+    return slot;
+  };
   const guarded = value.replace(VULGAR_FRACTION_RE, (char) => {
-    if (fractions.length >= PUA_LIMIT) return ' ';
-    const slot = String.fromCharCode(PUA_BASE + fractions.length);
-    fractions.push(char);
+    const slot = allocateSlot();
+    if (!slot) return ' ';
+    slotToFraction.set(slot, char);
     return slot;
   });
+  const replaceSlots = (text, mapFn) => {
+    let out = '';
+    for (const ch of text) out += slotToFraction.has(ch) ? mapFn(ch) : ch;
+    return out;
+  };
   const first = maskChatContacts(guarded);
-  // Second pass catches contacts obfuscated by using vulgar fractions as separators (e.g. 0917½000½0000).
-  const second = maskChatContacts(first.text.replace(PUA_RE, ' '));
+  // Second pass catches contacts obfuscated by vulgar fractions (e.g. 0917½000½0000).
+  const second = maskChatContacts(replaceSlots(first.text, () => ' '));
   if (!first.contactAttempt && !second.contactAttempt) return value;
-  if (second.contactAttempt) return second.text;
-  return first.text.replace(PUA_RE, (slot) => fractions[slot.charCodeAt(0) - PUA_BASE] ?? '');
+  if (!second.contactAttempt) return replaceSlots(first.text, (slot) => slotToFraction.get(slot));
+  // Keep every fraction slot outside the matched contact ranges.
+  const targetMasks = countMasks(second.text);
+  const remaining = [...slotToFraction.keys()].filter((slot) => first.text.includes(slot));
+  const kept = new Set();
+  for (const slot of remaining) {
+    const probe = replaceSlots(first.text, (ch) => (ch === slot || kept.has(ch) ? ch : ' '));
+    const result = maskChatContacts(probe);
+    if (countMasks(result.text) === targetMasks && result.text.includes(slot)) kept.add(slot);
+  }
+  const finalInput = replaceSlots(first.text, (ch) => (kept.has(ch) ? ch : ' '));
+  const finalMasked = maskChatContacts(finalInput);
+  return replaceSlots(finalMasked.text, (slot) => slotToFraction.get(slot));
 }
