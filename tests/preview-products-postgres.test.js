@@ -1148,9 +1148,7 @@ test('preview table, pack, area and length modes project details without false m
 
 test('preview product counter pickup compares against confirmed productSelection quantity (25 shirts and pack 3x100) and fails closed on malformed counts', integration, async t => {
   const {api,db} = await setup(t, store => {
-    for (const proofId of ['proof_pack_count', 'proof_bad_count']) {
-      store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: proofId, objectKey: 'private/' + proofId, references: []});
-    }
+    store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: 'proof_pack_count', objectKey: 'private/proof_pack_count', references: []});
   });
   const toRider = async orderId => {
     check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
@@ -1160,9 +1158,12 @@ test('preview product counter pickup compares against confirmed productSelection
     await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id=$1",[orderId]);
     await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
   };
+  const finishOrder = async orderId => {
+    await db.query("UPDATE orders SET state='completed' WHERE id=$1",[orderId]);
+  };
   const checks = PICKUP_CHECK_CODES.map(code => ({code, passed: true}));
 
-  // 1) Multi-piece (25 shirts): honest count 25 passes, count 1 mismatches.
+  // 1) Multi-piece (25 shirts): dispatch offer cargoSummary + honest count 25 passes, count 1 mismatches.
   const shirtDraft = {
     ...draft,
     name: 'Shirts',
@@ -1196,19 +1197,28 @@ test('preview product counter pickup compares against confirmed productSelection
   }
   assert.equal(clientOrder.pickupCountItems, undefined);
 
-  const wrong = check(await api('rider','POST','/orders/'+orderId+'/pickup-checklist',{
+  const shirtOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === orderId);
+  assert.deepEqual(shirtOffer.cargoSummary, {
+    lines: [{lineItemId, description: 'Shirts', quantity: 25}],
+    totalQuantity: 25,
+  });
+  assert.deepEqual(shirtOffer.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
+  assert.equal(shirtOffer.productionItems[0].productSelection, undefined);
+
+  const wrong = check(await api('rider','POST','/dispatch/'+orderId+'/pickup-checklist',{
     checks, counts: [{lineItemId, countedQuantity: 1}],
   }),400);
   assert.equal(wrong.error, 'checklist_evidence_required');
   assert.deepEqual(wrong.failedCheckCodes, ['quantity_match']);
 
-  const passed = check(await api('rider','POST','/orders/'+orderId+'/pickup-checklist',{
+  const passed = check(await api('rider','POST','/dispatch/'+orderId+'/pickup-checklist',{
     checks, counts: [{lineItemId, countedQuantity: 25}],
   }),200);
   assert.equal(passed.order.pickupChecklist.status, 'inspected');
   assert.deepEqual(passed.order.pickupChecklist.counts, [{lineItemId, expectedQuantity: 25, countedQuantity: 25}]);
+  await finishOrder(orderId);
 
-  // 2) Pack mode (3 packs x 100 = 300 pieces): count 3 fails, count 300 passes.
+  // 2) Pack mode (3 packs x 100 = 300 pieces): cargoSummary shows 3 packs of 100, counter checks 300 pieces.
   const packItem = await approved(api, {mode: 'pack', priceMinor: 5000, packQty: 100});
   const packInput = {quantity: 3, optionIds: ['blue'], expectedVersion: packItem.approvedVersion, ...delivery};
   const packQuote = check(await api('client','POST',products+'/'+packItem.id+'/quote',packInput)).quote;
@@ -1219,56 +1229,61 @@ test('preview product counter pickup compares against confirmed productSelection
   }),201).order.id;
   await toRider(packOrderId);
   const packLineId = check(await api('rider','GET','/orders/'+packOrderId)).order.productionItems[0].id;
-  assert.deepEqual(check(await api('rider','GET','/orders/'+packOrderId)).order.pickupCountItems, [{lineItemId: packLineId, itemName: draft.name, expectedQuantity: 300}]);
-  assert.deepEqual(check(await api('rider','POST','/orders/'+packOrderId+'/pickup-checklist',{
-    checks, counts: [{lineItemId: packLineId, countedQuantity: 3}],
-  }),400).failedCheckCodes, ['quantity_match']);
-  assert.deepEqual(check(await api('rider','POST','/orders/'+packOrderId+'/pickup-checklist',{
-    checks, counts: [{lineItemId: packLineId, countedQuantity: 300}],
-  }),200).order.pickupChecklist.counts, [{lineItemId: packLineId, expectedQuantity: 300, countedQuantity: 300}]);
-
-  // 3) Malformed productSelection count fails closed with pickupCountItems: null and 409 pickup_count_unavailable.
-  const badCart = check(await api('client','POST',products+'/'+item.id+'/cart',{...input,expectedClientItemSubtotalMinor:clientItemSubtotalMinor}),201).cart;
-  check(await api('client','PATCH','/me/carts/'+badCart.id+'/lines/'+badCart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
-  await db.query("UPDATE client_cart_lines SET structured_spec = jsonb_set(structured_spec, '{productSelection,quantity}', '0'::jsonb) WHERE cart_id=$1",[badCart.id]);
-  const badOrderId = check(await api('client','POST','/me/carts/'+badCart.id+'/checkout',{
-    payment: {method: 'qr_manual', proofFileId: 'proof_bad_count', reference: 'SHIRT-BAD-001'},
-  }),201).order.id;
-  await toRider(badOrderId);
-  assert.equal(check(await api('rider','GET','/orders/'+badOrderId)).order.pickupCountItems, null);
-  const badLineId = check(await api('rider','GET','/orders/'+badOrderId)).order.productionItems[0].id;
-  const unavailable = check(await api('rider','POST','/orders/'+badOrderId+'/pickup-checklist',{
-    checks, counts: [{lineItemId: badLineId, countedQuantity: 25}],
-  }),409);
-  assert.equal(unavailable.error, 'pickup_count_unavailable');
-
-  // 4) GET /dispatch/offers cargoSummary matches preview checkout quantities (25 shirts, 3 packs of 100, null on malformed) and ordinary lines.
-  await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id='order'");
-  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id='order'");
-  const offers = check(await api('rider','GET','/dispatch/offers')).offers;
-  const offerById = id => offers.find(o => o.id === id);
-  const shirtOffer = offerById(orderId);
-  assert.deepEqual(shirtOffer.cargoSummary, {
-    lines: [{lineItemId, description: 'Shirts', quantity: 25}],
-    totalQuantity: 25,
-  });
-  assert.deepEqual(shirtOffer.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
-  assert.equal(shirtOffer.productionItems[0].productSelection, undefined);
-  const packOffer = offerById(packOrderId);
+  const packOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === packOrderId);
   assert.deepEqual(packOffer.cargoSummary, {
     lines: [{lineItemId: packLineId, description: `${draft.name} (packs of 100)`, quantity: 3}],
     totalQuantity: 3,
   });
   assert.deepEqual(packOffer.pickupCountItems, [{lineItemId: packLineId, itemName: draft.name, expectedQuantity: 300}]);
-  const badOffer = offerById(badOrderId);
+  assert.deepEqual(check(await api('rider','POST','/dispatch/'+packOrderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId: packLineId, countedQuantity: 3}],
+  }),400).failedCheckCodes, ['quantity_match']);
+  assert.deepEqual(check(await api('rider','POST','/dispatch/'+packOrderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId: packLineId, countedQuantity: 300}],
+  }),200).order.pickupChecklist.counts, [{lineItemId: packLineId, expectedQuantity: 300, countedQuantity: 300}]);
+  await finishOrder(packOrderId);
+
+  // 3) Malformed saved preview line (injected after valid checkout): no fallback to whole_job 1, fails closed.
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const baseOrder = store.orders.find(o => o.id === orderId);
+    const baseJob = store.orderJobs.find(j => j.orderId === orderId);
+    const baseLine = store.orderLineItems.find(l => l.orderId === orderId);
+    const badSpec = structuredClone(baseLine.structuredSpecSnapshot);
+    badSpec.productSelection.quantity = 0;
+    store.orders.push({
+      ...structuredClone(baseOrder),
+      id: 'ord_bad_count', state: 'rider_assigned', riderId: 'rider',
+      pickupChecklist: undefined, shopHandover: undefined, invoiceNumber: 'INV-BAD-001',
+    });
+    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_bad_count', orderId: 'ord_bad_count', riderId: 'rider' });
+    store.orderLineItems.push({
+      ...structuredClone(baseLine),
+      id: 'oli_bad_count', orderId: 'ord_bad_count', jobId: 'job_bad_count',
+      quantity: 1, structuredSpecSnapshot: badSpec, snapshotFinalized: true,
+    });
+    await saveStore(db, store);
+  });
+  const badOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === 'ord_bad_count');
   assert.deepEqual(badOffer.cargoSummary, {
-    lines: [{lineItemId: badLineId, description: 'Shirts', quantity: null}],
+    lines: [{lineItemId: 'oli_bad_count', description: 'Shirts', quantity: null}],
     totalQuantity: null,
   });
   assert.equal(badOffer.pickupCountItems, null);
-  const ordinaryOffer = offerById('order');
+  assert.equal(check(await api('rider','GET','/orders/ord_bad_count')).order.pickupCountItems, null);
+  const unavailable = check(await api('rider','POST','/dispatch/ord_bad_count/pickup-checklist',{
+    checks, counts: [{lineItemId: 'oli_bad_count', countedQuantity: 25}],
+  }),409);
+  assert.equal(unavailable.error, 'pickup_count_unavailable');
+  await finishOrder('ord_bad_count');
+
+  // 4) Ordinary non-preview order retains standard cargoSummary and pickupCountItems.
+  await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id='order'");
+  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id='order'");
+  const ordinaryOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === 'order');
   assert.deepEqual(ordinaryOffer.cargoSummary, {
     lines: [{lineItemId: 'line', description: 'Standard flyer', quantity: 10}],
     totalQuantity: 10,
   });
+  assert.deepEqual(ordinaryOffer.pickupCountItems, [{lineItemId: 'line', itemName: 'Standard flyer', expectedQuantity: 10}]);
 });
