@@ -92,6 +92,14 @@ Checkout enforces fresh link probes and server upload verdicts; supplier access/
 
 Supplier readiness separates legacy setup checks, operational listing eligibility, and request-specific capacity/deadline diagnostics; see `docs/SUPPLIER_CATALOG_API.md#supplier-readiness-diagnostics`. Matching and readiness share shop gates in `src/supplier-eligibility.js`.
 
+[Preview products](docs/PREVIEW_PRODUCTS_API.md) live in preview_products under the domain lock. A private draft and an approved form share a pause flag. Keep preview photos on private signed URLs and retain both forms' file references. The server turns each selection into a client-only whole-job quote listing. The pcart_ namespace enforces tester checks even on scoped reads without quote rows. Recheck the approved version on checkout. Advance it only for a changed published form, and require a live service on every approval. Use `previewShopSql` to check an active enrolled owner in the shop’s audience before discovery, queue limits, file access, quote actions and cart projection. The supplier ID can belong to a former owner or manager. Preserve the order snapshot after placement. Never expose these rows through Add products or ordinary catalogue reads.
+
+The preview editor's owner-only options resolve service aliases and route
+Documents, Plans and Scan and copy to [Paper and prices](docs/PAPER_PRICES_API.md).
+Enforce the same boundary on custom review mappings and old cart acceptance.
+Price-step samples use the buyer selection and fee functions. Keep submission
+hints and comparisons private and compare against the published form.
+
 Listing approval, grandfathered live rows, private revisions, required specs, and product-type requests follow `docs/SUPPLIER_CATALOG_API.md#listing-review-and-product-type-picker`. Client pricing and matching must use `approvedCatalogView`; review decisions never clear visibility or take-down holds.
 
 Super Admin listing take-downs and shop-controlled republication follow `docs/SUPPLIER_CATALOG_API.md#staff-listing-index-and-take-down`.

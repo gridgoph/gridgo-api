@@ -1,5 +1,10 @@
 # Paper and prices (R12)
 
+The [preview product picker](PREVIEW_PRODUCTS_API.md#picker-and-paper-and-prices)
+opens this same editor at `documents`, `plans` or `scanCopy`. Use the
+corresponding listings or scanners below. The picker never creates a
+separate preview product or price list for these services.
+
 ## Access
 
 GET and PATCH `/me/paper-prices` use the selected supplier shop and normal shop

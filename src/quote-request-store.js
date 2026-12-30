@@ -1,3 +1,5 @@
+import { designPreview, previewAccountSql, previewShopSql } from './design-preview.js';
+
 /**
  * Row mapping for quote requests and Operations' shop replies
  * (docs/QUOTE_REQUESTS_API.md). Money and the fields queues filter on are
@@ -47,4 +49,21 @@ export function loadQuoteRequestRows(store, rows) {
   store.quoteReplies = [...(rows.quote_replies || [])].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
     .map(row => ({ ...(row.data || {}), id: row.id, quoteRequestId: row.quote_request_id, supplierId: row.supplier_id,
       status: row.status, priceMinor: row.price_minor, version: row.version, createdAt: row.created_at, updatedAt: row.updated_at }));
+}
+
+// Apply before the desk LIMIT and on full-store reads and writes. A quote
+// snapshot identifies the parties but never authorizes their current audience.
+export const productQuoteAudienceSql = review => `(
+  ${previewAccountSql('quote_requests.client_id', review)}
+  AND ${previewShopSql("quote_requests.data #>> '{product,supplierId}'", review)})`;
+
+// Also used by direct file reads. Shared artwork can have both ordinary and
+// preview references, each with its own access rules.
+export async function visibleQuoteIds(database, user, ids) {
+  const preview = await designPreview(database, user);
+  const {rows} = await database.query(`SELECT id FROM quote_requests
+    WHERE id=ANY($1::text[]) AND (NOT (data ? 'product') OR
+      ($2 AND data #>> '{product,selection,mode}'='ask' AND ${productQuoteAudienceSql('$3')}))`,
+  [ids, Boolean(preview), user.reviewData === true]);
+  return new Set(rows.map(row => row.id));
 }

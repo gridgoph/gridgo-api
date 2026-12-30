@@ -414,6 +414,17 @@ curl -fsS -X POST "$API/files/$RIDER_LICENSE_FILE_ID/attach" -H "Authorization: 
 
 ## GET /files/:fileId — metadata
 
+Private [preview product](PREVIEW_PRODUCTS_API.md) photos and Ask artwork
+require the corresponding tester and review-data audience for staff reads,
+downloads and previews. The shop needs a current, active owner enrolled in
+its audience. Private shop photo reads by a supplier require that owner's
+own sign-in. Clients keep access to their own artwork. A file
+shared with an ordinary listing, ordinary brief or placed order keeps that
+record's separate access rules. File metadata omits private product
+references and any Ask references outside the reader's audience. The same
+filter applies to save, unsave and deletion responses, including repeat
+requests. The stored references are unchanged.
+
 Auth for ordinary purposes: `ops_admin`, `super_admin`, file owner, or a user related to any current reference: the referenced order's client/assigned supplier/assigned rider, the referenced service's owner supplier, or any authenticated user when the referenced service is `live`. Unattached ordinary files are visible only to owner and ops/super. A `handoff_signature` is additionally never readable by the order's client — it is a person's handwriting, and the client has no part in the counter handoff. When acting as supplier/rider, an order-referenced file additionally requires current approval, even for its uploader. Explicit [actor role selection](OPERATIONAL_MODEL_V2_API.md#selecting-an-actor-role) applies to file authorization and returned parent projections throughout upload/attach transactions.
 
 `packing_photo` metadata and signed reads on legacy handovers remain supplier/client/staff-only. Version-2 handovers additionally allow the currently assigned approved rider; unrelated riders cannot read them. Unattached uploads are owner-only apart from staff access. Both packing and finished-product photos use the existing one-year order-photo retention policy and open-case holds. See [Shop handover](SHOP_HANDOVER_API.md) for inspection-bound evidence.

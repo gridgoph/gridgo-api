@@ -1024,3 +1024,7 @@ is in units (packs for a pack unit). Older clients ignore the new fields.
 Storage: migration `1796560000000` adds the nullable
 `supplier_catalog_items.unit_name` (1–20 characters) and writes no row; an
 older binary's upsert does not list it and leaves it as it is.
+
+## Design preview products
+
+[Any product](PREVIEW_PRODUCTS_API.md) has separate draft and review calls. Keep template edits, paper tables and existing rates on their current routes.

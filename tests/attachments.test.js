@@ -8,10 +8,12 @@ import {
   AttachmentError,
   attachFileReference,
   attachRiderDocument,
+  authorizeDirectFileRead,
   authorizeFileAttach,
   authorizeFileRead,
   authorizeFileUpload,
   createPendingFile,
+  fileWithVisibleQuoteReferences,
   invalidateRiderDocumentsForFile,
   markFileDeleted,
   markFileDeletePending,
@@ -605,6 +607,20 @@ test("reads require owner, operations, domain relationship, or live service visi
   expectError(() => authorizeFileRead(otherClient, store, file), 403, "forbidden");
   const image = readyFile("service_image", { references: [{ type: "supplier_service", id: "service-a", field: "imageFileIds" }] });
   assert.doesNotThrow(() => authorizeFileRead(otherClient, store, image));
+});
+
+test("hidden Ask links do not erase order access or change stored file references", async () => {
+  const db = { query: async () => ({ rows: [] }) };
+  const ask = { type: "quote_request", id: "hidden", field: "reference" };
+  const placed = { type: "order", id: "order-a", field: "artworkFileIds" };
+  const file = readyFile("artwork", { references: [ask, placed] });
+  const store = { orders: [order()] };
+  const visible = await authorizeDirectFileRead(db, ops, store, file);
+  assert.deepEqual(visible.references, [placed]);
+  const result = await fileWithVisibleQuoteReferences(db, client, file);
+  assert.deepEqual(publicFile(result, client).references, [{ type: "order", id: "order-a" }]);
+  assert.deepEqual(file.references, [ask, placed]);
+  await expectErrorAsync(() => authorizeDirectFileRead(db, ops, store, { ...file, references: [ask] }), 403, "forbidden");
 });
 
 test("a matched job shop can read the client's attached mockup", () => {

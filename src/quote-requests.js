@@ -1,3 +1,4 @@
+import { approvalSnapshotSha256 } from './approval-proof.js';
 /**
  * Request a quote: custom signage and 3D printing (gridgo-api#226).
  * Contract: docs/QUOTE_REQUESTS_API.md.
@@ -9,6 +10,9 @@
  * an option opens a cart with that listing, so the order is placed, priced and
  * paid through the ordinary cart checkout and continues as any other order.
  */
+import { paperDestination } from './preview-product-options.js';
+import { previewShopSql } from './design-preview.js';
+import { visibleQuoteIds } from './quote-request-store.js';
 import { identityHasMembership } from './authorization-context.js';
 import { feeSchedule, feeSettings } from './service-fee.js';
 import { approvedOrganization, organizationFeeMoney } from './organization-money.js';
@@ -19,9 +23,9 @@ import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { distanceMetersBetween, distanceZoneForDistance } from './operational-model.js';
 import { MATCH_FACTORS, validatePreferenceRanking, projectShopFinish, projectListingGroup, rankQuoteChoices } from './order-match.js';
 import { publicShopRating } from './shop-rating.js';
-import { grantQuoteListings } from './quote-listings.js';
+import { grantQuoteListings, productCartId } from './quote-listings.js';
 import { specialInstructions } from './special-instructions.js';
-import { openQuoteCart, quoteRequestFulfillment } from './order-match-routes.js';
+import { openQuoteCart, quoteRequestFulfillment, withClientCatalog } from './order-match-routes.js';
 import { privilegedAdminMemberships } from './notifications.js';
 import { writeDraft } from './client-order-notifications.js';
 
@@ -153,6 +157,7 @@ export function clientQuoteRequest(request, at) {
   return {
     id: request.id, status, version: request.version,
     productType: request.subcategoryCode, productTypeName: request.productTypeName,
+    ...(request.product ? {productSelection: structuredClone(request.product.selection)} : {}),
     use: request.use, placement: request.placement, size: request.size, quantity: request.quantity,
     notes: request.notes || '', budgetMinor: request.budgetMinor ?? null, eventDate: request.eventDate ?? null,
     referenceFiles: (request.referenceFiles || []).map(file => ({ fileId: file.fileId, originalFilename: file.originalFilename ?? null })),
@@ -189,6 +194,7 @@ export function opsQuoteRequest(store, request, at) {
   const replies = (store.quoteReplies || []).filter(reply => reply.quoteRequestId === request.id);
   return {
     ...clientQuoteRequest(request, at),
+    ...(request.product ? {supplierId: request.product.supplierId, supplierServiceId: request.product.supplierServiceId} : {}),
     client: { id: request.clientId, name: client?.name ?? null, email: client?.email ?? null },
     options: (request.options || []).map(option => ({ ...publicOption(request, option, at), replyId: option.replyId,
       supplierId: option.supplierId, shopName: shopName(store, option.supplierId), priceMinor: option.priceMinor, catalogItemId: option.catalogItemId })),
@@ -201,6 +207,8 @@ export function opsQuoteRequest(store, request, at) {
 /* ---------- inbox ---------- */
 
 function notifyOps(store, request, { type, title, body, occurrenceKey }, { id, at }) {
+  // Preview queues are private to current testers, even after revocation.
+  if (request.product) return;
   for (const membership of privilegedAdminMemberships(store)) {
     writeDraft(store, { userId: membership.userId, appRole: membership.role, type, title, body, read: false,
       quoteRequestId: request.id, occurrenceKey }, { id: id('ntf'), at });
@@ -208,6 +216,7 @@ function notifyOps(store, request, { type, title, body, occurrenceKey }, { id, a
 }
 
 function notifyClient(store, request, { type, title, body, occurrenceKey }, { id, at }) {
+  if (request.product) return;
   writeDraft(store, { userId: request.clientId, appRole: 'client', type, title, body, read: false,
     quoteRequestId: request.id, occurrenceKey }, { id: id('ntf'), at });
 }
@@ -310,17 +319,19 @@ function createQuoteListing(store, request, reply, { id, at }) {
   const service = resolveService(store, reply.supplierId, request.subcategoryCode, reply.supplierServiceId, { replyId: reply.id });
   const item = {
     id: id('sci'), supplierId: reply.supplierId, supplierServiceId: service.id, subcategoryCode: request.subcategoryCode,
-    name: listingName(request), description: listingDescription(request, reply),
+    name: request.product?.selection.name ?? listingName(request),
+    description: request.product?.selection.description ?? listingDescription(request, reply),
     basePriceMinor: reply.priceMinor, pricingUnit: 'whole_job', packageQty: null, measureUnit: null,
-    minimumOrderQuantity: null, printerMaxWidthFeet: null, printLayouts: [], pricedByColour: false, oneColour: false,
+    minimumOrderQuantity: null, printerMaxWidthFeet: request.product?.printerMaxWidthFeet ?? null, printLayouts: [], pricedByColour: false, oneColour: false,
     express: false, productionTimeReviewReasons: [], ...fields,
     fileFormatMode: 'override', active: true, sortOrder: 0, version: 1, createdAt: at, updatedAt: at,
     reviewStatus: 'approved', reviewReason: null, reviewedAt: at, reviewedBy: null, approvedSnapshot: null,
     quoteRequestId: request.id, quoteClientId: request.clientId,
   };
   (store.catalogItems ||= []).push(item);
-  // Any format GRIDGO takes: the brief's files were uploaded before a shop was chosen.
+  // Ordinary briefs predate shop selection. Product briefs already have approved formats.
   for (const format of (store.acceptedFileFormats || []).filter(row => row.active !== false)) {
+    if (request.product && !request.product.formatCodes.includes(format.code)) continue;
     (store.catalogItemFileFormats ||= []).push({ catalogItemId: item.id, formatCode: format.code });
   }
   const view = { ...store };
@@ -399,19 +410,31 @@ function bump(request, at) {
   request.updatedAt = at;
 }
 
-export async function routeQuoteRequests({ req, url, store, user, readBody, now, id, audit }) {
+export async function routeQuoteRequests({ req, url, store, user, readBody, now, id, audit, database }) {
   const { pathname } = url;
   const client = CLIENT_PATH.exec(pathname);
   const ops = client ? null : OPS_PATH.exec(pathname);
   if (!client && !ops) return null;
   if (!user) fail(401, 'unauthorized', 'Sign in to continue.');
+  if (client && !isClient(user)) fail(403, 'membership_required', 'A GRIDGO client membership is required.', { requiredRole: 'client' });
+  if (ops && !isOps(user)) fail(403, 'forbidden', 'Operations access is required.');
   const at = now();
-  if (client) {
-    if (!isClient(user)) fail(403, 'membership_required', 'A GRIDGO client membership is required.', { requiredRole: 'client' });
-    return routeClient({ req, store, user, readBody, at, id, audit, requestId: client[1] && decodeURIComponent(client[1]), action: client[2] });
+  // Never filter the writable store itself. A regular quote save must retain
+  // other clients' records. Synthetic fixed prices have no quote desk action.
+  const requestId = (client || ops)[1] && decodeURIComponent((client || ops)[1]);
+  const asks = (store.quoteRequests || []).filter(row => row.product?.selection?.mode === 'ask'
+    && (!requestId || row.id === requestId) && (!client || row.clientId === user.id));
+  const allowed = asks.length ? await visibleQuoteIds(database, user, asks.map(row => row.id)) : new Set();
+  const visible = row => !row.product || allowed.has(row.id);
+  const selected = requestId && store.quoteRequests?.find(row => row.id === requestId);
+  if (selected && !visible(selected)) fail(404, 'quote_request_not_found', 'That quote request no longer exists.');
+  if (selected?.product && req.method !== 'GET' && (client || ops)[2] !== 'cancel') {
+    await assertProductAvailable(database, selected.product, user);
   }
-  if (!isOps(user)) fail(403, 'forbidden', 'Operations access is required.');
-  return routeOps({ req, url, store, user, readBody, at, id, audit, requestId: ops[1] && decodeURIComponent(ops[1]),
+  if (client) {
+    return routeClient({ req, store, user, readBody, at, id, audit, requestId, visible, action: client[2] });
+  }
+  return routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible,
     action: ops[2]?.split('/')[0], replyId: ops[3] && decodeURIComponent(ops[3]) });
 }
 
@@ -421,10 +444,10 @@ function ownRequest(store, user, requestId) {
   return request;
 }
 
-async function routeClient({ req, store, user, readBody, at, id, audit, requestId, action }) {
+async function routeClient({ req, store, user, readBody, at, id, audit, requestId, visible, action }) {
   if (!requestId) {
     if (req.method === 'GET') {
-      const rows = (store.quoteRequests || []).filter(row => row.clientId === user.id)
+      const rows = (store.quoteRequests || []).filter(row => row.clientId === user.id && visible(row))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
       return { status: 200, body: { quoteRequests: rows.map(row => clientQuoteRequest(row, at)) } };
     }
@@ -443,10 +466,12 @@ async function routeClient({ req, store, user, readBody, at, id, audit, requestI
   return acceptOption({ store, user, request, body, at, id, audit });
 }
 
-function createRequest({ store, user, body, at, id, audit }) {
+// Only the server can supply product, after checking the approved version,
+// service, artwork formats and selection. Never copy it from the brief.
+function createRequest({ store, user, body, at, id, audit }, product = null, askIntent = null) {
   const subcategoryCode = text(body.productType, 'productType', 120);
   const subcategory = (store.taxonomy?.subcategories || []).find(row => row.code === subcategoryCode && row.active !== false);
-  if (!QUOTE_PRODUCT_TYPES.includes(subcategoryCode) || !subcategory) {
+  if ((!product && !QUOTE_PRODUCT_TYPES.includes(subcategoryCode)) || !subcategory) {
     fail(400, 'invalid_quote_product_type', 'Choose custom signage or 3D printing.', { field: 'productType', allowed: QUOTE_PRODUCT_TYPES });
   }
   if (!['indoor', 'outdoor'].includes(body.placement)) fail(400, 'invalid_quote_request', 'placement must be indoor or outdoor.', { field: 'placement' });
@@ -469,7 +494,8 @@ function createRequest({ store, user, body, at, id, audit }) {
     : validatePreferenceRanking(body.ranking);
   const request = {
     id: id('qreq'), clientId: user.id, status: 'requested', version: 1,
-    subcategoryCode, productTypeName: subcategory.name,
+    ...(askIntent ? {askIntent} : {}),
+    subcategoryCode, productTypeName: product?.selection.name ?? subcategory.name, ...(product ? {product} : {}),
     use: text(body.use, 'use', 500), placement: body.placement, size: text(body.size, 'size', 200), quantity: body.quantity,
     notes: quoteNotes(body.notes),
     budgetMinor: body.budgetMinor == null ? null : minorAmount(body.budgetMinor, 'budgetMinor'),
@@ -521,20 +547,9 @@ function acceptOption({ store, user, request, body, at, id, audit }) {
   }
   const option = (request.options || []).find(row => row.label === body.option);
   if (!option) fail(400, 'invalid_quote_option', 'Choose option A, B or C from this quote.', { field: 'option', allowed: request.options.map(row => row.label) });
-  const item = (store.catalogItems || []).find(row => row.id === option.catalogItemId);
-  const view = { ...store };
-  grantQuoteListings(view, user.id);
-  if (!item || catalogItemBlockers(view, item, { publicOnly: true }).length) {
-    fail(409, 'quote_option_unavailable', 'That shop can no longer take this job. Choose another option or ask GRIDGO for a new quote.', { option: option.label });
-  }
-  const cart = openQuoteCart(store, user, {
-    item, quantity: request.quantity, requestFulfillment: request.requestFulfillment,
-    artworkFileIds: (request.referenceFiles || []).map(file => file.fileId),
-    structuredSpec: { quoteRequestId: request.id, quoteOption: option.label, use: request.use, placement: request.placement, size: request.size,
-      ...(option.recommendedOptions ? { recommendedOptions: option.recommendedOptions } : {}) },
-    // The brief's notes are the line's special instructions, under the cart's own 300-character rule.
-    specialInstructions: request.notes || '',
-  }, { id, at });
+  // Re-resolve the actual private listing in the same audience as checkout.
+  // Keep unrelated catalogue rows on the writable store.
+  const cart = withClientCatalog(store, user, () => openOptionCart(store, user, request, option, {id, at}));
   Object.assign(request, { status: 'accepted', acceptedOption: option.label, acceptedAt: at, cartId: cart.id });
   bump(request, at);
   // The other options stop pricing anywhere once one is chosen.
@@ -546,16 +561,36 @@ function acceptOption({ store, user, request, body, at, id, audit }) {
   return { status: 201, body: { quoteRequest: clientQuoteRequest(request, at), cart }, mutated: true };
 }
 
+function openOptionCart(store, user, request, option, {id, at}) {
+  const item = (store.catalogItems || []).find(row => row.id === option.catalogItemId
+    && row.quoteRequestId === request.id && row.quoteClientId === user.id && row.supplierId === option.supplierId
+    && (!request.product || (row.supplierId === request.product.supplierId && row.supplierServiceId === request.product.supplierServiceId)));
+  const view = { ...store };
+  grantQuoteListings(view, user.id);
+  if (!item || catalogItemBlockers(view, item, { publicOnly: true }).length) {
+    fail(409, 'quote_option_unavailable', 'That shop can no longer take this job. Choose another option or ask GRIDGO for a new quote.', { option: option.label });
+  }
+  return openQuoteCart(store, user, {
+    item, quantity: request.quantity, requestFulfillment: request.requestFulfillment,
+    artworkFileIds: (request.referenceFiles || []).map(file => file.fileId),
+    structuredSpec: { quoteRequestId: request.id, quoteOption: option.label,
+      ...(request.product ? {productSelection: structuredClone(request.product.selection)} : {}), use: request.use, placement: request.placement, size: request.size,
+      ...(option.recommendedOptions ? { recommendedOptions: option.recommendedOptions } : {}) },
+    // The brief's notes are the line's special instructions, under the cart's own 300-character rule.
+    specialInstructions: request.notes || '',
+  }, { id: request.product ? productCartId(id) : id, at });
+}
+
 /* ---------- Operations ---------- */
 
-async function routeOps({ req, url, store, user, readBody, at, id, audit, requestId, action, replyId }) {
+async function routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible, action, replyId }) {
   if (!requestId) {
     if (req.method !== 'GET') fail(405, 'method_not_allowed', 'Use GET.');
     const status = url.searchParams.get('status');
     if (status != null && !['open', 'requested', 'quoting', 'published', 'accepted', 'ordered', 'expired', 'cancelled'].includes(status)) {
       fail(400, 'invalid_quote_status', 'Choose a quote status.');
     }
-    const rows = (store.quoteRequests || [])
+    const rows = (store.quoteRequests || []).filter(visible)
       .filter(row => !status || (status === 'open' ? OPEN.has(effectiveStatus(row, at)) : effectiveStatus(row, at) === status))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)).slice(0, 200);
     return { status: 200, body: { quoteRequests: rows.map(row => opsQuoteRequest(store, row, at)) } };
@@ -585,8 +620,10 @@ function assertQuoting(request, at) {
 function addReply({ store, user, request, body, at, id, audit }) {
   assertQuoting(request, at);
   const supplierId = text(body.supplierId, 'supplierId', 120);
+  if (request.product && supplierId !== request.product.supplierId) fail(409, 'quote_shop_unavailable', 'Only the selected shop can reply.');
   assertShop(store, supplierId);
-  const service = resolveService(store, supplierId, request.subcategoryCode, body.supplierServiceId ?? null);
+  const service = resolveService(store, supplierId, request.subcategoryCode, body.supplierServiceId ?? request.product?.supplierServiceId ?? null);
+  if (request.product && service.id !== request.product.supplierServiceId) fail(409, 'quote_shop_unavailable', 'Use the selected service.');
   const fields = productionTimeFor(store, supplierId, body.productionTime);
   const priceMinor = minorAmount(body.priceMinor, 'priceMinor', { positive: true });
   const reply = {
@@ -628,6 +665,7 @@ function editReply({ store, user, request, replyId, body, at, audit }) {
   if (Object.hasOwn(body, 'supplierServiceId') || reply.status === 'active') {
     const requested = Object.hasOwn(body, 'supplierServiceId') ? body.supplierServiceId : reply.supplierServiceId;
     reply.supplierServiceId = resolveService(store, reply.supplierId, request.subcategoryCode, requested ?? null, { replyId }).id;
+    if (request.product && reply.supplierServiceId !== request.product.supplierServiceId) fail(409, 'quote_shop_unavailable', 'Use the selected service.');
   }
   reply.clientPriceMinor = clientPriceMinor(store, request, reply.priceMinor, at);
   reply.readyBy = replyReadyBy(store, request, reply.supplierId, productionTimeFor(store, reply.supplierId, reply.productionTime), at);
@@ -727,4 +765,75 @@ function setValidity({ store, user, request, body, at, id, audit }) {
   notifyClient(store, request, { type: 'quote_validity_changed', title: 'Quote validity updated',
     body: `Your quote options are now valid until ${manilaDay(request.validUntil)}.`, occurrenceKey: `${at}:${request.validUntil}` }, { id, at });
   return { status: 200, body: { quoteRequest: opsQuoteRequest(store, request, at) }, mutated: true };
+}
+
+// Recheck under the same domain lock as publication, acceptance and checkout.
+// A private cart line never re-prices itself from a newer product.
+export async function assertProductAvailable(database, product, user) {
+  const result = await database.query(`SELECT p.approved->>'subcategoryCode' AS code FROM preview_products p
+    WHERE p.id=$1 AND p.supplier_id=$2 AND p.approved_version=$3 AND NOT p.paused
+      AND ${previewShopSql('p.supplier_id', '$4')}`,
+  [product.selection.productId, product.supplierId, product.selection.version, user.reviewData === true]);
+  if (!result.rowCount || paperDestination(result.rows[0].code)) fail(409, 'product_stale', 'Choose the current product before ordering.');
+}
+
+// The product POST loads the full store under the domain transaction lock.
+// Persist both digests in the same private row as the brief. Never cache a
+// response or look up a retry in just the currently visible subset.
+export async function productAskSubmission({req, url, store, user, database, at}, row, body) {
+  const key = req.headers['idempotency-key'];
+  if (key === undefined) return {};
+  if (typeof key !== 'string' || !/^[a-zA-Z0-9._:-]{1,120}$/.test(key)) {
+    fail(400, 'invalid_idempotency_key', 'Use a valid Idempotency-Key for this request.');
+  }
+  const keyHash = approvalSnapshotSha256([user.id, key]);
+  const fingerprint = approvalSnapshotSha256([url.pathname, user.id, body]);
+  // Even a removed order hides its brief from the writable store. Check for
+  // a consumed key independently, then only project an active, readable row.
+  const {rows: [command]} = await database.query(`SELECT id FROM quote_requests
+    WHERE client_id=$1 AND data #>> '{askIntent,keyHash}'=$2`, [user.id, keyHash]);
+  if (!command) return {askIntent: {keyHash, fingerprint}};
+
+  const prior = store.quoteRequests.find(request => request.id === command.id && request.clientId === user.id);
+  const allowed = await visibleQuoteIds(database, user, [command.id]);
+  if (!allowed.has(command.id) || prior?.product?.selection?.mode !== 'ask' || prior.askIntent?.keyHash !== keyHash) {
+    fail(404, 'quote_request_not_found', 'That quote request no longer exists.');
+  }
+  if (prior.askIntent.fingerprint !== fingerprint) {
+    fail(409, 'idempotency_key_conflict', 'Use a new Idempotency-Key for a different request.');
+  }
+  // The product route already checked current availability. A later approval
+  // must not revive the previous selection, even for the same product ID.
+  const {selection, supplierId} = prior.product;
+  if (selection.productId !== row.id || supplierId !== row.supplierId || selection.version !== row.version) {
+    fail(409, 'product_stale', 'Choose the current product before ordering.');
+  }
+  return {replay: {status: 200, body: {quoteRequest: clientQuoteRequest(prior, at)}}};
+}
+
+export function productRequest(ctx, row, configured, body, clientAmount, askIntent) {
+  const {store, user, at, id} = ctx;
+  const form = row.approved;
+  const product = {supplierId: row.supplierId, supplierServiceId: form.supplierServiceId, formatCodes: form.formatCodes,
+    printerMaxWidthFeet: form.subcategoryCode === 'tarpaulins_outdoor_banners' ? form.pricing.printerMaxWidthFeet : null,
+    selection: {...configured.selection, productId: row.id, version: row.version}};
+  if (configured.priceMinor == null) {
+    return createRequest({...ctx, body: {...body, productType: form.subcategoryCode}}, product, askIntent);
+  }
+  // An instant price skips the manual reply queue. Reuse the accepted-quote
+  // line, approval, expiration, immutable spec and checkout invariants.
+  const request = {
+    id: id('qreq'), clientId: user.id, status: 'published', version: 1, product,
+    subcategoryCode: form.subcategoryCode, productTypeName: form.name, quantity: body.quantity,
+    requestFulfillment: quoteRequestFulfillment(store, user, body), referenceFiles: [],
+    createdAt: at, updatedAt: at, publishedAt: at,
+    validUntil: new Date(Date.parse(at) + quoteValidityDays(store.settings) * DAY_MS).toISOString(),
+  };
+  const reply = {supplierId: row.supplierId, supplierServiceId: form.supplierServiceId,
+    priceMinor: configured.priceMinor, productionTime: configured.productionTime};
+  const {item, promiseBy} = createQuoteListing(store, request, reply, {id, at});
+  request.options = [{...reply, label: 'A', rank: 1, readyBy: promiseBy, catalogItemId: item.id, clientPriceMinor: clientAmount}];
+  store.quoteRequests.push(request);
+  const accepted = acceptOption({...ctx, request, body: {option: 'A'}});
+  return {status: 201, body: {cart: accepted.body.cart}, mutated: true};
 }

@@ -120,7 +120,8 @@ import { ORDER_REMOVAL_ROUTE, removeOrder, activeOrderSql } from './order-remova
 import { routeTesterProgram } from './tester-program-routes.js';
 import { routeReferrals } from './referral-routes.js';
 import { bindSignupInvite, reconcileReferrals } from './referrals.js';
-import { isQuoteListing } from "./quote-listings.js";
+import { isQuoteListing, checkProductCartAccess } from "./quote-listings.js";
+import { routePreviewProducts } from './preview-products.js';
 import { routeQuoteRequests, expireQuoteRequests, quoteValidityDays, quoteSaveError } from "./quote-requests.js";
 import { matchTesterInvites, reconcileTesterInvite, publicTesterInvites } from './tester-invites.js';
 import { testerBudget } from './tester-rewards.js';
@@ -278,8 +279,10 @@ import {
   authorizeFileAttach,
   authorizeFileAttachOwner,
   authorizeFileRead,
+  authorizeDirectFileRead,
   authorizeFileUpload,
   createPendingFile,
+  fileWithVisibleQuoteReferences,
   findFile,
   markFileDeleted,
   markFileReady,
@@ -4071,6 +4074,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         || pathname === "/me/catalog-quotes" || /^\/me\/carts\/[^/]+\/quote$/.test(pathname)) {
       res.setHeader("Cache-Control", "private, no-store, max-age=0");
     }
+    if (pathname.startsWith('/me/carts/')) await checkProductCartAccess(database, user, pathname);
     const referralResponse = await routeReferrals({ req, url, store, user, readBody, now, id });
     if (referralResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
@@ -4500,7 +4504,14 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (rescheduleResponse.mutated) await save(store);
       return send(res, rescheduleResponse.status, rescheduleResponse.body);
     }
-    const quoteResponse = await routeQuoteRequests({ req, url, store, user, readBody, now, id, audit });
+    const productResponse = await routePreviewProducts({req, url, store, user, readBody, now, id, audit, database});
+    if (productResponse) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      if (productResponse.mutated) await save(store);
+      await decorateCatalogPhotoUrls(store, productResponse.body, {publicRead: false});
+      return send(res, productResponse.status, productResponse.body);
+    }
+    const quoteResponse = await routeQuoteRequests({ req, url, store, user, readBody, now, id, audit, database });
     if (quoteResponse) {
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       if (quoteResponse.mutated) {
@@ -4912,7 +4923,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         audit(store, { actor: user, action: body.saved ? 'file.saved' : 'file.unsaved', entityType: 'file', entityId: result.file.fileId });
         await save(store);
       }
-      return send(res, 200, { file: publicFile(result.file, user), usage: savedFilesUsage(store, user) });
+      const visible = await fileWithVisibleQuoteReferences(database, user, result.file);
+      return send(res, 200, { file: publicFile(visible, user), usage: savedFilesUsage(store, user) });
     }
     if (req.method === "POST" && pathname === "/files") {
       req.setTimeout(Number(process.env.UPLOAD_REQUEST_TIMEOUT_MS || 15 * 60 * 1000));
@@ -5178,7 +5190,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         }
         const authorize = async (current, file) => {
           const actor = requestActor(req, current, (await authenticateRequest(req, current)).user, eventRole);
-          authorizeFileRead(actor, current, file);
+          await authorizeDirectFileRead(database, actor, current, file);
           if (pageSelected && file.expressRendering && !['client','supplier','ops_admin','super_admin'].includes(actor.role)) {
             throw new AttachmentError(403, 'forbidden', 'This page preview is private to the print parties.');
           }
@@ -5210,7 +5222,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         store = hotRead ? await readHotStore() : await loadStore(database);
         file = findFile(store, fileId);
       }
-      authorizeFileRead(user, store, file);
+      if (file?.references?.some(ref => ['preview_product', 'quote_request'].includes(ref.type))) {
+        res.setHeader('Cache-Control', 'private, no-store');
+      }
+      file = await authorizeDirectFileRead(database, user, store, file);
       if ((file.purpose.startsWith("refund_") || file.purpose.startsWith("cash_")) || ["supplier_invoice", "approval_signature", "approval_sample_photo", "acknowledgement_signature", RIDER_PAYOUT_QR_PURPOSE].includes(file.purpose)
           || (file.purpose === 'payout_receipt' && file.references.some(ref => ref.type === 'rider_payout'))) res.setHeader("Cache-Control", "private, no-store, max-age=0");
       return send(res, 200, { file: publicFile(file, user, store.settings) });
@@ -5227,7 +5242,10 @@ async function handleAuditedRequest(req, res, expectContinue) {
         store = hotRead ? await readHotStore() : await loadStore(database);
         file = findFile(store, fileId);
       }
-      authorizeFileRead(user, store, file);
+      if (file?.references?.some(ref => ['preview_product', 'quote_request'].includes(ref.type))) {
+        res.setHeader('Cache-Control', 'private, no-store');
+      }
+      file = await authorizeDirectFileRead(database, user, store, file);
       if (file.purpose === 'organization_logo') res.setHeader('Cache-Control', 'private, no-store');
       if (serveContent && !["payment_proof", "payout_receipt", "refund_receipt"].includes(file.purpose)) {
         throw new AttachmentError(400, "file_content_not_supported", "Only payment proofs and payout or refund receipts can be read through this route.");
@@ -5273,7 +5291,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
           const latest = await load();
           const latestUser = requestActor(req, latest, (await authenticateRequest(req, latest)).user, eventRole);
           const latestFile = findFile(latest, file.fileId);
-          authorizeFileRead(latestUser, latest, latestFile);
+          await authorizeDirectFileRead(database, latestUser, latest, latestFile);
           const orderIds = [...new Set((latestFile.references || []).filter(ref => ref.type === 'order').map(ref => ref.id))];
           await recordArtworkDownloadAuthorization(req, latest, latestUser, latestFile, orderIds);
         });
@@ -5432,7 +5450,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
         if (libraryRoute) ownLibraryFile(latestStore, latestUser, fileId, { savedOnly: true });
         return latestUser;
       }, body?.reason);
-      return send(res, 200, { file: publicFile(deleted, user), ...(libraryRoute ? { usage: savedFilesUsage(await load(), user) } : {}) });
+      const visible = await fileWithVisibleQuoteReferences(database, user, deleted);
+      return send(res, 200, { file: publicFile(visible, user), ...(libraryRoute ? { usage: savedFilesUsage(await load(), user) } : {}) });
     }
 
     if (pathname.startsWith('/web-push/')) {
@@ -10184,6 +10203,7 @@ function dispatchDomainMutation(req, res, pathname) {
           if (auth.user && !accountHoldDenial(auth.user)) {
             const role = req.headers["x-gridgo-role"];
             const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
+            await checkProductCartAccess(database, user, pathname);
             await prepareCartArtworkLinks({ req, pathname, store, user, body });
           }
         }
@@ -10258,6 +10278,7 @@ function dispatchDomainMutation(req, res, pathname) {
         if (auth.user && !accountHoldDenial(auth.user)) {
           const role = req.headers["x-gridgo-role"];
           const user = selectActorRole(store, auth.user, role || auth.user.role, { restrictMemberships: Boolean(role) });
+          await checkProductCartAccess(database, user, pathname);
           await prepareArtworkCheckout({ req, pathname, store, user });
         }
       }

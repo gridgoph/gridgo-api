@@ -27,6 +27,7 @@ function adjustedLines(invoice) {
 }
 
 export function clientInvoice(snapshot, { exposeWorking = false, hideSupplierAmounts = snapshot.organizationDiscountRateBps > 0 || groupLevelFee(snapshot.serviceFeeSchedule) || snapshot.groups?.some(group => groupLevelFee(group.serviceFeeSchedule)) } = {}) {
+  if (snapshot.previewProduct && !exposeWorking) hideSupplierAmounts = true;
   const invoice = structuredClone(snapshot);
   adjustedLines(invoice);
   const priceSection = (section) => {

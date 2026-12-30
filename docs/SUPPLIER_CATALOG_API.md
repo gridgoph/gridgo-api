@@ -372,3 +372,7 @@ execute the recovery script automatically.
 ## Paper and prices preview
 
 [Paper and prices](PAPER_PRICES_API.md) edits the same listing Express rates. Add products tables keep their option IDs, paired plan sizes and review policy. Service and size switches leave the rates intact.
+
+## Design preview products
+
+The [tester product editor](PREVIEW_PRODUCTS_API.md) uses this service and format registry. Its drafts and approvals do not enter the regular listing index.
