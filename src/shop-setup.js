@@ -1,4 +1,5 @@
 import { supplierArtworkReleased } from './artwork-gates.js';
+import { legacySignupCapability, savedShopBasePrice } from './catalog-review-state.js';
 import { designPreview } from './design-preview.js';
 import { documentColourCode } from './document-capabilities.js';
 import { listingOffersPaper } from './express-ask-price.js';
@@ -33,17 +34,6 @@ export async function setupOwner(db, req, store, user) {
   if (!profile) fail(404, 'shop_not_found');
   return { id: member.shopId, role, name: identity.name, reviewData: identity.reviewData === true,
     shopRole: 'owner', actorUserId: identity.id, hours: Boolean(profile.schedule?.week?.length) };
-}
-
-// Legacy signup created fixed size/colour variants alongside the service.
-// Only those variants started at platform prices, with zero option modifiers.
-// A3 always required a shop price, as did later ordinary catalogue listings.
-function legacySignupCapability(store, item) {
-  const service = store.supplierServices.find(row => row.id === item.supplierServiceId);
-  const capability = service?.documentCapabilities;
-  if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
-    || item.createdAt !== service.createdAt) return null;
-  return capability;
 }
 
 function generatedSignupRate(store, item, capability) {
@@ -84,8 +74,7 @@ export function hasOwnPaperPrices(store) {
     if (capability) {
       // A saved per-page price still counts when renamed options can no longer
       // be matched by Express. Older pending edits may only have the prior price.
-      const approved = item.approvedSnapshot?.item?.basePriceMinor;
-      if (item.basePriceMinor > 0 && (item.shopBasePriceSet || (approved != null && approved !== item.basePriceMinor))) return true;
+      if (savedShopBasePrice(item)) return true;
       if (generatedSignupRate(saved, item, capability)) return false;
     }
     return listingOffersPaper(saved, item, expressPriceSettings(type));

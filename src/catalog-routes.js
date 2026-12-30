@@ -13,7 +13,7 @@ import { parseColourListing } from './colour-pricing.js';
 import { parseSampleListing } from './sample-first.js';
 import { routeShopHours } from './shop-hours.js';
 import { productionDuration, productionProjection, shopProductionDayMinutes } from "./production-days.js";
-import { listingSnapshot, sensitiveSnapshot, startListingReview, retainApprovedPhotos } from "./catalog-review-state.js";
+import { legacySignupCapability, listingSnapshot, sensitiveSnapshot, startListingReview, retainApprovedPhotos } from "./catalog-review-state.js";
 import { parsePrintLayouts, PRINT_LAYOUTS } from "./print-layout.js";
 import { documentExpressNeedsLayout } from "./express.js";
 import { routeCatalogReview, catalogReviewNotice } from "./catalog-review-routes.js";
@@ -1148,7 +1148,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (!Array.isArray(store.catalogOptionGroups)) store.catalogOptionGroups = [];
     if (!Array.isArray(store.catalogOptions)) store.catalogOptions = [];
     if (!Array.isArray(store.catalogItemFileFormats)) store.catalogItemFileFormats = [];
-    if (item.basePriceMinor > 0) item.shopBasePriceSet = true;
+    if (item.basePriceMinor > 0 && legacySignupCapability(store, item)) item.shopBasePriceSet = true;
     store.catalogItems.push(item);
     catalogReviewNotice(store, item, { id, now }, "catalog_review_pending");
     if (starter) copyStarterIntoItem(store, starter, item, id, at);
@@ -1202,7 +1202,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (body.basePriceMinor != null) {
       const price = moneyMinor(body.basePriceMinor, "basePriceMinor");
       // Editors can echo an untouched signup price with cosmetic changes.
-      if (price !== item.basePriceMinor) item.shopBasePriceSet = price > 0;
+      if (price !== item.basePriceMinor && legacySignupCapability(store, item)) item.shopBasePriceSet = price > 0;
       item.basePriceMinor = price;
     }
     if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;

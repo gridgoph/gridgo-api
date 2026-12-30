@@ -4,6 +4,27 @@ import { canonicalColourPricing } from './colour-pricing.js';
 import { inheritQuoteViewer } from './quote-listings.js';
 import { orphanedBoxes, withoutOrphanedBoxes } from './add-products-orphans.js';
 import { isReadOnlyStore } from './read-only-stores.js';
+
+// Legacy signup created fixed size/colour variants alongside the service.
+// Only those variants started at platform prices, with zero option modifiers.
+// A3 always required a shop price, as did later ordinary catalogue listings.
+export function legacySignupCapability(store, item) {
+  if (item.subcategoryCode !== 'document_printing') return null;
+  const service = store.supplierServices?.find(row => row.id === item.supplierServiceId);
+  const capability = service?.documentCapabilities;
+  if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
+    || item.createdAt !== service.createdAt) return null;
+  return capability;
+}
+
+// A pending edit made before shop_base_price_set still carries the last
+// approved price. Preserve this fact when approval retires the snapshot.
+export function savedShopBasePrice(item) {
+  const approved = item.approvedSnapshot?.item?.basePriceMinor;
+  return item.basePriceMinor > 0 && (item.shopBasePriceSet === true ||
+    (Number.isSafeInteger(approved) && approved !== item.basePriceMinor));
+}
+
 export const CATALOG_REVIEW_TABLES = [
   "catalogItems", "catalogOptionGroups", "catalogOptions", "catalogItemPhotos",
   "catalogPriceTiers", "catalogSpeedTiers", "catalogItemFileFormats",

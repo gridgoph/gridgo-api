@@ -88,7 +88,8 @@ test('setup reads owner rates on the original and additional legacy service list
   assert.equal(await priced(), true);
 });
 
-test('setup remembers a saved base price after colour removal while the approved price stays unchanged', { skip }, async t => {
+for (const olderSave of [false, true]) test('setup remembers a saved base price after colour removal and review ' +
+  (olderSave ? 'for a pre-migration edit' : 'for a new edit'), { skip }, async t => {
   const { api, item, db } = await setup(t, { legacy: true, approved: true });
   const listing = '/me/catalog-items/' + item.id;
   const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;
@@ -108,10 +109,18 @@ test('setup remembers a saved base price after colour removal while the approved
   assert.equal(row.base_price_minor, 500);
   assert.equal(row.shop_base_price_set, true);
   assert.equal(row.approved_snapshot.item.basePriceMinor, 300);
+  if (olderSave) {
+    // This revision was pending when the column was added with its default.
+    await db.query('UPDATE supplier_catalog_items SET shop_base_price_set=false WHERE id=$1', [item.id]);
+    assert.equal(await priced(), true);
+  }
   // Approval clears the snapshot, so this read needs the persisted edit.
   check(await api('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
     { expectedVersion: edit.body.item.version, status: 'approved', photosUnbranded: true }));
   assert.equal(await priced(), true);
+  const { rows: [approved] } = await db.query(
+    'SELECT base_price_minor, shop_base_price_set, approved_snapshot FROM supplier_catalog_items WHERE id=$1', [item.id]);
+  assert.deepEqual(approved, { base_price_minor: 500, shop_base_price_set: true, approved_snapshot: null });
 });
 
 test('active shop requests take precedence before an assigned order exists', { skip }, async t => {

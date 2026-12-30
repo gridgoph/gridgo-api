@@ -1,5 +1,5 @@
 import { templateNotice } from './product-template-common.js';
-import { retainApprovedPhotos } from "./catalog-review-state.js";
+import { legacySignupCapability, retainApprovedPhotos, savedShopBasePrice } from "./catalog-review-state.js";
 import { isQuoteListing } from "./quote-listings.js";
 import { standardSignupDocument } from "./supplier-onboarding.js";
 import { identityHasMembership } from "./authorization-context.js";
@@ -83,6 +83,7 @@ export function prepareCatalogDecision(store, item, body, context) {
   return () => {
     if (body.status === "approved") {
       if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: context.now() };
+      if (savedShopBasePrice(item) && legacySignupCapability(store, item)) item.shopBasePriceSet = true;
       item.approvedSnapshot = null;
       retainApprovedPhotos(store, item);
     }

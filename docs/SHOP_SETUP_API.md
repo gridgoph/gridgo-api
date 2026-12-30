@@ -42,7 +42,8 @@ Snoozing never marks a step done.
   option. Label edits and resaving an unchanged default alone do not count.
   Migration 1798570400002 records whether the shop set the listing's base
   price. Existing rows retain their prices and setup can also compare a pending
-  edit with its approved snapshot. Setup leaves the approved catalogue and
+  edit with its approved snapshot. On approval the server remembers the
+  price change before retiring that snapshot. Setup leaves the approved catalogue and
   existing orders unchanged. The separate market banner can still apply to
   mixed prices.
 - payoutQr checks the shop's ready receiving QR from /me/payout-account.
