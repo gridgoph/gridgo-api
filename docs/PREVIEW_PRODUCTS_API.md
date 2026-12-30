@@ -79,9 +79,30 @@ code and examples, including Shirts for custom_apparel and Mugs for drinkware.
 - `categories[]` has `{code,name,supplierServiceIds}` for custom products.
   Service IDs list usable lines in that category.
 - `productTypes[]` has `{code,name,categoryCode,examples,imageUrl,usable,
-  supplierServiceIds,paperDestination}`. The image URL is nullable.
+  supplierServiceIds,paperDestination,starter?}`. The image URL is nullable.
   A null destination and `usable:true` allow ordinary selection. When there
   are several IDs, let the shop choose. Empty IDs mean no usable line.
+  Keep matching types discoverable in search. If a line is missing, show
+  the service setup action instead of adding that type to the batch.
+  Declaring a service is a separate, explicit action. Approval still needs
+  a live line.
+
+For familiar types, `starter` supplies an editable example with `name`,
+`description`, `groups`, `pricing`, `productionTime` and `formatCodes` in
+draft format. Show the short name in the picker. Copy the example only
+when creating a new draft. Identify its prices as examples the owner
+can change. The numbers are shop rates in centavos. Use the price preview
+route for the corresponding client amounts. Never use an example as a
+fallback rate or to change an existing draft, approved product or order.
+The example grants no service access and supplies no file IDs. A shop can
+choose an unbranded sample illustration for a known type. Upload it as
+an ordinary catalogue image and wait for a ready file ID. The same photo
+review applies. A custom product needs the shop's own photo.
+
+Older responses and types without a starter use the existing blank editor.
+Never replace a type's category, service or paper routing with a template.
+If a file type is no longer offered, ask the shop to choose from the
+current registry. An STL request needs a link option.
 
 Check `paperDestination` first. Show these as direct links even without a
 service. Never include them in a batch or open a product draft. All use

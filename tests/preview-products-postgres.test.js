@@ -10,6 +10,7 @@ import {fixture, AT, id, audit} from './fixtures/reschedule.js';
 import {apiForTest} from './fixtures/reschedule-http.js';
 import {alwaysOpenOperatingHours} from './helpers/operating-hours.mjs';
 import {defaultShopSchedule} from '../src/availability.js';
+import {defaultTaxonomy} from '../src/taxonomy.js';
 import {defaultAcceptedFileFormats} from '../src/reference-data.js';
 
 const board = '/me/preview-products';
@@ -473,6 +474,9 @@ test('only tester owners see their options and prices, paper products cannot ent
     for (const shift of schedule.week) shift.closesMinute = shift.opensMinute + 480;
     store.supplierProfiles.find(row => row.userId === 'supplier').schedule = schedule;
     store.supplierServices.push({...store.supplierServices[0], id:'express', expressAskPriceOnly:true});
+    const taxonomy = defaultTaxonomy();
+    store.taxonomy.categories.push(taxonomy.categories.find(c => c.code === 'corporate_event_merch'));
+    store.taxonomy.subcategories.push(taxonomy.subcategories.find(t => t.code === 'custom_apparel'));
     store.taxonomy.subcategories.push({id:'docs',code:'document_printing',name:'Documents',active:true,categoryCode:draft.categoryCode});
   });
   const options = board+'/options', step = board+'/price-preview';
@@ -491,11 +495,18 @@ test('only tester owners see their options and prices, paper products cannot ent
   assert.deepEqual(services.map(s=>s.dayMinutes),[480,480]);
   assert.equal(services.find(s=>s.id==='express').expressAskPriceOnly,true);
   assert.deepEqual(productTypes.find(p=>p.code==='flyers').supplierServiceIds,['service_supplier']);
+  const example = productTypes.find(p=>p.code==='flyers').starter;
+  assert.equal(example.pricing.tiers[0].priceMinor, 300);
+  assert.ok(example.formatCodes.includes('pdf'));
+  assert.equal(productTypes.find(p=>p.code==='custom_apparel').usable,false);
+  assert.equal(productTypes.find(p=>p.code==='custom_apparel').starter.name,'Shirts');
+  assert.ok(productTypes.every(p=>!p.paperDestination || !p.starter));
   assert.doesNotMatch(JSON.stringify(response.body),/replacement|referenceRateMinor|objectKey|photo_supplier/);
   assert.deepEqual(productTypes.filter(p=>p.paperDestination).map(p=>p.paperDestination),['documents','plans','scanCopy']);
   const regular = check(await api('supplier','GET','/me/product-types')).productTypes;
   assert.ok(regular.some(p=>p.code==='document_printing'));
   assert.ok(regular.every(p=>!('paperDestination' in p)));
+  assert.ok(regular.every(p=>!('starter' in p)));
   const created = check(await api('supplier','POST',board,{draft}),201).item;
   assert.equal(created.submitAction,'review');
   const path = board+'/'+created.id;
