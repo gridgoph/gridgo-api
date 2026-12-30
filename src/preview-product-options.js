@@ -1,5 +1,6 @@
 import { paperProduct } from './paper-eligibility.js';
 import { displayProductionDayMinutes } from './production-days.js';
+import { productStarter } from './preview-product-starters.js';
 
 // Scanning is a capability on a service line. It has no taxonomy row.
 export function paperDestination(code) {
@@ -41,7 +42,9 @@ export function editorOptions(store, supplierId) {
     if (!category || sub.active === false || paperDestination(code)) continue;
     const examples = new Set(sub.examples ?? []);
     if (examplesFor.has(code)) examples.add(examplesFor.get(code));
+    const starter = productStarter(code, store.acceptedFileFormats);
     productTypes.push({code, name, categoryCode, examples: [...examples], imageUrl: sub.imageUrl || null,
+      ...(starter && {starter}),
       paperDestination: null, usable: category.supplierServiceIds.length > 0, supplierServiceIds: category.supplierServiceIds});
   }
   for (const [code, name, categoryCode, terms] of links) {

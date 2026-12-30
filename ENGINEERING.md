@@ -96,6 +96,9 @@ Supplier readiness separates legacy setup checks, operational listing eligibilit
 
 The preview editor's owner-only options resolve service aliases and route
 Documents, Plans and Scan and copy to [Paper and prices](docs/PAPER_PRICES_API.md).
+Known types can include editable examples from `preview-product-starters.js`.
+These populate new drafts only. They grant no service access and never
+price a cart. Keep custom products and saved versions independent of them.
 Enforce the same boundary on custom review mappings and old cart acceptance.
 Price-step samples use the buyer selection and fee functions. Keep submission
 hints and comparisons private and compare against the published form.
