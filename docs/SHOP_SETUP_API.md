@@ -41,7 +41,11 @@ Snoozing never marks a step done.
   document options, plans and enabled scan fees (including a saved zero).
   Generated signup defaults alone do not count, even if platform rates later
   change. A saved base or option price change and separately priced listings
-  on that service count, including edits awaiting review. Changing a base price
+  on that service count, including edits awaiting review. Renaming a spec
+  option on a separate listing cannot erase its per-page rate. Plan rates
+  count by saved size and ink. An enabled paper table needs a filled price
+  cell, even if it retains a derived base. Express still checks each file
+  against the shop's actual options. Changing a base price
   to the other signup rate counts even after removing or renaming a colour
   option. A saved document tier, a changed paper option price, an explicit
   A3 price or an older price distinct from both signup rates still counts

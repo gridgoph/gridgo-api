@@ -97,9 +97,18 @@ test('setup reads owner rates on the original and additional legacy service list
     subcategoryCode: 'document_printing', pricingUnit: 'per_page', name: 'Separate print', basePriceMinor: 786 });
   check(extra, 201);
   assert.equal(await priced(), true);
+  const added = await api('supplier', 'POST', '/me/catalog-items/' + extra.body.item.id + '/option-groups', {
+    expectedVersion: extra.body.item.version, name: 'Colour', kind: 'spec', required: true, options: [{ label: 'B&W' }],
+  });
+  check(added, 201);
+  const { group } = added.body;
+  const renamed = await api('supplier', 'PATCH', '/me/catalog-option-groups/' + group.id + '/options/' + group.options[0].id,
+    { expectedVersion: group.version, label: 'Custom ink' });
+  check(renamed);
+  assert.equal(await priced(), true);
   const { rows: [original] } = await db.query('SELECT base_price_minor FROM supplier_catalog_items WHERE id=$1', [item.id]);
   assert.equal(original.base_price_minor, 300);
-  check(await api('supplier', 'DELETE', '/me/catalog-items/' + extra.body.item.id, { expectedVersion: extra.body.item.version }));
+  check(await api('supplier', 'DELETE', '/me/catalog-items/' + extra.body.item.id, { expectedVersion: renamed.body.itemVersion }));
   assert.equal(await priced(), false);
   check(await api('supplier', 'PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor: 987 }));
   assert.equal(await priced(), true);

@@ -1,8 +1,7 @@
 import { supplierArtworkReleased } from './artwork-gates.js';
+import { isTableExpressItem, tableExpressPriced, tableListingTakesPartInExpress } from './add-products-express.js';
 import { legacySignupCapability, savedShopBasePrice } from './signup-document-prices.js';
 import { designPreview } from './design-preview.js';
-import { listingOffersPaper } from './express-ask-price.js';
-import { expressPriceSettings } from './express.js';
 import { expressProductListing } from './express-orders.js';
 import { readyPayoutQr } from './payout-qr.js';
 import { appendDirectAudit, loadShopSetupRates, readFileRecord } from './postgres-store.js';
@@ -38,25 +37,27 @@ export async function setupOwner(db, req, store, user) {
 export function hasOwnPaperPrices(store) {
   if (store.supplierScanCopyServices.some(row => row.enabled
     && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate >= 0))) return true;
-  // Quote the saved revision, even while clients still see its approved snapshot.
-  const saved = { ...store, catalogItems: store.catalogItems.map(item =>
-    item.approvedSnapshot ? { ...item, approvedSnapshot: null } : item) };
+  // Setup checks what the shop saved. Express separately decides which
+  // combinations of paper and options a particular file can use.
+  const priced = rate => Number.isSafeInteger(rate) && rate > 0;
+  const pricedTier = tiers => Object.values(tiers ?? {}).some(priced);
   return store.catalogItems.some(item => {
     if (isQuoteListing(item)) return false;
     const type = ['documents', 'plans'].find(type => expressProductListing(item, type));
     if (!type) return false;
-    const capability = type === 'documents' && legacySignupCapability(saved, item);
-    if (capability) {
-      // Only the saved revision's tiers and active modifiers count. Neither
-      // needs to match an Express selection or establish a permanent base edit.
-      if (capability.papers.some(paper => Object.values(item.expressPricing?.[paper] ?? {})
-        .some(rate => Number.isSafeInteger(rate) && rate > 0))) return true;
-      if (savedShopBasePrice(saved, item, capability)) return true;
-      return catalogGroupsForItem(saved, item.id, { includeInactiveOptions: false })
-        .some(group => group.kind !== 'addon' && group.options.some(option =>
-          (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000));
+    if (isTableExpressItem(item)) return tableListingTakesPartInExpress(store.settings, item) && tableExpressPriced(item);
+    if (type === 'plans') return Object.values(item.expressPricing?.plans ?? {})
+      .some(sizes => Object.values(sizes ?? {}).some(pricedTier));
+    const capability = legacySignupCapability(store, item);
+    if (!capability) {
+      if (!item.templateData?.expressAskPrice && priced(item.basePriceMinor)) return true;
+      return Object.entries(item.expressPricing ?? {}).some(([paper, tiers]) => paper !== 'plans' && pricedTier(tiers));
     }
-    return listingOffersPaper(saved, item, expressPriceSettings(type));
+    if (capability.papers.some(paper => pricedTier(item.expressPricing?.[paper]))) return true;
+    if (savedShopBasePrice(store, item, capability)) return true;
+    return catalogGroupsForItem(store, item.id, { includeInactiveOptions: false })
+      .some(group => group.kind !== 'addon' && group.options.some(option =>
+        (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000));
   });
 }
 

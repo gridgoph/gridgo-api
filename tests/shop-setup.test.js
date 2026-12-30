@@ -73,6 +73,32 @@ test('shop-set paper prices exclude unrelated or private quote products and disa
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
+test('tables count filled rates only while enabled and do not inherit their derived base price', () => {
+  const store = fixture();
+  const item = store.catalogItems[0];
+  Object.assign(item, { subcategoryCode: 'document_printing', pricingUnit: 'per_page',
+    templateData: { addProductsServiceId: 'docs', addProductsExpress: 'documents' },
+    expressPricing: { a4: { light: 560 } }, basePriceMinor: 560 });
+  store.settings.addProducts = { enabled: false };
+  assert.equal(hasOwnPaperPrices(store), false);
+  store.settings.addProducts.enabled = true;
+  assert.equal(hasOwnPaperPrices(store), true);
+  item.expressPricing = {};
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
+test('plans count their own saved size and ink even with custom option labels', () => {
+  const store = fixture();
+  const item = store.catalogItems[0];
+  Object.assign(item, { subcategoryCode: 'blueprint_cad_plotting', pricingUnit: 'per_unit', basePriceMinor: 100,
+    expressPricing: { plans: { whiteprint: { '24x36': { bw: 2000 } } } } });
+  store.catalogOptionGroups.push({ id: 'ink', catalogItemId: item.id, kind: 'spec', name: 'Colour', required: true });
+  store.catalogOptions.push({ id: 'ink-1', optionGroupId: 'ink', label: 'Custom ink', active: true });
+  assert.equal(hasOwnPaperPrices(store), true);
+  item.expressPricing = {};
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
 test('old signups generated from platform rates do not complete the own-prices step', () => {
   const store = fixture();
   const documents = { papers: ['a4'], colours: ['bw', 'colour'], duplex: true, finishing: {} };
@@ -341,6 +367,38 @@ test('a separate listing on the same service counts even at the platform rate', 
   assert.equal(hasOwnPaperPrices(store), true);
   assert.equal(item.basePriceMinor, 300);
 });
+
+for (const explicitTiers of [false, true]) {
+  test('a separate document listing keeps its saved price through colour review, tiers ' + explicitTiers, async () => {
+    const { store, item, save } = legacySignup(['bw', 'colour']);
+    const added = await save('POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,
+      subcategoryCode: 'document_printing', name: 'Separate print', pricingUnit: 'per_page', basePriceMinor: 987,
+      ...(explicitTiers ? { expressPricing: tiers } : {}) });
+    assert.equal(added.status, 201);
+    const extra = store.catalogItems.find(row => row.id === added.body.item.id);
+    if (explicitTiers) assert.deepEqual(extra.expressPricing, tiers);
+    store.catalogItemPhotos.push({ catalogItemId: extra.id, fileId: 'photo_supplier', sortOrder: 0, createdAt: AT });
+    const created = await save('POST', '/me/catalog-items/' + extra.id + '/option-groups', {
+      expectedVersion: extra.version, name: 'Colour', kind: 'spec', required: true, options: [{ label: 'B&W' }],
+    });
+    assert.equal(created.status, 201);
+    const approve = async () => {
+      const response = await save('POST', '/ops/catalog-reviews/' + extra.id + '/decision',
+        { expectedVersion: extra.version, status: 'approved', photosUnbranded: true }, actors.ops);
+      assert.equal(response.status, 200);
+    };
+    await approve();
+    assert.equal(hasOwnPaperPrices(store), true);
+    const { group } = created.body;
+    const edit = await save('PATCH', '/me/catalog-option-groups/' + group.id + '/options/' + group.options[0].id,
+      { expectedVersion: group.version, label: 'Custom ink' });
+    assert.equal(edit.status, 200);
+    assert.equal(hasOwnPaperPrices(store), true);
+    await approve();
+    assert.equal(hasOwnPaperPrices(store), true);
+    assert.equal(extra.basePriceMinor, 987);
+  });
+}
 
 test('a saved option rate counts on a generated listing', () => {
   const { store, item } = legacySignup();
