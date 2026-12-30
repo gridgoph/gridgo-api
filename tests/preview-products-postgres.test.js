@@ -5,6 +5,7 @@ import {setDesignTester} from '../src/design-preview-cli.js';
 import {loadStore, saveStore} from '../src/postgres-store.js';
 import {resetDatabase} from './fixtures/reset-database.js';
 import {routePreviewProducts} from '../src/preview-products.js';
+import {PICKUP_CHECK_CODES} from '../src/operational-model.js';
 import {fixture, AT, id, audit} from './fixtures/reschedule.js';
 import {apiForTest} from './fixtures/reschedule-http.js';
 import {alwaysOpenOperatingHours} from './helpers/operating-hours.mjs';
@@ -1143,4 +1144,101 @@ test('preview table, pack, area and length modes project details without false m
   const storedRegular = (await loadStore(db)).orders.find(o => o.id === regularPlaced.order.id);
   assert.equal(storedRegular.supplierSubtotalMinor, 2000);
   assert.equal(regularOrder.totalMinor, storedRegular.totalMinor);
+});
+
+test('preview product counter pickup compares against confirmed productSelection quantity (25 shirts and pack 3x100) and fails closed on malformed counts', integration, async t => {
+  const {api,db} = await setup(t, store => {
+    for (const proofId of ['proof_pack_count', 'proof_bad_count']) {
+      store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: proofId, objectKey: 'private/' + proofId, references: []});
+    }
+  });
+  const toRider = async orderId => {
+    check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
+    check(await api('ops','POST','/orders/'+orderId+'/transition',{
+      state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
+    }));
+    await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id=$1",[orderId]);
+    await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
+  };
+  const checks = PICKUP_CHECK_CODES.map(code => ({code, passed: true}));
+
+  // 1) Multi-piece (25 shirts): honest count 25 passes, count 1 mismatches.
+  const shirtDraft = {
+    ...draft,
+    name: 'Shirts',
+    pricing: {mode: 'each', tiers: [{minQty: 1, priceMinor: 20000}]},
+    groups: [
+      {kind: 'spec', name: 'Size', options: [{id: 'size_2xl', name: '2XL', extraMinor: 1500}]},
+      {kind: 'spec', name: 'Color', options: [{id: 'color_white', name: 'White', extraMinor: 0}]},
+      {kind: 'addon', name: 'Finishing', options: [{id: 'print_back', name: 'Back print', extraMinor: 0}]},
+    ],
+  };
+  const created = check(await api('supplier','POST',board,{draft:shirtDraft}),201).item;
+  const submitted = check(await api('supplier','POST',board+'/'+created.id+'/submit',version(created))).item;
+  const item = check(await api('ops','POST',desk+'/'+created.id+'/decision',{...version(submitted),...decision})).item;
+  const input = {quantity: 25, optionIds: ['size_2xl','color_white','print_back'], expectedVersion: item.approvedVersion, ...delivery};
+  const {clientItemSubtotalMinor} = check(await api('client','POST',products+'/'+item.id+'/quote',input)).quote;
+  const {cart} = check(await api('client','POST',products+'/'+item.id+'/cart',{...input,expectedClientItemSubtotalMinor:clientItemSubtotalMinor}),201);
+  check(await api('client','PATCH','/me/carts/'+cart.id+'/lines/'+cart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+  const placed = check(await api('client','POST','/me/carts/'+cart.id+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof', reference: 'SHIRT-25-001'},
+  }),201);
+  const orderId = placed.order.id;
+  await toRider(orderId);
+
+  const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
+  const supplierOrder = check(await api('supplier','GET','/orders/'+orderId)).order;
+  const opsOrder = check(await api('ops','GET','/orders/'+orderId)).order;
+  const clientOrder = check(await api('client','GET','/orders/'+orderId)).order;
+  const lineItemId = riderOrder.productionItems[0].id;
+  for (const order of [riderOrder, supplierOrder, opsOrder]) {
+    assert.deepEqual(order.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
+  }
+  assert.equal(clientOrder.pickupCountItems, undefined);
+
+  const wrong = check(await api('rider','POST','/orders/'+orderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId, countedQuantity: 1}],
+  }),400);
+  assert.equal(wrong.error, 'checklist_evidence_required');
+  assert.deepEqual(wrong.failedCheckCodes, ['quantity_match']);
+
+  const passed = check(await api('rider','POST','/orders/'+orderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId, countedQuantity: 25}],
+  }),200);
+  assert.equal(passed.order.pickupChecklist.status, 'inspected');
+  assert.deepEqual(passed.order.pickupChecklist.counts, [{lineItemId, expectedQuantity: 25, countedQuantity: 25}]);
+
+  // 2) Pack mode (3 packs x 100 = 300 pieces): count 3 fails, count 300 passes.
+  const packItem = await approved(api, {mode: 'pack', priceMinor: 5000, packQty: 100});
+  const packInput = {quantity: 3, optionIds: ['blue'], expectedVersion: packItem.approvedVersion, ...delivery};
+  const packQuote = check(await api('client','POST',products+'/'+packItem.id+'/quote',packInput)).quote;
+  const packCart = check(await api('client','POST',products+'/'+packItem.id+'/cart',{...packInput,expectedClientItemSubtotalMinor:packQuote.clientItemSubtotalMinor}),201).cart;
+  check(await api('client','PATCH','/me/carts/'+packCart.id+'/lines/'+packCart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+  const packOrderId = check(await api('client','POST','/me/carts/'+packCart.id+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof_pack_count', reference: 'PACK-300-001'},
+  }),201).order.id;
+  await toRider(packOrderId);
+  const packLineId = check(await api('rider','GET','/orders/'+packOrderId)).order.productionItems[0].id;
+  assert.deepEqual(check(await api('rider','GET','/orders/'+packOrderId)).order.pickupCountItems, [{lineItemId: packLineId, itemName: draft.name, expectedQuantity: 300}]);
+  assert.deepEqual(check(await api('rider','POST','/orders/'+packOrderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId: packLineId, countedQuantity: 3}],
+  }),400).failedCheckCodes, ['quantity_match']);
+  assert.deepEqual(check(await api('rider','POST','/orders/'+packOrderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId: packLineId, countedQuantity: 300}],
+  }),200).order.pickupChecklist.counts, [{lineItemId: packLineId, expectedQuantity: 300, countedQuantity: 300}]);
+
+  // 3) Malformed productSelection count fails closed with pickupCountItems: null and 409 pickup_count_unavailable.
+  const badCart = check(await api('client','POST',products+'/'+item.id+'/cart',{...input,expectedClientItemSubtotalMinor:clientItemSubtotalMinor}),201).cart;
+  check(await api('client','PATCH','/me/carts/'+badCart.id+'/lines/'+badCart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+  await db.query("UPDATE client_cart_lines SET structured_spec = jsonb_set(structured_spec, '{productSelection,quantity}', '0'::jsonb) WHERE cart_id=$1",[badCart.id]);
+  const badOrderId = check(await api('client','POST','/me/carts/'+badCart.id+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof_bad_count', reference: 'SHIRT-BAD-001'},
+  }),201).order.id;
+  await toRider(badOrderId);
+  assert.equal(check(await api('rider','GET','/orders/'+badOrderId)).order.pickupCountItems, null);
+  const badLineId = check(await api('rider','GET','/orders/'+badOrderId)).order.productionItems[0].id;
+  const unavailable = check(await api('rider','POST','/orders/'+badOrderId+'/pickup-checklist',{
+    checks, counts: [{lineItemId: badLineId, countedQuantity: 25}],
+  }),409);
+  assert.equal(unavailable.error, 'pickup_count_unavailable');
 });

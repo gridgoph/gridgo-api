@@ -122,7 +122,7 @@ export function checklistDigest(orderId, checks, counts) {
 }
 
 /** Counter pieces use committed quantities, never today's listing or rider input.
- * Pages/area/length describe one copy; only packages multiply piece quantity.
+ * Pages/area/length describe one copy; only packages (and preview pack mode) multiply piece quantity.
  * Null means the old snapshot cannot establish a safe expected count.
  */
 export function pickupCountItemsFor(store, order) {
@@ -130,9 +130,22 @@ export function pickupCountItemsFor(store, order) {
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)));
   const effective = expressProductionLines(order, lines);
   const items = effective.length ? effective.map((line) => {
-    const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
-    const expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
-      && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
+    const spec = line.structuredSpecSnapshot;
+    const isPreviewLine = line.pricingUnitSnapshot === "whole_job"
+      && typeof spec?.quoteRequestId === "string" && spec.quoteRequestId.startsWith("qreq_")
+      && Object.hasOwn(spec, "productSelection");
+    let expectedQuantity;
+    if (isPreviewLine) {
+      const selection = publicProductSelection(spec.productSelection);
+      const quantity = selection?.quantity;
+      const multiplier = selection?.mode === "pack" ? selection.packQty : 1;
+      expectedQuantity = selection && Number.isSafeInteger(quantity) && Number.isSafeInteger(multiplier)
+        && quantity > 0 && multiplier > 0 ? quantity * multiplier : null;
+    } else {
+      const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
+      expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
+        && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
+    }
     return { lineItemId: line.id, itemName: line.itemNameSnapshot || "", expectedQuantity };
   }) : [{ lineItemId: null, itemName: order.title || "", expectedQuantity: order.quantity }];
   return items.every((item) => Number.isSafeInteger(item.expectedQuantity) && item.expectedQuantity > 0) ? items : null;

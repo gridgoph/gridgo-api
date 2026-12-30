@@ -1384,6 +1384,7 @@ Each code appears exactly once with boolean `passed`.
 
 - Ordinary lines use the ordered `quantity` (copies/items). Pages, area and length describe one copy and do not multiply the count.
 - `per_package` lines use `quantity × packageQtySnapshot` pieces. For example, two packs of 100 require a count of 200.
+- Preview product lines (`whole_job` with a confirmed `productSelection` snapshot) use `productSelection.quantity` (`productSelection.quantity × productSelection.packQty` in `pack` mode only; `area`, `length`, `table`, `each`, `unit`, `job` and `ask` never multiply by dimensions or pages). Malformed or overflowed preview counts fail closed with `pickupCountItems: null` (`409 pickup_count_unavailable`).
 - An older order without line items uses its stored `quantity`, with `lineItemId: null`.
 - An absent/invalid quantity or package size, or an unsafe integer product, returns `pickupCountItems: null`. Submission then refuses with `409 pickup_count_unavailable`; Operations must review the order rather than the rider inventing a target.
 

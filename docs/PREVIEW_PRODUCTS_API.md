@@ -366,6 +366,14 @@ billed amounts or `pricingUnit: "whole_job"`:
 Non-preview carts ignore any caller-supplied `productSelection` key in
 `structuredSpec` on write and checkout.
 
+Counter counts (`pickupCountItems` on authorized supplier, rider and Operations
+order reads and `POST /orders/:id/pickup-checklist`, see
+[Counter count](OPERATIONAL_MODEL_V2_API.md#counter-count)) use the immutable
+`productSelection.quantity` (multiplied by `productSelection.packQty` in `pack`
+mode only; never by area, length or pages), failing closed with
+`pickupCountItems: null` (`409 pickup_count_unavailable`) if the stored
+selection count is invalid.
+
 ## Compatibility
 
 Migration 1798570500000 adds empty private product storage and allows
