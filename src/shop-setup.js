@@ -1,10 +1,9 @@
 import { supplierArtworkReleased } from './artwork-gates.js';
-import { legacySignupCapability, savedShopBasePrice } from './catalog-review-state.js';
+import { legacySignupCapability, savedShopBasePrice } from './signup-document-prices.js';
 import { designPreview } from './design-preview.js';
-import { documentColourCode } from './document-capabilities.js';
 import { listingOffersPaper } from './express-ask-price.js';
 import { expressPriceSettings } from './express.js';
-import { expressProductListing, expressRates } from './express-orders.js';
+import { expressProductListing } from './express-orders.js';
 import { readyPayoutQr } from './payout-qr.js';
 import { appendDirectAudit, loadShopSetupRates, readFileRecord } from './postgres-store.js';
 import { isQuoteListing } from './quote-listings.js';
@@ -36,26 +35,6 @@ export async function setupOwner(db, req, store, user) {
     shopRole: 'owner', actorUserId: identity.id, hours: !profile.week_from_default && Boolean(profile.schedule?.week?.length) };
 }
 
-function generatedSignupRate(store, item, capability, groups) {
-  // The signup capability outlives group renames and deletions. A3 prices
-  // were entered by the owner, even if they match a platform default.
-  if (capability.papers.includes('a3') && (capability.papers.length === 1 ||
-    groups.some(group => group.kind !== 'addon' && group.options.some(option =>
-      /\ba3\b/i.test(option.specBinding?.value || option.label))))) return false;
-  const rates = store.signupRates?.get(item.supplierServiceId) ?? expressRates(store.settings);
-  // Only untouched signup groups can identify the original colour. Editing
-  // an option bumps the group's version, even if the price stayed the same.
-  const variants = new Set(groups
-    .filter(group => group.kind !== 'addon' && group.version === 1 && group.createdAt === item.createdAt)
-    .flatMap(group => group.options.map(option => documentColourCode(option.label)))
-    .filter(code => code === 'bw' || code === 'colour'));
-  const colour = variants.size === 1 ? [...variants][0] : null;
-  return capability.colours.some(code => {
-    if (capability.colours.length > 1 && colour && code !== colour) return false;
-    return item.basePriceMinor === (code === 'bw' ? rates.bwMinor : rates.colourMinor);
-  });
-}
-
 export function hasOwnPaperPrices(store) {
   if (store.supplierScanCopyServices.some(row => row.enabled
     && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate >= 0))) return true;
@@ -68,16 +47,14 @@ export function hasOwnPaperPrices(store) {
     if (!type) return false;
     const capability = type === 'documents' && legacySignupCapability(saved, item);
     if (capability) {
-      // A saved per-page price still counts when renamed options can no longer
-      // be matched by Express. Older pending edits may only have the prior price.
-      if (savedShopBasePrice(item)) return true;
-      const groups = catalogGroupsForItem(saved, item.id, { includeInactiveOptions: false });
-      // Price evidence belongs to the option, independent of its display label.
-      if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
-        (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000))) return true;
-      // A3 always required an explicit rate. Other older edits can also be
-      // identified by comparing against the rates at the time of signup.
-      return item.basePriceMinor > 0 && !generatedSignupRate(saved, item, capability, groups);
+      // Only the saved revision's tiers and active modifiers count. Neither
+      // needs to match an Express selection or establish a permanent base edit.
+      if (capability.papers.some(paper => Object.values(item.expressPricing?.[paper] ?? {})
+        .some(rate => Number.isSafeInteger(rate) && rate > 0))) return true;
+      if (savedShopBasePrice(saved, item, capability)) return true;
+      return catalogGroupsForItem(saved, item.id, { includeInactiveOptions: false })
+        .some(group => group.kind !== 'addon' && group.options.some(option =>
+          (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000));
     }
     return listingOffersPaper(saved, item, expressPriceSettings(type));
   });

@@ -43,15 +43,20 @@ Snoozing never marks a step done.
   change. A saved base or option price change and separately priced listings
   on that service count, including edits awaiting review. Changing a base price
   to the other signup rate counts even after removing or renaming a colour
-  option. A changed paper option price, an explicit A3 price, or an older
-  price distinct from the signup defaults still counts after renaming.
-  Label edits and resaving an unchanged default alone do not count.
+  option. A saved document tier, a changed paper option price, an explicit
+  A3 price or an older price distinct from both signup rates still counts
+  after renaming. Label edits and resaving an unchanged default alone do not
+  count. Clearing tiers or removing a priced option reopens the step if no
+  other shop price remains, even while the older rates are still public.
   Migration 1798570400002 records whether the shop set the listing's base
-  price. Existing rows retain their prices and setup can also compare a pending
-  edit with its approved snapshot. On approval the server remembers the
-  price change before retiring that snapshot. Setup leaves the approved catalogue and
-  existing orders unchanged. The separate market banner can still apply to
-  mixed prices.
+  price. For older listings, setup compares the base with the original
+  variant's signup rate using untouched groups or the approved snapshot.
+  The server preserves that evidence before group edits, deletion or approval
+  can erase it. If the original colour is already unknown and either default
+  could apply, the amount alone does not prove a change. Tiers and option
+  prices never set the base-price flag. No historical prices are rewritten.
+  Setup leaves the approved catalogue and existing orders unchanged. The
+  separate market banner can still apply to mixed prices.
 - payoutQr checks the shop's ready receiving QR from /me/payout-account.
   No account details or payout authorization are returned.
 - photo counts the existing ready shop cover. A logo alone does not count.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { hasOwnPaperPrices, nextManilaMidnight, setupProgress, waitingAssignment } from '../src/shop-setup.js';
+import { approvedCatalogView } from '../src/catalog-review-state.js';
 import { routeSupplierCatalog } from '../src/catalog-routes.js';
 import { defaultTaxonomy } from '../src/taxonomy.js';
 import { createSignupDocuments } from '../src/document-capabilities.js';
@@ -90,12 +91,145 @@ function legacySignup(colours = ['bw'], savedAt = '2026-10-06T00:00:00.000Z', pa
     ...(paper === 'a3' ? { a3PricesMinor: { bw: 1200, colour: 2400 } } : {}),
   }, { id, at: AT });
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
-  const save = (method, path, body) => routeSupplierCatalog({
-    store, user: actors.supplier, req: { method, headers: {} }, url: new URL(path, 'http://api.test'),
+  const save = (method, path, body, user = actors.supplier) => routeSupplierCatalog({
+    store, user, req: { method, headers: {} }, url: new URL(path, 'http://api.test'),
     readBody: async () => body, id, now: () => savedAt,
   });
   return { store, item, save };
 }
+
+function approvedLegacySignup() {
+  const { store, item, save } = legacySignup(['bw', 'colour']);
+  item.reviewStatus = 'approved';
+  store.catalogItemPhotos.push({ catalogItemId: item.id, fileId: 'photo_supplier', sortOrder: 0, createdAt: AT });
+  const listing = '/me/catalog-items/' + item.id;
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  const patch = body => save('PATCH', listing, { expectedVersion: item.version, ...body });
+  const editColour = body => save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+    { expectedVersion: group.version, ...body });
+  const rename = () => editColour({ label: 'Custom ink' });
+  const remove = () => save('DELETE', listing + '/option-groups/' + group.id, { expectedVersion: group.version });
+  const approve = async () => {
+    assert.equal(item.reviewStatus, 'pending');
+    const result = await save('POST', '/ops/catalog-reviews/' + item.id + '/decision',
+      { expectedVersion: item.version, status: 'approved', photosUnbranded: true }, actors.ops);
+    assert.equal(result.status, 200);
+    assert.equal(Object.hasOwn(result.body.item, 'shopBasePriceSet'), false);
+    assert.equal(item.approvedSnapshot, null);
+  };
+  return { store, item, patch, editColour, rename, remove, approve };
+}
+
+for (const action of ['rename', 'remove']) test('a pre-upgrade approved base at the other default survives colour ' + action, async () => {
+  const setup = approvedLegacySignup();
+  const { store, item, patch, approve } = setup;
+  assert.equal(item.basePriceMinor, 300);
+  assert.equal((await patch({ basePriceMinor: 500 })).status, 200);
+  await approve();
+  delete item.shopBasePriceSet; // Simulate a change approved before the price marker existed.
+  assert.equal(hasOwnPaperPrices(store), true);
+  assert.equal((await setup[action]()).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(item.basePriceMinor, 500);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a first draft preserves an older base when the original colour group is deleted', async () => {
+  const { store, item, remove, approve } = approvedLegacySignup();
+  item.reviewStatus = 'pending';
+  item.basePriceMinor = 500;
+  await remove();
+  assert.equal(item.approvedSnapshot, null);
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a pre-upgrade pending rename retains the original approved variant through approval', async () => {
+  const { store, item, rename, approve } = approvedLegacySignup();
+  item.basePriceMinor = 500;
+  await rename();
+  delete item.shopBasePriceSet;
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a platform change never makes a default into a saved base on colour edits', async () => {
+  const { store, item, rename, approve } = approvedLegacySignup();
+  const signup = { bwMinor: 300, colourMinor: 500 };
+  store.auditLog.push({ action: 'settings.operational_update', at: '2026-10-05T01:00:00.000Z',
+    before: { expressRates: signup } });
+  store.settings.expressRates = { bwMinor: 400, colourMinor: 600 };
+  await rename();
+  await approve();
+  assert.equal(Boolean(item.shopBasePriceSet), false);
+  store.signupRates = new Map([[item.supplierServiceId, signup]]);
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
+test('removing and restoring an option price never marks the generated base as saved', async () => {
+  const { store, item, editColour, remove, approve } = approvedLegacySignup();
+  for (const priceModifierMinor of [125, 0, 125]) {
+    await editColour({ label: 'Custom ink', priceModifierMinor });
+    assert.equal(hasOwnPaperPrices(store), priceModifierMinor > 0);
+    await approve();
+    assert.equal(hasOwnPaperPrices(store), priceModifierMinor > 0);
+  }
+  await remove();
+  assert.equal(hasOwnPaperPrices(store), false);
+  await approve();
+  assert.equal(Boolean(item.shopBasePriceSet), false);
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
+const tiers = { a4: { bw: 700, light: 800, full: 1000 } };
+test('saved tiers survive a custom label and group removal, and clearing them restores the missing step', async () => {
+  const { store, item, patch, rename, remove, approve } = approvedLegacySignup();
+  const live = () => approvedCatalogView(store).catalogItems.find(row => row.id === item.id);
+  assert.equal((await patch({ expressPricing: tiers })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+  assert.equal(live().expressPricing, undefined);
+  await rename();
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.deepEqual(live().expressPricing, tiers);
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch({ expressPricing: null });
+  assert.deepEqual(live().expressPricing, tiers);
+  assert.equal(hasOwnPaperPrices(store), false);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch({ expressPricing: tiers });
+  await remove();
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch({ expressPricing: {} });
+  assert.equal(hasOwnPaperPrices(store), false);
+  assert.equal(Boolean(item.shopBasePriceSet), false);
+});
+
+test('a base changed while tiers are set survives clearing the tiers and removing the colour', async () => {
+  const { store, patch, remove, approve } = approvedLegacySignup();
+  await patch({ expressPricing: tiers });
+  await remove();
+  await patch({ basePriceMinor: 500 });
+  await approve();
+  await patch({ expressPricing: null });
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch({ basePriceMinor: 0 });
+  assert.equal(hasOwnPaperPrices(store), false);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch({ basePriceMinor: 500 });
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+});
 
 for (const [label, code, price] of [
   ['Black and white', 'bw', 500], ['Monochrome', 'bw', 500], ['B/W', 'bw', 500],
