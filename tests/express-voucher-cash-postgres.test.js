@@ -681,3 +681,45 @@ test('confirmed QR money keeps the voucher used until the refund workflow decide
   assert.equal(s.store.refundRequests.filter(row => row.orderId === o.orderId).length, 1);
   assert.equal(s.ledger.at(-1), 'redeemed');
 });
+
+test('guarded pickup PIN reset serializes competing Operations requests even at the same timestamp', { skip }, async t => {
+  const o = await chooseCash(t, { pin: true });
+  check(await ready(o.api, o), 200);
+  const route = o.path + '/express/';
+  const read = async actor => check(await o.api(actor, 'GET', o.path), 200).order;
+  const issued = check(await o.api('client', 'POST', route + 'on-my-way', {}), 200).expressOrder.pickupPin;
+  await o.edit((_store, order) => { order.expressOrder.pickupPin.totalFailedAttempts = 9; });
+  const wrong = issued === '000000' ? '111111' : '000000';
+  check(await o.api('supplier', 'POST', route + 'pickup', { code: wrong, cashReceived: true }), 423);
+  const locked = await read('ops');
+  assert.equal(locked.expressOrder.pickupPinLocked, true);
+  assert.equal(locked.updatedAt, at(30));
+  const reset = (actor, expectedUpdatedAt = locked.updatedAt) => o.api(actor, 'POST', route + 'pickup-pin/reset',
+    { reason: 'Client verified', expectedUpdatedAt });
+  check(await reset('client'), 403);
+  check(await reset('supplier'), 403);
+  assert.equal(check(await reset('ops', at(29)), 409).error, 'express_pickup_pin_changed');
+  assert.equal((await read('admin')).expressOrder.pickupPinLocked, true);
+
+  const agents = ['ops', 'admin'];
+  const replies = await Promise.all(agents.map(actor => reset(actor)));
+  assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+  const success = replies.findIndex(r => r.status === 200);
+  const result = replies[success].body;
+  assert.deepEqual([result.orderId, result.state, result.expressOrder.pickupPinIssued, result.expressOrder.pickupPinLocked],
+    [o.orderId, 'ready_for_dispatch', true, false]);
+  assert.equal(result.expressOrder.pickupPin, undefined);
+  assert.equal(replies[1 - success].body.error, 'express_pickup_pin_changed');
+  const fresh = (await read('client')).expressOrder.pickupPin;
+  assert.match(fresh, /^\d{6}$/);
+  assert.equal(check(await reset('ops'), 409).error, 'express_pickup_pin_changed');
+  const { store, order, counter } = await o.state();
+  assert.equal(order.updatedAt, locked.updatedAt);
+  assert.equal(order.expressOrder.pickupPin.code, fresh);
+  assert.equal(order.expressOrder.pickupPin.totalFailedAttempts, 0);
+  assert.equal(counter.length, 0);
+  const audits = store.auditLog.filter(row => row.orderId === o.orderId && row.action === 'express.pickup_pin_reset');
+  assert.deepEqual(audits.map(row => row.actorId), [agents[success]]);
+  const notices = store.notifications.filter(row => row.orderId === o.orderId && row.type === 'order_pickup_pin_reset');
+  assert.deepEqual(notices.map(row => row.userId), ['client']);
+});
