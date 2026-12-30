@@ -854,8 +854,10 @@ test('fixed-price preview product order preserves confirmed productSelection aft
   assert.equal(riderOrder.productionItems[0].productSelection,undefined);
 });
 
-test('Ask preview product after acceptance preserves productSelection on reload across reader roles', integration, async t => {
-  const {api} = await setup(t);
+test('Ask preview product after acceptance preserves productSelection and agreedTerms on reload across reader roles', integration, async t => {
+  const {api,db} = await setup(t, store => {
+    store.shopMemberships.push({shopId:'supplier',userId:'other',role:'staff',status:'active',createdAt:AT,updatedAt:AT});
+  });
   const askDraft = {
     ...draft,
     name: 'Custom shirts',
@@ -875,7 +877,9 @@ test('Ask preview product after acceptance preserves productSelection on reload 
   };
   const req = check(await api('client','POST',products+'/'+item.id+'/request',brief),201).quoteRequest;
   const staff = '/ops/quote-requests/'+req.id;
-  const {reply} = check(await api('ops','POST',staff+'/replies',{supplierId:'supplier',priceMinor:21500,productionTime}),201);
+  const {reply} = check(await api('ops','POST',staff+'/replies',{
+    supplierId: 'supplier', priceMinor: 21500, productionTime, recommendedOptions: 'Use tarpaulin with grommets',
+  }),201);
   check(await api('ops','POST',staff+'/publish',{replyIds:[reply.id]}));
   const accepted = check(await api('client','POST','/me/quote-requests/'+req.id+'/accept',{option:'A'}),201);
   const placed = check(await api('client','POST','/me/carts/'+accepted.cart.id+'/checkout',{
@@ -886,11 +890,21 @@ test('Ask preview product after acceptance preserves productSelection on reload 
   check(await api('ops','POST','/orders/'+orderId+'/transition',{
     state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
   }));
+  await db.query("UPDATE orders SET rider_id='rider' WHERE id=$1",[orderId]);
+  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
 
-  for (const actor of ['client','supplier','ops']) {
-    const order = check(await api(actor,'GET','/orders/'+orderId)).order;
+  const expectedTerms = {use: 'Team event', placement: 'outdoor', recommendedOptions: 'Use tarpaulin with grommets'};
+  const staffHeaders = {headers: {'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier'}};
+  for (const [label, actor, opts] of [
+    ['client', 'client', undefined],
+    ['supplier', 'supplier', undefined],
+    ['staff', 'other', staffHeaders],
+    ['ops', 'ops', undefined],
+  ]) {
+    const order = check(await api(actor,'GET','/orders/'+orderId,null,opts)).order;
     const [line] = order.productionItems;
-    assert.deepEqual(line.productSelection, placed.invoice.lines[0].productSelection, actor);
+    assert.deepEqual(line.productSelection, placed.invoice.lines[0].productSelection, label);
+    assert.deepEqual(line.agreedTerms, expectedTerms, label);
     assert.equal(line.productSelection.mode, 'ask');
     assert.equal(line.productSelection.quantity, 5);
     assert.deepEqual(line.options, [
@@ -900,17 +914,25 @@ test('Ask preview product after acceptance preserves productSelection on reload 
     ]);
     assert.equal(line.structuredSpec.size, '2XL');
     assert.equal(line.specialInstructions, 'Wrap individually');
+    assert.doesNotMatch(JSON.stringify(line), /"quoteRequestId"|"quoteOption"/);
+    if (label === 'staff') assert.equal(order.supplierSubtotalMinor, undefined);
   }
+  const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
+  assert.equal(riderOrder.productionItems[0].productSelection, undefined);
+  assert.equal(riderOrder.productionItems[0].agreedTerms, undefined);
 });
 
-test('preview table, pack and area modes project dimensions and units, while non-preview carts strip spoofed productSelection', integration, async t => {
-  const {api} = await setup(t, store => {
-    for (const proofId of ['proof_table', 'proof_pack', 'proof_area', 'proof_regular']) {
+test('preview table, pack, area and length modes project details without false material alerts, while non-preview delivery carts strip spoofed productSelection', integration, async t => {
+  const {api,db} = await setup(t, store => {
+    for (const proofId of ['proof_table', 'proof_pack', 'proof_area', 'proof_length', 'proof_regular']) {
       store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: proofId, objectKey: 'private/' + proofId, references: []});
     }
   });
-  const placeMode = async (pricing, extraSelection, proofId, ref) => {
-    const item = await approved(api, pricing);
+  const placeMode = async (pricing, extraSelection, proofId, ref, extraDraft = {}) => {
+    const customDraft = {...draft, pricing, ...extraDraft};
+    const created = check(await api('supplier','POST',board,{draft:customDraft}),201).item;
+    const sent = check(await api('supplier','POST',board+'/'+created.id+'/submit',version(created))).item;
+    const item = check(await api('ops','POST',desk+'/'+created.id+'/decision',{...version(sent),...decision})).item;
     const input = {quantity: 2, optionIds: ['blue'], expectedVersion: item.approvedVersion, ...delivery, ...extraSelection};
     const {clientItemSubtotalMinor} = check(await api('client','POST',products+'/'+item.id+'/quote',input)).quote;
     const {cart} = check(await api('client','POST',products+'/'+item.id+'/cart',{...input,expectedClientItemSubtotalMinor:clientItemSubtotalMinor}),201);
@@ -923,7 +945,7 @@ test('preview table, pack and area modes project dimensions and units, while non
     check(await api('ops','POST','/orders/'+orderId+'/transition',{
       state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
     }));
-    return {placed, supplier: check(await api('supplier','GET','/orders/'+orderId)).order, client: check(await api('client','GET','/orders/'+orderId)).order};
+    return {orderId, placed, supplier: check(await api('supplier','GET','/orders/'+orderId)).order, client: check(await api('client','GET','/orders/'+orderId)).order};
   };
 
   const table = await placeMode(
@@ -936,6 +958,7 @@ test('preview table, pack and area modes project dimensions and units, while non
   assert.equal(table.supplier.productionItems[0].structuredSpec.size, 'A5');
   assert.equal(table.supplier.productionItems[0].structuredSpec.material, 'Matte');
   assert.equal(table.supplier.jobDetails.material, 'Matte');
+  assert.equal(table.supplier.productionItems[0].agreedTerms, undefined);
 
   const pack = await placeMode({mode: 'pack', priceMinor: 5000, packQty: 100}, {}, 'proof_pack', 'PACK-001');
   assert.equal(pack.client.productionItems[0].productSelection.packQty, 100);
@@ -950,8 +973,27 @@ test('preview table, pack and area modes project dimensions and units, while non
   assert.equal(area.supplier.productionItems[0].productSelection.unit, 'foot');
   assert.deepEqual(area.supplier.productionItems[0].measurement, {widthMilli: 4000, heightMilli: 6000, unit: 'ft'});
 
-  // Non-preview regular cart must ignore caller-supplied productSelection.
-  const regularCart = check(await api('client','POST','/me/carts',{fulfillmentMode: 'pickup'}),201).cart;
+  // Choice-based Material group + length mode: no false missing-material alert to Operations.
+  const length = await placeMode(
+    {mode: 'length', priceMinor: 1500, unit: 'metre', minLengthMilli: 1000},
+    {optionIds: ['vinyl'], lengthMilli: 2500}, 'proof_length', 'LENGTH-001',
+    {groups: [{kind: 'spec', name: 'Material', options: [{id: 'vinyl', name: 'Vinyl', extraMinor: 0}]}]},
+  );
+  assert.equal(length.supplier.productionItems[0].productSelection.lengthMilli, 2500);
+  assert.equal(length.supplier.productionItems[0].productSelection.unit, 'metre');
+  assert.deepEqual(length.supplier.productionItems[0].measurement, {lengthMilli: 2500, unit: 'm'});
+  assert.equal(length.supplier.jobDetails.material, 'Vinyl');
+  const savedStore = await loadStore(db);
+  for (const idWithMaterial of [table.orderId, length.orderId]) {
+    assert.equal(
+      savedStore.notifications.some(n => n.orderId === idWithMaterial && n.type === 'order_job_details_missing'),
+      false,
+      `unexpected missing-material alert for ${idWithMaterial}`,
+    );
+  }
+
+  // Non-preview regular delivery cart must ignore caller-supplied productSelection and preserve stored costs.
+  const regularCart = check(await api('client','POST','/me/carts',{fulfillmentMode: 'delivery', defaultDropoff: delivery.dropoff}),201).cart;
   const added = check(await api('client','POST','/me/carts/'+regularCart.id+'/lines',{
     catalogItemId: 'item_supplier', optionIds: [], quantity: 2,
     artworkAttachments: [{kind: 'file', fileId: 'art'}],
@@ -968,6 +1010,10 @@ test('preview table, pack and area modes project dimensions and units, while non
   }),201);
   const regularOrder = check(await api('client','GET','/orders/'+regularPlaced.order.id)).order;
   assert.equal(regularOrder.productionItems[0].productSelection, undefined);
+  assert.equal(regularOrder.productionItems[0].agreedTerms, undefined);
   assert.equal(regularOrder.productionItems[0].structuredSpec.size, 'A4');
   assert.deepEqual(regularOrder.productionItems[0].options, []);
+  const storedRegular = (await loadStore(db)).orders.find(o => o.id === regularPlaced.order.id);
+  assert.equal(storedRegular.supplierSubtotalMinor, 2000);
+  assert.equal(regularOrder.totalMinor, storedRegular.totalMinor);
 });

@@ -315,6 +315,23 @@ Mode-specific fields are included when present on the confirmed selection:
 internal IDs (`supplierServiceId`, `catalogItemId`, `quoteRequestId`) appear on
 `productSelection`.
 
+For accepted Ask preview product orders, `order.productionItems[]` also carries
+`agreedTerms` for the same production parties (`client`, `supplier` owner and
+shop staff, `ops_admin`, `super_admin`; omitted for `rider`, fixed-price orders
+without Ask terms, and non-preview orders):
+
+```json
+{
+  "use": "Team event",
+  "placement": "outdoor",
+  "recommendedOptions": "Use tarpaulin with grommets"
+}
+```
+
+Each non-empty string among `use`, `placement` and `recommendedOptions` is
+included; `quoteRequestId` and `quoteOption` are omitted. Consuming apps should
+display `agreedTerms` alongside `productSelection`.
+
 Backward-compatible fields on `productionItems[]` remain populated from the
 same stored snapshot so older apps can still fulfill the job without changing
 billed amounts or `pricingUnit: "whole_job"`:

@@ -399,6 +399,7 @@ import {
   expireIssueWindows,
   isContainedPickup,
   issueWindowExpiresAt,
+  jobDetailLinesFor,
   checklistDigest,
   pickupCountItemsFor,
   downpaymentPercentSetting,
@@ -648,11 +649,7 @@ async function alertWaitingClients() {
 
 function notifyMissingJobDetails(store, order) {
   if (!order?.supplierId) return;
-  const lines = (store.orderLineItems || []).filter(line => line.orderId === order.id)
-    .map(line => ({ structuredSpec: line.structuredSpecSnapshot || {}, options: (store.orderLineItemOptions || [])
-      .filter(option => option.orderLineItemId === line.id)
-      .map(option => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot })) }));
-  const details = supplierJobDetails(order, lines, store);
+  const details = supplierJobDetails(order, jobDetailLinesFor(store, order), store);
   const labels = { material: 'material', zone: 'zone', promisedDate: 'promised date' };
   if (details.missing.length) notifyAdmins(store, 'order_job_details_missing',
     `Job details need review: ${details.missing.map(key => labels[key]).join(', ')}`, order,

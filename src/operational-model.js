@@ -1281,6 +1281,34 @@ function lineProductSelection(line) {
   return publicProductSelection(spec.productSelection);
 }
 
+function lineAgreedTerms(spec) {
+  const terms = {};
+  for (const key of ["use", "placement", "recommendedOptions"]) {
+    if (typeof spec?.[key] === "string" && spec[key].trim()) terms[key] = spec[key].trim();
+  }
+  return Object.keys(terms).length ? terms : null;
+}
+
+export function jobDetailLinesFor(store, order) {
+  return (store?.orderLineItems || [])
+    .filter((line) => line.orderId === order.id)
+    .map((line) => {
+      const spec = line.structuredSpecSnapshot || {};
+      const productSelection = lineProductSelection(line);
+      const lineOptions = (store.orderLineItemOptions || [])
+        .filter((option) => option.orderLineItemId === line.id)
+        .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot }));
+      return {
+        structuredSpec: {
+          ...spec,
+          ...(productSelection?.material && typeof spec.material !== "string" ? { material: productSelection.material } : {}),
+        },
+        options: lineOptions.length ? lineOptions
+          : (productSelection?.choices || []).map((choice) => ({ groupName: choice.group, label: choice.name })),
+      };
+    });
+}
+
 /**
  * Checkout writes quantity, size, material, finish and artwork onto
  * `orderLineItems`, not the order row. The client specification card still
@@ -1343,6 +1371,7 @@ function productionItemsFor(store, order, user) {
     .map((line) => {
       const spec = line.structuredSpecSnapshot || {};
       const productSelection = lineProductSelection(line);
+      const agreedTerms = productSelection ? lineAgreedTerms(spec) : null;
       const measurement = line.measurement ? {
         ...(line.measurement.pages == null ? {} : { pages: line.measurement.pages }),
         ...(line.measurement.width == null ? {} : { widthMilli: line.measurement.width }),
@@ -1383,6 +1412,7 @@ function productionItemsFor(store, order, user) {
         ...(production ? {
           specialInstructions: line.specialInstructions || '',
           ...(productSelection ? { productSelection } : {}),
+          ...(agreedTerms ? { agreedTerms } : {}),
           ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
           ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
             sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
