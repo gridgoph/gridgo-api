@@ -5,6 +5,7 @@ import {
   OperationalError,
   calculateOrderMoney,
   clientRiderLocationPing,
+  cargoSummaryFor,
   checklistDigest,
   confirmIssueWindow,
   createPaymentSchedule,
@@ -907,6 +908,133 @@ test("counter quantities come from ordered snapshots, including pieces in packag
   assert.equal(publicOrderFor(order, { role: "ops_admin" }, store).pickupCountItems, null);
   store.orderLineItems[0].packageQtySnapshot = Number.MAX_SAFE_INTEGER;
   assert.equal(publicOrderFor(order, { role: "ops_admin" }, store).pickupCountItems, null);
+});
+
+test("preview product counter counts use confirmed productSelection quantity and packQty, fail closed on invalid snapshots, and preserve ordinary and historical records", () => {
+  const previewLine = (id, name, selection, sortOrder = 0) => ({
+    id, orderId: "order_preview", quantity: 1, pricingUnitSnapshot: "whole_job", packageQtySnapshot: null,
+    itemNameSnapshot: name, sortOrder,
+    structuredSpecSnapshot: { quoteRequestId: "qreq_1", quoteOption: "A", productSelection: selection },
+  });
+  const baseSelection = { productId: "prod_1", version: 1, name: "Shirts", choices: [{ id: "s", group: "Size", name: "2XL" }] };
+  const historicalCounts = [{ lineItemId: "shirts", expectedQuantity: 1, countedQuantity: 1 }];
+  const order = {
+    id: "order_preview", clientId: "client", supplierId: "shop", riderId: "rider", quantity: 1,
+    pickupChecklist: { status: "passed", counts: structuredClone(historicalCounts) },
+  };
+  const store = {
+    orderLineItems: [
+      previewLine("shirts", "Shirts", { ...baseSelection, mode: "each", quantity: 25 }, 0),
+      previewLine("packs", "Stickers", { ...baseSelection, name: "Stickers", mode: "pack", quantity: 3, packQty: 100 }, 1),
+      previewLine("ask", "Custom", { ...baseSelection, name: "Custom", mode: "ask", quantity: 5 }, 2),
+      previewLine("area", "Tarpaulin", { ...baseSelection, name: "Tarpaulin", mode: "area", quantity: 4, widthMilli: 4000, heightMilli: 6000, unit: "foot" }, 3),
+      previewLine("length", "Banner", { ...baseSelection, name: "Banner", mode: "length", quantity: 3, lengthMilli: 2500, unit: "metre" }, 4),
+      previewLine("table", "Flyers", { ...baseSelection, name: "Flyers", mode: "table", quantity: 10, cellId: "c1", size: "A5", material: "Matte" }, 5),
+      // Non-pack mode must ignore any packQty field.
+      previewLine("nonpack", "Cards", { ...baseSelection, name: "Cards", mode: "each", quantity: 25, packQty: 100 }, 6),
+    ],
+  };
+  const expected = [
+    { lineItemId: "shirts", itemName: "Shirts", expectedQuantity: 25 },
+    { lineItemId: "packs", itemName: "Stickers", expectedQuantity: 300 },
+    { lineItemId: "ask", itemName: "Custom", expectedQuantity: 5 },
+    { lineItemId: "area", itemName: "Tarpaulin", expectedQuantity: 4 },
+    { lineItemId: "length", itemName: "Banner", expectedQuantity: 3 },
+    { lineItemId: "table", itemName: "Flyers", expectedQuantity: 10 },
+    { lineItemId: "nonpack", itemName: "Cards", expectedQuantity: 25 },
+  ];
+  for (const user of [{ id: "rider", role: "rider" }, { id: "shop", role: "supplier" }, { role: "ops_admin" }, { role: "super_admin" }]) {
+    const view = publicOrderFor(order, user, store);
+    assert.deepEqual(view.pickupCountItems, expected, user.role);
+    assert.deepEqual(view.pickupChecklist.counts, historicalCounts);
+  }
+  // Client access is never expanded to pickupCountItems; historical counts are never mutated.
+  assert.equal(publicOrderFor(order, { id: "client", role: "client" }, store).pickupCountItems, undefined);
+  assert.deepEqual(order.pickupChecklist.counts, historicalCounts);
+
+  // Ordinary lines (including untrusted productSelection without preview quoteRequestId, or ordinary quote without productSelection) keep ordinary quantity.
+  const ordinaryOrder = { id: "order_ordinary", supplierId: "shop", riderId: "rider" };
+  const ordinaryStore = {
+    orderLineItems: [
+      { id: "spoof_unit", orderId: ordinaryOrder.id, quantity: 2, pricingUnitSnapshot: "per_unit", itemNameSnapshot: "Flyers", sortOrder: 0,
+        structuredSpecSnapshot: { productSelection: { ...baseSelection, mode: "each", quantity: 99 } } },
+      { id: "spoof_job", orderId: ordinaryOrder.id, quantity: 1, pricingUnitSnapshot: "whole_job", itemNameSnapshot: "Job", sortOrder: 1,
+        structuredSpecSnapshot: { productSelection: { ...baseSelection, mode: "each", quantity: 99 } } },
+      { id: "ordinary_quote", orderId: ordinaryOrder.id, quantity: 7, pricingUnitSnapshot: "whole_job", itemNameSnapshot: "Quote", sortOrder: 2,
+        structuredSpecSnapshot: { quoteRequestId: "qreq_ordinary", size: "A4" } },
+    ],
+  };
+  assert.deepEqual(publicOrderFor(ordinaryOrder, { id: "rider", role: "rider" }, ordinaryStore).pickupCountItems, [
+    { lineItemId: "spoof_unit", itemName: "Flyers", expectedQuantity: 2 },
+    { lineItemId: "spoof_job", itemName: "Job", expectedQuantity: 1 },
+    { lineItemId: "ordinary_quote", itemName: "Quote", expectedQuantity: 7 },
+  ]);
+
+  // Malformed preview snapshots fail closed (pickupCountItems: null), never falling back to whole_job line.quantity = 1.
+  for (const badSelection of [
+    null,
+    { ...baseSelection, mode: "each", quantity: 0 },
+    { ...baseSelection, mode: "each", quantity: -5 },
+    { ...baseSelection, mode: "each", quantity: 2.5 },
+    { ...baseSelection, mode: "pack", quantity: 3, packQty: null },
+    { ...baseSelection, mode: "pack", quantity: 3, packQty: 1 },
+    { ...baseSelection, mode: "pack", quantity: 2, packQty: Number.MAX_SAFE_INTEGER },
+  ]) {
+    const badStore = { orderLineItems: [previewLine("bad", "Shirts", badSelection)] };
+    assert.equal(publicOrderFor(order, { id: "rider", role: "rider" }, badStore).pickupCountItems, null, JSON.stringify(badSelection));
+    assert.deepEqual(cargoSummaryFor(badStore, order), {
+      lines: [{ lineItemId: "bad", description: "Shirts", quantity: null }],
+      totalQuantity: null,
+    }, JSON.stringify(badSelection));
+  }
+
+  // Dispatch cargoSummary uses checkout quantities and structured packageQty (pack count for pack/per_package, not expanded).
+  assert.deepEqual(cargoSummaryFor(store, order), {
+    lines: [
+      { lineItemId: "shirts", description: "Shirts", quantity: 25 },
+      { lineItemId: "packs", description: "Stickers (packs of 100)", quantity: 3, packageQty: 100 },
+      { lineItemId: "ask", description: "Custom", quantity: 5 },
+      { lineItemId: "area", description: "Tarpaulin", quantity: 4 },
+      { lineItemId: "length", description: "Banner", quantity: 3 },
+      { lineItemId: "table", description: "Flyers", quantity: 10 },
+      { lineItemId: "nonpack", description: "Cards", quantity: 25 },
+    ],
+    totalQuantity: 75,
+  });
+  const regularPackOrder = { id: "order_reg_pack", supplierId: "shop", riderId: "rider" };
+  const regularPackStore = {
+    orderLineItems: [
+      { id: "reg_packs", orderId: regularPackOrder.id, quantity: 10, pricingUnitSnapshot: "per_package", packageQtySnapshot: 100, itemNameSnapshot: "Flyers", sortOrder: 0 },
+    ],
+  };
+  assert.deepEqual(cargoSummaryFor(regularPackStore, regularPackOrder), {
+    lines: [{ lineItemId: "reg_packs", description: "Flyers", quantity: 10, packageQty: 100 }],
+    totalQuantity: 10,
+  });
+  assert.deepEqual(publicOrderFor(regularPackOrder, { id: "rider", role: "rider" }, regularPackStore).pickupCountItems, [
+    { lineItemId: "reg_packs", itemName: "Flyers", expectedQuantity: 1000 },
+  ]);
+  for (const badPackQty of [null, 0, Number.MAX_SAFE_INTEGER]) {
+    const badRegPack = {
+      orderLineItems: [{ ...regularPackStore.orderLineItems[0], packageQtySnapshot: badPackQty }],
+    };
+    assert.deepEqual(cargoSummaryFor(badRegPack, regularPackOrder), {
+      lines: [{ lineItemId: "reg_packs", description: "Flyers", quantity: null }],
+      totalQuantity: null,
+    });
+  }
+  assert.deepEqual(cargoSummaryFor(ordinaryStore, ordinaryOrder), {
+    lines: [
+      { lineItemId: "spoof_unit", description: "Flyers", quantity: 2 },
+      { lineItemId: "spoof_job", description: "Job", quantity: 1 },
+      { lineItemId: "ordinary_quote", description: "Quote", quantity: 7 },
+    ],
+    totalQuantity: 10,
+  });
+  assert.deepEqual(cargoSummaryFor({}, { id: "legacy", quantity: 5, title: "Banner" }), {
+    lines: [{ lineItemId: "legacy", description: "Banner", quantity: 5 }],
+    totalQuantity: 5,
+  });
 });
 
 test("handoff digest binds the recorded counts as well as checks and preserves legacy hashes", () => {

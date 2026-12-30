@@ -277,3 +277,16 @@ store compatibility adapter; client and Operations reads use targeted reads
 The client app (brief form, options screen), the Operations dashboard (queue, reply entry,
 publish) and any supplier-side quoting UI. Shops do not see quote requests; Operations
 enters their replies.
+
+## Design preview products
+
+[Tester products](PREVIEW_PRODUCTS_API.md) can originate a brief for the chosen shop and service in a reviewed category. An instant price uses the private whole-job line and expiry rules without a manual reply. Ordinary brief creation still allows only the two existing types.
+
+For Ask products, the current review-data marks of the client, selected shop
+and viewer must match. The client and viewer must be active testers. The shop
+must be active with an active owner membership held by an active tester in
+that audience. This follows ownership transfers even when the supplier ID
+stays the same. The desk applies this rule before the 200-row limit.
+Hidden briefs return 404 on detail and all actions, including cancellation.
+Accepting any quote resolves its private listing in the client's current catalogue audience. Placed orders and invoices
+continue to use their stored terms and existing party permissions.

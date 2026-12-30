@@ -57,6 +57,7 @@ import { deliveryChatProjection } from "./delivery-chat.js";
 import { organizationFeeMoney, validateOrganizationFee } from "./organization-money.js";
 import { publicReschedule, rescheduleHold } from './order-reschedule-policy.js';
 import { supplierArtworkReleased, fileCheckProjection } from "./artwork-gates.js";
+import { publicProductSelection, maskPreviewText } from "./preview-product-selection.js";
 import { hubPickupSettings, validateHubPickup } from "./hub-pickup.js";
 import { publicOrderCoverSpine } from "./hardbound-cover.js";
 import { defaultArtworkGuidance, publicArtworkGuidance } from "./artwork-guidance.js";
@@ -120,8 +121,16 @@ export function checklistDigest(orderId, checks, counts) {
     .digest("hex");
 }
 
+function previewLineRecord(line) {
+  const spec = line?.structuredSpecSnapshot;
+  const isPreview = line?.pricingUnitSnapshot === "whole_job"
+    && typeof spec?.quoteRequestId === "string" && spec.quoteRequestId.startsWith("qreq_")
+    && Object.hasOwn(spec, "productSelection");
+  return isPreview ? { isPreview: true, selection: publicProductSelection(spec.productSelection) } : { isPreview: false, selection: null };
+}
+
 /** Counter pieces use committed quantities, never today's listing or rider input.
- * Pages/area/length describe one copy; only packages multiply piece quantity.
+ * Pages/area/length describe one copy; only packages (and preview pack mode) multiply piece quantity.
  * Null means the old snapshot cannot establish a safe expected count.
  */
 export function pickupCountItemsFor(store, order) {
@@ -129,12 +138,66 @@ export function pickupCountItemsFor(store, order) {
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)));
   const effective = expressProductionLines(order, lines);
   const items = effective.length ? effective.map((line) => {
-    const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
-    const expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
-      && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
+    const { isPreview, selection } = previewLineRecord(line);
+    let expectedQuantity;
+    if (isPreview) {
+      const quantity = selection?.quantity;
+      const multiplier = selection?.mode === "pack" ? selection.packQty : 1;
+      expectedQuantity = selection && Number.isSafeInteger(quantity) && Number.isSafeInteger(multiplier)
+        && quantity > 0 && multiplier > 0 ? quantity * multiplier : null;
+    } else {
+      const multiplier = line.pricingUnitSnapshot === "per_package" ? line.packageQtySnapshot : 1;
+      expectedQuantity = Number.isSafeInteger(line.quantity) && Number.isSafeInteger(multiplier)
+        && line.quantity > 0 && multiplier > 0 ? line.quantity * multiplier : null;
+    }
     return { lineItemId: line.id, itemName: line.itemNameSnapshot || "", expectedQuantity };
   }) : [{ lineItemId: null, itemName: order.title || "", expectedQuantity: order.quantity }];
   return items.every((item) => Number.isSafeInteger(item.expectedQuantity) && item.expectedQuantity > 0) ? items : null;
+}
+
+/** Rider dispatch cargo summary using committed line descriptions and checkout quantities.
+ * Preview product lines use validated productSelection.quantity (pack count in pack mode, not expanded)
+ * and include structured packageQty for valid preview pack and regular per_package lines;
+ * malformed or overflowed pack/preview lines return quantity: null and totalQuantity: null instead of guessing.
+ */
+export function cargoSummaryFor(store, order) {
+  const lines = (store?.orderLineItems || []).filter((line) => line.orderId === order.id)
+    .map((line) => {
+      const { isPreview, selection } = previewLineRecord(line);
+      if (isPreview) {
+        const packValid = selection?.mode !== "pack"
+          || (Number.isSafeInteger(selection.packQty) && selection.packQty >= 2
+            && Number.isSafeInteger(selection.quantity * selection.packQty));
+        const quantity = selection && packValid ? selection.quantity : null;
+        const name = line.itemNameSnapshot || selection?.name || "";
+        const isPack = selection?.mode === "pack" && packValid;
+        const description = isPack ? `${name} (packs of ${selection.packQty})`.trim() : name;
+        return {
+          lineItemId: line.id, description, quantity,
+          ...(isPack ? { packageQty: selection.packQty } : {}),
+        };
+      }
+      if (line.pricingUnitSnapshot === "per_package") {
+        const packValid = Number.isSafeInteger(line.packageQtySnapshot) && line.packageQtySnapshot > 0
+          && Number.isSafeInteger(line.quantity) && line.quantity > 0
+          && Number.isSafeInteger(line.quantity * line.packageQtySnapshot);
+        return {
+          lineItemId: line.id, description: line.itemNameSnapshot,
+          quantity: packValid ? line.quantity : null,
+          ...(packValid ? { packageQty: line.packageQtySnapshot } : {}),
+        };
+      }
+      return { lineItemId: line.id, description: line.itemNameSnapshot, quantity: line.quantity };
+    });
+  if (!lines.length && order.quantity) {
+    lines.push({ lineItemId: order.id, description: order.title || null, quantity: order.quantity });
+  }
+  const validTotals = lines.every((line) => Number.isSafeInteger(line.quantity) && line.quantity > 0);
+  const totalQuantity = validTotals ? lines.reduce((sum, line) => sum + line.quantity, 0) : null;
+  return {
+    lines,
+    totalQuantity: totalQuantity != null && Number.isSafeInteger(totalQuantity) ? totalQuantity : null,
+  };
 }
 
 /**
@@ -1234,13 +1297,52 @@ function emptySpec(value) {
   return value == null || value === "";
 }
 
+const PRODUCT_MEASUREMENT_UNITS = { foot: "ft", metre: "m" };
+
+function lineProductSelection(line) {
+  const spec = line?.structuredSpecSnapshot;
+  if (line?.pricingUnitSnapshot !== "whole_job"
+    || typeof spec?.quoteRequestId !== "string" || !spec.quoteRequestId.startsWith("qreq_")) return null;
+  return publicProductSelection(spec.productSelection);
+}
+
+function lineAgreedTerms(spec, { maskContacts = false } = {}) {
+  const terms = {};
+  for (const key of ["use", "placement", "recommendedOptions"]) {
+    if (typeof spec?.[key] === "string" && spec[key].trim()) {
+      terms[key] = maskPreviewText(spec[key].trim(), maskContacts);
+    }
+  }
+  return Object.keys(terms).length ? terms : null;
+}
+
+export function jobDetailLinesFor(store, order) {
+  return (store?.orderLineItems || [])
+    .filter((line) => line.orderId === order.id)
+    .map((line) => {
+      const spec = line.structuredSpecSnapshot || {};
+      const productSelection = lineProductSelection(line);
+      const lineOptions = (store.orderLineItemOptions || [])
+        .filter((option) => option.orderLineItemId === line.id)
+        .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot }));
+      return {
+        structuredSpec: {
+          ...spec,
+          ...(productSelection?.material && typeof spec.material !== "string" ? { material: productSelection.material } : {}),
+        },
+        options: lineOptions.length ? lineOptions
+          : (productSelection?.choices || []).map((choice) => ({ groupName: choice.group, label: choice.name })),
+      };
+    });
+}
+
 /**
  * Checkout writes quantity, size, material, finish and artwork onto
  * `orderLineItems`, not the order row. The client specification card still
  * reads the older order-level fields. Fill those from the line snapshot when
  * they are missing so a placed job does not render "undefined items".
  */
-function fillOrderSpecFromLineItems(store, order) {
+function fillOrderSpecFromLineItems(store, order, user = null) {
   const lines = (store?.orderLineItems || [])
     .filter((line) => line.orderId === order.id)
     .sort((left, right) => (left.sortOrder ?? 0) - (right.sortOrder ?? 0) || String(left.id).localeCompare(String(right.id)));
@@ -1250,6 +1352,8 @@ function fillOrderSpecFromLineItems(store, order) {
   const spec = first.structuredSpecSnapshot && typeof first.structuredSpecSnapshot === "object"
     ? first.structuredSpecSnapshot
     : {};
+  const productSelection = lineProductSelection(first);
+  const maskPreview = Boolean(productSelection && ["supplier", "rider"].includes(user?.role));
   const artworkIds = [...new Set(lines.flatMap(artworkFileIdsFor))];
   const mockupIds = lines.map((line) => line.mockupFileId).filter(Boolean);
   const lastArtworkId = artworkIds[artworkIds.length - 1] || null;
@@ -1262,8 +1366,8 @@ function fillOrderSpecFromLineItems(store, order) {
     order.quantity = lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
   }
   if (emptySpec(order.unit)) order.unit = catalogUnitFromLine(first);
-  if (emptySpec(order.size)) order.size = spec.size || "";
-  if (emptySpec(order.material)) order.material = spec.material || "";
+  if (emptySpec(order.size)) order.size = maskPreviewText(spec.size, maskPreview) || productSelection?.size || "";
+  if (emptySpec(order.material)) order.material = spec.material || productSelection?.material || "";
   if (order.finish == null || order.finish === "") order.finish = spec.finish || null;
   if (emptySpec(order.address)) {
     order.address = order.dropoff?.label || first.dropoff?.label || "";
@@ -1294,6 +1398,9 @@ function productionItemsFor(store, order, user) {
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)))
     .map((line) => {
       const spec = line.structuredSpecSnapshot || {};
+      const productSelection = lineProductSelection(line);
+      const maskPreview = Boolean(productSelection && ["supplier", "rider"].includes(user?.role));
+      const agreedTerms = productSelection ? lineAgreedTerms(spec, { maskContacts: maskPreview }) : null;
       const measurement = line.measurement ? {
         ...(line.measurement.pages == null ? {} : { pages: line.measurement.pages }),
         ...(line.measurement.width == null ? {} : { widthMilli: line.measurement.width }),
@@ -1301,12 +1408,20 @@ function productionItemsFor(store, order, user) {
         ...(line.measurement.length == null ? {} : { lengthMilli: line.measurement.length }),
         // Old snapshots did not keep the unit. Never substitute today's listing unit.
         unit: ["mm", "cm", "m", "in", "ft"].includes(spec.measureUnit) ? spec.measureUnit : null,
+      } : productSelection && (productSelection.widthMilli != null || productSelection.heightMilli != null || productSelection.lengthMilli != null) ? {
+        ...(productSelection.widthMilli == null ? {} : { widthMilli: productSelection.widthMilli }),
+        ...(productSelection.heightMilli == null ? {} : { heightMilli: productSelection.heightMilli }),
+        ...(productSelection.lengthMilli == null ? {} : { lengthMilli: productSelection.lengthMilli }),
+        unit: PRODUCT_MEASUREMENT_UNITS[productSelection.unit] ?? null,
       } : null;
       const production = ["client", "supplier", "ops_admin", "super_admin"].includes(user?.role);
       // Early preview orders stored placement only on the ticket. Project
       // those frozen instructions without rewriting finalized lines.
       const scanPlan = order.scanCopy?.paperPreview && order.scanCopy.planType ? order.scanCopy : null;
       const layout = scanPlan ? (production ? scanPlan.layout : null) : line.printLayout?.code;
+      const lineOptions = line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
+        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+        .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot }));
       return {
         id: line.id, itemName: line.itemNameSnapshot || "", quantity: line.quantity,
         ...(order.groupOrder&&['supplier','ops_admin','super_admin'].includes(user?.role)?{groupMember:{id:line.expressPrint?.groupMemberId,name:line.expressPrint?.groupMemberName}}:{}),
@@ -1317,7 +1432,7 @@ function productionItemsFor(store, order, user) {
         } : {}),
         turnaroundDays: line.turnaroundDaysSnapshot ?? null,
         turnaroundMinutes: line.turnaroundMinutesSnapshot ?? (line.turnaroundHoursSnapshot == null ? null : line.turnaroundHoursSnapshot * 60),
-        pricingUnit: line.pricingUnitSnapshot || null, packageQty: line.packageQtySnapshot ?? null,
+        pricingUnit: line.pricingUnitSnapshot || null, packageQty: line.packageQtySnapshot ?? productSelection?.packQty ?? null,
         measurement,
         documentPages: structuredClone(line.documentPages ?? null),
         quantityMode: line.quantityMode ?? null,
@@ -1325,6 +1440,8 @@ function productionItemsFor(store, order, user) {
         colourPricing: publicColourQuote(line.colourPricing,user?.role,line.colourPricing ? orderColourClientAmount(store,order,line) : null),
         ...(production ? {
           specialInstructions: line.specialInstructions || '',
+          ...(productSelection ? { productSelection } : {}),
+          ...(agreedTerms ? { agreedTerms } : {}),
           ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
           ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
             sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
@@ -1338,17 +1455,18 @@ function productionItemsFor(store, order, user) {
           ...Object.fromEntries(
             ["size", "material", "finish", "colorMode", "colourMode", "sides", "bleed", "layout", "binding", "instructions", "notes", "specialInstructions"]
               .filter((key) => !(scanPlan && key === "layout") && ["string", "number", "boolean"].includes(typeof spec[key]))
-              .map((key) => [key, spec[key]]),
+              .map((key) => [key, key === "size" ? maskPreviewText(spec[key], maskPreview) : spec[key]]),
           ),
+          ...(productSelection?.size && typeof spec.size !== "string" ? { size: productSelection.size } : {}),
+          ...(productSelection?.material && typeof spec.material !== "string" ? { material: productSelection.material } : {}),
           ...(scanPlan && production ? { trueScale: scanPlan.trueScale, ...(layout ? { layout } : {}) } : {}),
         },
         ...(["ops_admin", "super_admin"].includes(user?.role) ? {
           effectiveUnitPriceMinor: line.effectiveUnitPriceMinor ?? null,
           lineSubtotalMinor: line.lineSubtotalMinor ?? null,
         } : {}),
-        options: line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
-          .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-          .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot })),
+        options: lineOptions.length ? lineOptions
+          : (productSelection?.choices || []).map((choice) => ({ groupName: choice.group, label: choice.name })),
         artworkFileId: line.artworkFileId || null, mockupFileId: line.mockupFileId || null,
         artworkLinks: structuredClone(line.artworkLinks || []),
         artworkAttachments: artworkAttachmentsFor(line),
@@ -1509,7 +1627,7 @@ export function publicOrderFor(order, user, store = null) {
     publicRecord.clientItemSubtotalMinor = order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor);
     for (const field of ["supplierId", "subtotalMinor", "serviceFeeMinor", "serviceFeeRateBps", "grossServiceFeeMinor", "organizationDiscountRateBps"]) delete publicRecord[field];
   }
-  if (store) fillOrderSpecFromLineItems(store, publicRecord);
+  if (store) fillOrderSpecFromLineItems(store, publicRecord, user);
   const hideProductionFiles = user?.role === 'supplier' && (!supplierArtworkReleased(order) || replacementAwaitingPayment(order));
   publicRecord.productionItems = hideProductionFiles ? [] : productionItemsFor(store, order, user);
   if (["ops_admin", "super_admin", "client"].includes(user?.role) && order.fileCheck) {

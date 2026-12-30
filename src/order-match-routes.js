@@ -109,8 +109,8 @@ import {
   notifyOpsPaymentSubmitted,
 } from "./client-order-notifications.js";
 import { queueOrderInvalidate } from "./notifications.js";
-import { grantQuoteListings, isQuoteListing } from "./quote-listings.js";
-import { assertQuoteCheckout, markQuoteOrdered } from "./quote-requests.js";
+import { grantQuoteListings, isQuoteListing, isProductCart } from "./quote-listings.js";
+import { assertProductAvailable, assertQuoteCheckout, markQuoteOrdered } from "./quote-requests.js";
 import { notifyAdmins } from "./domain-events.js";
 import {
   assertHeldPriceUsable, heldBatchPrice, heldPricingSnapshot, ownSampleBatch, publicSampleOffer,
@@ -750,6 +750,14 @@ export function quoteRequestFulfillment(store, user, body) {
   return { fulfillmentMode, dropoff };
 }
 
+/** Strip server-owned preview selection snapshots from caller-supplied structuredSpec. */
+function sanitizeCallerStructuredSpec(spec) {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return {};
+  const cleaned = structuredClone(spec);
+  delete cleaned.productSelection;
+  return cleaned;
+}
+
 /**
  * Accepting a quote option: a fresh draft cart holding the option's private
  * whole-job listing, locked to the request's fulfillment like a matched cart.
@@ -948,7 +956,7 @@ export function clientCartQuote(store, cart, lines, at) {
     voucherGroups: voucherPlan?.groups.map((group, index) => {
       const { voucherSupplierMinor: _supplierFunding, clientSupplierSubtotalMinor: _supplierCash, ...visible } = group;
       return { groupId: grouped[index].lines[0].id,
-      ...(groupLevelFee(voucherPlan.money[index].serviceFeeSchedule) ? {
+      ...((isProductCart(cart.id) || groupLevelFee(voucherPlan.money[index].serviceFeeSchedule)) ? {
         organizationDiscountMinor: group.organizationDiscountMinor, voucherDiscountMinor: group.voucherDiscountMinor,
         ...(group.memberPerkMinor ? { memberPerkMinor: group.memberPerkMinor } : {}), totalMinor: group.totalMinor,
       } : visible) }; }) || [],
@@ -1107,6 +1115,17 @@ function cartInternal(store, cart, at, { compactListings = false } = {}) {
     if (line.colourPricing.pricedByColour) {
       delete line.lineSubtotalMinor;
       line.clientLineSubtotalMinor = colourAmounts.get(line.id) ?? null;
+    }
+  }
+  if (isProductCart(cart.id)) {
+    for (const line of publicLines) {
+      delete line.lineSubtotalMinor;
+      if (line.listing) {
+        delete line.listing.basePriceMinor;
+        delete line.listing.fromPriceMinor;
+        delete line.listing.effectivePriceMinor;
+        delete line.listing.rush; // Service defaults cannot change this locked price.
+      }
     }
   }
   if (groups.length > 1) {
@@ -1480,7 +1499,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
         quantityMode: line.quantityMode,
         artworkFileId: line.artworkFileId, artworkAttachments: line.artworkAttachments,
         documentPages: line.documentPages, printLayout: line.printLayout,
-        structuredSpec: line.structuredSpec || {},
+        structuredSpec: isProductCart(cart.id) ? (line.structuredSpec || {}) : sanitizeCallerStructuredSpec(line.structuredSpec),
         pricedLine: sampleFirstPricedLine(store, item, line),
         createdAt: at,
         sortOrder: line.sortOrder,
@@ -1742,7 +1761,9 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     orderId,
     issuedAt: at,
     currency: "PHP",
+    ...(isProductCart(cart.id) ? {previewProduct: true} : {}),
     lines: snapshots.map(({ cartLine, lineItem }) => ({
+      ...(isProductCart(cart.id) ? {productSelection: structuredClone(cartLine.structuredSpec.productSelection)} : {}),
       id: lineItem.id,
       jobId: lineItem.jobId,
       itemName: lineItem.itemNameSnapshot,
@@ -2332,6 +2353,17 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     return { status: 200, body, mutated: true };
   }
   const expressCartPath = /^\/me\/carts\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+  if (expressCartPath && isProductCart(decodeURIComponent(expressCartPath[1]))) {
+    const cart = ownCart(store, user, decodeURIComponent(expressCartPath[1]));
+    if (expressCartPath[2] === 'checkout' && req.method === 'POST' && cart.state === 'draft') {
+      const request = store.quoteRequests?.find(row => row.cartId === cart.id && row.clientId === user.id);
+      if (!request?.product) fail(409, 'product_stale', 'Choose the current product before ordering.');
+      await assertProductAvailable(database, request.product, user);
+    }
+    if ((req.method === 'POST' && expressCartPath[2] === 'lines') || (req.method === 'DELETE' && expressCartPath[2]?.startsWith('lines/'))) {
+      fail(409, 'quote_line_locked', 'This product has its own cart.');
+    }
+  }
   if (expressCartPath && req.method !== 'GET') {
     const cart = (store.carts || []).find(row => row.id === decodeURIComponent(expressCartPath[1]) && row.clientId === user.id);
     if (cart?.orderType === 'express' && !['checkout', 'voucher', 'quote'].includes(expressCartPath[2])) {
@@ -2617,6 +2649,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     const cartLines = cartId
       ? (store.cartLines || []).filter((row) => row.cartId === cartId)
       : [];
+    if (isProductCart(cartId)) fail(409, 'quote_line_locked', 'This product has its own cart.');
     const matchCart = cartId ? ownCart(store, user, cartId, { draft: true }) : null;
     const at = now();
     let requestFulfillment = matchCart?.requestFulfillment ?? null;
@@ -2998,7 +3031,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       fail(409, "select_token_delivery_mismatch", "Match again to change whether this is delivered separately.");
     }
     const measurement = measurementFor(item, body);
-    const structuredSpec = body.structuredSpec == null ? {} : structuredClone(record(body.structuredSpec, "structuredSpec"));
+    const structuredSpec = body.structuredSpec == null ? {} : sanitizeCallerStructuredSpec(record(body.structuredSpec, "structuredSpec"));
     assertPrinterCap(store, item, { measurement, structuredSpec, optionIds: body.optionIds, printLayout: body.printLayout });
     const line = {
       id: id("cline"), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
@@ -3070,8 +3103,10 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     let body = record(await readBody(req));
     // The accepted quote fixed what is made and for how much, including the brief
     // carried in structuredSpec; artwork, notes and the drop-off stay editable.
-    if (isQuoteListing((store.catalogItems || []).find(row => row.id === line.catalogItemId))
-        && ["quantity", "optionIds", "measurement", "deadline", "speedTierId", "printLayout", "coverSpine", "quantityMode",
+    const quotedItem = (store.catalogItems || []).find(row => row.id === line.catalogItemId);
+    const allowCover = isProductCart(cart.id) && coverSpineApplies(quotedItem);
+    if (isQuoteListing(quotedItem)
+        && ["quantity", "optionIds", "measurement", "deadline", "speedTierId", "printLayout", ...(allowCover ? [] : ["coverSpine"]), "quantityMode",
           "structuredSpec", "colorTargets"].some(field => Object.hasOwn(body, field))) {
       fail(409, "quote_line_locked", "The accepted quote fixes this product. Cancel it and request a new quote to change it.");
     }
@@ -3120,7 +3155,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       const measured = measurementFor(item, body, { required: false });
       if (measured !== undefined) line.measurement = measured;
     }
-    if (Object.hasOwn(body, "structuredSpec")) line.structuredSpec = structuredClone(record(body.structuredSpec, "structuredSpec"));
+    if (Object.hasOwn(body, "structuredSpec")) line.structuredSpec = sanitizeCallerStructuredSpec(record(body.structuredSpec, "structuredSpec"));
     if (Object.hasOwn(body, "dropoff")) line.dropoff = point(body.dropoff, "dropoff", { required: false });
     const patchedItem = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
     if (Object.hasOwn(body, "specialInstructions")) line.specialInstructions = specialInstructions(body.specialInstructions);

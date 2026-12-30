@@ -28,6 +28,10 @@ show Update now and Check again before leaving the update page. A build with
 no identifiable number (including Expo Go) keeps working. Normal optional
 updates and the rider's existing custody checks are independent.
 
+## Products
+
+See [preview products](PREVIEW_PRODUCTS_API.md) for shop drafts, review, signed photos, configured quotes and private carts.
+
 ## Controlling access
 
 A Super Admin can send the complete `designPreview` object in PATCH /settings

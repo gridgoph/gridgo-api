@@ -1,4 +1,7 @@
 import { PAYOUT_QR_CONTENT_TYPES, PAYOUT_QR_MAX_BYTES } from './payout-qr.js';
+import { designPreview, previewShopEligible } from './design-preview.js';
+import { visibleQuoteIds } from './quote-request-store.js';
+import { sameReviewData } from './review-data.js';
 import { logoFor } from './member-perks.js';
 import { RIDER_PAYOUT_QR_PURPOSE, starterWorkActive } from './rider-starter.js';
 import { supplierCanWork } from "./supplier-verification.js";
@@ -810,7 +813,7 @@ export function publicFile(file, user = null, settings = null) {
       ? { savedAt: file.savedAt ?? null } : {}),
     deleteRequestedAt: file.deleteRequestedAt,
     deletedAt: file.deletedAt,
-    references: (file.references || []).map((reference) =>
+    references: (file.references || []).filter(ref => ref.type !== "preview_product").map((reference) =>
       ["client", "rider"].includes(user?.role)
         ? { type: reference.type, id: reference.id }
         : { ...reference }),
@@ -1460,6 +1463,40 @@ function canReadReference(user, store, reference, file) {
     (user.role === "rider" && order.riderId === user.id) ||
     relatedJob
   );
+}
+
+// A known file ID must not bypass a private product or Ask queue. Ordinary
+// listing photos and order artwork retain their independent access paths.
+export async function authorizeDirectFileRead(database, user, store, file) {
+  authorizeFileRead(user, store, file);
+  const refs = file.references || [];
+  const staff = ['ops_admin', 'super_admin'].includes(user.role);
+  if (refs.some(ref => ref.type === 'preview_product')) {
+    const shop = store.users.find(row => row.id === file.ownerId);
+    if (!shop || !sameReviewData(shop, user)) forbidden();
+    if (!refs.some(ref => ref.type === 'supplier_catalog_item')) {
+      const own = user.role === 'supplier' && file.ownerId === user.id && !isShopStaff(user);
+      if (!own && !staff) forbidden();
+      const actor = {id: actorUserId(user), actorPinStaffId: user.actorPinStaffId};
+      if (!await designPreview(database, actor, user.role)
+          || !await previewShopEligible(database, file.ownerId, user)) forbidden();
+    }
+  }
+  const visible = await fileWithVisibleQuoteReferences(database, user, file);
+  if (staff && file.ownerId !== user.id && refs.some(ref => ref.type === 'quote_request')
+      && !visible.references.some(ref => ref.type === 'quote_request' || ref.type === 'order')) forbidden();
+  return visible;
+}
+
+// Reads and mutations authorize the file separately. Filter only the response
+// copy, so saving an upload never drops the references used for retention.
+export async function fileWithVisibleQuoteReferences(database, user, file) {
+  const refs = file.references || [];
+  const quotes = refs.filter(ref => ref.type === 'quote_request');
+  if (!quotes.length) return file;
+  const viewer = file.ownerId === user.id || ['ops_admin', 'super_admin'].includes(user.role);
+  const allowed = viewer ? await visibleQuoteIds(database, user, quotes.map(ref => ref.id)) : new Set();
+  return {...file, references: refs.filter(ref => ref.type !== 'quote_request' || allowed.has(ref.id))};
 }
 
 export function authorizeFileRead(user, store, file) {

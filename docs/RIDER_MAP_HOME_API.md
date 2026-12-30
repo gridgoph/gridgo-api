@@ -133,8 +133,16 @@ distance. Missing distance and travel duration are `null`: no routing/traffic
 provider exists in this API. The app may obtain a navigation ETA from its map
 provider, but must label it as that provider's estimate, never production hours.
 Cargo uses existing immutable line descriptions and checkout quantities, with a
-legacy aggregate fallback. Use `pickupCountItems` for governed physical counter
-counts; package quantities can differ from checkout units. Pickup/dropoff and the existing role-safe `productionItems` remain
+legacy aggregate fallback. Preview product lines use the validated
+`productSelection.quantity` (pack count in `pack` mode, not expanded, with
+`(packs of N)` appended to the line description). Valid preview `pack` lines
+and regular `per_package` lines also include optional `packageQty` (pieces per
+pack) on `cargoSummary.lines[]` so unassigned `ready_for_dispatch` offers
+(where `productionItems` is `[]`) carry structured pack sizes without parsing
+`description`. Malformed or overflowed pack/preview counts omit `packageQty`
+and return `quantity: null` / `totalQuantity: null` instead of falling back to
+`whole_job` `1`. Use `pickupCountItems` for governed physical
+counter counts; package quantities can differ from checkout units. Pickup/dropoff and the existing role-safe `productionItems` remain
 available. Client billing and supplier payout figures stay private.
 
 **Display `riderPayoutMinor` as the rider's own fee.** Do not multiply the gross

@@ -156,6 +156,7 @@ export function assertEarlyFileDeletion(store, file, user, reason, at = new Date
   } else if (file.ownerId !== user.id || !ARTWORK.has(file.purpose)) fail(403, 'forbidden');
   if (['organization_logo', 'shop_photo'].includes(file.purpose) && file.references?.length) fail(409, 'file_in_use');
   if ((file.references || []).some(ref => ref.type === 'home_promotion')) fail(409, 'file_in_use');
+  if ((file.references || []).some(ref => ref.type === 'preview_product')) fail(409, 'file_in_use');
   if ((file.references || []).some(ref => ref.type === 'rider_payout')) fail(409, 'file_in_use');
   if (isSavedArtwork(file) && user.role !== 'client') fail(409, 'file_retention_hold');
   const links = fileRelationships(store, file, at);

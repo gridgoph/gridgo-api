@@ -55,7 +55,7 @@ import { refundTableDefinitions, writeRefundRows, readRefundRows } from "./refun
 import { availableDispatch, dispatchWorkHeld, riderOfferVisible } from './dispatch-policy.js';
 import { deliverySplit, isContainedPickup } from "./operational-model.js";
 import { listingPrintLayouts } from "./print-layout.js";
-import { quoteRequestTables, emptyQuoteRequestStore, quoteRequestRows, loadQuoteRequestRows } from './quote-request-store.js';
+import { quoteRequestTables, emptyQuoteRequestStore, quoteRequestRows, loadQuoteRequestRows, productQuoteAudienceSql } from './quote-request-store.js';
 import { readOnlyStores, isReadOnlyStore } from './read-only-stores.js';
 
 const BASELINE = Symbol("postgresStoreBaseline");
@@ -2753,7 +2753,12 @@ async function readQuoteGraph(graph, ids, pathname, status) {
       : ['published', 'accepted'].includes(status) ? `status = $2 AND valid_until > $1`
       : status ? 'status = $2 AND $1::timestamptz IS NOT NULL' : '$1::timestamptz IS NOT NULL';
     const values = ['published', 'accepted'].includes(status) || (status && !['open', 'expired'].includes(status)) ? [at, status] : [at];
-    await read('quote_requests', `WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT 200`, values);
+    // Filter before LIMIT so private product carts never displace ordinary briefs.
+    const audience = `(NOT (data ? 'product') OR (data #>> '{product,selection,mode}'='ask'
+      AND ${productQuoteAudienceSql('$' + (values.length + 2))}
+      AND EXISTS (SELECT 1 FROM design_preview_accounts a JOIN platform_settings s ON s.singleton
+        WHERE a.user_id=ANY($${values.length + 1}::text[]) AND a.enabled AND s.settings->'designPreview'->'enabled'='true'::jsonb)))`;
+    await read('quote_requests', `WHERE (${where}) AND ${audience} ORDER BY created_at DESC, id DESC LIMIT 200`, [...values, ids, loaded.users[0]?.review_data === true]);
   }
   if (scope === 'ops') {
     const requestIds = loaded.quote_requests.map(row => row.id);
