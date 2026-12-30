@@ -32,14 +32,18 @@ price discussion, only `priceDiscussion.status = discussing` before its own
 `deadlineAt` hides setup. A sent price or the exact deadline ends that wait.
 Snoozing never marks a step done.
 
-- hours requires a saved weekly schedule from /me/shop-hours.
+- hours requires a saved weekly schedule from signup or /me/shop-hours.
+  A temporary closure, reopening or same-day extension alone cannot set the
+  week. Migration 1798570400003 distinguishes a default week saved during
+  these changes from an explicit selection, even when the hours are the same.
+  Previously saved weeks still count as their origin is unknown.
 - prices checks for shop-set paper rates in the catalogue, including legacy
   document options, plans and enabled scan fees (including a saved zero).
   Generated signup defaults alone do not count, even if platform rates later
   change. A saved base or option price change and separately priced listings
   on that service count, including edits awaiting review. Changing a base price
   to the other signup rate counts even after removing or renaming a colour
-  option. Label edits and resaving an unchanged default alone do not count.
+  option. A changed paper option price still counts after renaming. Label edits and resaving an unchanged default alone do not count.
   Migration 1798570400002 records whether the shop set the listing's base
   price. Existing rows retain their prices and setup can also compare a pending
   edit with its approved snapshot. On approval the server remembers the

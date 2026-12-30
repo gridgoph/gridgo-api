@@ -148,6 +148,22 @@ for (const label of ['Colour', 'Custom ink']) test('renaming B&W to ' + label + 
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
+for (const patch of [{ priceModifierMinor: 125 }, { priceMultiplierBps: 12500 }]) {
+  test('a shop price survives renaming its colour option with ' + Object.keys(patch)[0], async () => {
+    const { store, item, save } = legacySignup();
+    const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+    const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+    const update = body => save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+      { expectedVersion: group.version, ...body });
+    assert.equal((await update(patch)).status, 200);
+    assert.equal(hasOwnPaperPrices(store), true);
+    assert.equal((await update({ label: 'Custom ink' })).status, 200);
+    assert.equal(hasOwnPaperPrices(store), true);
+    assert.equal((await update({ priceModifierMinor: 0, priceMultiplierBps: 10000 })).status, 200);
+    assert.equal(hasOwnPaperPrices(store), false);
+  });
+}
+
 test('a separate listing saved at signup time still counts at the default rate', async () => {
   const { store, item, save } = legacySignup(['bw', 'colour'], AT);
   const response = await save('POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,

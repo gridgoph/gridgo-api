@@ -68,6 +68,23 @@ test('setup reflects saved facts, skips steps and never leaks payment or job dat
   assert.equal(busy.show, false);
 });
 
+test('temporary closures do not confirm a default week, even after reopening', { skip }, async t => {
+  const { api } = await setup(t);
+  const read = async () => (await api('supplier', 'GET', '/me/shop-hours')).body.hours;
+  const update = async body => {
+    const { version } = await read();
+    check(await api('supplier', 'PATCH', '/me/shop-hours', { expectedVersion: version, ...body }));
+    return check(await api('supplier', 'GET', path)).current;
+  };
+  const { schedule } = await read();
+  assert.equal(await update({ temporarilyClosed: true }), 'hours');
+  assert.equal((await read()).temporarilyClosed, true);
+  assert.equal(await update({ temporarilyClosed: false }), 'hours');
+  assert.deepEqual((await read()).schedule, schedule);
+  assert.equal(await update({ schedule }), 'photo');
+  assert.equal(await update({ temporarilyClosed: true }), 'photo');
+});
+
 test('setup reads owner rates on the original and additional legacy service listings', { skip }, async t => {
   const { api, item, db } = await setup(t, { legacy: true });
   const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;

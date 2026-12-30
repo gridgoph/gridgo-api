@@ -100,7 +100,7 @@ const TABLES = [
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
-  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
+  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "week_from_default", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
   { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
@@ -404,7 +404,7 @@ function rowsFromStore(store) {
   }
   for (const profile of (store.supplierProfiles || [])) {
     const visibility = shopMapVisibility(profile);
-    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
+    rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, week_from_default: profile.weekFromDefault === true, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
       visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version });
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
@@ -4936,6 +4936,7 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     // Absent means the shop has not set its own hours and is scheduled against
     // the platform default -- never "open at all times".
     if (row.schedule) item.schedule = row.schedule;
+    if (row.week_from_default) item.weekFromDefault = true;
     return item;
   });
   store.supplierSignups=loaded.supplier_signups.map(s=>({clerkUserId:s.clerk_user_id,supplierId:s.supplier_id,version:s.version,steps:s.steps,updatedAt:s.updated_at}));

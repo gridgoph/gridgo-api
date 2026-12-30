@@ -52,7 +52,10 @@ export function completeSignupEnrollment(store,signup,supplierId,at) {
   signup.supplierId=supplierId;signup.updatedAt=at;
   const profile=store.supplierProfiles.find(p=>p.userId===supplierId);
   if(tierSignup(signup))profile.pickupAvailable=true;
-  if(signup.steps.hours)profile.schedule=structuredClone(signup.steps.hours.schedule);
+  if (signup.steps.hours) {
+    profile.schedule = structuredClone(signup.steps.hours.schedule);
+    delete profile.weekFromDefault;
+  }
   if(signup.steps.eligibility.shopKind==='home_printer') {
     const profile=store.supplierProfiles.find(p=>p.userId===supplierId), location=signup.steps.location;
     profile.homePrinter={barangay:location.barangay,street:location.street,propertyType:location.propertyType,landmark:location.landmark,

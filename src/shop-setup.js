@@ -26,26 +26,22 @@ export async function setupOwner(db, req, store, user) {
   assertActiveShop(member);
   if (req.headers['x-gridgo-worker-token'] || user.actorPinStaffId || member.role !== 'owner') fail(403, 'shop_owner_required');
   const { rows: [profile] } = await db.query(`
-    SELECT p.schedule FROM supplier_profiles p JOIN users u ON u.id=p.user_id
+    SELECT p.schedule, p.week_from_default FROM supplier_profiles p JOIN users u ON u.id=p.user_id
     JOIN user_role_memberships m ON m.user_id=u.id AND m.role='supplier'
     JOIN approval_cases a ON a.user_id=u.id AND a.kind='supplier' AND a.status IN ('pending','approved')
     WHERE p.user_id=$1 AND p.home_printer IS NULL AND u.account_status='active' AND u.review_data=$2`,
   [member.shopId, identity.reviewData === true]);
   if (!profile) fail(404, 'shop_not_found');
   return { id: member.shopId, role, name: identity.name, reviewData: identity.reviewData === true,
-    shopRole: 'owner', actorUserId: identity.id, hours: Boolean(profile.schedule?.week?.length) };
+    shopRole: 'owner', actorUserId: identity.id, hours: !profile.week_from_default && Boolean(profile.schedule?.week?.length) };
 }
 
-function generatedSignupRate(store, item, capability) {
-  const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
+function generatedSignupRate(store, item, capability, groups) {
   // The signup capability outlives group renames and deletions. A3 prices
   // were entered by the owner, even if they match a platform default.
   if (capability.papers.includes('a3') && (capability.papers.length === 1 ||
     groups.some(group => group.kind !== 'addon' && group.options.some(option =>
       /\ba3\b/i.test(option.specBinding?.value || option.label))))) return false;
-  if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
-    (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000)))
-    return false;
   const rates = store.signupRates?.get(item.supplierServiceId) ?? expressRates(store.settings);
   // Only untouched signup groups can identify the original colour. Editing
   // an option bumps the group's version, even if the price stayed the same.
@@ -75,7 +71,11 @@ export function hasOwnPaperPrices(store) {
       // A saved per-page price still counts when renamed options can no longer
       // be matched by Express. Older pending edits may only have the prior price.
       if (savedShopBasePrice(item)) return true;
-      if (generatedSignupRate(saved, item, capability)) return false;
+      const groups = catalogGroupsForItem(saved, item.id, { includeInactiveOptions: false });
+      // Price evidence belongs to the option, independent of its display label.
+      if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
+        (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000))) return true;
+      if (generatedSignupRate(saved, item, capability, groups)) return false;
     }
     return listingOffersPaper(saved, item, expressPriceSettings(type));
   });
