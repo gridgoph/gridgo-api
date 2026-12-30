@@ -1,4 +1,5 @@
 import { staffPageBody } from './staff-list-pages.js';
+import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { markReviewPayment } from './review-data.js';
 import { confirmVoucher } from './vouchers.js';
 import { publicMemberPerk } from './member-perk-projection.js';
@@ -90,6 +91,7 @@ export async function routeBaskets({ req, url, store, user, readBody, id, now })
     if (typeof body.reference !== 'string' || !body.reference.trim() || body.reference.trim().length > 100) fail(400, 'payment_reference_required', 'Supply a payment reference of at most 100 characters.');
     const proof = (store.files || []).find((file) => file.fileId === body.proofFileId && file.ownerId === user.id);
     if (!proof || proof.purpose !== 'payment_proof' || proof.state !== 'ready') fail(400, 'payment_proof_invalid', 'Supply your ready payment proof.');
+    assertPaymentProofUnused(store, { orderIds: basket.orderIds, reference: body.reference, proof });
     payment.reference = body.reference.trim();
     payment.proofFileId = proof.fileId;
     payment.status = 'pending_confirmation';

@@ -18,7 +18,8 @@ export function managerRouteAllowed(method,path) {
   if(method==='POST'&&path==='/me/supplier-signup/setup-help')return true;
   if(method==='GET'&&['/me/supplier-signup','/me/payout-status'].includes(path))return true;
   if (['GET','PATCH'].includes(method) && path === '/me/shop-hours') return true;
-  if (method === 'GET' && ['/listing-starters','/me/supplier-readiness','/me/supplier-services'].includes(path)) return true;
+  if (method === 'GET' && ['/listing-starters','/me/supplier-readiness','/me/supplier-services','/me/scan-copy-services'].includes(path)) return true;
+  if (method === 'PUT' && /^\/me\/scan-copy-services\/[^/]+$/.test(path)) return true;
   if (['GET','POST'].includes(method) && path === '/me/catalog-items') return true;
   if (['GET','PATCH','DELETE'].includes(method) && /^\/me\/catalog-items\/[^/]+$/.test(path)) return true;
   if (method === 'POST' && path === '/me/catalog-items/production-time') return true;

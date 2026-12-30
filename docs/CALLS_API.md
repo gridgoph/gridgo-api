@@ -1,7 +1,7 @@
 # Private order voice calls
 
 Report **16B159C0**, [client issue 233](https://github.com/gridgoph/gridgo-client/issues/233).
-The 8 Oct 2026 decision is in-app internet audio over mobile data/Wi-Fi. The API
+Calls use in-app internet audio over mobile data/Wi-Fi. The API
 provides authorization, call state, private signalling, notifications and optional
 coturn credentials. Media travels through WebRTC, directly or via TURN; GRIDGO
 never records audio. No telephone provider, phone dialler or per-minute calling

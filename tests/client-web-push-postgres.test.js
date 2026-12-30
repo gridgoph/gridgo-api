@@ -142,13 +142,12 @@ test('client browser payloads use private words and real website paths', async (
   assert.equal((await send({ type: 'credit_updated' }, dashboard)).url, '/supplier');
 });
 
-async function database(t) {
+// Other suites drain the whole queue, so leave none of ours behind.
+async function cleanup(db) {
+  try { await db.query('TRUNCATE notification_push_outbox, web_push_subscriptions'); } finally { await db.close(); }
+}
+async function database() {
   const db = createDatabase({ DATABASE_URL });
-  // Other suites drain the whole queue, so leave none of ours behind.
-  t.after(async () => {
-    await db.query('TRUNCATE notification_push_outbox, web_push_subscriptions');
-    await db.close();
-  });
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
   await db.transaction(() => saveStore(db, people()));
   return db;
@@ -156,7 +155,8 @@ async function database(t) {
 const rows = db => db.query('SELECT user_id, app_role, split_part(endpoint, $1, 4) AS name FROM web_push_subscriptions ORDER BY name', ['/']).then(r => r.rows);
 
 test('delivery rechecks the client, moves with a shared browser and prunes a dead one', { skip: !DATABASE_URL }, async t => {
-  const db = await database(t);
+  const db = await database();
+  t.after(() => cleanup(db));
   const sent = [];
   let failure = null;
   const delivery = createWebPushDelivery({ vapid, sendNotification: async (sub, payload) => {
@@ -223,9 +223,11 @@ test('delivery rechecks the client, moves with a shared browser and prunes a dea
 });
 
 test('HTTP: the selected membership decides the browser role; sign-out and account removal delete it', { skip: !DATABASE_URL }, async t => {
-  const db = await database(t);
+  const db = await database();
   const clock = domainClockEnv(AT);
   const api = await apiForTest(t, { NODE_OPTIONS: clock.NODE_OPTIONS + NO_HTTPS, VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '' });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(() => cleanup(db));
   const ok = { status: 200, body: { ok: true } };
   const post = async (key, path, body, options) => { const r = await api(key, 'POST', path, body, options); return { status: r.status, body: r.body }; };
   const subscribe = (key, name, options, extra = {}) => post(key, '/web-push/subscribe', { subscription: subscription(name), ...extra }, options);
@@ -296,7 +298,7 @@ test('HTTP: the selected membership decides the browser role; sign-out and accou
 });
 
 test('HTTP: a rider’s chat message queues the client’s browser and phone, never the dashboard', { skip: !DATABASE_URL }, async t => {
-  const db = await database(t);
+  const db = await database();
   await db.transaction(async () => {
     const store = await loadStore(db);
     Object.assign(store.orders[0], { state: 'rider_assigned', riderId: 'rider' });
@@ -310,6 +312,8 @@ test('HTTP: a rider’s chat message queues the client’s browser and phone, ne
   }
   // An incomplete key set turns browser delivery off; queueing does not depend on it.
   const api = await apiForTest(t, { NODE_OPTIONS: domainClockEnv(AT).NODE_OPTIONS + NO_HTTPS, VAPID_PUBLIC_KEY: 'incomplete', VAPID_PRIVATE_KEY: '', VAPID_SUBJECT: '' });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(() => cleanup(db));
   const sent = await api('rider', 'POST', '/orders/order/delivery-chat/messages', { body: 'PRIVATE' }, { headers: { 'x-gridgo-role': 'rider' } });
   assert.equal(sent.status, 201, JSON.stringify(sent.body));
   const queued = await db.query(`SELECT coalesce(o.device_id, o.web_subscription_id) AS target FROM notification_push_outbox o

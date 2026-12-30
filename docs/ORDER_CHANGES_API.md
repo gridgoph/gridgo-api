@@ -1,6 +1,6 @@
 # Special instructions and shared order change requests
 
-Report F9FCD485. Apply migration `1792056000000_order_change_requests` before deploying. Client, supplier and dashboard screens are follow-ups; this release provides the shared backend for special instructions and future consultation flows.
+Report F9FCD485. Apply migration `1792056000000_order_change_requests` before deploying. Provides the shared backend for special instructions and order change requests.
 
 ## Notes and shop acceptance
 

@@ -534,7 +534,7 @@ function checkout(ctx, row) {
   let result;
   try {
     Object.assign(store, privateRates);
-    result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row });
+    result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row, approvalByEditCount: true });
   } finally {
     Object.assign(store, original);
   }

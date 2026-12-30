@@ -5,7 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import net from 'node:net';
+import { freePort } from './helpers/free-port.mjs';
+import { afterStartup } from './helpers/startup-work.mjs';
 import { spawn } from 'node:child_process';
 import { createDatabase } from '../src/database.js';
 import { emptyStore, loadStore, saveStore } from '../src/postgres-store.js';
@@ -368,13 +369,6 @@ function token(key, extra = {}) {
   const input = `${head}.${payload}`;
   return `${input}.${crypto.sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url')}`;
 }
-async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
 async function apiForTest(t, { bytes, storageControl = {} } = {}) {
   const storage = http.createServer(async (req, res) => {
     if (req.url.startsWith('/refund-test/private/')) {
@@ -408,6 +402,7 @@ async function apiForTest(t, { bytes, storageControl = {} } = {}) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.ok(healthy, output);
+  await afterStartup({ child, output: () => output });
   const api = async (key, method, path, body, opts = {}) => {
     const res = await fetch(`${origin}${path}`, { method,
       headers: { ...(key ? { Authorization: `Bearer ${token(key, opts.claims)}` } : {}),
@@ -946,7 +941,7 @@ test('verification recovery can settle a zero-net shop remainder without inventi
 test('fulfilled refund settlement retains and pays the separate launch bonus through the daily desk',{skip:!DATABASE_URL},async t=>{
   const db=createDatabase(process.env);t.after(()=>db.close());await fixture(db,{state:'issue_window_open'});
   const {syncShopMoney,runShopSettlement,routeShopMoney,shopMoneyBalances}=await import('../src/shop-money.js');
-  await db.transaction(async()=>{const s=await loadStore(db);s.settings.shopMoney.launchedAt=AT;s.files.push(readyFile('bonus_receipt','payout_receipt','ops'));syncShopMoney(s,{at:AT,id});await saveStore(db,s);});
+  await db.transaction(async()=>{const s=await loadStore(db);s.settings.shopMoney.launchedAt=AT;s.settings.shopMoney.weeklyNettingEnabled=false;s.files.push(readyFile('bonus_receipt','payout_receipt','ops'));syncShopMoney(s,{at:AT,id});await saveStore(db,s);});
   let refund=await settle(db,await review(db,await request(db,{kind:'complaint'})),{shop:50000,rider:4250,total:55000});
   assert.equal(refund.settlement.disposition,'fulfilled_with_refund');
   await call(db,'ops','POST',`/refund-requests/${refund.id}/supplier-payout`,{expectedVersion:refund.version,amountMinor:50000,payoutAccountVersion:1,destinationVerified:true,reference:'AGREED-SHOP-REMAINDER',receiptFileId:'shop_receipt',reason:'Agreed principal paid'});

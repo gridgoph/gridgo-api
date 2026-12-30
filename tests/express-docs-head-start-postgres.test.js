@@ -84,11 +84,10 @@ function memoryStorage(objects, state = {}) {
   };
 }
 
-async function database(t) {
+const reset = db => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
+async function database() {
   const db = createDatabase(process.env);
-  const reset = () => resetDatabase(db, 'TRUNCATE voucher_campaigns, users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
-  t.after(async () => { await reset(); await db.close(); });
-  await reset();
+  await reset(db);
   const store = fixture();
   seedShops(store);
   await db.transaction(() => saveStore(db, store));
@@ -184,7 +183,7 @@ const measureLines = output => [...output.matchAll(/express_measure pages=(\d+) 
   .map(([, pages, read, reused]) => ({ pages: Number(pages), read: Number(read), reused: Number(reused) }));
 
 test('head start, reuse and the held preview price Documents to the centavo like the path without them, and leave the 300-DPI print file unchanged', { skip }, async t => {
-  const db = await database(t);
+  const db = await database();
   let before, after, output = '';
   const objects = new Map();
   await t.test('the path without them: pending previews answer 202 and every page is read on request', async tt => {
@@ -195,6 +194,8 @@ test('head start, reuse and the held preview price Documents to the centavo like
     assert.ok(measureLines(log).some(line => line.read === line.pages && line.reused === 0));
   });
   const api = await apiForTest(t, { ...domainClockEnv(AT), ...LONG_HOLD }, { storageHandler: memoryStorage(objects), onOutput: text => { output += text; } });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(db); } finally { await db.close(); } });
   after = await quoteAll(api);
 
   assert.equal(after.length, before.length);
@@ -237,10 +238,12 @@ test('head start, reuse and the held preview price Documents to the centavo like
 });
 
 test('two uploads at once, a cancelled upload and an upload storage refuses: each ends clean and exact', { skip }, async t => {
-  const db = await database(t);
+  const db = await database();
   const objects = new Map(), storage = {};
   let output = '';
   const api = await apiForTest(t, { ...domainClockEnv(AT), ...LONG_HOLD }, { storageHandler: memoryStorage(objects, storage), onOutput: text => { output += text; } });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(db); } finally { await db.close(); } });
   const spool = async () => (await fs.readdir(SPOOL).catch(() => [])).sort();
   const spoolSettles = async baseline => {
     for (let n = 0; n < 400; n++) {
@@ -310,10 +313,12 @@ test('two uploads at once, a cancelled upload and an upload storage refuses: eac
 });
 
 test('held previews keep no database connection or transaction, answer 202 when the wait runs out, and 200 as soon as the worker settles', { skip }, async t => {
-  const db = await database(t);
+  const db = await database();
   const objects = new Map();
   const api = await apiForTest(t, { ...domainClockEnv(AT), EXPRESS_MEASURE_PREWARM: '0', EXPRESS_PREVIEW_HOLD_MS: '2500', DATABASE_POOL_MAX: '2' },
     { storageHandler: memoryStorage(objects) });
+  // Stop the API before truncation so its background work cannot deadlock with it.
+  t.after(async () => { try { await reset(db); } finally { await db.close(); } });
   const specs = [];
   for (let i = 0; i < 5; i++) {
     const up = await upload(api, `held-${i}.pdf`, mixedDocumentPdf(1, { salt: `held ${i}` }));

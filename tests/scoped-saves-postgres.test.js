@@ -141,11 +141,13 @@ test('concurrent line edits serialize on the existing advisory lock without lost
   const api=await saveParityApi(t,false);
   const replies=await Promise.all([20,30].map(quantity=>api('client','PATCH','/me/carts/save_cart/lines/save_line',{quantity})));
   assert.deepEqual(replies.map(r=>r.status),[200,200]);
-  assert.deepEqual(replies.map(r=>r.body.cart.version).sort(),[2,3]);
+  // The edit count sits above the 32 bits that name the cart's amounts.
+  const edits=reply=>Math.floor(reply.body.cart.version/2**32);
+  assert.deepEqual(replies.map(edits).sort(),[2,3]);
   const cart=(await db.query("SELECT version FROM client_carts WHERE id='save_cart'")).rows[0];
   assert.equal(cart.version,3);
   const final=(await db.query("SELECT quantity FROM client_cart_lines WHERE id='save_line'")).rows[0].quantity;
-  assert.equal(final,replies.find(r=>r.body.cart.version===3).body.cart.lines.find(l=>l.id==='save_line').quantity);
+  assert.equal(final,replies.find(r=>edits(r)===3).body.cart.lines.find(l=>l.id==='save_line').quantity);
 });
 
 test('unrelated invite and hub upkeep moves to the candidate sweep with the same business rows', { skip }, async t => {

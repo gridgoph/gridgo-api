@@ -2,10 +2,14 @@
 
 Progressive fee schedules, locked cart groups, scheduled settings/preview, and staff working: [Service fee API](SERVICE_FEE_API.md). Flat-rate examples below describe retained legacy snapshots unless stated otherwise.
 
-Refs gridgoph/gridgo-api#132. Decision: 4 October 2026.
+Refs gridgoph/gridgo-api#132.
 
 The final contract exposes GRIDGO client prices, distance zones and ratings,
-without supplier prices, shop names, shop addresses or exact shop coordinates.
+without supplier prices. Shop names and places follow the
+[Express](EXPRESS_API.md) and [shop profile](SHOP_PROFILE_API.md) contracts.
+A home printer shows only its barangay and a rounded distance. The client who
+ordered from it sees more during that order, as set out in
+[Home printers](HOME_PRINTERS_API.md#client-app), but never the home pin.
 **This is phase 1: additive API preparation. It does not remove legacy fields or
 claim that existing public responses are private.** No database migration is
 needed. Existing supplier, dashboard and client builds retain their responses.

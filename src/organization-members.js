@@ -558,7 +558,9 @@ export async function sweepMembers(store, database, { at, id }) {
     changed = true;
     if (row.status === 'pending') { removeMembership(row, 'request_expired', at, null); memberEvent(store, 'membership.request_expired', { id, at, entityId: row.id, organizationUserId: row.organizationUserId,
       notify: [{ userId: row.clientId, title: 'Member request closed', body: 'The term ended before your request was answered.' }], staffBody: 'A member request lapsed at term end.' }); continue; }
-    row.status = 'expired'; bump(row, at);
+    // Officers already see this member as expired from the date, so storing it is not a change
+    // that makes their loaded version stale. Every other write still raises the version.
+    row.status = 'expired'; row.updatedAt = at;
     memberEvent(store, 'membership.expired', { id, at, entityId: row.id, organizationUserId: row.organizationUserId, detail: { term: row.term },
       notify: [{ userId: row.clientId, title: 'Membership term ended', body: `Your ${perkLabel(store, row.organizationUserId)} term ended. The officer can renew it.` }], staffBody: 'A membership term ended.' });
   }

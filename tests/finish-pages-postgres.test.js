@@ -140,7 +140,15 @@ test(
         const a = await old(who, 'GET', path, null, { raw: true }),
           b = withoutTracker(await current(who, 'GET', path, null, { raw: true }));
         assert.equal(b.status, a.status, `${who} ${path}`);
-        if (who === 'rider' && new URL(path, 'http://test').pathname === '/orders' && a.status === 200) {
+        if (who === 'supplier' && new URL(path, 'http://test').pathname === '/orders' && a.status === 200) {
+          // These fixtures have no at_shop event. Only the new supplier timestamp may differ.
+          const currentOrders = JSON.parse(b.body);
+          for (const order of currentOrders.orders) {
+            assert.equal(order.riderArrivedAtShopAt, null);
+            delete order.riderArrivedAtShopAt;
+          }
+          assert.equal(JSON.stringify(currentOrders), a.body, `${who} ${path}`);
+        } else if (who === 'rider' && new URL(path, 'http://test').pathname === '/orders' && a.status === 200) {
           // This historical source predates exclusive reservations. With timers
           // frozen, unassigned shared-pool rows are intentionally no longer visible.
           // Keep every assigned/history byte strict; reservation visibility itself

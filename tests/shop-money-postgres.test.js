@@ -16,6 +16,7 @@ async function setup(db,configure=()=>{}) {
   s.files.push({fileId:'qr',ownerId:'supplier',purpose:'supplier_payout_qr',state:'ready',objectKey:'private/qr',originalFilename:'qr.png',size:100,declaredContentType:'image/png',detectedContentType:'image/png',createdAt:AT,references:[]});
   s.supplierPayoutAccounts=[{supplierId:'supplier',provider:'other',accountName:'Fixture shop',qrFileId:'qr',version:1,updatedAt:AT}];
   s.files.push({fileId:'receipt',ownerId:'ops',purpose:'payout_receipt',state:'ready',objectKey:'private/receipt',originalFilename:'receipt.png',size:100,declaredContentType:'image/png',detectedContentType:'image/png',createdAt:AT,references:[]});
+  s.settings.shopMoney.weeklyNettingEnabled=false;s.settings.shopMoney.overduePauseEnabled=false;
   configure(s);syncShopMoney(s,{at:AT,id});runShopSettlement(s,{at:AT,id});
  });
 }

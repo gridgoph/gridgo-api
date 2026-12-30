@@ -3,9 +3,7 @@
 Authoritative contract for the client and supplier apps. Field names here are exact;
 build against this file, not against the source.
 
-Content comes from the captain's "Product Category Mapping & Chart": **four
-categories, seventeen subcategories**, one "best for" audience line per category and
-one examples line per subcategory.
+The taxonomy in `src/taxonomy.js` has **five categories, twenty-two subcategories**, one "best for" audience line per category and one examples line per subcategory.
 
 ---
 
@@ -163,7 +161,7 @@ Aliases have **no `id`** — the retired `code` is the identity.
 
 ---
 
-## 3. The four categories and seventeen subcategories
+## 3. The categories and subcategories
 
 | # | Category (`code`) | Subcategories (`code`) |
 |---|---|---|
@@ -171,6 +169,7 @@ Aliases have **no `id`** — the retired `code` is the identity.
 | 2 | Corporate & Event Merchandise (`corporate_event_merch`) | `lanyards_id_accessories`, `custom_apparel`, `drinkware`, `corporate_giveaways` |
 | 3 | Recognition, Awards & Signage (`recognition_awards_signage`) | `certificates_diplomas`, `plaques_trophies`, `medals_ribbons`, `business_store_signages` |
 | 4 | Specialized & Prototyping Services (`specialized_prototyping`) | `three_d_printing_scale_models`, `blueprint_cad_plotting`, `packaging_box_production` |
+| 5 | Documents & Publications (`document_publication`) | `document_printing`, `booklets`, `risograph`, `binding_hardbound`, `id_photos` |
 
 `3D Printing & Scale Models` is coded `three_d_printing_scale_models` because codes
 do not start with a digit.
@@ -180,7 +179,7 @@ do not start with a digit.
 ## 4. Retired pre-chart codes
 
 The old taxonomy was production-capability shaped (`large_format`, `offset`,
-`apparel_sublimation`, `signage`) and cross-cuts the captain's audience-shaped chart.
+`apparel_sublimation`, `signage`).
 Those four codes are **retired out of `categories` into `categoryAliases`**, never
 deleted, so nothing that already references them becomes an orphan.
 

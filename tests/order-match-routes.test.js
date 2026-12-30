@@ -97,7 +97,7 @@ test('checkout approval gate is off for released builds; explicit one-tap is bou
       body.approval = { accepted: true, method: 'one_tap', expectedCartVersion: -1, device: { id: 'install', platform: 'android', appVersion: '248' } };
       await assert.rejects(call('POST', `/me/carts/${cartId}/checkout`, body), { code: 'approval_cart_stale' });
       Object.assign(store, structuredClone(before));
-      body.approval.expectedCartVersion = store.carts[0].version;
+      body.approval.expectedCartVersion = (await call('GET', `/me/carts/${cartId}`)).body.cart.version;
     }
     const result = await call('POST', `/me/carts/${cartId}/checkout`, body);
     assert.equal(result.status, 201);

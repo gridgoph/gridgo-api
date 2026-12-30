@@ -259,7 +259,7 @@ export function staffReferral(store, referral, at) {
 }
 
 /**
- * Decision 3 (8 December 2026): friends already counted under the form rules
+ * Friends already counted under the form rules
  * (a matched tester invite) are checked against the new rules and mapped.
  * Pure: returns the list Admin reviews. Nothing is written here.
  */

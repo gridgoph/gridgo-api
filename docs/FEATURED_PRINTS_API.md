@@ -153,7 +153,7 @@ The normal domain transaction/advisory lock covers selection validation, setting
 audit and notifications atomically, so competing writes cannot silently overwrite.
 A product becoming unavailable never silently edits the stored configuration.
 
-## Follow-up acceptance
+## App acceptance
 
 Dashboard: load the current version, choose approved samples, reorder, supply a
 reason, save, and handle conflicts/unavailable selections. Client: use the public

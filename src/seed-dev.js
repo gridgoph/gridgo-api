@@ -132,7 +132,7 @@ const DESIGN_FORMATS = ["pdf", "png", "jpeg", "psd", "canva_link", "other_link"]
  * Only part of its real board can be sold yet. Document printing, booklets,
  * hardbound binding, risograph and ID pictures -- most of its price list, and
  * its highest-frequency work -- have no subcategory in the taxonomy to sit
- * under. That gap is a product decision, not a seeding one.
+ * under. That gap is outside seeding.
  */
 export const LOVIS_CATEGORY_LINES = [
   {

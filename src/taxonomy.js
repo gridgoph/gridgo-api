@@ -1,7 +1,7 @@
 /**
  * Platform product-category taxonomy.
  *
- * Source of truth for the *content* is the captain's "Product Category Mapping &
+ * Source of truth for the *content* is the "Product Category Mapping &
  * Chart": five categories, twenty-two subcategories, one "best for" audience line
  * per category and one examples line per subcategory.
  *
@@ -16,7 +16,7 @@
  *   returns is derived at response time by buildCategoryTree() and never persisted.
  *
  * Legacy codes (`large_format`, `offset`, `apparel_sublimation`, `signage`) came
- * from a production-capability taxonomy that cross-cuts the captain's chart. They
+ * from a production-capability taxonomy. They
  * are retired out of `categories` into `categoryAliases` so existing supplier
  * services keep resolving; stored `supplierServices[].categoryCode` is never
  * rewritten. See docs/TAXONOMY_API.md.

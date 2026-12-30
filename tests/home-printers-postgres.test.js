@@ -26,7 +26,7 @@ async function setup(t) {
  const user=store.users.find(u=>u.id==='supplier');Object.assign(user,{name:'Private person',supplierName:profile.shopName,shop:profile.shop});
  store.supplierProfiles[1].shop={lat:7.09,lng:125.62,label:'Public shop address'};
  store.files.push({fileId:'home_art',ownerId:'client',purpose:'artwork',state:'ready',objectKey:'home/art.pdf',declaredContentType:'application/pdf',detectedContentType:'application/pdf',originalFilename:'art.pdf',size:100,createdAt:AT,detected:{pageCount:2},artworkCheck:{status:'passed'},references:[]},
-  {fileId:'home_payment',ownerId:'client',purpose:'payment_proof',state:'ready',objectKey:'home/payment.png',declaredContentType:'image/png',detectedContentType:'image/png',originalFilename:'payment.png',size:100,createdAt:AT,references:[]});
+  ...['home_payment','home_payment_2'].map(fileId=>({fileId,ownerId:'client',purpose:'payment_proof',state:'ready',objectKey:`home/${fileId}.png`,declaredContentType:'image/png',detectedContentType:'image/png',originalFilename:'payment.png',size:100,createdAt:AT,references:[]})));
  await db.transaction(()=>saveStore(db,store));
  const api=await parityApiForTest(t,false,Date.parse(AT),{onOutput:chunk=>{if(/error|constraint|Error/.test(chunk))process.stderr.write(chunk);}});
  return {db,api,request:{supplierId:'supplier',location:{lat:7.06,lng:125.6},fulfillmentMode:'pickup',files:[{fileId:'home_art',copies:1,colour:'bw',paper:'a4',sides:'one',layout:'fit_to_paper',acceptedWarnings:[]}]}};
@@ -35,9 +35,9 @@ function privateResponse(body,{street=false}={}) {
  const text=JSON.stringify(body);
  for(const secret of ['7.061234','125.601234','Private printer name','Private contact','Private person','Private landmark',...(street?[]:['Private street'])])assert.equal(text.includes(secret),false,`${secret} in ${text}`);
 }
-async function checkout(api,request) {
+async function checkout(api,request,receipt={reference:'HOME',proofFileId:'home_payment'}) {
  const draft=ok(await api('client','POST','/express/drafts',request));privateResponse(draft);
- const placed=ok(await api('client','POST',`/me/carts/${draft.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.confirmation,payment:{method:'qr_manual',reference:'HOME',proofFileId:'home_payment'}}));
+ const placed=ok(await api('client','POST',`/me/carts/${draft.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.confirmation,payment:{method:'qr_manual',...receipt}}));
  privateResponse(placed);return placed.order.id;
 }
 test('HTTP home catalog, quotes, cart, unpaid/paid pickup and order lists keep the pin private; active rider scope is exact',{skip},async t=>{
@@ -129,7 +129,7 @@ test('Starter evidence review and existing approval decision enforce adult ID, p
 });
 test('two persisted offer timeouts switch a home printer offline; new matching excludes it',{skip},async t=>{
  const {db,api,request}=await setup(t);request.fulfillmentMode='delivery';request.dropoff={lat:7.065,lng:125.605,label:'Destination'};
- const ids=[await checkout(api,request),await checkout(api,request)];
+ const ids=[await checkout(api,request),await checkout(api,request,{reference:'HOME-2',proofFileId:'home_payment_2'})];
  for(const orderId of ids)ok(await api('ops','POST',`/orders/${orderId}/payments/initial/confirm`,{}));
  const {expireShopAcceptances}=await import('../src/shop-recovery.js');
  await db.transaction(async()=>{
@@ -144,7 +144,7 @@ test('two persisted offer timeouts switch a home printer offline; new matching e
 });
 test('concurrent acceptances serialize the thirtieth Starter job and keep the cap after reload',{skip},async t=>{
  const {db,api,request}=await setup(t);request.fulfillmentMode='delivery';request.dropoff={lat:7.065,lng:125.605,label:'Destination'};
- const ids=[await checkout(api,request),await checkout(api,request)];
+ const ids=[await checkout(api,request),await checkout(api,request,{reference:'HOME-2',proofFileId:'home_payment_2'})];
  for(const orderId of ids)ok(await api('ops','POST',`/orders/${orderId}/payments/initial/confirm`,{}));
  await db.transaction(async()=>{
   const store=await loadStore(db),base=store.orders[0];

@@ -118,7 +118,8 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
 // JWT claims must follow the same frozen clock as both API children. Otherwise
 // a slow CI run eventually issues nbf values later than the children's clock.
 export async function parityApiForTest(t, full, at, options = {}) {
-  const api = await apiForTest(t, readParityEnv(full, at, options), options);
+  const api = await apiForTest(t, readParityEnv(full, at, options),
+    { ...options, startupWork: !options.stableFixture && !options.sourceRef });
   return (who, method, path, body, opts = {}) => {
     const seconds = Math.floor((options.timing ? Date.now() : at) / 1000);
     return api(who, method, path, body, {

@@ -54,7 +54,7 @@ seed writes the whole object when `shopMoney` is missing, and every `PATCH
 changed keeps the explicit value it already holds (for example
 `demandAlertsPerDay: 2` and `openMinutes: [30,60]`) until Super Admin writes a
 new one. No migration rewrites a stored value. `knockWaitMinutes` and
-`knocksPerClientPerDay` are read by no route yet; the Knock release reads them.
+`knocksPerClientPerDay` are read by `src/express-knocks.js` and `src/server.js` (clients-waiting).
 
 ### Knock, Clients waiting, shop profile and closed-shop price switches
 

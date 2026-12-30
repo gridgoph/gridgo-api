@@ -111,7 +111,6 @@ function catalogView(store) {
   return view;
 }
 
-export const isApprovedCatalogView = store => Boolean(store?.[APPROVED_VIEW]);
 export const isReadOnlyApprovedCatalogView = store => Boolean(store?.[READ_ONLY_APPROVED_VIEW]);
 
 /**

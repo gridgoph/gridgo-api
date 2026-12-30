@@ -78,7 +78,7 @@ test('public commission-free read uses release defaults for missing settings and
     await db.transaction(() => db.query(`INSERT INTO platform_settings(singleton,version,settings) VALUES(true,$1,$2)
       ON CONFLICT(singleton) DO UPDATE SET settings=EXCLUDED.settings`, [row.version, row.settings]));
     const api = await apiForTest(t, { ...readParityEnv(false, Date.parse(FIRST), { stableFixture: true }), NODE_ENV,
-      CORS_ALLOWED_ORIGINS: 'https://app.example.invalid', MINIO_PUBLIC_URL: 'https://storage.example.invalid' });
+      CORS_ALLOWED_ORIGINS: 'https://app.example.invalid', MINIO_PUBLIC_URL: 'https://storage.example.invalid' }, { startupWork: false });
     assert.deepEqual(ok(await api(null, 'GET', '/rider-commission-free')), { riderCommissionFreeEnabled: enabled });
     await db.transaction(() => db.query('DELETE FROM platform_settings'));
     assert.deepEqual(ok(await api(null, 'GET', '/rider-commission-free')), { riderCommissionFreeEnabled: enabled });

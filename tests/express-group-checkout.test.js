@@ -45,6 +45,9 @@ test('member files are independently owned and normal selected-page totals equal
  const cartId=prepared.body.cartId;
  const refreshed=await call(client,'POST',`/express/groups/${g.id}/prepare`);assert.equal(refreshed.body.cartId,cartId);prepared.body.confirmation=refreshed.body.confirmation;
  await assert.rejects(routeOrderMatch({req:{method:'POST'},url:new URL(`http://test/me/carts/${cartId}/checkout`),store:{...store,expressGroups:[],expressGroupMembers:[]},user:client,readBody:async()=>({}),id,now:()=>AT}),e=>e.code==='group_checkout_required');
+ // The host's receipt is compared with every other order before the group is placed.
+ const used=structuredClone(store);used.orders.push({id:'earlier',clientId:'someone',payments:{initial:{method:'qr_manual',status:'confirmed',reference:'group-test'}}});
+ await assert.rejects(routeExpressGroups({req:{method:'POST',headers:{}},url:new URL(`http://test/express/groups/${g.id}/checkout`),store:used,user:used.users.find(u=>u.id===client.id),readBody:async()=>({looksRight:true,expressConfirmation:prepared.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-TEST',proofFileId:'file_qr'}}),id,now:()=>AT}),e=>e.status===409&&e.code==='payment_reference_already_used');
  const checkout=await call(client,'POST',`/express/groups/${g.id}/checkout`,{looksRight:true,expressConfirmation:prepared.body.confirmation,payment:{method:'qr_manual',reference:'GROUP-TEST',proofFileId:'file_qr'}});
  assert.equal(checkout.status,201);
  const group=store.expressGroups[0],order=store.orders.find(o=>o.id===group.orderId);
@@ -58,6 +61,18 @@ test('member files are independently owned and normal selected-page totals equal
  assert.equal(JSON.stringify(publicOrderFor(order,{id:'shop_a',role:'supplier'},store).groupOrder).includes('backup'),false);
  await call(client,'PATCH',`/express/groups/${g.id}/members/member/paid-back`,{paidBack:true});
  assert.equal((await call(member,'GET',`/express/groups/${g.id}`)).body.group.me.paidBack,true);
+});
+test('a group checkout at another total or amount due is refused, and the shown amounts are placed',async()=>{
+ const {store,client,call,g}=await groupFixture();await call(client,'POST',`/express/groups/${g.id}/close`);
+ const {quote,confirmation}=(await call(client,'POST',`/express/groups/${g.id}/prepare`)).body,orders=store.orders.length;
+ const body={looksRight:true,expressConfirmation:confirmation,payment:{method:'qr_manual',reference:'GROUP-TOTAL',proofFileId:'file_qr'},expectedTotalMinor:quote.totalMinor,expectedDueNowMinor:quote.downpaymentMinor};
+ store.settings.deliveryFeeBands.forEach(band=>{band.feeMinor+=500;});
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/checkout`,body),e=>e.status===409&&e.code==='checkout_total_changed'&&e.details.totalMinor===quote.totalMinor+500&&e.details.dueNowMinor===quote.downpaymentMinor+500);
+ assert.equal(store.orders.length,orders);assert.equal(store.expressGroups[0].state,'checkout_open');
+ store.settings.deliveryFeeBands.forEach(band=>{band.feeMinor-=500;});
+ await assert.rejects(call(client,'POST',`/express/groups/${g.id}/checkout`,{...body,expectedDueNowMinor:quote.downpaymentMinor-1}),e=>e.code==='checkout_total_changed');
+ assert.equal((await call(client,'POST',`/express/groups/${g.id}/checkout`,body)).status,201);
+ assert.equal(store.orders.at(-1).totalMinor,quote.totalMinor);
 });
 test('group COD uses the full amount including fare and refuses 1500 exactly without changing solo policy',async()=>{
  const {store,client,call,g}=await groupFixture();await call(client,'POST',`/express/groups/${g.id}/close`);

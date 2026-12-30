@@ -358,7 +358,7 @@ export function clientsWaitingAlerts(store, { live, pendingIds, at, id }) {
 /**
  * Screen 6: the shop's waiting clients, nearest first, at most 50 rows; the
  * count covers all of them. Job facts and a rounded distance only. Express has
- * no "needed by" time yet (decision 7), so every row is `needed:"now"`.
+ * no "needed by" time yet, so every row is `needed:"now"`.
  */
 export async function clientsWaitingFor(database, store, profile, at) {
   const { rows } = await database.query(`SELECT e.client_id, e.product_type, e.facts, (e.matched_distances->>$2)::int AS distance, e.created_at

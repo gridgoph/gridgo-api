@@ -146,8 +146,7 @@ must implement the choice UI before enabling this workflow for users.
 ## Substitute-shop price rule
 
 Refs gridgoph/gridgo-api#225 (report 4E2F86FA). Apply migration
-`1793620000000_substitute_shop_pricing` before deploying. Client choice screens and the
-dashboard money panel are follow-up releases that use the fields below.
+`1793620000000_substitute_shop_pricing` before deploying.
 
 ### Causes
 

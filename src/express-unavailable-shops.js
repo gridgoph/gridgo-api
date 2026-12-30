@@ -32,8 +32,8 @@ export function outsideNearbyDelivery(options, shop) {
 }
 
 /**
- * Closed only because of the shop's own weekly hours or a closed day (api#597,
- * Knock decision Q3). Never true for manual close, pauses, missed-job pauses,
+ * Closed only because of the shop's own weekly hours or a closed day (api#597).
+ * Never true for manual close, pauses, missed-job pauses,
  * or a home printer closed by GRIDGO's delivery hours rather than its own.
  */
 export function closedByHours(profile, at) {

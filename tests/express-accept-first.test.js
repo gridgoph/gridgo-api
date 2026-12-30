@@ -80,6 +80,17 @@ test('Super Admin settings: defaults, partial patches, validation, the gateway s
   assert.equal(manualReviewOpen({}, '2026-09-23T09:00:00.000Z'), false);
 });
 
+test('a request paid after acceptance is checked on its total alone', async () => {
+  const ctx = setup();
+  const draft = (await ctx.call('POST', '/express/drafts', { acceptFirst: true, location, fulfillmentMode: 'pickup', files, supplierId: 'shop_a' })).body;
+  const place = expectedTotalMinor => ctx.call('POST', `/me/carts/${draft.cartId}/checkout`, { looksRight: true, expressConfirmation: draft.confirmation, expectedTotalMinor });
+  const orders = ctx.store.orders.length;
+  await assert.rejects(place(draft.quote.totalMinor - 1), e => e.status === 409 && e.code === 'checkout_total_changed');
+  assert.equal(ctx.store.orders.length, orders);
+  assert.equal((await place(draft.quote.totalMinor)).status, 201);
+  assert.equal(ctx.store.orders.at(-1).totalMinor, draft.quote.totalMinor);
+});
+
 test('send: the shop has sixty seconds, no manual file check, nothing to pay, and a clear price breakdown', async () => {
   const ctx = setup();
   const { draft, order } = await send(ctx);
@@ -242,6 +253,10 @@ test('accept opens a five-minute window; with cash switched off, QR is the only 
   reuse.store.files.push({ fileId: 'file_qr2', ownerId: reuse.client.id, purpose: 'payment_proof', state: 'ready', references: [] });
   reuse.store.orders.push({ id: 'paid_before', payments: { initial: { method: 'qr_manual', reference: 'ref-9' } } });
   await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-9', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
+  // The same for a reference a Scan and copy order stored as it was sent.
+  reuse.store.orders.push({ id: 'scanned_before', orderType: 'scan_copy', payments: { initial: { method: 'qr_manual', reference: 'Ref-12345678ß' } } });
+  await assert.rejects(reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-12345678ß', proofFileId: 'file_qr2' }, later(20)), e => e.code === 'payment_reference_already_used');
+  await reuse.express('pay', reuse.client, other.order.id, { method: 'qr_ph', reference: 'REF-12345678SS', proofFileId: 'file_qr2' }, later(20));
   // A rejected receipt keeps handover blocked, even after a replacement, until Operations confirms.
   order.state = 'ready_for_dispatch';
   // As the Operations reject route leaves it: the installment emptied, the release marked.

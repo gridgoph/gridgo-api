@@ -190,8 +190,9 @@ Status: `pending`, `active`, `expired`, `removed`. A removed row carries
 reused; `termsCount` counts terms held.
 
 At term end memberships become `expired` and unanswered requests lapse. The perk
-stops at that moment even before the lifecycle sweep writes it. Renewal is always an
-officer action.
+stops at that moment even before the lifecycle sweep writes it. Storing `expired`
+leaves the member's `version` as it was, so an officer who loaded the list earlier can
+still act on it. Renewal is always an officer action.
 
 A member row shows `ordersThisTerm`, `perksUsed` and `perksPerTerm`. Only paid,
 uncancelled orders placed while a member this term count. What was ordered is never

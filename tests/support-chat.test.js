@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -40,17 +41,6 @@ function clerkToken(subject) {
   return `${input}.${crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
 }
 
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
-    });
-  });
-}
-
 async function startApi(extraEnv = {}) {
   const port = await freePort();
   const api = `http://127.0.0.1:${port}`;
@@ -77,7 +67,7 @@ async function startApi(extraEnv = {}) {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
-      if ((await fetch(`${api}/health`)).ok) return { api, child, output: () => output };
+      if ((await fetch(`${api}/health`)).ok) return afterStartup({ api, child, output: () => output });
     } catch {
       // keep waiting
     }
@@ -244,16 +234,14 @@ test("support-chat helpers keep messages honest", () => {
 test("authenticated roles chat with Operations on isolated threads", { skip: !DATABASE_URL }, async (t) => {
   const database = createDatabase({ DATABASE_URL });
   const occurrenceKeys = [];
-  t.after(async () => {
-    await wipe(database, occurrenceKeys);
-    await database.close();
-  });
   await wipe(database);
   const people = await seedPeople(database);
   const byRole = Object.fromEntries(people.map((person) => [person.role === "super_admin" ? "super" : person.role === "ops_admin" ? "ops" : person.id.includes("client_b") ? "clientB" : person.role, person]));
 
   const instance = await startApi();
   t.after(() => stopApi(instance));
+  // Registered after the API, so the API has stopped even if this fails.
+  t.after(async () => { try { await wipe(database, occurrenceKeys); } finally { await database.close(); } });
 
   const client = clerkToken(byRole.client.clerk);
   const otherClient = clerkToken(byRole.clientB.clerk);
@@ -634,11 +622,12 @@ test("staff alerts stay out of party SSE on local delivery, LISTEN, replay and l
   const occurrences = [];
   let reportId;
   t.after(async () => {
-    for (const stream of streams) await stream.close();
-    for (const instance of instances) await stopApi(instance);
-    if (reportId) await database.query("DELETE FROM issue_reports WHERE id=$1", [reportId]);
-    await wipe(database, occurrences);
-    await database.close();
+    try {
+      try { for (const stream of streams) await stream.close(); }
+      finally { for (const instance of instances) await stopApi(instance); }
+      if (reportId) await database.query("DELETE FROM issue_reports WHERE id=$1", [reportId]);
+      await wipe(database, occurrences);
+    } finally { await database.close(); }
   });
   await wipe(database);
   const people = await seedPeople(database);
@@ -696,11 +685,12 @@ test("staff inbox failure rolls back the submitted chat or report", { skip: !DAT
   const issue = `${PREFIX} rollback report`;
   t.after(async () => {
     if (instance) await stopApi(instance);
-    await database.query("DROP TRIGGER IF EXISTS test_reject_staff_notice ON notifications");
-    await database.query("DROP FUNCTION IF EXISTS test_reject_staff_notice()");
-    await database.query("DELETE FROM issue_reports WHERE issue=$1", [issue]);
-    await wipe(database);
-    await database.close();
+    try {
+      await database.query("DROP TRIGGER IF EXISTS test_reject_staff_notice ON notifications");
+      await database.query("DROP FUNCTION IF EXISTS test_reject_staff_notice()");
+      await database.query("DELETE FROM issue_reports WHERE issue=$1", [issue]);
+      await wipe(database);
+    } finally { await database.close(); }
   });
   await wipe(database);
   const people = await seedPeople(database);

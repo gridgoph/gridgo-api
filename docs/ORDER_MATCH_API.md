@@ -660,9 +660,13 @@ POST /me/carts/:cartId/checkout
     "method": "qr_manual",
     "proofFileId": "file_...",
     "reference": "QR-123"
-  }
+  },
+  "expectedTotalMinor": 47398,
+  "expectedDueNowMinor": 47398
 }
 ```
+
+The two expected amounts are optional: see [the approved amounts](#the-approved-amounts-are-the-ones-placed).
 
 No other payment method is accepted. Single-shop checkout creates one job, snapshots listings/options/artwork/mockups/drop-offs, and calculates delivery from the shop pin to the job's farthest effective drop-off. Pickup jobs have zero delivery fee. Multi-shop checkout creates independent orders as specified in the linked contract.
 
@@ -680,6 +684,8 @@ balanceMinor = totalMinor - downpaymentMinor
 
 New orders are paid in full up front: at `100`, `downpaymentMinor = totalMinor`, `balanceMinor = 0`, and the balance installment is `not_required`, which every balance gate treats as settled and which cannot be submitted, confirmed or rejected (`409 balance_not_required`). At `75` the order has a 25% balance exactly as before. The split is snapshotted per order; contract: `docs/OPERATIONAL_MODEL_V2_API.md#upfront-checkout`.
 
+A receipt already used on another order is refused: see [one receipt proves one payment](#one-receipt-proves-one-payment).
+
 Success is `201` with `{ order, invoice }`. The order is `initial_payment_review`; initial QR payment is `pending_confirmation`; the balance is `not_required` (100%) or `not_submitted` (75/25). `order.downpaymentPercent` and `order.paymentPlan` (`method`, `downpaymentPercent`, `downpaymentMinor`, `balanceMinor`, `downpaymentStatus`, `balanceStatus`) describe the split. Jobs are not notified until a later Operations approval slice. Client projections contain job shop/queue/fulfillment and client totals but never supplier payouts or milestones.
 
 ```text
@@ -688,7 +694,7 @@ GET /orders/:orderId/invoice
 
 Returns `{ invoice }` with immutable line snapshots, one delivery line per job, item subtotal, visible service fee, delivery total, grand total, and the QR plan `{ method, downpaymentPercent, downpaymentMinor, balanceMinor }`. Invoices issued before the split was snapshotted report `downpaymentPercent: 75`.
 
-Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, and `payment_method_not_allowed`.
+Common errors are `invalid_preference_ranking`, `dropoff_required`, `match_not_found`, `cart_not_found`, `cart_checked_out`, `cart_empty`, `catalog_item_stale`, `file_not_ready`, `payment_proof_already_used`, `payment_reference_already_used`, `checkout_total_changed`, `approval_cart_stale`, and `payment_method_not_allowed`.
 
 A member perk is applied automatically at checkout. Cart, order and invoice fields and the
 optional `expectedMemberPerkMinor` check: [organization members](ORGANIZATION_MEMBERS_API.md#perk-at-checkout).
@@ -756,7 +762,7 @@ Every shop, ranked. Without `categoryCode` the table is overall; with one, only 
   "categoryCode": "marketing_collateral",
   "rankedCount": 6,
   "rows": [
-    { "supplierId": "supplier_a", "shopName": "Lovis Print", "position": 1, "count": 5,
+    { "supplierId": "supplier_a", "shopName": "Example Print Shop", "position": 1, "count": 5,
       "quality": 4.8, "speed": 4.2, "value": 4.6, "overall": 4.53,
       "onTime": { "count": 7, "rate": 0.86 }, "fromPriceMinor": 10000 }
   ]
@@ -837,3 +843,84 @@ manual review and dispatch for new orders follow the live platform schedule.
 ## Scheduling release 1
 
 The additive calendar/match/cart/order `scheduling` contract, listed speed-tier selection, same-day ready times and Tight pilot warnings are defined in [Scheduling](SCHEDULING_API.md).
+
+## The approved amounts are the ones placed
+
+An order is never written at a total, or an amount due now, other than the one the client
+approved. Both checks run in the transaction that writes the order. A refusal writes and
+holds nothing: the cart, voucher, perk, files and receipt stay as they were.
+
+### What the client sends
+
+`POST /me/carts/:cartId/checkout` and `POST /express/groups/:id/checkout` take two optional
+whole numbers of centavos. Each is checked on its own. Leaving one out, or `null`, skips that
+one. A client with no GRIDGO quote to show sends neither, and checkout works as before.
+
+| Field | Send |
+|---|---|
+| `expectedTotalMinor` | `clientQuote.totalMinor` (group: `quote.totalMinor`) as shown at approval |
+| `expectedDueNowMinor` | `clientQuote.downpaymentMinor` as shown. For cash, the full total. `0` when a voucher covers everything |
+
+Several shops are one basket: both amounts are the basket's. An Express order that is paid
+after the shop accepts has nothing due at checkout: send `expectedTotalMinor` only.
+
+| Error | When |
+|---|---|
+| `409 checkout_total_changed` | either amount differs from what the order would be written at |
+| `400 invalid_request` with `field` | an amount is not a whole number of zero or more |
+
+```json
+{ "error": "checkout_total_changed", "message": "The total changed. Check the new amount before you place the order.",
+  "totalMinor": 51748, "dueNowMinor": 51748 }
+```
+
+Read the cart again (prepare the group again), show both amounts and ask for a new approval.
+Do not resend with the amounts from the error alone. `409 member_perk_changed` is still
+answered first when `expectedMemberPerkMinor` or `expectedMembershipId` no longer matches.
+
+### The cart version covers the amounts
+
+`cart.version` names the cart's contents and the amounts it was read with: the total, the
+amount due now and each delivery's own total. It changes when any of them moves, whatever
+moved it: an approved listing edit, a delivery fee, the payment split, a discount, a voucher
+or perk that ended. An approval sent with the earlier version gets `409 approval_cart_stale`,
+which every released app answers by reading the cart and asking again. This also catches two
+shops whose prices moved by equal opposite amounts.
+
+The version is a safe integer and an opaque label. Compare it for equality only. A shop's
+price edit that still waits for Operations moves nothing, so it refuses nothing.
+
+An approval that carries any other version gets the same refusal. That includes the plain
+edit count a cart was read with before the version covered amounts: it is asked for once
+more, whether or not the price moved. After a refusal always read the cart again before
+asking. A cash order pays the full total whatever the QR payment split is, but a changed
+split is still a new version, so it is approved once more too.
+
+A repeated checkout after a lost reply returns `409 cart_checked_out` before either check, so
+the client finds its order however the price moved since.
+
+## One receipt proves one payment
+
+Regular orders follow the same rule as [Express Pay](EXPRESS_API.md). Every route that takes
+a client's order receipt makes the same check before it changes anything:
+
+| Error | When |
+|---|---|
+| `409 payment_proof_already_used` | the receipt file is attached to another order |
+| `409 payment_reference_already_used` | the reference is on another order's QR payment. Case and outer spaces are ignored |
+
+It applies to checkout, `POST /orders/:id/payments/:installment/submit`, the
+[basket payment](MULTI_SHOP_CHECKOUT_API.md#basket-endpoints),
+[group checkout](GROUP_EXPRESS_API.md) and [Scan and copy](SCAN_AND_COPY_API.md) booking.
+
+- One receipt still pays a basket of several shops: all of its orders are one payment.
+- After Operations rejects a receipt, the same file and reference can be sent again for the
+  same order or basket. The rejected reference can also be used on a different order; the file
+  stays with its order, so upload the picture again there. This also holds after the order is
+  cancelled.
+- A repeated checkout of the same cart still returns `409 cart_checked_out`, and a repeated
+  installment `409 payment_already_submitted`. Read the cart or order to find the result.
+- The error names no client, order, file or amount. Orders placed before this rule are unchanged.
+
+Nothing is placed or charged by a refused request, and the cart stays open. Clients should ask
+for the receipt of this order rather than suggest sending the same one again.

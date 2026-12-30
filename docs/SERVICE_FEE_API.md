@@ -20,7 +20,7 @@ differences of rounded cumulative fees, so their `amountMinor` values add exactl
 to the fee even when custom bracket limits create fractional centavos. No floats
 or per-bracket independent rounding are used. Unsafe inputs or totals are refused.
 
-## Operational Settings: dashboard follow-up
+## Operational Settings
 
 `GET /settings` retains its `{version, settings, operatingStatus}` envelope.
 Only Operations/Super Admin receive `settings.serviceFeeSchedule` and
@@ -165,4 +165,3 @@ Operations/Super Admin order detail and invoice responses expose
 contains `fromMinor`, `upToMinor`, `rateBps`, `taxableMinor`, and `amountMinor`.
 For vouchers, subtract `voucherServiceFeeMinor` from `serviceFeeMinor` to obtain
 net fee collected. Combined receipts retain each group's own table and working.
-The dashboard settings screen and money-panel rendering are a separate follow-up.

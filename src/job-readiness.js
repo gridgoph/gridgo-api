@@ -4,6 +4,7 @@ import { productionPhotoFiles } from './production-progress.js';
 import { packingPhotoFiles } from './packing-progress.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { replacementAwaitingPayment } from './express-replacement-policy.js';
+import { scanCopyPendingCorrection } from './scan-copy-settings.js';
 
 export const PACKAGING_STATES = ['supplier_self_qc', 'ready_for_dispatch'];
 const requirement = (code, message) => ({ code, message });
@@ -29,10 +30,17 @@ export const RECEIPT_SCAN_REQUIRED_MESSAGE = 'Scan or upload this order\'s shop 
 export function productionTransitionReadiness(store, order, next, { operations = false, reason = '', reasonCode } = {}) {
   const missing = [];
   const express = isExpressDocumentOrder(order);
+  const scanCopyPickup = order.orderType === 'scan_copy' && order.fulfillmentMode === 'pickup';
   const fromAllowed = (express && order.state === 'payment_authorized' && next === 'ready_for_dispatch') || order.state === 'production'
     || (order.state === 'supplier_self_qc' && next === 'ready_for_dispatch');
   if (!fromAllowed) missing.push(requirement('transition_not_allowed',
     'This order cannot move to the requested state from its current step. Refresh the order and use an available action.'));
+  if (order.orderType === 'scan_copy') {
+    if (!order.scanCopy?.originalReceivedAt) missing.push(requirement('scan_copy_original_not_received',
+      'Receive the client’s paper original at the counter before marking this job ready.'));
+    if (scanCopyPendingCorrection(order)) missing.push(requirement('scan_copy_correction_pending',
+      'Wait for the client to approve the counter correction before marking this job ready.'));
+  }
   if (replacementAwaitingPayment(order)) missing.push(requirement('express_file_replacement_pending',
     'Wait for the client’s file replacement top-up before printing.'));
   try { assertRefundWorkAllowed(store, order); }
@@ -47,8 +55,8 @@ export function productionTransitionReadiness(store, order, next, { operations =
   if (operations) {
     const code = forcedStepError({ reason, reasonCode });
     if (code) missing.push(requirement(code, 'Explain why GRIDGO is forcing this step: choose a reason code and add a note of at most 2000 characters.'));
-  } else if (express) {
-    // Express document production has no photo or GRIDGO product-review step.
+  } else if (express || scanCopyPickup) {
+    // Express document production and Scan & Copy counter pickup have no rider-packing photo review step.
   } else if (riderPackingFlow(order)) {
     missing.push(...handoverRequirements(store, order, next));
   } else {

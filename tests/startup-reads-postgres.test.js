@@ -13,14 +13,11 @@ const skip = !process.env.DATABASE_URL;
 const AT = '2026-11-09T08:00:00.000Z';
 const paths = ['/me/legal/pending', '/featured-prints', '/support-chat/me', '/api/support-chat/me', '/season-windows', '/devices'];
 
-function fixtureDatabase(t) {
-  const database = createDatabase(process.env);
-  t.after(async () => {
+async function cleanup(database) {
+  try {
     await database.query("DELETE FROM notifications WHERE id LIKE 'startup_history_%'");
     await database.query("DELETE FROM season_windows WHERE id = ANY($1::text[])", [['past', 'today', 'future']]);
-    await database.close();
-  });
-  return database;
+  } finally { await database.close(); }
 }
 
 async function setup(database) {
@@ -65,10 +62,12 @@ test('startup reads are targeted paths', () => {
 });
 
 test('startup HTTP reads match full-store bytes across identities, roles and fresh legal acceptances', { skip }, async t => {
-  const database = fixtureDatabase(t);
+  const database = createDatabase(process.env);
   await setup(database);
   const baseline = await parityApiForTest(t, true, Date.parse(AT), { stableFixture: true });
   const targeted = await parityApiForTest(t, false, Date.parse(AT), { stableFixture: true });
+  // Registered after the APIs, so they have stopped even if this fails.
+  t.after(() => cleanup(database));
   for (const who of [null, 'missing', 'client', 'supplier', 'rider', 'ops', 'admin', 'test_ops', 'review_client', 'dual', 'staff', 'suspended']) {
     for (const path of paths) {
       const old = await baseline(who, 'GET', path, null, { raw: true });
@@ -120,7 +119,8 @@ test('startup HTTP reads match full-store bytes across identities, roles and fre
 });
 
 test('season graph uses the same inclusive Manila day at midnight', { skip }, async t => {
-  const database = fixtureDatabase(t);
+  const database = createDatabase(process.env);
+  t.after(() => cleanup(database));
   await setup(database);
   const full = await loadStore(database);
   for (const [at, ids] of [['2026-11-09T15:59:59.999Z', ['future', 'today']], ['2026-11-09T16:00:00.000Z', ['future']]]) {
@@ -131,7 +131,8 @@ test('season graph uses the same inclusive Manila day at midnight', { skip }, as
 });
 
 test('2k/20k unrelated notifications leave startup read graphs and row counts unchanged', { skip }, async t => {
-  const database = fixtureDatabase(t);
+  const database = createDatabase(process.env);
+  t.after(() => cleanup(database));
   await setup(database);
   async function sample() {
     const rows = [];

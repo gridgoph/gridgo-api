@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createDatabase } from '../src/database.js';
 import { saveStore } from '../src/postgres-store.js';
 import { createPayoutMilestones } from '../src/operational-model.js';
@@ -63,6 +64,10 @@ test('rejecting a payment writes, notifies and answers exactly what the original
   const run = async (t, original) => {
     await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
     await db.transaction(() => saveStore(db, seeded()));
+    // The API records a new sign-in in the background, so the row could land
+    // before or after the snapshot. This session is already recorded.
+    await db.query("INSERT INTO user_sign_in_sessions (user_id, session_hash, authenticated_at) VALUES ('ops', $1, $2)",
+      [createHash('sha256').update('session_ops').digest('hex'), AT]);
     const api = await apiForTest(t, { ...hook, ...(original ? { GRIDGO_TEST_ORIGINAL_SAVE: '1' } : {}) });
     const claims = { iat: Math.floor(Date.parse(NOW) / 1000) - 5, nbf: Math.floor(Date.parse(NOW) / 1000) - 5, exp: Math.floor(Date.parse(NOW) / 1000) + 300 };
     // Boot upkeep commits first, under the same domain lock, in both runs. Its
@@ -72,7 +77,7 @@ test('rejecting a payment writes, notifies and answers exactly what the original
     const swept = async () => (await db.query("SELECT 1 FROM shop_money_ledger WHERE kind = 'entitlement' AND order_id = 'pay'")).rowCount > 0;
     for (let n = 0; n < 400 && !await swept(); n++) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(await swept(), 'boot shop-money sweep did not write the entitlement');
-    for (let n = 0; n < 400 && (await db.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory'")).rowCount; n++) await new Promise(resolve => setTimeout(resolve, 25));
+    for (let n = 0; n < 400 && (await db.query("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")).rowCount; n++) await new Promise(resolve => setTimeout(resolve, 25));
     const response = await api('ops', 'POST', '/orders/pay/payments/initial/reject', { reason: 'The transfer could not be matched to this order.' },
       { headers: { 'x-gridgo-role': 'ops_admin' }, claims });
     assert.equal(response.status, 200, JSON.stringify(response.body));

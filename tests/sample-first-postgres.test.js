@@ -7,7 +7,8 @@ import { alwaysOpenOperatingHours } from "./helpers/operating-hours.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -24,7 +25,7 @@ const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLen
 const JWT_KEY = publicKey.export({ type: "spki", format: "pem" });
 const ITEM = "item_supplier_a";
 const DROPOFF = { lat: 7.07, lng: 125.61, label: "Client office" };
-const PAYMENT = (reference) => ({ payment: { method: "qr_manual", proofFileId: "file_qr", reference } });
+const PAYMENT = (reference) => ({ payment: { method: "qr_manual", proofFileId: `qr_${reference}`, reference } });
 
 function token(subject) {
   const current = Math.floor(Date.now() / 1000);
@@ -35,17 +36,6 @@ function token(subject) {
   })).toString("base64url");
   const input = `${header}.${payload}`;
   return `${input}.${crypto.sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
-}
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close((error) => error ? reject(error) : resolve(port));
-    });
-  });
 }
 
 async function startApi() {
@@ -67,7 +57,7 @@ async function startApi() {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
-      if ((await fetch(`${api}/health`)).ok) return { api, child, output: () => output };
+      if ((await fetch(`${api}/health`)).ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -134,7 +124,7 @@ async function fixture(database) {
     }
     // Bulk tier on the sampled listing: PHP 8.00 a piece from 200.
     store.catalogPriceTiers.push({ id: "tier_200", catalogItemId: ITEM, minQuantity: 200, unitPriceMinor: 800, createdAt: AT, updatedAt: AT });
-    for (const [fileId, purpose, type] of [["file_art", "artwork", "application/pdf"], ["file_qr", "payment_proof", "image/jpeg"],
+    for (const [fileId, purpose, type] of [["file_art", "artwork", "application/pdf"], ...["SAMPLE", "BATCH", "CURRENT", "EDGE", "EDGE-BATCH", "RESAMPLE", "THIRD", "CANCELLED"].map((reference) => [`qr_${reference}`, "payment_proof", "image/jpeg"]),
       ["file_sample_photo", "approval_sample_photo", "image/jpeg"], ["file_sample_photo_2", "approval_sample_photo", "image/jpeg"]]) {
       store.files.push({ fileId, ownerId: "user_client", purpose, ...(purpose === "artwork" ? { artworkCheck: { status: "passed", checkedAt: AT } } : {}),
         originalFilename: fileId, declaredContentType: type, detectedContentType: type, size: 10, state: "ready", objectKey: `client/${fileId}`, references: [], createdAt: AT });

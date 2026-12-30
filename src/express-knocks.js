@@ -44,9 +44,6 @@ import { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName } f
 export { lastNightStart, nextOpeningFrom, nightAlertsQuiet as nightKnockQuiet } from './shop-availability.js';
 export { expressKnockCopy, knockAnswerNotice, knockJobSummary, knockShopName };
 
-export const KNOCK_STATUSES = Object.freeze(['waiting', 'accepted', 'declined', 'expired', 'withdrawn']);
-/** Night knocks (CEO answer Q5): a shop that turned them off is not knocked from 9 PM Manila until it next opens. */
-export const NIGHT_KNOCKS_FROM_MINUTE = 21 * 60;
 const DAY = 86400000;
 
 export const knockEnabled = settings => releaseSwitch(settings, 'knock').enabled === true;
@@ -223,11 +220,7 @@ export function knockPricing(store, client, cart, lines, supplierId, at) {
   }
 }
 
-export function knockListPrice(store, client, cart, lines, supplierId, at) {
-  return knockPricing(store, client, cart, lines, supplierId, at)?.listPriceMinor ?? null;
-}
-
-/** Active owner and staff members (with job alerts on) who receive `express_knock` (CEO Q1 B). */
+/** Active owner and staff members (with job alerts on) who receive `express_knock`. */
 export function expressKnockRecipients(store, shopId) {
   if (!supplierCanWork(store, shopId)) return [];
   const users = new Map((store.users || []).map(row => [row.id, row]));
@@ -395,7 +388,7 @@ export function publicKnock(row, at) {
 }
 
 /**
- * The shop's view (owner and staff alike, CEO Q1 B & Q7 & Q8): job facts,
+ * The shop's view (owner and staff alike): job facts,
  * `needed: "now"`, shop's own `listPriceMinor`, rounded distance, and expiry.
  * Never carries client identity, phone, email, location, or file details.
  */
@@ -536,7 +529,7 @@ export async function createKnock(database, { client, body, at, id, settings, lo
   await knockAudit(database, 'created', knock, at, AUDIT_ACTOR.client);
 
   // Piece S3: one grouped notice per shop while knocks are unanswered, to the
-  // owner and every active staff member with job alerts on (CEO Q1 B).
+  // owner and every active staff member with job alerts on.
   const { rows: waitingRows } = await database.query(
     `SELECT id, supplier_id, facts, distance_meters, status, created_at, expires_at
      FROM express_knocks

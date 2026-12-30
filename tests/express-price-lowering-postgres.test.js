@@ -11,6 +11,7 @@ import { fixture, actors, id, AT } from './fixtures/reschedule.js';
 import { resetDatabase } from './fixtures/reset-database.js';
 import { issueVoucher } from '../src/vouchers.js';
 import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
+import { parityApiForTest } from './fixtures/read-parity.js';
 
 const skip = !process.env.DATABASE_URL;
 const at = seconds => new Date(Date.parse(AT) + seconds * 1000).toISOString();
@@ -350,7 +351,9 @@ test('a lower price is refused outside an open discussion or Pay window', { skip
   const { post, path } = await setup(t);
   assert.equal((await post('supplier', 'price-offer', lower(2400))).body.error, 'express_price_discussion_closed');
   ok(await post('supplier', 'price-discussion'));
-  const late = await apiForTest(t, domainClockEnv(at(300)));
+  // This API only answers: its sweeps would end the discussion for everyone at its later time.
+  const late = await parityApiForTest(t, false, Date.parse(at(300)), { stableFixture: true,
+    transforms: [['src/server.js', 'setInterval(sweepExpressAcceptFirst, 1000)', 'setInterval(() => {}, 3600000)']] });
   assert.equal((await late('supplier', 'POST', `${path}/express/price-offer`, lower(2400))).body.error, 'express_price_discussion_expired');
   ok(await post('supplier', 'price-offer', lower(2400)));
   const expired = await apiForTest(t, domainClockEnv(at(301)));

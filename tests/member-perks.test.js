@@ -211,7 +211,9 @@ test('the member cap and the organization budget stop new orders; a perk that do
     const { call, path } = await makeCart(store, [5]);
     const quote = (await call('GET', path)).body.cart.clientQuote;
     assert.equal(quote.memberPerk?.useNumber ?? null, expected);
-    await call('POST', `${path}/checkout`, pay);
+    const proofFileId = `receipt_${expected}`;
+    store.files.push({ ...structuredClone(store.files.find(file => file.fileId === 'receipt')), fileId: proofFileId, references: [] });
+    await call('POST', `${path}/checkout`, { payment: { ...pay.payment, reference: `MEMBER-${expected}`, proofFileId } });
   }
   setPerk(store, null, { maxOrdersPerTerm: 5, budgetCapMinor: 2500 }, AT);
   assert.equal(perkSpentMinor(store, 'org'), 2000);

@@ -15,12 +15,14 @@ These are topic-specific implementation notes and historical compatibility detai
 
 ## Clerk-only identity
 
+The [design preview](docs/DESIGN_PREVIEW_API.md) is opt-in. Check the authenticated person with `designPreview` before serving trial routes, then apply the usual role and record checks. Do not cache the flag, use the selected shop's owner, or infer access from an app version.
+
 - `src/auth.js` verifies Clerk session JWTs. `CLERK_SECRET_KEY`, `CLERK_ISSUER`, and `CLERK_AUTHORIZED_PARTIES` are mandatory; issuer must match exactly. Do not pass `authorizedParties` into `verifyToken` (Clerk rejects a missing `azp`). Present `azp` values must be on the allowlist; Expo session tokens that omit `azp` are accepted after signature/expiry/issuer checks.
-- There is no `AUTH_MODE`, password login, local signup/session, or demo password. `/auth/login` and `/auth/signup` remain `404`. The Lovis Printshop row is local `seed:dev` only and still maps a real Clerk subject.
+- There is no `AUTH_MODE`, password login, local signup/session, or demo password. `/auth/login` and `/auth/signup` remain `404`. The local fixture shop row is `seed:dev` only and still maps a real Clerk subject.
 - `POST /auth/clerk/activate` is the explicit first-use Google/public SSO path. It only creates an `individual` client or idempotently adds a personal client membership to an already-mapped identity; it never links by email or grants another role.
 - `users.clerk_user_id` maps the Clerk subject. PostgreSQL membership rows are the authorization source; ignore Clerk role/status claims and metadata for authorization.
 - Supplier/rider memberships come only from their fixed enrollment endpoints or an audited database role assignment; Operations and Super Admin remain assignment-only. Rider work requires Starter status or Operations/Super Admin approval; pending-shop online eligibility and verification limits follow `docs/SUPPLIER_VERIFICATION_API.md`.
-- Migration `1786843800000` adds `user_role_memberships`, role profile, approval-case, and `rider_documents` tables backfilled from legacy `users` columns. Auth context resolution, the fixed `/auth/me` projections, admin bootstrap, role management, and verification-decision sync now consume memberships and approval cases. Legacy `users.role` and its related columns remain authoritative only for untouched consumers during the one-release compatibility window — do not drop them.
+- Migration `1786843800000` adds `user_role_memberships`, role profile, approval-case, and `rider_documents` tables backfilled from legacy `users` columns. Auth context resolution, the fixed `/auth/me` projections, admin bootstrap, role management, and verification-decision sync consume memberships and approval cases. Legacy `users.role` and its related columns must not be dropped, because routes, sign-in and permission checks, a credit rule and SQL queries still read them (for example `src/aggregate-read-pages.js`, `src/auth.js`, and `src/server.js`).
 - First administrator bootstrap is the direct CLI `npm run bootstrap-admin -- --clerk-user-id user_...`. It works only while no ops/super row exists, writes audit plus an immutable completion marker, and then refuses permanently. Never add an HTTP bootstrap path.
 - `publicUser` never exposes `clerkUserId` or verification document IDs.
 
@@ -43,10 +45,10 @@ Client preference ranking, shop matching, carts, multi-supplier jobs, QR checkou
 Basket payment/receipt and independent group order contracts: `docs/MULTI_SHOP_CHECKOUT_API.md` and `docs/PER_LINE_DEADLINES_API.md`. Group by shop delivery (due by its earliest line deadline; the client may split a shop into separate deliveries, `docs/SHOP_DELIVERIES_API.md`); multiple groups (even at one shop) pay 100% upfront. `src/baskets.js` owns the shared payment boundary; never confirm one group through the order payment routes.
 
 - New requests opt into pre-match delivery/hub pickup via `fulfillmentMode`; token selection locks the cart choice. Hub hours/fees are Super Admin settings; pickup fee defaults to zero and occupies the existing fulfillment charge slot. Contract and released-build compatibility: `docs/ORDER_MATCH_API.md#fulfillment-before-matching`.
-- Match priority, reason badges, anonymous alternatives, and expiring selection-token/cart-deadline semantics are defined in `docs/ORDER_MATCH_API.md`. Rank only deadline-capable listings; never restore weighted or same-shop boosts.
+- Match priority, reason badges, anonymous alternatives, and expiring selection-token/cart-deadline semantics are defined in `docs/ORDER_MATCH_API.md`. Matching ranks deadline-capable listings.
 - Match and cart responses must run through `decorateCatalogPhotoUrls` (`src/catalog-photo-urls.js`) the same way catalog does. `publicPhotos` only sets metadata `url` (`/catalog/media/:fileId`); the client needs signed `downloadUrl` on `body.listings` and `body.cart.lines[].listing`. Skipping the decorator is the empty match thumbnail. `POST`/`PATCH`/`DELETE` `/me/carts/:id/lines` return compact listing stubs without photos so add/save does not wait on MinIO signing; `GET /me/carts/:id` stays the full projection.
 - Delivery zones, inclusive bounds, Out of Zone pricing, and settings migration: `docs/OPERATIONAL_MODEL_V2_API.md#delivery-distance-zones`. Match/listing distance and rating projections: `docs/ORDER_MATCH_API.md#distance-and-rating-fields`. Use the shared band lookup; never recalculate an existing order fee from current settings.
-- The client service fee uses progressive 45%/25%/15% brackets at PHP 2,000/20,000 per shop delivery group; `docs/SERVICE_FEE_API.md` defines schedule locks and preview. Accept-first Express alone uses schedule version 3 (minimum-or-rate, total rounded up to PHP 0.50 by default; `docs/EXPRESS_API.md#accept-first-express-send-accept-then-pay`). Accepted quotes snapshot the schedule, amount, fulfillment, and generalized online/direct allocation plan; legacy flat-rate snapshots remain unchanged. Cash delivery is off by default. Supplier-proof approval states remain retired.
+- The client service fee uses progressive 45%/25%/15% brackets at PHP 2,000/20,000 per shop delivery group; `docs/SERVICE_FEE_API.md` defines schedule locks and preview. Accept-first Express alone uses schedule version 3 (minimum-or-rate, total rounded up to PHP 0.50 by default; `docs/EXPRESS_API.md#accept-first-express-send-accept-then-pay`). Accepted quotes snapshot the schedule, amount, fulfillment, and generalized online/direct allocation plan; legacy flat-rate snapshots remain unchanged. Cash delivery is off by default. Supplier-proof approval states are retired.
 - Checkout is 100% up front by default: the setting `downpaymentPercent` (100 or 75) is snapshotted per order, like the rider split. A zero balance stays in the installment list as `final_online` with status `not_required`; balance gates must use `paymentSettled` (`src/operational-model.js`), never `status === "confirmed"`. The legacy `order_match_qr_75_25` plan without a split snapshot falls back to 75/25. Contract: `docs/OPERATIONAL_MODEL_V2_API.md#upfront-checkout`.
 - Supplier payout stages are snapshotted per order as `payoutPlanVersion` (1 = legacy 50/15/25/10, 2 = regular escrow 40/35/25, 3 = frozen rider-paid cash, 4 = new Express 100% after handover). Shares live only in `src/payout-plan.js`, mirrored per version by SQL `validate_order_payout_stages`; a new split is a new version plus a forward migration, never an edit to a published plan. Only Operations/Super Admin release plan-2 stages; the client's confirm only closes the window. Contract: `docs/OPERATIONAL_MODEL_V2_API.md#supplier-payout-milestones`.
 - Clients receive the item subtotal, service fee, delivery pass-through, total, and their payment plan, but never supplier payout or milestone amounts. All order responses go through the role-aware projection in `src/operational-model.js`. `publicOrderFor` is a deny-list, so any new field on `orders.data` is visible to every party until it is stripped there — `physicalInvoiceRequest` is owning-client and ops/super only.
@@ -62,11 +64,20 @@ Late-production warnings, the Super Admin deductions gate (off by default), net 
 Hub QR claims, invited `staff` memberships/configurable role profiles, handout logs, delivery OTPs, unclaimed reminders and private supplier invoice scans: `docs/HUB_HANDOVER_API.md`. Never bypass a governed handover through the legacy collection or transition routes; issued credentials are immutable and ordinary order projections must omit them.
 Organization discounts and non-tax statements: `docs/ORGANIZATION_MONEY_API.md`. Discounts reduce only each shop group's service fee; order discount snapshots are immutable.
 
+## Permanent shop codes
+
+The [counter sign contract](docs/SHOP_CODES_API.md) covers the separate
+permanent registry, sign downloads and scan counts. Approval assigns the
+code by trigger. Keep sign data outside whole-store saves. Public lookups
+only use the approved client catalogue and require their own switch.
+Check the authenticated [design preview](docs/DESIGN_PREVIEW_API.md) on
+every sign management action, even for staff and signed-in shop owners.
+
 ## Geography
 
 Orders snapshot `pickup` and `dropoff`; supplier users may have a shop point. Existing order pickup/money never changes when a shop moves. Rider pings are authorized to the assigned/related parties. Rider location and Operations map contracts: `docs/OPERATIONAL_MODEL_V2_API.md#rider-location`.
 
-Coordinates use constrained latitude/longitude columns. Current database queries select an order point or the latest ping by order/time, so PostGIS is intentionally absent. Add it only with a forward migration when radius/nearest-neighbor SQL exists.
+Coordinates use constrained latitude/longitude columns. Current database queries select an order point or the latest ping by order/time, so PostGIS is not installed.
 
 ## Taxonomy and supplier services
 
@@ -87,7 +98,7 @@ Super Admin listing take-downs and shop-controlled republication follow `docs/SU
 
 Production durations use exact minutes for same-day work and whole shop working days for multi-day work; legacy hour-only writes stay exact; conversion, release-gap fields, and calendar refusal rules: `docs/SUPPLIER_CATALOG_API.md#production-time-in-working-days`, `src/production-days.js`. Order duration snapshots stay immutable; historical promise corrections require reviewed recovery.
 
-Shop listings live under a service line (`docs/SUPPLIER_CATALOG_API.md`). They never create matchable capability. Additive fields are `subcategoryCode`, `pricingUnit`, `packageQty`, and inherit/override turnaround. Tarpaulin listings (`tarpaulins_outdoor_banners`) require integer `printerMaxWidthFeet` (1–20); other families store null. Starters are copied at create time. Shop-board hunt is `GET /me/catalog-items?q=` (PostgreSQL `search_tsv` + `pg_trgm` on `supplier_catalog_items`); it does not affect matching and is not a second search product.
+Shop listings live under a service line (`docs/SUPPLIER_CATALOG_API.md`). They never create matchable capability. Additive fields are `subcategoryCode`, `pricingUnit`, `packageQty`, and inherit/override turnaround. Tarpaulin listings (`tarpaulins_outdoor_banners`) require integer `printerMaxWidthFeet` (1–20); other families store null. Starters are copied at create time. Shop-board hunt is `GET /me/catalog-items?q=` (PostgreSQL `search_tsv` + `pg_trgm` on `supplier_catalog_items`); it does not affect matching.
 
 Season awareness windows and Super Admin-only rollout controls are defined in `docs/SEASON_WINDOWS_API.md`. Scheduled season pushes default off; `noticeQueuedAt` is immutable and never reset by edits.
 

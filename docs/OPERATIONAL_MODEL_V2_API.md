@@ -318,7 +318,7 @@ Auth: supplier membership, including a shop still waiting for accreditation. Suc
   "payoutAccount": {
     "supplierId": "user_supplier",
     "provider": "gcash",
-    "accountName": "Lovis P.",
+    "accountName": "Example Print Shop",
     "accountNumber": "+639171234567",
     "institution": null,
     "qr": {
@@ -344,7 +344,7 @@ Creates the account on the first write (`201`) and updates it afterwards (`200`)
 {
   "expectedVersion": 2,
   "provider": "gcash",
-  "accountName": "Lovis P.",
+  "accountName": "Example Print Shop",
   "accountNumber": "0917 123 4567",
   "institution": null,
   "qrFileId": "file_8c9f61e4b2aa"
@@ -680,7 +680,7 @@ Every announcement is written to the platform audit log (`announcement.broadcast
 
 Order reads include `productionItems` for the owning client, Operations, and assigned supplier/rider. Each item exposes `id`, `itemName`, `quantity`, `pricingUnit`, `packageQty`, `structuredSpec` (size/material/finish), selected `options` (`groupName`, `label`), `artworkFileId`, `mockupFileId`, and `artworkLinks` (`[{ formatCode: "canva_link" | "other_link", url }]`, empty when absent). Design links follow the same job scope as artwork files; their storage and anonymous check contract is in [Artwork design links](ORDER_MATCH_API.md#artwork-design-links). Supplier/rider items follow assigned job IDs; legacy primary-party fallback applies only when no jobs exist. Prices and payment receipts are excluded. `measurement` is null or contains whole `pages`, and/or `widthMilli`, `heightMilli`, `lengthMilli` in thousandths of its `unit`. New snapshots preserve the listing unit; historical snapshots without it return null rather than guessing from a changed listing.
 
-`POST /orders/:id/payments/:installment/submit` accepts `{method:"qr_manual",reference,proofFileId?}`. Canonical installment keys are `initial` and `final_online`; route aliases `downpayment` and `balance` remain supported. When supplied, `proofFileId` must identify the caller's ready `payment_proof` upload. Submission atomically binds that receipt to the order and installment, and changes payment status to `pending_confirmation`. Reference-only legacy submissions remain accepted. Receipt metadata and signed downloads are private to the owner and Operations; supplier/rider order reads omit receipt IDs. Rejection clears the installment's active receipt while retaining its private reference for review history. Receipt OCR never confirms payment: only Operations confirmation clears the existing handover/collection gate. A balance with status `not_required` (an order paid in full up front) cannot be submitted, confirmed or rejected: `409 balance_not_required`.
+`POST /orders/:id/payments/:installment/submit` accepts `{method:"qr_manual",reference,proofFileId?}`. Canonical installment keys are `initial` and `final_online`; route aliases `downpayment` and `balance` remain supported. When supplied, `proofFileId` must identify the caller's ready `payment_proof` upload. Submission atomically binds that receipt to the order and installment, and changes payment status to `pending_confirmation`. Reference-only legacy submissions remain accepted. A receipt file or reference used on another order returns `409 payment_proof_already_used` or `409 payment_reference_already_used` ([one receipt proves one payment](ORDER_MATCH_API.md#one-receipt-proves-one-payment)). Receipt metadata and signed downloads are private to the owner and Operations; supplier/rider order reads omit receipt IDs. Rejection clears the installment's active receipt while retaining its private reference for review history. Receipt OCR never confirms payment: only Operations confirmation clears the existing handover/collection gate. A balance with status `not_required` (an order paid in full up front) cannot be submitted, confirmed or rejected: `409 balance_not_required`.
 
 ## Notifications
 
@@ -844,7 +844,7 @@ Unauthenticated. Streams the current ready plate so checkout and the ops preview
 
 ### Delivery distance zones
 
-`settings.deliveryFeeBands` is the single source for distance labels and delivery prices (`src/operational-model.js`). The four zone keys, names, and order stay fixed: Nearby, Away, Long Distance, Out of Zone. Only Super Admin can edit the first three `maxDistanceMeters` values. Bounds are inclusive: a distance exactly at an upper limit stays in that zone, and the next zone starts above that limit. Defaults remain 5,000 / 10,000 / 15,000 m; Out of Zone starts above the saved Long Distance limit and has `maxDistanceMeters: null` (no maximum). Distances computed from coordinates are rounded to whole metres before band selection, as before. The former 4,999 m default becomes 5,000 m for future quotes.
+`settings.deliveryFeeBands` is the single source for distance labels and delivery prices (`src/operational-model.js`). The four zone keys and names are Nearby, Away, Long Distance, Out of Zone. Only Super Admin can edit the first three `maxDistanceMeters` values. Bounds are inclusive: a distance exactly at an upper limit stays in that zone, and the next zone starts above that limit. Defaults remain 5,000 / 10,000 / 15,000 m; Out of Zone starts above the saved Long Distance limit and has `maxDistanceMeters: null` (no maximum). Distances computed from coordinates are rounded to whole metres before band selection, as before. The former 4,999 m default becomes 5,000 m for future quotes.
 
 The first three bands use `feeMinor`. Out of Zone has **no `feeMinor`**; its price is `baseFeeMinor + perKmMinor * ceil(distanceMeters / 1000)`, applied to the **whole** distance, not only the excess beyond the saved Long Distance limit. With the defaults, 15,001 m costs 28,000 minor units (PHP 280), 16,000 m costs the same, and 16,001 m or 16,200 m costs 29,500 (PHP 295). Integer arithmetic rejects overflow. Out of Zone is never excluded because of its distance. New commitments use the configured 80/20 rider/GRIDGO split; existing snapshots remain unchanged.
 
@@ -1102,7 +1102,7 @@ Statuses: `not_submitted | pending_confirmation | confirmed | not_required`. `no
 
 ### Upfront checkout
 
-The captain decided on 2026-09-25 (gridgo-api#66) that new orders are paid **100% up front**. The split is the Super Admin setting `downpaymentPercent` (`100` default, or `75`) on `PATCH /settings` with the usual `expectedVersion` handshake, so the business can return to 75/25 without a release.
+New orders are paid **100% up front** by default. The split is the Super Admin setting `downpaymentPercent` (`100` default, or `75`) on `PATCH /settings` with the usual `expectedVersion` handshake, so the business can return to 75/25 without a release.
 
 - Cart checkout snapshots the setting on the order as `downpaymentPercent`, like the rider delivery split. The setting changing later never changes an order already placed.
 - At `100`: `downpaymentMinor = totalMinor` and `balanceMinor = 0`. `payments.initial` carries the whole total (label `Full payment`), and `payments.final_online` stays in the installment list at `amountMinor: 0`, `status: "not_required"` (label `No balance`). All payment allocations sit on `initial`.
@@ -1514,6 +1514,8 @@ Only Super Admin may change `riderLocationRefreshIntervalSeconds` (integer **15�
 
 ### Delivery milestones
 
+Supplier order records include `riderArrivedAtShopAt`. Only the assigned shop receives the ISO timestamp of the current rider assignment’s recorded `at_shop` event. The field is `null` before arrival, after reassignment until the new arrival, or when no matching event exists. Suppliers receive neither `deliveryMilestones` nor rider coordinates through this field. Other roles omit `riderArrivedAtShopAt`.
+
 Every delivery order projection for its owning client, assigned rider and Operations/Super Admin includes `deliveryMilestones`, independent of GPS availability. It always contains these six entries in order, each `{code,label,status,at}`:
 
 | Code | Label | Source |
@@ -1567,7 +1569,7 @@ GET /orders/:id/delivery-chat
 POST /orders/:id/delivery-chat/messages
 ```
 
-`{ "body": "Gate is the blue one", "attachmentFileIds": ["file_…"] }` — `body` trimmed, up to 1000 characters, and may be empty only when the message carries a photo (`400 invalid_request`). `attachmentFileIds` is optional, up to four of the sender's own ready, unsent `delivery_chat_image` uploads (JPEG, PNG or WebP through `POST /files`); anything else is `400 invalid_chat_image`, and a photo already sent is `409 file_already_attached`. Photos are readable through `GET /files/:id/download-url` by the two parties only while the conversation is, and are deleted with it (see `docs/STORAGE_API.md`). `201 { chat, message }`; `409 delivery_chat_read_only` once delivered; `429 too_many_requests` past 30 messages in 10 minutes; the same `401`/`403`/`404`/`409`/`410` as the read. The other party gets an inbox row and push of type `delivery_message` (`appRole` `client` or `rider`, `orderId` set). Its copy never contains the message, because inbox rows outlive the conversation, and a burst within five minutes rides on the recipient's still-unread notice for the same assigned rider instead of ringing again. Chat push/tap contracts and app follow-ups: [Chat push delivery](REALTIME_EVENTS.md#chat-push-delivery-and-app-follow-up).
+`{ "body": "Gate is the blue one", "attachmentFileIds": ["file_…"] }` — `body` trimmed, up to 1000 characters, and may be empty only when the message carries a photo (`400 invalid_request`). `attachmentFileIds` is optional, up to four of the sender's own ready, unsent `delivery_chat_image` uploads (JPEG, PNG or WebP through `POST /files`); anything else is `400 invalid_chat_image`, and a photo already sent is `409 file_already_attached`. Photos are readable through `GET /files/:id/download-url` by the two parties only while the conversation is, and are deleted with it (see `docs/STORAGE_API.md`). `201 { chat, message }`; `409 delivery_chat_read_only` once delivered; `429 too_many_requests` past 30 messages in 10 minutes; the same `401`/`403`/`404`/`409`/`410` as the read. The other party gets an inbox row and push of type `delivery_message` (`appRole` `client` or `rider`, `orderId` set). Its copy never contains the message, because inbox rows outlive the conversation, and a burst within five minutes rides on the recipient's still-unread notice for the same assigned rider instead of ringing again. Chat push/tap contracts and app requirements: [Chat push delivery](REALTIME_EVENTS.md#chat-push-delivery-and-app-follow-up).
 
 ## Delivery and issue window
 

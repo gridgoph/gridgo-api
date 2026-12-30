@@ -1,5 +1,5 @@
 // One-time mapping of friends already counted under the form rules into
-// Invite a friend (api#596, decision 3; docs/INVITE_FRIEND_API.md#mapping).
+// Invite a friend (api#596; docs/INVITE_FRIEND_API.md#mapping).
 // Dry run by default: prints the list Admin reviews and writes nothing.
 // `--apply` writes the same list in one locked transaction, with audit rows.
 import crypto from 'node:crypto';

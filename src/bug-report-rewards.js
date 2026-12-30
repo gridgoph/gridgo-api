@@ -1,5 +1,5 @@
 /**
- * The one-time bug-report voucher (gridgo-client#335, decided 26 Oct 2026): a
+ * The one-time bug-report voucher (gridgo-client#335): a
  * tester earns PHP 15 once, only when Operations or Super Admin confirm that one
  * of their in-app issue reports is a real bug. Contract: docs/CLIENT_HOME_API.md.
  *
@@ -14,7 +14,6 @@ import { foundingTesterEligible } from './founding-testers.js';
 import { createTesterReward, issueTesterReward } from './tester-rewards.js';
 
 export const BUG_REPORT_REWARD_MINOR = 1500;
-export const BUG_REWARD_OUTCOMES = Object.freeze(['granted', 'paused', 'already_rewarded', 'not_tester', 'no_reporter']);
 
 export const bugReportRewardFor = (store, clientId) =>
   (store.testerRewards || []).find(reward => reward.kind === 'bug_report' && reward.clientId === clientId) || null;

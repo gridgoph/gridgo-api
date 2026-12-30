@@ -178,7 +178,7 @@ reprint/replacement payments enforce this independent hold. Managers/Staff canno
 read or change the payout destination, including through an owner-carried shared
 device selected as Manager/Staff. Active owners and all privileged staff receive
 durable inbox/push updates via the existing after-commit delivery boundary.
-An actual SMS to the owner remains a follow-up; delivery uses existing push/inbox.
+Delivery uses existing push and inbox; there is no outbound SMS.
 
 ## Capability-aware matching and A3 Express
 

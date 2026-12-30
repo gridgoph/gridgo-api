@@ -17,7 +17,7 @@ GRIDGO uses the API as the **control plane** and MinIO as the **download data pl
 3. `POST /files/:fileId/attach` separately binds a ready file to a domain record. It rechecks lifecycle state, uploader, purpose, detected media type, target ownership/state, metadata integrity, and MinIO object existence and byte size.
 4. `GET /files/:fileId/download-url` authorizes the caller from current domain relationships, checks the object, and returns a short-lived presigned GET. MinIO serves the bytes.
 
-Presigned GETs avoid routing large artwork back through the single Node process. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
+Presigned GETs avoid routing large artwork back through the single Node process. Real artwork reaches 50–200 MiB and whole-file buffering exhausts mobile memory, which is why uploads stream to a temporary spool and downloads use presigned GETs. Payment proofs and payout/refund receipts additionally support an authenticated API byte read for browser receipt reading when a LAN storage origin is blocked. Uploads remain proxied because only the API can enforce byte limits and signature inspection before declaring a file ready.
 
 The prior NestJS API's broader shape—upload, presigned URL, inspect, get, delete, and my-uploads—was evaluated. This contract adopts upload, metadata get, presigned GET, and safe delete. The opt-in client library is `GET /me/files` below; it lists only files explicitly saved by the client. Binary inspection remains deferred.
 
@@ -624,7 +624,7 @@ cleanup, including before the host prepares a group cart. Removing the selection
 or ending the group releases that reference. Any other cart, group, order or case
 continues to apply its own protection.
 
-The policy decided on 4 October 2026 is implemented in `src/file-retention-policy.js`. All deadlines use UTC instants. A year means a calendar year (29 February rolls to 1 March in a non-leap year).
+The retention policy is implemented in `src/file-retention-policy.js`. All deadlines use UTC instants. A year means a calendar year (29 February rolls to 1 March in a non-leap year).
 
 | File type | Retention |
 | --- | --- |
@@ -654,7 +654,7 @@ GRIDGO_FILE_RETENTION_DELETE_ENABLED=true npm run files:retention -- --execute
 
 Even `--execute` only reports counts while the flag is off. Real passes also report `deleted` and `failed`; a CLI pass with failures exits nonzero. Keep the flag off for the first production rollout. Firstmate must run the production dry run, report counts by file type, and stop for approval before enabling deletion. This implementation does not execute production cleanup.
 
-Captain-approved replacement artwork wording for the landing/client privacy notice (26–29 October 2026 decision; website publication is a separate release task): “Artwork and design files, and mockups: 30 days after the order is completed. Files you choose to keep with 'Save to My files' stay in My files until you delete them or close your account. You can delete any of them sooner yourself once the order is completed and nothing about it is still open.” Money evidence stays at five years after order closure, production/delivery evidence at one year, and verification documents while an account is active plus one year after closure or application rejection; open cases pause deletion.
+Replacement artwork wording for the landing/client privacy notice (website publication is a separate release task): “Artwork and design files, and mockups: 30 days after the order is completed. Files you choose to keep with 'Save to My files' stay in My files until you delete them or close your account. You can delete any of them sooner yourself once the order is completed and nothing about it is still open.” Money evidence stays at five years after order closure, production/delivery evidence at one year, and verification documents while an account is active plus one year after closure or application rejection; open cases pause deletion.
 
 ## File lifecycle and crash recovery
 

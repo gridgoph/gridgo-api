@@ -32,6 +32,7 @@ async function setup(t, change = () => {}, { env = {}, server = true, storageHan
   const store = checkoutFixture(); store.vouchers = []; store.voucherLedger = []; store.voucherCampaigns = [];
   for (const key of ['member', 'second', 'phone', 'unverified']) person(store, key);
   addPartner(store, { at: AT });
+  for (const fileId of ['receipt_2', 'receipt_3']) store.files.push({ ...structuredClone(store.files.find(file => file.fileId === 'receipt')), fileId, objectKey: `private/${fileId}` });
   change(store);
   await db.transaction(() => saveStore(db, store));
   if (!server) return { db, store };
@@ -253,8 +254,9 @@ test('invites go out once in the early evening with one reminder at most, and a 
 });
 
 test('a term end expires members and stops the perk; renewing is an officer action each year', { skip }, async t => {
-  const { db, api } = await setup(t, store => {
-    setPerk(store, null, PERK, AT);
+  const { db, api } = await setup(t, store => setPerk(store, null, PERK, AT));
+  // Added once the API is up, so its start-up sweep has not seen these members.
+  await mutate(db, store => {
     const past = { term: '2024-25', termEndsAt: '2025-05-31T16:00:00.000Z', data: { terms: [{ term: '2024-25', approvedAt: '2024-08-01T00:00:00.000Z', approvedBy: 'org' }] } };
     addMember(store, 'member', { at: NOW(), ...past });
     addMember(store, 'second', { at: NOW(), ...past });
@@ -272,10 +274,51 @@ test('a term end expires members and stops the perk; renewing is an officer acti
   await refused(api, 'org', 'POST', '/me/organization/members/mem_org_client/renew', { expectedVersion: 1 }, 409, 'membership_not_expired');
   await refused(api, 'org', 'POST', '/me/organization/members/renew', { memberIds: ['mem_org_member', 'mem_org_client'] }, 409, 'membership_not_expired');
   assert.equal((await rows(db, 'organization_memberships', "client_id = 'member'"))[0].status, 'expired', 'a refused bulk renewal changes nobody');
-  const renewed = (await ok(api, 'org', 'POST', '/me/organization/members/mem_org_member/renew', { expectedVersion: 2 })).member;
+  const renewed = (await ok(api, 'org', 'POST', '/me/organization/members/mem_org_member/renew', { expectedVersion: 1 })).member;
   assert.deepEqual([renewed.status, renewed.term.code, renewed.termsCount, renewed.memberSince], ['active', term.code, 2, '2024-08-01']);
   assert.deepEqual((await ok(api, 'org', 'POST', '/me/organization/members/renew', { memberIds: ['mem_org_second'] })).renewed, ['mem_org_second']);
   assert.equal((await ok(api, 'member', 'GET', '/me/memberships')).memberships[0].perk.left, 5);
+});
+
+// One server before the term ends and one after it, with the sweep in between. Neither server's own
+// sweep can change the order: the first has nothing to expire and the second finds it already stored.
+async function officerAcrossTermEnd(t, keys) {
+  const before = '2027-05-31T15:00:00Z', after = '2027-05-31T17:00:00Z', base = '/me/organization/members';
+  const { db, api } = await setup(t, store => { for (const key of keys) addMember(store, key, { at: before }); }, { env: domainClockEnv(before) });
+  const loaded = new Map((await ok(api, 'org', 'GET', base)).members.map(row => [row.id.replace('mem_org_', ''), row.version]));
+  assert.deepEqual([...loaded.keys()].sort(), [...keys].sort());
+  const sweep = async () => {
+    assert.equal(await mutate(db, store => sweepMembers(store, db, { at: after, id })), true);
+    assert.deepEqual((await rows(db, 'organization_memberships')).map(row => row.status), keys.map(() => 'expired'));
+    return apiForTest(t, domainClockEnv(after));
+  };
+  return { db, api, base, loaded, sweep };
+}
+
+test('an officer who loaded the list before the sweep stored the expiry can still renew, edit and remove', { skip }, async t => {
+  const { base, loaded, sweep } = await officerAcrossTermEnd(t, ['member', 'second', 'phone']);
+  const api = await sweep();
+  const { member } = await ok(api, 'org', 'POST', `${base}/mem_org_member/renew`, { expectedVersion: loaded.get('member') });
+  assert.deepEqual([member.status, member.term.code, member.termsCount], ['active', '2027-28', 2]);
+  const edited = (await ok(api, 'org', 'PATCH', `${base}/mem_org_second`, { expectedVersion: loaded.get('second'), memberSince: '2023-07-01' })).member;
+  assert.deepEqual([edited.status, edited.memberSince], ['expired', '2023-07-01']);
+  await ok(api, 'org', 'DELETE', `${base}/mem_org_phone`, { expectedVersion: loaded.get('phone') });
+});
+
+test('renewing from an old list is still refused after another officer edits, renews or removes the member', { skip }, async t => {
+  const { db, api, base, loaded, sweep } = await officerAcrossTermEnd(t, ['member', 'second', 'phone', 'unverified']);
+  const change = (server, key, method, suffix = '', body = {}) => ok(server, 'org', method, `${base}/mem_org_${key}${suffix}`, { expectedVersion: loaded.get(key), ...body });
+  await change(api, 'member', 'PATCH', '', { memberSince: '2023-07-01' });
+  const next = await sweep();
+  await change(next, 'unverified', 'PATCH', '', { memberSince: '2023-07-01' });
+  await change(next, 'second', 'POST', '/renew');
+  await change(next, 'phone', 'DELETE');
+  const before = await rows(db, 'organization_memberships');
+  for (const [key, version] of loaded) {
+    const { currentVersion } = await refused(next, 'org', 'POST', `${base}/mem_org_${key}/renew`, { expectedVersion: version }, 409, 'membership_stale');
+    assert.equal(currentVersion, version + 1, key);
+  }
+  assert.deepEqual(await rows(db, 'organization_memberships'), before, 'a refused renewal changes nobody');
 });
 
 test('an officer handover keeps the list under the same account; losing the officer closes it', { skip }, async t => {
@@ -351,7 +394,7 @@ test('checkout over HTTP: one quote, immutable snapshot, counted results, cancel
   for (const sql of [`UPDATE orders SET data = jsonb_set(data, '{memberPerkMinor}', '900') WHERE id = $1`, `UPDATE orders SET data = data - 'memberPerk' WHERE id = $1`, `UPDATE orders SET data = data - 'memberPerkMinor' WHERE id = $1`,
     `UPDATE orders SET data = jsonb_set(data, '{memberPerk,label}', '"Other"') WHERE id = $1`]) await assert.rejects(db.query(sql, [first]), error => error.code === '23514' || error.code === 'P0001', sql);
   // A second order uses the second and last use.
-  const next = await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay('B'), 201);
+  const next = await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay('B', {}, 'receipt_2'), 201);
   assert.equal(next.order.memberPerk.useNumber, 2);
   const third = await cart(api, store);
   assert.equal((await ok(api, 'client', 'GET', third)).cart.clientQuote.memberPerkMinor, 0);
@@ -397,7 +440,7 @@ test('HTTP: after payment only a no-fault cancellation returns the use', { skip 
 test('a payment confirms or a use returns at the member cap, at the budget cap, with the perk off and after the member left', { skip }, async t => {
   const { db, store, api } = await setup(t, s => { setPerk(s, null, { ...PERK, maxOrdersPerTerm: 2, budgetCapMinor: 2000 }, AT); addMember(s, 'client', { at: NOW() }); });
   const placed = [];
-  for (const reference of ['ONE', 'TWO']) placed.push((await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay(reference), 201)).order.id);
+  for (const [reference, proof] of [['ONE', 'receipt'], ['TWO', 'receipt_2']]) placed.push((await ok(api, 'client', 'POST', `${await cart(api, store)}/checkout`, pay(reference, {}, proof), 201)).order.id);
   await ok(api, 'ops', 'POST', `/orders/${placed[0]}/payments/initial/confirm`, { reason: 'Received' });
   await mutate(db, s => { s.memberPerkSettings[0].enabled = false; });
   const membership = (await ok(api, 'client', 'GET', '/me/memberships')).memberships[0];
@@ -417,7 +460,7 @@ test('concurrent checkouts never pass the member cap or the organization budget'
   });
   const carts = [];
   for (const user of ['client', 'client', 'client', 'member', 'second']) carts.push([user, await cart(api, store, user)]);
-  const placed = await Promise.all(carts.map(([user, path], index) => api(user, 'POST', `${path}/checkout`, pay(`RACE-${index}`, {}, user === 'client' ? 'receipt' : `receipt_${user}`))));
+  const placed = await Promise.all(carts.map(([user, path], index) => api(user, 'POST', `${path}/checkout`, pay(`RACE-${index}`, {}, user === 'client' ? ['receipt', 'receipt_2', 'receipt_3'][index] : `receipt_${user}`))));
   assert.deepEqual(placed.map(result => result.status), [201, 201, 201, 201, 201], JSON.stringify(placed.map(result => result.body.error)));
   const uses = await rows(db, 'member_perk_uses');
   assert.equal(uses.length, 3); assert.equal(uses.reduce((sum, row) => sum + row.amount_minor, 0), 3000);
@@ -773,7 +816,7 @@ test('a fixed term keeps voucher stacking until renewal, then only the monthly p
   const voucher = await quote();
   assert.deepEqual([voucher.memberPerkMinor, voucher.voucherDiscountMinor], [0, 300]);
   await ok(next, 'client', 'PUT', draft + '/member-perk', { membershipId: member.id });
-  const { order: renewed } = await ok(next, 'client', 'POST', draft + '/checkout', pay('renewed'), 201);
+  const { order: renewed } = await ok(next, 'client', 'POST', draft + '/checkout', pay('renewed', {}, 'receipt_2'), 201);
   assert.deepEqual([renewed.memberPerkMinor, renewed.memberPerk.useNumber, renewed.voucherDiscountMinor ?? 0], [725, 1, 0]);
   const [use] = await rows(db, 'member_perk_uses', "term = '2027-28'");
   assert.deepEqual([use.membership_id, use.data.month, Number(use.amount_minor)], [member.id, '2027-06', 725]);

@@ -23,6 +23,7 @@ import { opsPayoutAccountProjection } from './payout-account.js';
 import { appendAudit } from './audit.js';
 import { openRefundedReplacementChoices } from './express-accept-first.js';
 import { replacementWorkHold } from './express-replacement-policy.js';
+import { isScanCopyNoDropOffRefund } from './scan-copy-settings.js';
 
 const privileged = (user) => ['ops_admin', 'super_admin'].includes(user?.role);
 const activeAttempt = (store, request) => (store.refundAttempts || []).find((row) => row.requestId === request.id && row.status !== 'failed');
@@ -145,14 +146,16 @@ function settlementCalculation(store, order, request, body) {
   if (body.riderEntitlementMinor < priorRiderEntitlementMinor) {
     fail(409, 'refund_requires_super_admin', 'Previously recorded rider earnings cannot be recovered. Refer this remedy to Super Admin.', { escalateTo: 'super_admin' });
   }
-  const automatic = order.shopFailureRefund?.requestId === request.id;
+  const noDropOffRefund = isScanCopyNoDropOffRefund(order, request);
+  const automatic = order.shopFailureRefund?.requestId === request.id || noDropOffRefund;
   const input = { beforeProduction: request.beforeProduction, fullCollection: automatic,
     shopEntitlementMinor: body.shopEntitlementMinor, riderEntitlementMinor: body.riderEntitlementMinor,
     earlier: earlierAmounts(store, order), settlementPaidMinor: sumMinor(store.refundSupplierPayouts
       .filter((row) => row.orderId === order.id && row.status === 'released').map((row) => row.amountMinor)) };
   const recoveryRefund = automatic || order.shopRecovery?.refundRequestId === request.id;
   if (recoveryRefund && (body.shopEntitlementMinor !== 0 || body.riderEntitlementMinor !== 0)) {
-    fail(409, 'shop_recovery_full_refund_required', 'This client chose a full refund. Resolve released obligations with Operations first.');
+    fail(409, noDropOffRefund ? 'scan_copy_no_dropoff_full_refund_required' : 'shop_recovery_full_refund_required',
+      noDropOffRefund ? 'An auto-cancelled no-drop-off order requires a full refund with zero shop or rider entitlement.' : 'This client chose a full refund. Resolve released obligations with Operations first.');
   }
   const maximum = calculateRefundSettlement(order, { ...input, store });
   const amounts = calculateRefundSettlement(order, { ...input, store, principalMinor: body.principalMinor });
@@ -372,6 +375,7 @@ export async function routeRefunds({ req, url, store, user, readBody, now, id, a
       if (isExpressReplacementRefund(order, request)) openRefundedReplacementChoices(store, order, { at, id, actor: user });
     }
   } else if (action === 'reject' || action === 'withdraw') {
+    if (isScanCopyNoDropOffRefund(order, request)) fail(409, 'scan_copy_no_dropoff_full_refund_required', 'An auto-cancelled no-drop-off order requires a full refund.');
     if (order.shopFailureRefund?.requestId === request.id) fail(409, 'shop_recovery_full_refund_required', 'This shop failure requires a full refund.');
     if (isExpressReplacementRefund(order, request)) fail(409, 'express_file_replacement_full_refund_required', 'The refused replacement must be reconciled before rerouting.');
     if (action === 'reject' && request.late && user.role !== 'super_admin') fail(403, 'refund_super_admin_required', 'Super Admin must decide a late case.');

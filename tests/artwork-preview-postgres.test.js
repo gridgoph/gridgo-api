@@ -1,9 +1,13 @@
 import test from 'node:test';
+import { Readable } from 'node:stream';
 import { resetDatabase } from './fixtures/reset-database.js';
+import { previewPdf } from './helpers/preview-fixtures.mjs';
 import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
-import { loadStore, saveStore, loadHotReadStore, readFileRecord, saveArtworkPreviewPage } from '../src/postgres-store.js';
+import { loadStore, saveStore, loadHotReadStore, readFileRecord, saveArtworkPreviewPage, loadColourSourceStore, saveColourAnalysisDirect } from '../src/postgres-store.js';
 import { createArtworkPreviews } from '../src/artwork-preview.js';
+import { createColourWorker } from '../src/colour-worker.js';
+import { queueColourRequest, sourceColourRequest } from '../src/colour-analysis.js';
 import { authorizeFileRead } from '../src/attachments.js';
 import { createFileRetention } from '../src/file-retention.js';
 
@@ -34,7 +38,7 @@ test('deleting artwork during conversion cannot recreate original or derived byt
   assert.equal((await load()).files.find(file => file.fileId === 'preview-file').state, 'deleted');
 });
 
-test('preview publication finishes under a held domain lock and survives its stale file save', { skip: !DATABASE_URL }, async t => {
+async function previewFixture(t, source = {}) {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users CASCADE');
   await db.transaction(async () => {
@@ -44,9 +48,52 @@ test('preview publication finishes under a held domain lock and survives its sta
     store.files.push({ fileId: 'preview-file', purpose: 'artwork', ownerId: 'preview-owner', state: 'ready',
       size: 3, declaredContentType: 'application/pdf', detectedContentType: 'application/pdf',
       objectKey: 'private/file.pdf', originalFilename: 'file.pdf',
-      createdAt: '2026-10-01T00:00:00Z' });
+      createdAt: '2026-10-01T00:00:00Z', ...source });
     await saveStore(db, store);
   });
+  return db;
+}
+
+test('a stale upload colour save preserves the published PDF preview for the next reader', { skip: !DATABASE_URL }, async t => {
+  const bytes = previewPdf();
+  const source = { purpose: 'artwork', state: 'ready', detectedContentType: 'application/pdf', size: bytes.length, detected: {} };
+  queueColourRequest(source, sourceColourRequest({}), '2026-10-01T00:00:00Z');
+  const db = await previewFixture(t, source);
+  const previewDb = createDatabase({ DATABASE_URL }); t.after(() => previewDb.close());
+  const objects = new Map([['private/file.pdf', bytes]]);
+  const writes = [];
+  const storage = {
+    statObject: async key => ({ size: objects.get(key).length }),
+    getObject: async key => Readable.from(objects.get(key)),
+    putObject: async ({ key, body }) => { objects.set(key, body); writes.push(key); },
+    presignGet: async key => ({ url: key }),
+  };
+  const previews = createArtworkPreviews({
+    database: previewDb, storage, readFile: (id, opts) => readFileRecord(previewDb, id, opts),
+    savePage: (...args) => saveArtworkPreviewPage(previewDb, ...args),
+  });
+  const drain = createColourWorker({
+    database: db, storage, loadSource: id => loadColourSourceStore(db, id),
+    saveDirect: async (database, file, output) => {
+      // Commit on a separate connection after the worker's last read, before its UPDATE.
+      assert.equal(file.preview, undefined);
+      await previews.prewarm(file.fileId);
+      await saveColourAnalysisDirect(database, file, output);
+    },
+  });
+  await drain();
+  const file = await readFileRecord(db, 'preview-file');
+  assert.equal(file.colourAnalyses[0].status, 'ready');
+  assert.equal(file.detected.pageCount, 2);
+  const signed = await previews.resolve(file.fileId);
+  assert.equal(signed.url, 'private/file.pdf.preview-v1.png');
+  assert.deepEqual(writes, [signed.url], 'the reader reuses the warm PNG');
+  assert.equal(file.preview.status, 'ready');
+  assert.equal(file.preview.size, objects.get(signed.url).length);
+});
+
+test('preview publication finishes under a held domain lock and survives its stale file save', { skip: !DATABASE_URL }, async t => {
+  const db = await previewFixture(t);
   let signalRead, releaseSave;
   const read = new Promise(resolve => { signalRead = resolve; });
   const maySave = new Promise(resolve => { releaseSave = resolve; });

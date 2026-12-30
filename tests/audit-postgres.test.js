@@ -183,7 +183,8 @@ test('order audit includes shared basket and file evidence without exposing it t
   });
   const api = await apiForTest(t);
   const admin = await api('admin', 'GET', '/orders/order/audit');
-  assert.deepEqual(admin.body.audit.map(row => row.action).sort(), ['basket.payment_confirm', 'file.early_delete']);
+  // The API's start-up shop-money sweep records what the shop earned on this order.
+  assert.deepEqual(admin.body.audit.map(row => row.action).sort(), ['basket.payment_confirm', 'file.early_delete', 'shop_money.entitlement']);
   const ops = await api('ops', 'GET', '/orders/order/audit');
   assert.deepEqual(ops.body.audit.map(row => row.action), ['file.early_delete']);
 });

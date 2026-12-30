@@ -92,7 +92,7 @@ QR receipt. It covers all groups, while the API creates one record per order:
     "accepted": true,
     "method": "drawn",
     "signatureFileId": "signature_id",
-    "expectedCartVersion": 7,
+    "expectedCartVersion": 31482947105,
     "device": {
       "id": "app-installation-id",
       "platform": "android",
@@ -109,8 +109,9 @@ characters. Do not send hardware serials or authentication tokens. The server
 records the authenticated GRIDGO account, server time and bounded User-Agent;
 the client cannot supply the approval actor or timestamp.
 
-`expectedCartVersion` must equal the version the client reviewed. Any line edit
-requires review and approval again. Checkout continues to validate live listing
+`expectedCartVersion` must equal the version the client reviewed. Any line edit, and any
+change to the amounts, requires review and approval again. The version is an opaque number:
+[the cart version covers the amounts](ORDER_MATCH_API.md#the-cart-version-covers-the-amounts). Checkout continues to validate live listing
 versions, artwork/link checks, prices and availability under its existing contract.
 Failure rolls back orders, jobs, evidence references, audit and notifications
 together; basket receipt confirmation remains exclusively the basket boundary.

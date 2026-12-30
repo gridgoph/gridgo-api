@@ -5,7 +5,7 @@
  * checked, delivered, escrowed and refunded like any other. At its checkout the
  * client's intended batch is kept as a draft with a private copy of the
  * listing's batch pricing rules as they stood then. The batch can be ordered at
- * those rules (bulk tiers included, decided 18 Oct 2026 option A) for
+ * those rules (bulk tiers included) for
  * `sampleBatchHoldDays` after the sample reaches the client, once the client
  * has approved the sample. Changed specs are a new sample, never the held price.
  */
@@ -30,13 +30,6 @@ function fail(status, code, message, details = {}) {
 
 export function sampleBatchHoldDays(settings) {
   return Number.isInteger(settings?.sampleBatchHoldDays) ? settings.sampleBatchHoldDays : DEFAULT_SAMPLE_BATCH_HOLD_DAYS;
-}
-
-export function validateSampleBatchHoldDays(value, failWith) {
-  if (value === undefined) return;
-  if (!Number.isInteger(value) || value < 1 || value > 90) {
-    failWith(400, "invalid_sample_batch_hold_days", "Hold a sampled batch price for a whole number of days from 1 to 90.", { field: "sampleBatchHoldDays" });
-  }
 }
 
 /** Shop listing fields. A sample price stays stored while the offer is off. */

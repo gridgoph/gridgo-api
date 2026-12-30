@@ -138,10 +138,8 @@ counts; package quantities can differ from checkout units. Pickup/dropoff and th
 available. Client billing and supplier payout figures stay private.
 
 **Display `riderPayoutMinor` as the rider's own fee.** Do not multiply the gross
-fee by 80%. Existing default commitments are 85%; older or explicitly configured
-orders can have other rates. This release changes no setting, checkout price,
-rate or snapshot. A future 80% default is a captain/Super Admin pay decision
-through the existing audited `riderCommissionBps` setting.
+fee by 80% or recalculate it. The default is 80% (`riderCommissionBps: 8000`);
+older or explicitly configured orders keep their snapshotted rate.
 
 - `POST /dispatch/:id/accept` with `{"offerId":"offer_opaque"}` accepts only the
   caller's current, unexpired reservation, under the existing transaction lock.

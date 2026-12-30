@@ -118,7 +118,7 @@ test('settings handshake is Super Admin only and new production transitions enfo
 test('HTTP checkout rolls back the whole group on missing approval and stores explicit or legacy proof', { skip: !DATABASE_URL }, async t => {
   const db = createDatabase({ DATABASE_URL }); t.after(() => db.close()); await reset(db);
   const store = setup();
-  for (const [fileId, purpose] of [['artwork', 'artwork'], ['receipt', 'payment_proof']]) {
+  for (const [fileId, purpose] of [['artwork', 'artwork'], ['receipt_false', 'payment_proof'], ['receipt_true', 'payment_proof']]) {
     store.files.push({ fileId, purpose, ownerId: 'client', state: 'ready', objectKey: `private/${fileId}`,
       originalFilename: `${fileId}.pdf`, size: 100, detectedContentType: 'application/pdf', declaredContentType: 'application/pdf',
       artworkCheck: { status: 'passed', checkedAt: AT }, createdAt: AT, references: [] });
@@ -132,7 +132,7 @@ test('HTTP checkout rolls back the whole group on missing approval and stores ex
     const path = `/me/carts/${made.body.cart.id}`;
     const added = await api('client', 'POST', `${path}/lines`, { catalogItemId: 'item_supplier', quantity: 1, optionIds: [], artworkFileId: 'artwork' });
     assert.equal(added.status, 201, JSON.stringify(added.body));
-    const body = { payment: { method: 'qr_manual', proofFileId: 'receipt', reference: 'CHECKOUT-248' } };
+    const body = { payment: { method: 'qr_manual', proofFileId: `receipt_${enabled}`, reference: `CHECKOUT-248-${enabled}` } };
     if (enabled) {
       const before = await db.transaction(() => loadStore(db));
       const denied = await api('client', 'POST', `${path}/checkout`, body);

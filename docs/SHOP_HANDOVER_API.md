@@ -152,7 +152,7 @@ settings version and atomically audits previous/current settings. Other roles
 receive `403 forbidden`; unauthenticated settings writes remain `401`.
 Migration `1794191100000` adds the default to existing settings and increments
 their version, preserving a map already present. The reference seed includes it
-for a fresh database. The web dashboard editor is follow-up work.
+for a fresh database.
 
 Public `GET /app-minimum-builds` requires no Clerk session and returns only:
 

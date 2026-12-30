@@ -134,7 +134,7 @@ order or voucher changes, and on `identity` or `orders` invalidations.
 
 ## One-time bug-report voucher
 
-Decided 26 Oct 2026: a tester earns one ₱15 voucher, once ever, after GRIDGO staff
+A tester earns one ₱15 voucher, once ever, after GRIDGO staff
 confirm a report of theirs is a real bug. No other reward amount, trigger or budget
 changes.
 

@@ -28,7 +28,7 @@ absent on older databases means off).
 
 Limits live on `add_products_services.data.bigOrderLimit` as `null | { quantity, unit }`.
 Catalogue revision 3 seeds the starting values from issue #562 (preserving any service
-saved by staff). Revision 4 (decided 11 December 2026) raises only Business cards from
+saved by staff). Revision 4 raises only Business cards from
 `500 pcs` to `1,000 pcs` (500 is a standard box): `npm run seed` rewrites a Business cards
 row only while it still equals a seeded definition and no staff save touched it, so an
 Admin-edited limit is kept. Every other product is unchanged:

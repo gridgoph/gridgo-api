@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import http from "node:http";
-import net from "node:net";
+import { freePort } from "./helpers/free-port.mjs";
+import { afterStartup } from "./helpers/startup-work.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -147,11 +148,12 @@ test("staff report screenshots resolve only the reporter's opening support chat 
   const { server, base } = await startRouter(database, storage, env, staffUser);
   t.after(async () => {
     server.close();
-    await database.query("TRUNCATE issue_reports CASCADE");
-    await database.query("DELETE FROM support_chat_threads WHERE party_user_id = ANY($1)", [[owner, other]]);
-    await database.query("DELETE FROM files WHERE owner_id = ANY($1)", [[owner, other]]);
-    await database.query("DELETE FROM users WHERE id = ANY($1)", [[owner, other]]);
-    await database.close();
+    try {
+      await database.query("TRUNCATE issue_reports CASCADE");
+      await database.query("DELETE FROM support_chat_threads WHERE party_user_id = ANY($1)", [[owner, other]]);
+      await database.query("DELETE FROM files WHERE owner_id = ANY($1)", [[owner, other]]);
+      await database.query("DELETE FROM users WHERE id = ANY($1)", [[owner, other]]);
+    } finally { await database.close(); }
   });
   await database.query("TRUNCATE issue_reports CASCADE");
   for (const [id, clerkId] of [[owner, "user_ops"], [other, `${prefix}_clerk`]]) {
@@ -759,17 +761,6 @@ test("the list pages with before=<last id shown>, never repeating or skipping a 
 
 const ISSUER = "https://casual-crab-9.clerk.accounts.dev";
 
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
 async function startApi(extraEnv) {
   const port = await freePort();
   const api = `http://127.0.0.1:${port}`;
@@ -801,7 +792,7 @@ async function startApi(extraEnv) {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (child.exitCode != null) throw new Error(`API exited before health:\n${output}`);
     try {
-      if ((await fetch(`${api}/health`)).ok) return { api, child };
+      if ((await fetch(`${api}/health`)).ok) return afterStartup({ api, child, output: () => output });
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
@@ -895,10 +886,6 @@ test("a new public report notifies each Operations and Super Admin membership on
     await database.query(`DELETE FROM shop_memberships WHERE user_id LIKE $1`, [`${prefix}%`]);
     await database.query(`DELETE FROM users WHERE id LIKE $1`, [`${prefix}%`]);
   }
-  t.after(async () => {
-    await cleanup();
-    await database.close();
-  });
   await cleanup();
   for (const person of people) {
     await database.query(
@@ -921,6 +908,8 @@ test("a new public report notifies each Operations and Super Admin membership on
   }
   const instance = await startApi({});
   t.after(() => stopApi(instance));
+  // Registered after the API, so the API has stopped even if this fails.
+  t.after(async () => { try { await cleanup(); } finally { await database.close(); } });
   const filed = await call(instance.api, "/issue-reports", {
     method: "POST",
     cfIp: "203.0.113.29",

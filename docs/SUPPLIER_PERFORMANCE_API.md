@@ -1,6 +1,6 @@
 # Supplier Performance API
 
-Contract for gridgoph/gridgo-api#223, decision B (18 October 2026). API support
+Contract for gridgoph/gridgo-api#223. API support
 ships separately from the supplier app and dashboard views. All responses are
 private and require Clerk authentication with database memberships. No client
 release is required for the matching change.

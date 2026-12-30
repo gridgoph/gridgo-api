@@ -113,10 +113,6 @@ export function usageBlocksDelete(usage) {
   return Object.entries(usage).some(([key, value]) => key !== "shops" && Number(value) > 0);
 }
 
-export function isTaxonomyDeleteRoute(method, pathname) {
-  return method === "DELETE" && ROUTE.test(pathname);
-}
-
 export async function routeTaxonomyDelete({ req, url, store, user, audit }) {
   const match = req.method === "DELETE" ? ROUTE.exec(url.pathname) : null;
   if (!match) return null;

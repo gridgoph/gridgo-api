@@ -1,6 +1,6 @@
 # Client refunds: available-funds settlement
 
-This is the contract for the pilot policy decided on 28 September 2026 in [#74](https://github.com/gridgoph/gridgo-api/issues/74), implementing [#89](https://github.com/gridgoph/gridgo-api/issues/89). Policy version: `available_funds_v1`. Implementation: `src/refunds.js`, `src/refund-policy.js`; relational ledger: `src/refund-records.js` and migration `1790553600000_client_refunds`.
+This is the contract for the available-funds refund policy ([#74](https://github.com/gridgoph/gridgo-api/issues/74), implementing [#89](https://github.com/gridgoph/gridgo-api/issues/89)). Policy version: `available_funds_v1`. Implementation: `src/refunds.js`, `src/refund-policy.js`; relational ledger: `src/refund-records.js` and migration `1790553600000_client_refunds`.
 
 All money is **integer PHP centavos**, bounded by the JavaScript safe-integer range. Approval reserves funds; **it never sends money**. Operations transfers manually in a wallet app. Pilot Credits cannot be refunded as cash. No PayMongo or automatic recovery is involved.
 
@@ -52,7 +52,7 @@ Claims and issues remain independent: releasing/dismissing one never removes the
 
 ## Supplier settlement payout
 
-Firstmate authorized this extension on 28 September 2026: on settlement, every still-unreleased original milestone is marked `superseded`, with `supersededAt` and `supersededBySettlementId`. It is neither released nor deleted. Amounts/shares and already released milestones are preserved and the closure is audited.
+On settlement, every still-unreleased original milestone is marked `superseded`, with `supersededAt` and `supersededBySettlementId`. It is neither released nor deleted. Amounts/shares and already released milestones are preserved and the closure is audited.
 
 The agreed **remaining** shop obligation becomes one separate `supplierSettlementPayouts` item. For example, original shop cost 100000, actual release 40000, agreed final entitlement 60000 produces **one 20000 payout**, while the old 35000/25000 stages are superseded. Operations/Super Admin records this exact payment manually against the shop's current receiving QR with a reference and `payout_receipt` screenshot. Claims/open issues/pending refund reviews block it. A later settlement may supersede an unpaid settlement item; already paid items count toward protected releases.
 

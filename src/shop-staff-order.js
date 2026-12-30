@@ -1,9 +1,9 @@
 // An allowlist prevents future order money/private fields leaking through the
 // legacy supplier projection. Nested production specs also discard money.
-const FIELDS = new Set(['id', 'title', 'orderType', 'groupOrder', 'expressOrder', 'fileAccesses', 'state', 'createdAt', 'updatedAt', 'version', 'supplierId', 'riderId',
+const FIELDS = new Set(['id', 'title', 'orderType', 'groupOrder', 'expressOrder', 'scanCopy', 'fileAccesses', 'state', 'createdAt', 'updatedAt', 'version', 'supplierId', 'riderId',
   'readyBy', 'promisedDate', 'fulfillmentMode', 'pickup', 'productionItems', 'jobDetails', 'timeline', 'actions',
   'artworkFileIds', 'mockupFileIds', 'artworkLinks', 'artworkAttachments', 'productionProgress', 'packingProgress',
-  'shopAcceptance', 'shopHandover', 'pickupChecklist', 'pickupChat', 'clientShopChat', 'fileCheck', 'specialInstructions',
+  'shopAcceptance', 'shopHandover', 'riderArrivedAtShopAt', 'pickupChecklist', 'pickupChat', 'clientShopChat', 'fileCheck', 'specialInstructions',
   'specialInstructionsAcknowledgement', 'specialInstructionLines', 'artworkPreviews', 'scheduling', 'refundHold', 'shopRecovery', 'workHeld', 'holdReasons',
   'transitionReadiness', 'handoverFlow', 'pickupReminder', 'forcedByGridgo', 'material', 'size', 'finish', 'artworkName', 'quantity', 'spec', 'specs', 'categoryCode', 'subcategoryCode', 'productName', 'productionFinishedAt', 'tracker']);
 const pick = (record, fields) => Object.fromEntries(fields.filter(field => Object.hasOwn(record || {}, field)).map(field => [field, record[field]]));

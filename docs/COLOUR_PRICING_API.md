@@ -1,8 +1,7 @@
 # Document and construction printing: colour detection and pricing
 
 Report **0BE07331**. Backend contract version 1. Apply migration
-`1792166400000_colour_pricing` before deploying. Client, Supplier mobile/web and
-Admin UI are separate follow-ups. Existing listings and orders remain fixed-price
+`1792166400000_colour_pricing` before deploying. Existing listings and orders remain fixed-price
 unless their shop explicitly enables this feature and GRIDGO approves the revision.
 
 ## Supplier setup

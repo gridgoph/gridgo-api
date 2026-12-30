@@ -20,6 +20,7 @@ test('Express checkout, reassignment and dynamic reward survive PostgreSQL round
  {fileId:'express_qr',ownerId:'client',purpose:'payment_proof',state:'ready',objectKey:'client/qr.jpg',declaredContentType:'image/jpeg',detectedContentType:'image/jpeg',originalFilename:'qr.jpg',size:100,createdAt:AT,references:[]});
  const call=(path,body)=>routeOrderMatch({req:{method:'POST'},url:new URL(`http://test${path}`),store,user:actors.client,readBody:async()=>body,id,now:()=>AT});
  const draft=await call('/express/drafts',{supplierId:'supplier',location:{lat:7.06,lng:125.6},fulfillmentMode:'pickup',files:[{fileId:'express_art',copies:2,colour:'colour',paper:'a4',sides:'two',layout:'fit_to_paper',acceptedWarnings:[]}]});
+ store.files.push({...structuredClone(store.files.at(-1)),fileId:'express_qr_2',objectKey:'client/qr2.jpg'});
  const placed=await call(`/me/carts/${draft.body.cartId}/checkout`,{looksRight:true,expressConfirmation:draft.body.confirmation,payment:{method:'qr_manual',reference:'EXPRESS-PG',proofFileId:'express_qr'}});
  await db.transaction(()=>saveStore(db,store));
  let loaded=await db.transaction(()=>loadStore(db));const order=loaded.orders.find(o=>o.id===placed.body.order.id);
@@ -40,7 +41,7 @@ test('Express checkout, reassignment and dynamic reward survive PostgreSQL round
  const callLoaded=(path,body)=>routeOrderMatch({req:{method:'POST'},url:new URL(`http://test${path}`),store:loaded,user:actors.client,readBody:async()=>body,id,now:()=>AT});
  const next=await callLoaded('/express/drafts',{supplierId:'supplier',location:{lat:7.06,lng:125.6},fulfillmentMode:'delivery',dropoff:{lat:7.07,lng:125.61,label:'House'},files:[{fileId:'express_art',copies:2,colour:'bw',paper:'a4',sides:'one',layout:'fit_to_paper',acceptedWarnings:[]}]});
  assert.ok(next.body.quote.voucherDiscountMinor>0);
- const second=await callLoaded(`/me/carts/${next.body.cartId}/checkout`,{looksRight:true,expressConfirmation:next.body.confirmation,payment:{method:'qr_manual',reference:'EXPRESS-PG-2',proofFileId:'express_qr'}});
+ const second=await callLoaded(`/me/carts/${next.body.cartId}/checkout`,{looksRight:true,expressConfirmation:next.body.confirmation,payment:{method:'qr_manual',reference:'EXPRESS-PG-2',proofFileId:'express_qr_2'}});
  const paid=loaded.orders.find(o=>o.id===second.body.order.id);
  assert.equal(paid.voucherServiceFeeMinor,0);assert.equal(paid.voucherDeliveryMinor,next.body.quote.voucherDiscountMinor);
  await db.transaction(()=>saveStore(db,loaded));

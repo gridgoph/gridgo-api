@@ -107,7 +107,7 @@ the notification candidate query returns at most 100 rows per batch.
 `notifications_inbox_page_idx` (100 rows, 0.227 ms) and
 `notifications_watermark_idx` (one row, 0.093 ms).
 
-## Client bootstrap follow-up (29 October 2026)
+## Client bootstrap (29 October 2026)
 
 Client bootstrap still enters the same domain transaction and advisory lock.
 `loadClientBootstrapStore` reads only the current client's progress and public
