@@ -82,11 +82,11 @@ test('old signups generated from platform rates do not complete the own-prices s
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
-function legacySignup() {
+function legacySignup(colours = ['bw']) {
   const store = fixture();
   store.taxonomy = defaultTaxonomy();
   const [service] = createSignupDocuments(store, 'supplier', {
-    papers: ['a4'], colours: ['bw'], duplex: true, finishing: {},
+    papers: ['a4'], colours, duplex: true, finishing: {},
   }, { id, at: AT });
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
   const save = (method, path, body) => routeSupplierCatalog({
@@ -95,6 +95,22 @@ function legacySignup() {
   });
   return { store, item, save };
 }
+
+for (const [label, code, price] of [
+  ['Black and white', 'bw', 500], ['Monochrome', 'bw', 500], ['B/W', 'bw', 500],
+  ['Full Color', 'colour', 300], ['Colour print', 'colour', 300],
+]) test('a saved ' + label + ' price can equal the other signup default', async () => {
+  const { store, save } = legacySignup(['bw', 'colour']);
+  const item = store.catalogItems.find(row => row.basePriceMinor === (code === 'bw' ? 300 : 500));
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  assert.equal((await save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+    { expectedVersion: option.version, label })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), false);
+  assert.equal((await save('PATCH', '/me/catalog-items/' + item.id,
+    { expectedVersion: item.version, basePriceMinor: price })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
 
 test('editing the generated rate counts even while its approved price remains unchanged', async () => {
   const { store, item, save } = legacySignup();

@@ -1,5 +1,6 @@
 import { supplierArtworkReleased } from './artwork-gates.js';
 import { designPreview } from './design-preview.js';
+import { documentColourCode } from './document-capabilities.js';
 import { listingOffersPaper } from './express-ask-price.js';
 import { expressPriceSettings } from './express.js';
 import { expressProductListing, expressRates } from './express-orders.js';
@@ -54,10 +55,12 @@ function generatedSignupRate(store, item) {
   const rates = store.signupRates?.get(service.id) ?? expressRates(store.settings);
   // An absent or relabelled variant is not evidence of a price edit. In the
   // ambiguous case compare against both defaults the shop signed up with.
-  const colour = groups.flatMap(group => group.options)
-    .find(option => /^(b&w|colour)$/i.test(option.label))?.label.toLowerCase();
+  const variants = new Set(groups.filter(group => group.kind !== 'addon')
+    .flatMap(group => group.options.map(option => documentColourCode(option.label)))
+    .filter(code => code === 'bw' || code === 'colour'));
+  const colour = variants.size === 1 ? [...variants][0] : null;
   return capability.colours.some(code => {
-    if (capability.colours.length > 1 && colour && (code === 'bw') !== (colour === 'b&w')) return false;
+    if (capability.colours.length > 1 && colour && code !== colour) return false;
     return item.basePriceMinor === (code === 'bw' ? rates.bwMinor : rates.colourMinor);
   });
 }

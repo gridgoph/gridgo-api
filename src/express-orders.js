@@ -11,7 +11,7 @@ import { homePrinterStatus, recordHomeOffer, snapshotHomePrinter, homeDistance, 
 import { groupExpressMoved, cancelGroupExpressOrder } from './group-express-recovery.js';
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { staffExpressProjection } from './shop-staff-order.js';
-import { assertDocumentRequest } from './document-capabilities.js';
+import { assertDocumentRequest, documentColourCode } from './document-capabilities.js';
 import { expressPricingOf, expressTableListing, readyByCloseListing, tableExpressOptions, tableFirstExpressListings } from './add-products-express.js';
 import { listingAcceptsArtwork } from './file-formats.js';
 import { randomInt } from 'node:crypto';
@@ -501,8 +501,8 @@ export function expressCatalogOptions(store,item,print,{ownPrice=false,unpriced=
      chosen=group.options.find(o=>normalize(o.label).replaceAll(' ','_')===print.planType);
    } else if(/colou?r/.test(name)) {
      chosen=group.options.find(option=>{
-       const label=normalize(option.label), bw=/black|b&w|b\/?w|monochrome/.test(label);
-       return print.colour==='blue'?/blue/.test(label):print.colour==='bw'?bw:/colou?r/.test(label)&&!bw;
+       const label=normalize(option.label);
+       return print.colour==='blue'?/blue/.test(label):documentColourCode(label)===(print.colour==='bw'?'bw':'colour');
      });
    } else if(/size/.test(name)||group.options.some(o=>o.specBinding?.fieldCode==='size')) {
      const pattern={a4:/\ba4\b/,a3:/\ba3\b/,a2:/\ba2\b|20x30/,a1:/\ba1\b|24x36/,a0:/\ba0\b/,'30x40':/30x40/,short:/short|letter|8[.]5.*11/,long:/long|folio|legal|8[.]5.*13/}[print.paper];

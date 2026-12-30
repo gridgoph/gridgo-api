@@ -37,6 +37,13 @@ export function declaredDocumentRequestSupported(store, supplierId, request) {
     { supplierId, supplierServiceId: service.id, subcategoryCode: 'document_printing' }, request));
 }
 
+// Signup, catalogue edits and Express must agree on renamed colour variants.
+export function documentColourCode(value) {
+  const label = String(value || '').trim().toLowerCase();
+  if (/black|b&w|b\/?w|monochrome/.test(label)) return 'bw';
+  return /colou?r/.test(label) ? 'colour' : label;
+}
+
 /** Absence on ordinary released listings preserves their existing behavior. */
 export function documentRequestSupported(store,item,request={}) {
   const home=store.supplierProfiles?.find(p=>p.userId===item?.supplierId&&p.homePrinter);
@@ -50,11 +57,10 @@ export function documentRequestSupported(store,item,request={}) {
   const groups=(store.catalogOptionGroups||[]).filter(g=>g.catalogItemId===item.id);
   const selected=(store.catalogOptions||[]).filter(o=>(request.optionIds||[]).includes(o.id));
   const normalize=value=>String(value||'').trim().toLowerCase();
-  const colourCode=value=>/black|b&w|b\/?w|monochrome/.test(normalize(value))?'bw':/colou?r/.test(normalize(value))?'colour':normalize(value);
   const paperCode=value=>/\ba3\b/i.test(value)?'a3':/\ba4\b/i.test(value)?'a4':/short|letter|8[.]5.*11/i.test(value)?'short':/long|folio|legal|8[.]5.*13/i.test(value)?'long':normalize(value);
   const selectedIn=pattern=>selected.find(o=>groups.some(g=>g.id===o.optionGroupId&&pattern.test(g.name.toLowerCase())));
   const paper=paperCode(spec.paper||spec.size||selected.find(o=>o.specBinding?.fieldCode==='size')?.specBinding?.value||'');
-  const colour=colourCode(spec.colour||spec.colourMode||selectedIn(/colou?r/)?.label||'');
+  const colour=documentColourCode(spec.colour||spec.colourMode||selectedIn(/colou?r/)?.label||'');
   const normalizedColour=['black','black_and_white','monochrome','b&w'].includes(colour)?'bw':['color','full_colour','full_color'].includes(colour)?'colour':colour;
   const sides=spec.sides||(/back|two|duplex/.test(normalize(selectedIn(/sides/)?.label))?'two':'one');
   if((paper&&!capability.papers.includes(paper))||(colour&&!capability.colours.includes(normalizedColour))
@@ -65,7 +71,7 @@ export function documentRequestSupported(store,item,request={}) {
     const options=(store.catalogOptions||[]).filter(o=>o.optionGroupId===group.id&&o.active!==false);
     if(paper&&(/size/i.test(group.name)||options.some(o=>o.specBinding?.fieldCode==='size'))
       && !options.some(o=>paperCode(o.specBinding?.value||o.label)===paper))return false;
-    if(colour&&/colou?r/i.test(group.name)&&!options.some(o=>colourCode(o.label)===normalizedColour))return false;
+    if(colour&&/colou?r/i.test(group.name)&&!options.some(o=>documentColourCode(o.label)===normalizedColour))return false;
   }
   return true;
 }
