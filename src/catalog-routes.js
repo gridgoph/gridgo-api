@@ -1210,7 +1210,12 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     // Which layouts the shop prints, replaced as a set like the tiers below.
     if (writesLayouts) item.printLayouts = printLayouts;
     Object.assign(item, parseColourListing(body, item));
-    if (Object.hasOwn(body,'expressPricing')) item.expressPricing=parseExpressPricing(body.expressPricing, { allowPartialPlanRates: Boolean(item.templateData?.expressAskPrice) });
+    if (Object.hasOwn(body,'expressPricing')) {
+      // A deliberate full catalogue replacement supersedes the grid's
+      // carry-forward rates, including a conversion returned for revision.
+      item.expressPricing=parseExpressPricing(body.expressPricing, { allowPartialPlanRates: Boolean(item.templateData?.expressAskPrice) });
+      if (item.approvedSnapshot) delete item.approvedSnapshot.paperConversions;
+    }
     // Tiers are small ordered sets a shop edits as a whole -- add a break,
     // change a price, drop a speed -- so they are replaced wholesale rather
     // than through six more routes each with its own version check.

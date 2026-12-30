@@ -1,5 +1,7 @@
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
+import { plan, preparePaperFile } from './fixtures/paper-prices.js';
+import { canPrintPaperOrder } from '../src/paper-express.js';
 import { expressPrintRequest } from '../src/express-print.js';
 import { analysisKey } from '../src/colour-analysis.js';
 import { expressOfferOutcomes } from '../src/express-checkout-rules.js';
@@ -992,9 +994,52 @@ for (const mode of ['now','dated']) test('one flow document pickup uses the corr
   assert.equal(placed.express, express);
   const [order] = (await loadStore(db)).orders;
   assert.equal(order.supplierSubtotalMinor, 2400);
+  assert.equal(order.catalogPaper, undefined);
   assert.equal(order.serviceFeeSchedule.version, express ? 3 : 2);
   assert.equal(order.payoutPlanVersion, express ? 4 : 2);
   assert.equal(order.fileCheck.status, express ? 'passed' : 'pending');
+});
+
+test('dated preview A0 checkout freezes regular terms and checks width and ink again on reassignment', { skip }, async t => {
+  const { call, api, db, add } = await setup(t, s => {
+    paymentSetup(s);
+    s.settings.designPreview = { enabled: true };
+    preparePaperFile(s, [plan], [0]);
+  });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true)");
+  await add({ addProductsServiceId: 'ap_plans', readyTime: 60, prices: [{ optionKey: 'whiteprint_bw.a0', priceMinor: 5500 }] });
+  const trial = async (actor, method, path, body, status = 200) => {
+    if (actor !== 'client') return call(actor, method, path, body, status);
+    const res = await api(actor, method, path, body, { headers: { 'X-GRIDGO-Paper-Preview': '1' } });
+    assert.equal(res.status, status, JSON.stringify(res.body));
+    return res.body;
+  };
+  const { path, quote } = await agreedJob(trial, { ...datedJob, serviceId: 'ap_plans', quantity: 1,
+    fileIds: ['plan'], specs: { box: 'whiteprint_bw.a0', layout: plan.layout } });
+  const pickup = await quote('pickup');
+  // After agreement the server uses the stored trial flag, even without the header.
+  const placed = await call('client', 'POST', path + '/checkout', { expectedVersion: 2, quoteId: pickup.quoteId,
+    payment: { method: 'qr' }, looksRight: true });
+  assert.equal(placed.express, false);
+  const store = await loadStore(db);
+  const [order] = store.orders;
+  assert.equal(order.serviceFeeSchedule.version, 2);
+  assert.equal(order.payoutPlanVersion, 2);
+  assert.equal(order.fileCheck.status, 'pending');
+  assert.ok(!order.expressOrder);
+  assert.deepEqual(order.catalogPaper, [{ dated: true, productType: 'plans', paper: 'a0', planType: 'whiteprint',
+    colour: 'bw', sides: 'one', layout: plan.layout }]);
+  const candidate = { ...order, supplierId: 'other' };
+  const supports = (target = candidate) => canPrintPaperOrder(store, target, 'supplier', AT);
+  store.paperPreferences = { supplier: { printerWidthInches: 24 } };
+  assert.equal(supports(), false);
+  assert.equal(supports(order), false);
+  store.paperPreferences.supplier.printerWidthInches = 36;
+  assert.equal(supports(), true);
+  assert.equal(supports(order), true);
+  assert.equal(supports({ ...candidate, catalogPaper: [{ ...order.catalogPaper[0], colour: 'colour' }] }), false);
+  assert.equal(order.supplierSubtotalMinor, 5500);
+  assert.equal(order.totalMinor, pickup.payment.totalMinor);
 });
 
 test('one flow counter cash needs an enabled Express printer and preserves the original Pay deadline', { skip }, async t => {

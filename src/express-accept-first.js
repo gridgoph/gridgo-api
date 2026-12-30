@@ -1,3 +1,5 @@
+import { PAPER_PREVIEW } from './paper-eligibility.js';
+import { assertPaperAcceptance } from './paper-express.js';
 import { askPriceShops, notifyAskPriceMissed } from './express-ask-price.js';
 import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { nearestTopShopOrder } from './shop-leaderboard-months.js';
@@ -115,10 +117,12 @@ export function draftBody(order) {
   const e = order.expressOrder, r = e.routing ?? {};
   return {
     acceptFirst: true, fulfillmentMode: order.fulfillmentMode, location: { lat: e.location.lat, lng: e.location.lng },
+    [PAPER_PREVIEW]: e.paperPreview === true,
     [EXPRESS_DELIVERY_MINIMUM]: e.deliveryMinimumMinor ?? 0,
     ...(order.fulfillmentMode === 'delivery' ? { dropoff: { lat: order.dropoff.lat, lng: order.dropoff.lng, label: order.dropoff.label } } : {}),
     productType: r.productType ?? e.product?.type ?? e.printSettings[0]?.productType, sort: r.sort, shopsOnly: r.shopsOnly === true, verifiedOnly: r.verifiedOnly === true,
     files: expressProductionPrints(order).map(print => ({ fileId: print.sourceFileId || print.fileId, copies: print.copies, colour: print.colour, paper: print.paper, sides: print.sides,
+      ...(e.paperPreview && print.paperStock ? { paperStock: print.paperStock } : {}),
       // The shop receives a prepared PDF; re-price from its private original so
       // selected pages and layout are applied exactly once at every attempt.
       ...(print.printVersion === 2 ? { printVersion:2, previewKey:print.analysisKey, [EXPRESS_ACCEPTED_ORIGINAL]:print.renderStatus==='fallback', colourMode:print.colourMode, colourPages:print.colourPages,
@@ -147,18 +151,24 @@ function rerouteDraft(order) {
   const e = order.expressOrder;
   const refused = e.fileReplacementRefund?.replacementId ?? e.fileReplacementChoiceId;
   const row = e.fileReplacements?.find(row => row.id === refused);
-  if (row?.requestFile) draft.files[row.index] = row.requestFile;
+  if (row?.requestFile) {
+    // Older priced preview replacements kept stock only on the print.
+    const stock = row.requestFile.paperStock ?? row.print?.paperStock;
+    draft.files[row.index] = e.paperPreview && stock ? { ...row.requestFile, paperStock: stock } : row.requestFile;
+  }
   return draft;
 }
 const replacementRefundPaid = order => order.expressOrder.fileReplacementRefund?.status === 'paid';
 const waitingForReroute = order => order.state === 'supplier_assigned' || (order.state === 'cancelled' && replacementRefundPaid(order));
 
-function quotedCandidates(store, order, at, { forMap = false } = {}) {
+function quotedCandidates(store, order, at, { forMap = false, hidden } = {}) {
   const client = clientOf(store, order);
   if (!client) return [];
   const draft = rerouteDraft(order);
   // Quoted with the voucher that moves with the order, so the offered price is the one the move charges.
-  const rows = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at), client, { ...draft, sort: 'all_davao' }, at, { forMap }).shops)
+  const quotes = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at), client, { ...draft, sort: 'all_davao' }, at, { forMap }));
+  if (hidden && quotes.paperHidden) hidden.push(...quotes.paperHidden);
+  const rows = quotes.shops
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
   const { sort, nearestByDistance } = order.expressOrder.routing;
   if (sort === 'nearest' && nearestByDistance) return rows.sort(expressPrinterOrder(store, draft.dropoff ?? draft.location, sort));
@@ -688,6 +698,7 @@ function pay(store, user, order, body, ctx) {
 }
 
 export function commitExpressAcceptance(store, order, { at, id, actorId, actorRole = 'supplier', acceptedAt = at }) {
+  assertPaperAcceptance(store,order,at);
   order.shopAcceptance.status = 'accepted';
   order.shopAcceptance.acceptedAt = acceptedAt;
   order.shopAcceptance.acceptedBy = actorId;
@@ -764,14 +775,15 @@ export async function routeAcceptFirst({ req, url, store, user, readBody, id, no
       fail(409, 'express_reroute_not_waiting');
     }
     const excluded = new Set(order.expressOrder.routing.triedSupplierIds || [order.supplierId]);
-    const priced = quotedCandidates(store, order, at, { forMap: true });
+    const hidden = [];
+    const priced = quotedCandidates(store, order, at, { forMap: true, hidden });
     const draft = rerouteDraft(order);
     const client = clientOf(store, order);
-    const ask = client && (order.expressOrder.askPrice || url.searchParams.get('acceptFirst') === 'true')
+    const ask = client && !order.expressOrder.paperPreview && (order.expressOrder.askPrice || url.searchParams.get('acceptFirst') === 'true')
       ? askPriceShops(store, client, { ...draft, location: draft.dropoff ?? draft.location }, at) : [];
     const pricedIds = new Set(priced.map(shop => shop.supplierId));
     const shops = [...priced, ...ask.filter(shop => !pricedIds.has(shop.supplierId))].filter(shop => !excluded.has(shop.supplierId));
-    return { status: 200, body: { orderId: order.id, shops } };
+    return { status: 200, body: { orderId: order.id, shops, ...(order.expressOrder.paperPreview ? {paperHidden:hidden} : {}) } };
   }
   const body = await readBody(req);
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'invalid_request');

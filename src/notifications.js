@@ -1,3 +1,4 @@
+import { copyCustodyWarning, isCopyCustodyNotice } from './scan-copy-settings.js';
 import { STARTER_JOB_LIMIT, STARTER_MAX_TOTAL_MINOR, starterJobCount, starterMissing, starterWorkActive } from './rider-starter.js';
 import { effectiveDeliveryFeeMinor } from './delivery-pin-policy.js';
 import { supplementTotals } from './order-change-policy.js';
@@ -95,6 +96,7 @@ export function publicNotification(notification, order) {
     ...(notification.reviewData ? { reviewData: true } : {}),
     at: notification.at,
   };
+  if (isCopyCustodyNotice(notification)) return { ...item, ...copyCustodyWarning };
   if (notification.type) item.type = notification.type;
   if (notification.type === 'founding_tester_awarded') item.title = foundingUserCopy(item.title);
   if (notification.type === 'founding_tester_reminder') item.body = foundingUserCopy(item.body);
@@ -488,6 +490,24 @@ export function canAccessOrder(store, userId, order, {role, location = false, of
 }
 const expressPriceShopNotices = new Set(['express_price_agreed', 'express_price_disagreed', 'express_price_timed_out', 'express_price_cancelled', 'express_price_rerouted', 'express_ask_price_missed']);
 
+// The shop ID can belong to a registering manager. Resolve the actual
+// owners both when addressing the stop notice and when delivering it.
+export function copyCustodyOwnerIds(store, order) {
+  const shopId = order?.supplierId, sc = order?.scanCopy, recovery = order?.shopRecovery;
+  if (!shopId || order.orderType !== 'scan_copy' || order.state !== 'production'
+    || sc?.paperPreview !== true || sc.status !== 'ops_review' || !sc.originalReceivedAt || sc.originalReturnedAt
+    || (sc.originalReceivedShopId != null && sc.originalReceivedShopId !== shopId)
+    || recovery?.originalSupplierId !== shopId || recovery.holdReason !== 'paper_unavailable'
+    || !['ops_review', 'refund_requested'].includes(recovery.status)
+    || !supplierCanWork(store, shopId) || !sameReviewData(order, store.users.find(row => row.id === shopId))) return [];
+
+  return (store.shopMemberships || []).filter(member => member.shopId === shopId
+    && member.role === 'owner' && member.status === 'active').map(member => member.userId).filter(userId => {
+      const owner = store.users.find(row => row.id === userId);
+      return owner && (owner.accountStatus ?? 'active') === 'active' && sameReviewData(order, owner);
+    });
+}
+
 export function notificationVisible(store, notification, userId, role, { shopId = null } = {}) {
   if (!notification || notification.userId !== userId || notification.deletedAt != null) return false;
   if (['shop_job_assigned','shop_express_offer','express_knock'].includes(notification.type)) {
@@ -562,6 +582,13 @@ export function notificationVisible(store, notification, userId, role, { shopId 
   if (notification.approvalCaseId) {
     const c = (store.approvalCases || []).find(c => c.id === notification.approvalCaseId);
     return Boolean(c && ((c.userId === userId && (!role || role === (c.kind === 'business_client' ? 'client' : c.kind))) || ((!role || ['ops_admin','super_admin'].includes(role)) && opsAdminRecipientIds(store).includes(userId))));
+  }
+  // This recipient already has custody. Only the fixed stop notice can
+  // cross the work hold, never another event, a job, a file or a change.
+  if (isCopyCustodyNotice(notification)) {
+    const order = orderFromNotification(store, notification);
+    return notification.shopId === order?.supplierId && (!shopId || shopId === notification.shopId)
+      && copyCustodyOwnerIds(store, order).includes(userId);
   }
   // The requesting shop retains this bounded historical outcome after a replacement.
   if (requiredRole === 'supplier' && notification.type?.startsWith('order_reschedule_')

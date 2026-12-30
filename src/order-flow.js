@@ -190,6 +190,7 @@ function expectVersion(row, body, at) {
 
 function recheck(ctx, row) {
   const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, ctx.one || row.customListing);
+  job.paperPreview = row.paperPreview === true;
   if (row.oneOrderFlow && row.mode === 'dated') job.datedRequest = row;
   if (row.oneOrderFlow && !job.listings.some(r => r.item.id === row.selection.itemId
     && r.item.version === row.listingVersion)) fail('order_flow_changed');
@@ -250,6 +251,7 @@ function submit(ctx) {
   const row = {
     id: id('ofr'), clientId: client.id, reviewData: isReviewData(client), supplierId: selection?.supplierId ?? null,
     input, selection, date: proposal, need: admin ? message(body.need) : null, category: job.categoryCode, units: job.units,
+    ...(job.paperPreview ? {paperPreview:true} : {}),
     job: job.job, shop: priced?.card ?? null, express: job.print.express, fixed, fileChecked: false, events: [], writes: [],
     version: 0, status: 'waiting', createdAt: at,
     expiresAt: plus(at, fixed ? shopMoneySettings(store.settings).acceptanceSeconds * 1000 : quoteValidityDays(store.settings) * 86400000),

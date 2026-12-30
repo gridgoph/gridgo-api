@@ -751,3 +751,7 @@ CHECK constraint invalidates an old-column membership upsert. Enable companion
 PIN/shared-device screens only after **every** API process serves this version;
 older binaries cannot enforce a new acting context. Frontend releases and
 production end-to-end acceptance remain separate from this API change.
+
+## Paper and prices preview
+
+With individual [preview enrollment](DESIGN_PREVIEW_API.md), owners and managers can edit [Paper and prices](PAPER_PRICES_API.md). Staff have a service-switch-only projection and write allowlist. Shared PIN sessions cannot use this preview.

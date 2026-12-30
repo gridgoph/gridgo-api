@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { createDatabase } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
 import { fixture, request, answer, call, id, PROPOSED } from './fixtures/reschedule.js';
-import { apiForTest } from './fixtures/reschedule-http.js';
+import { defaultTaxonomy } from '../src/taxonomy.js';
+import { assertFrozenLayout, at } from './fixtures/paper-prices.js';
+import { apiForTest, domainClockEnv } from './fixtures/reschedule-http.js';
 import { expireRescheduleRequests } from '../src/order-reschedule.js';
 import { assessProductionLapses } from '../src/production-penalties.js';
 
@@ -201,3 +203,77 @@ test('applied penalty ledger remains immutable when request or consent is routed
     assert.deepEqual(after.orders[0].payoutMilestones, before.orders[0].payoutMilestones);
   }
 });
+
+for (const preview of [true, false]) {
+  test('deadline rematch uses the selected Plans listing at consent and acceptance, preview=' + preview,
+    { skip: !DATABASE_URL }, async t => {
+      const db = createDatabase({ DATABASE_URL });
+      t.after(() => db.close());
+      const store = fixture();
+      const order = store.orders[0], line = store.orderLineItems[0];
+      const layout = 'actual_size_original_position';
+      store.taxonomy = defaultTaxonomy();
+      for (const service of store.supplierServices) service.categoryCode = 'specialized_prototyping';
+      for (const item of store.catalogItems) {
+        item.subcategoryCode = 'blueprint_cad_plotting';
+        item.printLayouts = item.supplierId === 'supplier' ? [layout] : ['actual_size_centered'];
+      }
+      line.printLayout = { version: 1, code: layout };
+      if (preview) order.catalogPaper = [{ productType: 'plans', paper: 'a1', trueScale: true, layout,
+        sourceLineId: line.id, sourceCatalogItemId: line.sourceCatalogItemId, sourceSupplierId: 'supplier' }];
+      // The cheaper, unrelated listing passes the broad shop-level check.
+      const item = store.catalogItems.find(row => row.supplierId === 'replacement');
+      store.catalogItems.push({ ...item, id: 'other_format', name: 'Different product', basePriceMinor: 900, printLayouts: [layout] });
+      const file = store.files.find(row => row.fileId === 'photo_replacement');
+      store.files.push({ ...file, fileId: 'other_photo', objectKey: 'private/other_photo' });
+      store.catalogItemPhotos.push({ catalogItemId: 'other_format', fileId: 'other_photo', sortOrder: 0, createdAt: at });
+      await setup(db, store);
+      const api = await apiForTest(t, domainClockEnv(at));
+      const path = '/orders/order/reschedule-request';
+      const created = await api('supplier', 'POST', path, { reason: 'Equipment repair', proposedReadyBy: PROPOSED });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const requestId = created.body.request.id;
+      const declined = await api('client', 'POST', path + '/answer', { requestId, answer: 'decline' });
+      assert.equal(declined.status, 200, JSON.stringify(declined.body));
+      const rematch = (action, offerId) => api('client', 'POST', path + '/rematch', { requestId, action, offerId });
+      const change = code => db.query('UPDATE supplier_catalog_items SET print_layouts=$1 WHERE id=$2', [[code], item.id]);
+      let offer = declined.body.request.rematch;
+      if (preview) {
+        assert.equal(declined.body.request.resolution, 'no_match');
+        await change(layout);
+        const refreshed = await rematch('refresh');
+        assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+        offer = refreshed.body.request.rematch;
+        await change('fit_to_paper');
+        const stale = await rematch('accept', offer.id);
+        assert.equal(stale.status, 409);
+        assert.equal(stale.body.error, 'reschedule_offer_stale');
+        assert.equal(stale.body.message, 'The replacement changed. Refresh before accepting.');
+        assert.equal((await loadStore(db)).orders[0].supplierId, 'supplier');
+        await change(layout);
+      }
+      const before = await loadStore(db);
+      const consent = await rematch('accept', offer.id);
+      assert.equal(consent.status, 200, JSON.stringify(consent.body));
+      const moved = (await loadStore(db)).orders[0];
+      assert.equal(moved.rescheduleRequest.resolution, 'rematched');
+      assert.equal(moved.rescheduleRequest.offer.selections[0].catalogItemId, item.id);
+      await change('actual_size_centered');
+      const accept = () => api('replacement', 'POST', '/orders/order/transition', { state: 'payment_authorized' });
+      if (preview) {
+        const refused = await accept();
+        assert.equal(refused.status, 409, JSON.stringify(refused.body));
+        assert.equal(refused.body.error, 'paper_unavailable');
+        assert.equal(refused.body.message, 'paper_unavailable');
+        assert.equal((await loadStore(db)).orders[0].shopAcceptance.status, 'pending');
+        await assertFrozenLayout(db, order.id);
+        await change(layout);
+      }
+      const accepted = await accept();
+      assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+      const after = await loadStore(db);
+      assert.deepEqual(after.orderLineItems, before.orderLineItems);
+      for (const key of ['totalMinor', 'payments', 'paymentAllocations', 'promiseBy'])
+        assert.deepEqual(after.orders[0][key], before.orders[0][key]);
+    });
+}

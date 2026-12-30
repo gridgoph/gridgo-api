@@ -3126,6 +3126,10 @@ change the product code and its manual selection policy.
   `requiresPayment: true` for a positive difference. Payment unavailable
   returns `canSend: false` and `error`. If the shop has no price, the quote
   instead has `quoteStatus: "no_shop_price"`, both counts, and `canSend: false`.
+  On a [Paper and prices](PAPER_PRICES_API.md) trial order this also applies
+  when another effective file fails the current shop's paper checks.
+  Preview and send check the whole proposed job before offering a top-up
+  or resend. Untouched lines retain their agreed payment basis.
   An unpriced Ask price re-send returns `quoteStatus: "awaiting_shop"`
   with the order, line and original count. The shop prices it in the existing
   Ask price flow. Preview writes no order state and reserves no price. Send
@@ -3393,3 +3397,19 @@ Migrations `1796286000000_express_file_replacement`,
 An application rollback leaves them applied. Any corrective migration must
 preserve signed collections, system-opened refund records, file references,
 and audit history.
+
+## Paper and prices preview
+
+Enrolled clients can opt into the [Paper and prices checks](PAPER_PRICES_API.md) for discovery through checkout. The server stores the choice on the Express order and uses it again on reroutes, replacements, Knock and acceptance. Released requests keep the existing selection and Ask price rules.
+
+For preview requests using the older Plans file shape (paper, colour and
+sides only), the server matches whiteprint and charges the approved matrix
+rate for that exact size and ink. It never substitutes the listing base or
+a paired size. The file still follows the original-file production path.
+
+When Operations verifies a preview replacement difference, the server
+records the verified amount and checks all effective files again before
+inviting the shop. If any file no longer qualifies, the replacement
+ends with `no_shop_price` and enters `replacement_refund_pending`. The
+refund covers the verified difference too. Replaying the confirmation
+cannot collect it twice. The normal reconciliation and reroute rules apply.
