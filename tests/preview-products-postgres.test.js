@@ -953,6 +953,102 @@ test('Ask preview product after acceptance preserves productSelection and agreed
   assert.equal(storedLine.structuredSpecSnapshot.size, '24x36 in 0917 000 0000');
 });
 
+test('Ask preview product preserves vulgar fractions on clean and mixed masked reads', integration, async t => {
+  const {api,db} = await setup(t, store => {
+    store.shopMemberships.push({shopId:'supplier',userId:'other',role:'staff',status:'active',createdAt:AT,updatedAt:AT});
+    for (const proofId of ['proof_frac_clean', 'proof_frac_mixed']) {
+      store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: proofId, objectKey: 'private/' + proofId, references: []});
+    }
+  });
+  const item = await approved(api, {mode: 'ask'});
+  const placeAsk = async ({use, size, recommendedOptions, proofId, ref}) => {
+    const req = check(await api('client','POST',products+'/'+item.id+'/request',{
+      quantity: 2, optionIds: ['blue'], expectedVersion: item.approvedVersion,
+      use, placement: 'outdoor', size, referenceFileIds: ['art'], ...delivery,
+    }),201).quoteRequest;
+    const staff = '/ops/quote-requests/'+req.id;
+    const {reply} = check(await api('ops','POST',staff+'/replies',{
+      supplierId: 'supplier', priceMinor: 15000, productionTime, recommendedOptions,
+    }),201);
+    check(await api('ops','POST',staff+'/publish',{replyIds:[reply.id]}));
+    const accepted = check(await api('client','POST','/me/quote-requests/'+req.id+'/accept',{option:'A'}),201);
+    const placed = check(await api('client','POST','/me/carts/'+accepted.cart.id+'/checkout',{
+      payment: {method: 'qr_manual', proofFileId: proofId, reference: ref},
+    }),201);
+    const orderId = placed.order.id;
+    check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
+    check(await api('ops','POST','/orders/'+orderId+'/transition',{
+      state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
+    }));
+    await db.query("UPDATE orders SET rider_id='rider' WHERE id=$1",[orderId]);
+    await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
+    return orderId;
+  };
+
+  const staffHeaders = {headers: {'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier'}};
+
+  // Clean fractional measurements (no contactAttempt): original text is preserved verbatim.
+  const cleanId = await placeAsk({
+    use: 'Booth banner 3½ x 2½ ft',
+    size: '3½ x 2½ ft',
+    recommendedOptions: 'Hem all sides, 3½ x 2½ ft',
+    proofId: 'proof_frac_clean',
+    ref: 'FRAC-CLEAN-001',
+  });
+  for (const [label, actor, opts] of [
+    ['client', 'client', undefined],
+    ['supplier', 'supplier', undefined],
+    ['staff', 'other', staffHeaders],
+    ['ops', 'ops', undefined],
+  ]) {
+    const order = check(await api(actor,'GET','/orders/'+cleanId,null,opts)).order;
+    assert.equal(order.size, '3½ x 2½ ft', label);
+    assert.equal(order.productionItems[0].structuredSpec.size, '3½ x 2½ ft', label);
+    assert.equal(order.productionItems[0].agreedTerms.use, 'Booth banner 3½ x 2½ ft', label);
+    assert.equal(order.productionItems[0].agreedTerms.recommendedOptions, 'Hem all sides, 3½ x 2½ ft', label);
+  }
+  const cleanRider = check(await api('rider','GET','/orders/'+cleanId)).order;
+  assert.equal(cleanRider.size, '3½ x 2½ ft');
+  assert.equal(cleanRider.productionItems[0].structuredSpec.size, '3½ x 2½ ft');
+  assert.equal(cleanRider.productionItems[0].agreedTerms, undefined);
+
+  // Mixed text (fractions + contacts + conservative domain-shaped typo): fractions stay legible, contacts masked.
+  const syntheticEmail = ['buyer', 'example.invalid'].join('@');
+  const mixedId = await placeAsk({
+    use: `Stage sign 3½ x 2½ ft, ${syntheticEmail}`,
+    size: '3½ ft 0917 000 0000',
+    recommendedOptions: 'Use 3½ x 2½ ft tarpaulin, 3x5 ft.with grommets, ping @shoptest',
+    proofId: 'proof_frac_mixed',
+    ref: 'FRAC-MIXED-001',
+  });
+  for (const [label, actor, opts, masked] of [
+    ['client', 'client', undefined, false],
+    ['supplier', 'supplier', undefined, true],
+    ['staff', 'other', staffHeaders, true],
+    ['ops', 'ops', undefined, false],
+  ]) {
+    const order = check(await api(actor,'GET','/orders/'+mixedId,null,opts)).order;
+    assert.equal(order.size, masked ? '3½ ft [contact hidden]' : '3½ ft 0917 000 0000', label);
+    assert.equal(order.productionItems[0].structuredSpec.size, masked ? '3½ ft [contact hidden]' : '3½ ft 0917 000 0000', label);
+    assert.equal(
+      order.productionItems[0].agreedTerms.use,
+      masked ? 'Stage sign 3½ x 2½ ft, [contact hidden]' : `Stage sign 3½ x 2½ ft, ${syntheticEmail}`,
+      label,
+    );
+    assert.equal(
+      order.productionItems[0].agreedTerms.recommendedOptions,
+      masked
+        ? 'Use 3½ x 2½ ft tarpaulin, 3x5 [contact hidden] grommets, ping [contact hidden]'
+        : 'Use 3½ x 2½ ft tarpaulin, 3x5 ft.with grommets, ping @shoptest',
+      label,
+    );
+  }
+  const mixedRider = check(await api('rider','GET','/orders/'+mixedId)).order;
+  assert.equal(mixedRider.size, '3½ ft [contact hidden]');
+  assert.equal(mixedRider.productionItems[0].structuredSpec.size, '3½ ft [contact hidden]');
+  assert.equal(mixedRider.productionItems[0].agreedTerms, undefined);
+});
+
 test('preview table, pack, area and length modes project details without false material alerts, while non-preview delivery carts strip spoofed productSelection', integration, async t => {
   const {api,db} = await setup(t, store => {
     for (const proofId of ['proof_table', 'proof_pack', 'proof_area', 'proof_length', 'proof_regular']) {

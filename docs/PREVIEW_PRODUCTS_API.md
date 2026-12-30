@@ -340,7 +340,13 @@ Contact details in Ask free-text fields (`agreedTerms.use`,
 `agreedTerms.recommendedOptions`, `structuredSpec.size` and the order-level
 `size` echo) are masked for `supplier` (owner and shop staff) and `rider`
 reads, while leaving stored snapshots, `client` and Operations reads, print
-dimensions and quantities intact.
+dimensions and quantities intact. When no contact pattern is matched, the
+original text is returned verbatim (preserving vulgar fractions such as
+`3½ x 2½ ft`); when contacts are masked in mixed text, vulgar fractions remain
+legible alongside `[contact hidden]`. Because masking reuses the shared
+privacy-first contact filter without special-case exceptions, domain-shaped
+typos without a space after a dot (for example `3x5 ft.with grommets`) are
+conservatively masked on restricted reads.
 
 Backward-compatible fields on `productionItems[]` remain populated from the
 same stored snapshot so older apps can still fulfill the job without changing

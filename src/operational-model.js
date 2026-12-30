@@ -1282,19 +1282,34 @@ function lineProductSelection(line) {
   return publicProductSelection(spec.productSelection);
 }
 
+const VULGAR_FRACTIONS = new Map([
+  ["1\u20444", "¼"], ["1\u20442", "½"], ["3\u20444", "¾"],
+  ["1\u20447", "⅐"], ["1\u20449", "⅑"], ["1\u204410", "⅒"],
+  ["1\u20443", "⅓"], ["2\u20443", "⅔"],
+  ["1\u20445", "⅕"], ["2\u20445", "⅖"], ["3\u20445", "⅗"], ["4\u20445", "⅘"],
+  ["1\u20446", "⅙"], ["5\u20446", "⅚"],
+  ["1\u20448", "⅛"], ["3\u20448", "⅜"], ["5\u20448", "⅝"], ["7\u20448", "⅞"],
+  ["0\u20443", "↉"],
+]);
+const VULGAR_FRACTION_NFKC = /1\u204410|[0-7]\u2044[2-9]/g;
+
+function maskPreviewText(value, maskContacts) {
+  if (!maskContacts || typeof value !== "string" || !value) return value;
+  const masked = maskChatContacts(value);
+  if (!masked.contactAttempt) return value;
+  return /[¼½¾⅐-⅞↉]/.test(value)
+    ? masked.text.replace(VULGAR_FRACTION_NFKC, (match) => VULGAR_FRACTIONS.get(match) ?? match)
+    : masked.text;
+}
+
 function lineAgreedTerms(spec, { maskContacts = false } = {}) {
   const terms = {};
   for (const key of ["use", "placement", "recommendedOptions"]) {
     if (typeof spec?.[key] === "string" && spec[key].trim()) {
-      const value = spec[key].trim();
-      terms[key] = maskContacts ? maskChatContacts(value).text : value;
+      terms[key] = maskPreviewText(spec[key].trim(), maskContacts);
     }
   }
   return Object.keys(terms).length ? terms : null;
-}
-
-function maskPreviewText(value, maskContacts) {
-  return maskContacts && typeof value === "string" && value ? maskChatContacts(value).text : value;
 }
 
 export function jobDetailLinesFor(store, order) {
