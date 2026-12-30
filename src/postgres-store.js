@@ -2913,10 +2913,12 @@ export async function finishPendingUpload(database, file) {
  */
 export async function saveColourAnalysisDirect(database, sourceFile, outputFile = null) {
   if (outputFile) await insertPendingUpload(database, outputFile);
-  const { data } = fileRow(sourceFile, null);
+  // Preview publication uses a separate lock and may have committed since
+  // the worker read this file. Merge only the analysis and measured metadata.
+  const { colourAnalyses, detected } = sourceFile;
   const result = await database.query(
-    `UPDATE files SET data = $2 WHERE file_id = $1 AND state = 'ready' AND object_key = $3`,
-    [sourceFile.fileId, data, sourceFile.objectKey],
+    `UPDATE files SET data = data || $2::jsonb WHERE file_id = $1 AND state = 'ready' AND object_key = $3`,
+    [sourceFile.fileId, { colourAnalyses, detected }, sourceFile.objectKey],
   );
   if (!result.rowCount) throw new Error('Source file changed during colour save');
 }
