@@ -1332,3 +1332,87 @@ test('preview product counter pickup compares against confirmed productSelection
   });
   assert.deepEqual(regPackOffer.pickupCountItems, [{lineItemId: 'oli_reg_pack', itemName: 'Standard flyer', expectedQuantity: 1000}]);
 });
+
+test('partial saves after needs_revision keep reviewer reason until resubmission without leaking or requeuing', integration, async t => {
+  const {api} = await setup(t);
+  // 1) Unpublished product sent back for revision.
+  let item = check(await api('supplier','POST',board,{draft}),201).item;
+  const path = board + '/' + item.id;
+  const review = desk + '/' + item.id + '/decision';
+  item = check(await api('supplier','POST',path+'/submit',version(item))).item;
+  const firstReason = 'Replace the cover photo';
+  item = check(await api('ops','POST',review,{...version(item),status:'needs_revision',reason:firstReason})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,firstReason);
+
+  // Partial/incomplete save keeps status needs_revision and reason across reopen, without requeuing or leaking.
+  item = check(await api('supplier','PUT',path,{...version(item),draft:{...draft,description:''}})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,firstReason);
+  assert.equal(item.submitAction,'incomplete');
+  assert.equal(check(await api('supplier','GET',path)).item.reason,firstReason);
+  assert.equal(check(await api('supplier','GET',board)).items.find(r => r.id === item.id).reason,firstReason);
+  assert.deepEqual(check(await api('ops','GET',desk)).items,[]);
+  check(await api('ops','POST',review,{...version(item),...decision}),409);
+  check(await api('client','GET',products+'/'+item.id),404);
+  const unpubCopy = check(await api('supplier','POST',path+'/copy',{...version(item),name:'Unpub copy'}),201).item;
+  assert.equal(unpubCopy.status,'draft');
+  assert.equal(unpubCopy.reason,null);
+
+  // Complete save still retains reason until actual resubmission; resubmission clears reason and blocks duplicate submit.
+  item = check(await api('supplier','PUT',path,{...version(item),draft:{...draft,photoFileIds:['photo_supplier','sample']}})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,firstReason);
+  assert.equal(item.submitAction,'review');
+  const submittedVersion = item.version;
+  item = check(await api('supplier','POST',path+'/submit',version(item))).item;
+  assert.equal(item.status,'pending');
+  assert.equal(item.reason,null);
+  check(await api('supplier','POST',path+'/submit',{expectedVersion:submittedVersion}),409);
+  check(await api('supplier','POST',path+'/submit',version(item)),409);
+  item = check(await api('ops','POST',review,{...version(item),...decision})).item;
+  assert.equal(item.status,'approved');
+  assert.equal(item.reason,null);
+  const publishedVersion = item.approvedVersion;
+
+  // 2) Previously approved product whose later edit gets needs_revision.
+  item = check(await api('supplier','PUT',path,{...version(item),draft:{...item.approved,description:'Revised description'}})).item;
+  assert.equal(item.status,'draft');
+  assert.equal(item.reason,null);
+  item = check(await api('supplier','POST',path+'/submit',version(item))).item;
+  assert.equal(item.status,'pending');
+  const secondReason = 'Clarify finish details';
+  item = check(await api('ops','POST',review,{...version(item),status:'needs_revision',reason:secondReason})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,secondReason);
+
+  // Partial correction preserves reason, does not requeue, does not leak into published client view or copy.
+  item = check(await api('supplier','PUT',path,{...version(item),draft:{...item.draft,prep:'Leave bleed'}})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,secondReason);
+  assert.equal(item.approvedVersion,publishedVersion);
+  assert.equal(check(await api('supplier','GET',path)).item.reason,secondReason);
+  assert.deepEqual(check(await api('ops','GET',desk)).items,[]);
+  const publishedView = check(await api('client','GET',products+'/'+item.id)).item;
+  assert.equal(publishedView.version,publishedVersion);
+  assert.equal(publishedView.description,draft.description);
+  assert.equal(publishedView.reason,undefined);
+  assert.doesNotMatch(JSON.stringify(check(await api('client','GET',products+'?supplierId=supplier'))), /Clarify finish details/);
+  const pubCopy = check(await api('supplier','POST',path+'/copy',{...version(item),name:'Approved copy'}),201).item;
+  assert.equal(pubCopy.status,'draft');
+  assert.equal(pubCopy.reason,null);
+  assert.equal(pubCopy.approved,null);
+
+  // Reverting to unchanged approved fields keeps reason until submit, then clears reason immediately while preserving approvedVersion.
+  item = check(await api('supplier','PUT',path,{...version(item),draft:item.approved})).item;
+  assert.equal(item.status,'needs_revision');
+  assert.equal(item.reason,secondReason);
+  assert.equal(item.submitAction,'immediate');
+  const beforeImmediate = item.version;
+  item = check(await api('supplier','POST',path+'/submit',version(item))).item;
+  assert.equal(item.status,'approved');
+  assert.equal(item.reason,null);
+  assert.equal(item.approvedVersion,publishedVersion);
+  check(await api('supplier','POST',path+'/submit',{expectedVersion:beforeImmediate}),409);
+  check(await api('supplier','POST',path+'/submit',version(item)),409);
+});

@@ -35,7 +35,12 @@ Writes return {item} except deletion returns {ok:true}. A stale version gets
 409 product_stale. Private item fields are id, supplierId, version, status
 (draft, pending, needs_revision, approved), reason, paused, draft, approved
 (nullable), approvedVersion and photos (signed draft images). Saving while
-pending withdraws that submission. Submit again after revision. Approval
+pending withdraws that submission. Saving a partial correction while in
+`needs_revision` keeps `status:"needs_revision"` and the reviewer's `reason`
+on the private draft (without requeuing it for review, changing any published
+`approved` view or copying `reason` into a copy) until the shop actually
+resubmits, which clears `reason` on pending submission or immediate approval.
+Submit again after revision. Approval
 never clears pause. Sending only a name, preparation or timing change to an
 approved product can update it immediately. The client version changes only
 when published content changes. Resubmitting the same normalized form advances

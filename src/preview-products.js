@@ -102,8 +102,10 @@ async function writeProduct(ctx, row, action, body) {
     row.version++;
     if (action === 'save') {
       row.draft = productForm(body.draft);
-      row.status = 'draft';
-      row.reason = null;
+      if (row.status !== 'needs_revision') {
+        row.status = 'draft';
+        row.reason = null;
+      }
     } else if (action === 'submit') {
       if (!['draft','needs_revision'].includes(row.status)) conflict();
       const next = submission(store, row);
