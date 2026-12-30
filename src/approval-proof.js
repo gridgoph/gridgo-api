@@ -2,6 +2,7 @@ import { textDocumentPdf } from './text-document-pdf.js';
 import { createHash } from 'node:crypto';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { supplierArtworkReleased } from './artwork-gates.js';
+import { publicProductSelection, maskPreviewText } from './preview-product-selection.js';
 import { notifyAdmins } from './domain-events.js';
 import { queueOrderInvalidate } from './notifications.js';
 
@@ -132,14 +133,37 @@ export function approvalProofSummary(order) {
     readUrl: `/orders/${order.id}/approval-proof`, downloadUrl: `/orders/${order.id}/approval-proof/download` };
 }
 
+function sanitizeShopSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return snapshot;
+  const masked = structuredClone(snapshot);
+  let hasPreviewAsk = false;
+  for (const item of masked.items || []) {
+    const spec = item?.structuredSpecSnapshot;
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) continue;
+    if (typeof spec.quoteRequestId !== 'string' || !spec.quoteRequestId.startsWith('qreq_')) continue;
+    const selection = publicProductSelection(spec.productSelection);
+    if (!selection || selection.mode !== 'ask') continue;
+    hasPreviewAsk = true;
+    for (const key of ['size', 'placement', 'use', 'recommendedOptions']) {
+      if (typeof spec[key] === 'string' && spec[key]) spec[key] = maskPreviewText(spec[key], true);
+    }
+  }
+  if (hasPreviewAsk && typeof masked.specification?.size === 'string' && masked.specification.size) {
+    masked.specification.size = maskPreviewText(masked.specification.size, true);
+  }
+  return masked;
+}
+
 function approvalProofFor(proof, order, user) {
   if (['ops_admin', 'super_admin'].includes(user.role) || (user.role === 'client' && user.id === order.clientId)) {
     return structuredClone(proof);
   }
   // Explicit fields keep client identity/device evidence private as the stored
   // record evolves. Never mutate the immutable proof to build a shop read.
-  return pick(proof, ['id', 'version', 'phase', 'status', 'method', 'at', 'statement', 'signatureFileId',
+  const projected = pick(proof, ['id', 'version', 'phase', 'status', 'method', 'at', 'statement', 'signatureFileId',
     'samplePhotoFileId', 'sampleRoundAt', 'evidence', 'snapshot', 'snapshotSha256']);
+  projected.snapshot = sanitizeShopSnapshot(projected.snapshot);
+  return projected;
 }
 
 function proofDocumentLines(proofs) {
@@ -215,6 +239,8 @@ export async function routeApprovalProof({ req, url, store, user, readBody, now,
   const approvalProofs = (order.approvalProofs || []).map(proof => approvalProofFor(proof, order, user));
   if (match[2]) return { status: 200, pdf: approvalProofPdf(approvalProofs) };
   const reviewSnapshot = approvalReviewSnapshot(store, order);
+  const projectedReview = ['ops_admin', 'super_admin'].includes(user.role) || (user.role === 'client' && user.id === order.clientId)
+    ? reviewSnapshot : sanitizeShopSnapshot(reviewSnapshot);
   return { status: 200, body: { approvalProofs, requirement: order.approvalPolicy ?? null,
-    review: { snapshot: reviewSnapshot, snapshotSha256: hash(reviewSnapshot) } } };
+    review: { snapshot: projectedReview, snapshotSha256: hash(reviewSnapshot) } } };
 }

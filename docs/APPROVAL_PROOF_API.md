@@ -176,9 +176,13 @@ token. It is not a digital-signature certificate.
 
 Only the owning client, Operations and Super Admin receive the full `account`,
 `device` and `userAgent` evidence. Assigned-shop JSON reads and PDF downloads omit
-client identity, contact and device fields. The shop receives approval facts,
-agreed specification, evidence references and the specification fingerprint.
-These role projections never change the immutable stored record.
+client identity, contact and device fields, and mask client contact details in
+preview Ask free-text snapshot fields (`size`, `placement`, `use`,
+`recommendedOptions`, and the order-level `specification.size` echo) while
+preserving print dimensions (such as `3½ × 2½ ft`). The shop receives approval
+facts, agreed specification, evidence references and the specification
+fingerprint. These role projections never change the immutable stored record or
+its `snapshotSha256`.
 
 The immutable snapshot is built from existing agreed order-line and quote
 snapshots. It includes uploaded artwork references and hashes/metadata, external

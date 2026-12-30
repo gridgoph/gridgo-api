@@ -161,6 +161,70 @@ for (const actor of ['client', 'supplier', 'ops', 'admin']) {
   });
 }
 
+test('released shop approval-proof JSON and PDF mask preview Ask contacts while preserving fractions, hashes, stored snapshots and regular jobs', async () => {
+  const syntheticEmail = ['buyer', 'example.invalid'].join('@');
+  const store = proofFixture();
+  const order = store.orders[0];
+  const line = store.orderLineItems[0];
+  order.size = '3½ × 2½ ft 0917 000 0000';
+  line.structuredSpecSnapshot = {
+    quoteRequestId: 'qreq_ask_1',
+    quoteOption: 'A',
+    productSelection: {
+      productId: 'prod_1', version: 1, name: 'Custom banner', mode: 'ask', quantity: 2,
+      choices: [{ id: 'c1', group: 'Finish', name: 'Matte' }],
+    },
+    use: `Booth banner 3½ × 2½ ft, call 0917 000 0000 or ${syntheticEmail}`,
+    placement: 'outdoor',
+    size: '3½ × 2½ ft 0917 000 0000',
+    recommendedOptions: 'Use 3½ × 2½ ft tarpaulin, ping @shoptest',
+  };
+  const proof = record(store, approvalFor(store, 'drawn'));
+  const original = structuredClone(proof);
+  const staffActor = { id: 'supplier', role: 'supplier', actorUserId: 'other', shopMemberRole: 'staff' };
+
+  for (const [label, actor] of [['supplier', actors.supplier], ['staff', staffActor]]) {
+    const read = await call(store, actor);
+    const pdf = (await call(store, actor, '/download')).pdf.toString();
+    for (const snap of [read.body.approvalProofs[0].snapshot, read.body.review.snapshot]) {
+      const spec = snap.items[0].structuredSpecSnapshot;
+      assert.equal(spec.use, 'Booth banner 3½ × 2½ ft, call [contact hidden] or [contact hidden]', label);
+      assert.equal(spec.placement, 'outdoor', label);
+      assert.equal(spec.size, '3½ × 2½ ft [contact hidden]', label);
+      assert.equal(spec.recommendedOptions, 'Use 3½ × 2½ ft tarpaulin, ping [contact hidden]', label);
+      assert.equal(snap.specification.size, '3½ × 2½ ft [contact hidden]', label);
+    }
+    assert.equal(read.body.approvalProofs[0].snapshotSha256, original.snapshotSha256, label);
+    assert.equal(read.body.review.snapshotSha256, original.snapshotSha256, label);
+    const jsonText = JSON.stringify(read.body);
+    for (const secret of ['0917 000 0000', syntheticEmail, '@shoptest']) {
+      assert.equal(jsonText.includes(secret), false, `${label} JSON leaked ${secret}`);
+      assert.equal(pdf.includes(secret), false, `${label} PDF leaked ${secret}`);
+    }
+    assert.ok(pdf.includes('3\\\\u00bd \\\\u00d7 2\\\\u00bd ft [contact hidden]'), `${label} PDF missing legible fraction`);
+    assert.equal(pdf.includes('31\\\\u20442'), false, `${label} PDF mangled vulgar fraction`);
+    assert.ok(pdf.includes(original.snapshotSha256), label);
+  }
+
+  for (const actor of [actors.client, actors.ops, actors.admin]) {
+    const read = await call(store, actor);
+    const pdf = (await call(store, actor, '/download')).pdf.toString();
+    assert.deepEqual(read.body.approvalProofs[0], original, actor.role);
+    assert.equal(read.body.review.snapshot.items[0].structuredSpecSnapshot.use, line.structuredSpecSnapshot.use, actor.role);
+    assert.ok(pdf.includes('0917 000 0000'), actor.role);
+    assert.ok(pdf.includes(syntheticEmail), actor.role);
+    assert.ok(pdf.includes('@shoptest'), actor.role);
+  }
+  assert.deepEqual(order.approvalProofs[0], original);
+
+  // Regular (non-preview) orders are unaffected on shop proof reads.
+  const regularStore = proofFixture();
+  regularStore.orderLineItems[0].structuredSpecSnapshot = { size: '3½ × 2½ ft 0917 000 0000' };
+  const regularProof = record(regularStore, approvalFor(regularStore, 'drawn'));
+  const regularShop = await call(regularStore, actors.supplier);
+  assert.deepEqual(regularShop.body.approvalProofs[0].snapshot, regularProof.snapshot);
+});
+
 for (const actor of [actors.other, actors.replacement, actors.rider, { id: 'staff', role: 'staff' }, { id: 'unknown', role: 'unknown' }, null]) {
   test(`${actor?.role ?? 'anonymous'} unauthorized proof reads deny both JSON and PDF`, async () => {
     const store = proofFixture(); record(store, approvalFor(store));
