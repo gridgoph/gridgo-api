@@ -10,7 +10,7 @@ const pickerRoute = (method,path) => (method==='GET' && path==='/me/shop-team/wo
 export function pinWorkerRouteAllowed(method,path,role) {
   if (pickerRoute(method,path) || (method==='POST' && path==='/auth/logout')) return true;
   // Account transport and shop selection belong to the signed-in carrier.
-  if (identityShopRoute(path) || path.startsWith('/me/shop-memberships')) return false;
+  if (identityShopRoute(path) || path.startsWith('/me/shop-memberships') || path.startsWith('/me/team-chats')) return false;
   return staffRouteAllowed(method,path) || (role==='manager' && managerRouteAllowed(method,path));
 }
 

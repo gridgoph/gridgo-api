@@ -19,6 +19,8 @@ including when working for a shop, on every preview action. Unavailable
 preview resources answer 404. Normal role and record checks still apply.
 Disabling the switch stops new trial actions. Orders keep their stored terms.
 
+See [shop team messages](TEAM_CHATS_API.md) for gated group and private conversations and foreground presence.
+
 Client and supplier native builds send X-GRIDGO-App in the existing rider
 format, e.g. `client/1.0.123+123` or `supplier-ios/1.0.0+42`. The app compares
 its own installed build with the matching positive minimum. Below the minimum

@@ -3264,6 +3264,13 @@ export async function loadShopKnockAuthStore(database, clerkSubject) {
   });
 }
 
+// Called in the authenticated inbox snapshot, only for the selected shop.
+export async function loadShopChatStore(database, shopId) {
+  const graph = readGraph(database);
+  await readIdentityPolicy(graph, [shopId]);
+  return readShopHomeGraph(database, graph, [shopId]);
+}
+
 // Saved paper prices include private edits and legacy option-based prices.
 // Keep this read scoped to the selected shop, without loading orders or media.
 export async function loadShopSetupRates(database, shopId) {
