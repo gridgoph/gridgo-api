@@ -5,6 +5,7 @@ import { designPreview } from './design-preview.js';
 import { expressProductListing } from './express-orders.js';
 import { readyPayoutQr } from './payout-qr.js';
 import { appendDirectAudit, loadShopSetupRates, readFileRecord } from './postgres-store.js';
+import { applyOptions } from './pricing.js';
 import { isQuoteListing } from './quote-listings.js';
 import { manilaDay } from './shop-availability.js';
 import { assertActiveShop, selectedShop } from './shop-team.js';
@@ -49,15 +50,16 @@ export function hasOwnPaperPrices(store) {
     if (type === 'plans') return Object.values(item.expressPricing?.plans ?? {})
       .some(sizes => Object.values(sizes ?? {}).some(pricedTier));
     const capability = legacySignupCapability(store, item);
-    if (!capability) {
-      if (!item.templateData?.expressAskPrice && priced(item.basePriceMinor)) return true;
-      return Object.entries(item.expressPricing ?? {}).some(([paper, tiers]) => paper !== 'plans' && pricedTier(tiers));
-    }
-    if (capability.papers.some(paper => pricedTier(item.expressPricing?.[paper]))) return true;
-    if (savedShopBasePrice(store, item, capability)) return true;
+    if (Object.entries(item.expressPricing ?? {}).some(([paper, tiers]) =>
+      paper !== 'plans' && (!capability || capability.papers.includes(paper)) && pricedTier(tiers))) return true;
+    if (item.templateData?.expressAskPrice) return false;
+    if (capability ? savedShopBasePrice(store, item, capability) : priced(item.basePriceMinor)) return true;
+
+    // A spec can supply the whole page price. Use the same rounding and zero
+    // floor as catalogue pricing so a multiplier on zero cannot count alone.
+    const base = BigInt(item.basePriceMinor ?? 0);
     return catalogGroupsForItem(store, item.id, { includeInactiveOptions: false })
-      .some(group => group.kind !== 'addon' && group.options.some(option =>
-        (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000));
+      .some(group => group.kind === 'spec' && group.options.some(option => applyOptions(base, [option]) !== base));
   });
 }
 

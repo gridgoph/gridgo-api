@@ -106,6 +106,8 @@ export function supplierSupportsDocumentOrder(store,supplierId,order) {
     {supplierServiceId:service.id,subcategoryCode:'document_printing'},request)));
 }
 
+export const PHOTO_PAPER_SERVICE = 'Photo paper printing';
+
 /** One price per size/colour: A3 prices cannot leak into a linear size surcharge. */
 export function createSignupDocuments(store,supplierId,capability,{id,at}) {
   const rates=expressRates(store.settings);
@@ -132,6 +134,7 @@ export function createSignupDocuments(store,supplierId,capability,{id,at}) {
   for (const paper of capability.papers) for (const colour of capability.colours) {
     const price=capability.pricesMinor?.[paper]?.[colour==='bw'?'bw':'full']??(paper==='a3'?capability.a3PricesMinor[colour]:rates[colour==='bw'?'bwMinor':'colourMinor']);
     const item=listing(`${paper.toUpperCase()} ${colour==='bw'?'B&W':'Colour'} documents`,price,'document_printing','per_page');
+    if (!capability.pricesMinor && paper === 'a3') item.shopBasePriceSet = true;
     if(capability.pricesMinor) {
       item.expressPricing={[paper]:structuredClone(capability.pricesMinor[paper])};
       item.signupDocumentStandard=paper!=='a3';
@@ -141,9 +144,10 @@ export function createSignupDocuments(store,supplierId,capability,{id,at}) {
     group(item,'Sides',capability.duplex?['One side','Back-to-back']:['One side']);
   }
   for (const [key,amount] of Object.entries(capability.finishing)) {
-    const item=listing({stapling:'Stapling',binding:'Binding',photo_paper:'Photo paper printing'}[key],amount,
+    const item=listing({stapling:'Stapling',binding:'Binding',photo_paper:PHOTO_PAPER_SERVICE}[key],amount,
       key==='photo_paper'?'document_printing':'binding_hardbound',key==='photo_paper'?'per_page':'per_unit');
     item.express=false;
+    if (!capability.pricesMinor && key === 'photo_paper') item.shopBasePriceSet = true;
     group(item,'Service',[item.name]);
   }
   return [service];

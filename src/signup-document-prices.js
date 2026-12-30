@@ -1,4 +1,4 @@
-import { documentColourCode } from './document-capabilities.js';
+import { documentColourCode, PHOTO_PAPER_SERVICE } from './document-capabilities.js';
 import { expressRates } from './express-orders.js';
 import { catalogGroupsForItem } from './supplier-catalog.js';
 
@@ -24,7 +24,8 @@ function signupRates(store, item) {
     if (event.action !== 'settings.operational_update' || event.at <= item.createdAt) continue;
     if (!first || event.at < first.at || (event.at === first.at && event.id < first.id)) first = event;
   }
-  return first?.before?.expressRates ?? first?.detail?.previous?.expressRates ?? expressRates(store.settings);
+  if (!first) return expressRates(store.settings);
+  return first.before?.expressRates ?? first.detail?.previous?.expressRates ?? expressRates();
 }
 
 // The approved snapshot or the pre-edit groups can still identify the original
@@ -35,8 +36,21 @@ export function savedShopBasePrice(store, item, capability, before = store) {
   const approved = item.approvedSnapshot?.item?.basePriceMinor;
   if (item.shopBasePriceSet || (Number.isSafeInteger(approved) && approved !== item.basePriceMinor)) return true;
 
-  const groups = catalogGroupsForItem(item.approvedSnapshot ?? before, item.id)
-    .filter(group => group.kind !== 'addon' && group.version === 1 && group.createdAt === item.createdAt);
+  const original = catalogGroupsForItem(item.approvedSnapshot ?? before, item.id)
+    .filter(group => group.createdAt === item.createdAt);
+  // Photo paper was the only per-page variant with a single Service spec.
+  // An earlier edit may have renamed either the group or its option. The
+  // finishing amount alone survives deletion and cannot identify a listing.
+  if (capability.finishing?.photo_paper && original.length === 1) {
+    const [group] = original;
+    const options = group.options.filter(option => option.createdAt === item.createdAt);
+    if (options.some(option => option.label === PHOTO_PAPER_SERVICE && option.updatedAt === option.createdAt)) return true;
+    // A single option edit also bumps the group version. In that case
+    // the original group name is still reliable, even if the label changed.
+    if (group.name === 'Service' && (group.version === 1 || (group.version === 2 &&
+      options.some(option => option.updatedAt > option.createdAt)))) return true;
+  }
+  const groups = original.filter(group => group.kind !== 'addon' && group.version === 1);
   if (capability.papers.includes('a3') && (capability.papers.length === 1 ||
     groups.some(group => group.options.some(option => /\ba3\b/i.test(option.specBinding?.value || option.label))))) return true;
   const colour = groups.find(group => group.name === 'Colour' && group.options.length === 1);

@@ -2,6 +2,7 @@ import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { noteCompleteStoreLoad } from "./request-timing.js";
 import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { expressRates } from './express-orders.js';
 import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
 import { clientShopChatPage } from './client-shop-chat-reads.js';
@@ -3267,11 +3268,13 @@ export async function loadShopSetupRates(database, shopId) {
   await read('platform_settings', 'WHERE singleton');
   await read('supplier_scan_copy_services', 'WHERE supplier_id=$1', [shopId]);
   // The first settings update after signup records the rates in force then.
-  // Read only that pair, so a platform change cannot turn defaults into owner edits.
-  await read('supplier_services', 'WHERE supplier_id=$1', [shopId], {
+  // Default inside the subquery. A settings snapshot without rates used
+  // implicit defaults, while no later settings update leaves the pair null.
+  await read('supplier_services', 'WHERE supplier_id=$1', [shopId, expressRates()], {
     select: ['supplier_services.*', `CASE WHEN data ? 'documentCapabilities'
-      AND data #> '{documentCapabilities,pricesMinor}' IS NULL THEN (
-        SELECT COALESCE(a.data #> '{before,expressRates}', a.data #> '{detail,previous,expressRates}')
+      AND data #>> '{documentCapabilities,pricesMinor}' IS NULL THEN (
+        SELECT COALESCE(NULLIF(a.data #> '{before,expressRates}', 'null'::jsonb),
+          NULLIF(a.data #> '{detail,previous,expressRates}', 'null'::jsonb), $2::jsonb)
         FROM audit_log a WHERE a.action='settings.operational_update' AND a.at>supplier_services.created_at
         ORDER BY a.at, a.id LIMIT 1
       ) END AS signup_rates`],

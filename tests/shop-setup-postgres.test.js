@@ -17,7 +17,7 @@ const check = (response, expected = 200) => {
   return response.body.setup;
 };
 
-async function setup(t, { legacy = false, approved = false } = {}) {
+async function setup(t, { legacy = false, approved = false, implicitRates = false, finishing = {} } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -25,7 +25,8 @@ async function setup(t, { legacy = false, approved = false } = {}) {
   store.settings.designPreview = { enabled: true };
   store.shopMemberships.push({ shopId: 'supplier', userId: 'other', role: 'staff', status: 'active', createdAt: AT, updatedAt: AT });
   store.taxonomy = defaultTaxonomy();
-  const documents = { papers: ['a4'], colours: ['bw', 'colour'], duplex: true, finishing: {} };
+  if (implicitRates) delete store.settings.expressRates;
+  const documents = { papers: ['a4'], colours: ['bw', 'colour'], duplex: true, finishing };
   if (!legacy) documents.pricesMinor = { a4: { bw: 200, light: 400, full: 600 } };
   const [service] = createSignupDocuments(store, 'supplier', documents, { id, at: '2026-10-04T00:00:00.000Z' });
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
@@ -41,7 +42,8 @@ async function setup(t, { legacy = false, approved = false } = {}) {
   store.supplierPayoutAccounts.push({ supplierId: 'supplier', provider: 'other', accountName: 'Private', qrFileId: 'qr', updatedAt: AT });
   await db.transaction(() => saveStore(db, store));
   await db.query("INSERT INTO design_preview_accounts(user_id,enabled) SELECT id,true FROM users WHERE id <> 'replacement'");
-  return { db, item, api: await apiForTest(t, domainClockEnv(AT)) };
+  const photoPaper = store.catalogItems.find(row => row.supplierServiceId === service.id && !row.express && row.pricingUnit === 'per_page');
+  return { db, item, photoPaper, api: await apiForTest(t, domainClockEnv(AT)) };
 }
 
 test('setup reflects saved facts, skips steps and never leaks payment or job data', { skip }, async t => {
@@ -102,8 +104,15 @@ test('setup reads owner rates on the original and additional legacy service list
   });
   check(added, 201);
   const { group } = added.body;
-  const renamed = await api('supplier', 'PATCH', '/me/catalog-option-groups/' + group.id + '/options/' + group.options[0].id,
-    { expectedVersion: group.version, label: 'Custom ink' });
+  check(await api('supplier', 'PATCH', '/me/catalog-items/' + extra.body.item.id,
+    { expectedVersion: added.body.itemVersion, basePriceMinor: 0 }));
+  assert.equal(await priced(), false);
+  const option = '/me/catalog-option-groups/' + group.id + '/options/' + group.options[0].id;
+  const pricedOption = await api('supplier', 'PATCH', option, { expectedVersion: group.version, priceModifierMinor: 987 });
+  check(pricedOption);
+  assert.equal(await priced(), true);
+  const renamed = await api('supplier', 'PATCH', option,
+    { expectedVersion: pricedOption.body.groupVersion, label: 'Custom ink' });
   check(renamed);
   assert.equal(await priced(), true);
   const { rows: [original] } = await db.query('SELECT base_price_minor FROM supplier_catalog_items WHERE id=$1', [item.id]);
@@ -112,6 +121,53 @@ test('setup reads owner rates on the original and additional legacy service list
   assert.equal(await priced(), false);
   check(await api('supplier', 'PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor: 987 }));
   assert.equal(await priced(), true);
+});
+
+for (const unrelatedFirst of [false, true]) test('implicit signup rates survive a platform change and review, unrelated first ' +
+  unrelatedFirst, { skip }, async t => {
+  const { api, db, item } = await setup(t, { legacy: true, approved: true, implicitRates: true });
+  const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;
+  const changeSettings = async body => {
+    const { version } = (await api('admin', 'GET', '/settings')).body;
+    check(await api('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Update settings', ...body }));
+  };
+  assert.equal(await priced(), false);
+  if (unrelatedFirst) await changeSettings({ issueWindowHours: 48 });
+  await changeSettings({ expressRates: { bwMinor: 400, colourMinor: 600 } });
+  const { rows: [event] } = await db.query(`
+    SELECT data->'before' AS previous FROM audit_log WHERE action='settings.operational_update' ORDER BY position LIMIT 1`);
+  assert.equal(Object.hasOwn(event.previous, 'expressRates'), false);
+  assert.equal(await priced(), false);
+  const { body: { item: original } } = await api('supplier', 'GET', '/me/catalog-items/' + item.id);
+  const group = original.optionGroups.find(row => row.name === 'Colour');
+  const rename = await api('supplier', 'PATCH', '/me/catalog-option-groups/' + group.id + '/options/' + group.options[0].id,
+    { expectedVersion: group.version, label: 'Custom ink' });
+  check(rename);
+  assert.equal(await priced(), false);
+  check(await api('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+    { expectedVersion: rename.body.itemVersion, status: 'approved', photosUnbranded: true }));
+  const { rows: [row] } = await db.query('SELECT shop_base_price_set FROM supplier_catalog_items WHERE id=$1', [item.id]);
+  assert.equal(row.shop_base_price_set, false);
+  assert.equal(await priced(), false);
+});
+
+test('signup photo paper persists as a shop price only while the listing remains', { skip }, async t => {
+  const { api, db, photoPaper } = await setup(t, { legacy: true, finishing: { photo_paper: 500 } });
+  const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;
+  const { rows: [row] } = await db.query('SELECT shop_base_price_set FROM supplier_catalog_items WHERE id=$1', [photoPaper.id]);
+  assert.equal(row.shop_base_price_set, true);
+  assert.equal(await priced(), true);
+  // Simulate a listing from before the marker existed.
+  await db.query('UPDATE supplier_catalog_items SET shop_base_price_set=false WHERE id=$1', [photoPaper.id]);
+  assert.equal(await priced(), true);
+  const listing = '/me/catalog-items/' + photoPaper.id;
+  const { body: { item } } = await api('supplier', 'GET', listing);
+  const [group] = item.optionGroups;
+  const removed = await api('supplier', 'DELETE', listing + '/option-groups/' + group.id, { expectedVersion: group.version });
+  check(removed);
+  assert.equal(await priced(), true);
+  check(await api('supplier', 'DELETE', listing, { expectedVersion: removed.body.itemVersion }));
+  assert.equal(await priced(), false);
 });
 
 for (const olderSave of [false, true]) test('setup remembers a saved base price after colour removal and review ' +

@@ -40,9 +40,15 @@ Snoozing never marks a step done.
 - prices checks for shop-set paper rates in the catalogue, including legacy
   document options, plans and enabled scan fees (including a saved zero).
   Generated signup defaults alone do not count, even if platform rates later
-  change. A saved base or option price change and separately priced listings
-  on that service count, including edits awaiting review. Renaming a spec
-  option on a separate listing cannot erase its per-page rate. Plan rates
+  change. The first operational settings update after signup records the
+  previous settings. If they omit `expressRates`, signup used the implicit
+  defaults, even when that update changed an unrelated setting. Without a
+  later update, the current schedule still applies.
+  A saved base or option price change and separately priced listings on that
+  service count, including edits awaiting review. An active document spec
+  can supply the entire per-page price on a zero base. A multiplier on zero,
+  inactive options and add-ons alone do not count. Renaming a spec option
+  cannot erase its per-page rate. Plan rates
   count by saved size and ink. An enabled paper table needs a filled price
   cell, even if it retains a derived base. Express still checks each file
   against the shop's actual options. Changing a base price
@@ -53,8 +59,12 @@ Snoozing never marks a step done.
   count. Clearing tiers or removing a priced option reopens the step if no
   other shop price remains, even while the older rates are still public.
   Migration 1798570400002 records whether the shop set the listing's base
-  price. For older listings, setup compares the base with the original
-  variant's signup rate using untouched groups or the approved snapshot.
+  price. Legacy signup marks explicit A3 and photo-paper bases at creation,
+  even if they equal a default. For older listings, setup recognizes photo
+  paper from the original Service group or its option. The finishing amount
+  left on the service after listing deletion cannot complete the step.
+  Setup compares other legacy bases with the original variant's signup
+  rate using untouched groups or the approved snapshot.
   The server preserves that evidence before group edits, deletion or approval
   can erase it. If the original colour is already unknown and either default
   could apply, the amount alone does not prove a change. Tiers and option
