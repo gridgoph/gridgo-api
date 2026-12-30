@@ -329,8 +329,18 @@ without Ask terms, and non-preview orders):
 ```
 
 Each non-empty string among `use`, `placement` and `recommendedOptions` is
-included; `quoteRequestId` and `quoteOption` are omitted. Consuming apps should
-display `agreedTerms` alongside `productSelection`.
+included; `quoteRequestId` and `quoteOption` are omitted. On Ask lines, the
+client's written size stays in `productionItems[].structuredSpec.size` (and is
+echoed on order-level `size` when empty), and brief notes stay in
+`productionItems[].specialInstructions`. Consuming apps should display
+`agreedTerms`, `structuredSpec.size` and `specialInstructions` alongside
+`productSelection` for Ask lines.
+
+Contact details in Ask free-text fields (`agreedTerms.use`,
+`agreedTerms.recommendedOptions`, `structuredSpec.size` and the order-level
+`size` echo) are masked for `supplier` (owner and shop staff) and `rider`
+reads, while leaving stored snapshots, `client` and Operations reads, print
+dimensions and quantities intact.
 
 Backward-compatible fields on `productionItems[]` remain populated from the
 same stored snapshot so older apps can still fulfill the job without changing

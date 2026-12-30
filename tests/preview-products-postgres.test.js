@@ -871,14 +871,17 @@ test('Ask preview product after acceptance preserves productSelection and agreed
   const created = check(await api('supplier','POST',board,{draft:askDraft}),201).item;
   const submitted = check(await api('supplier','POST',board+'/'+created.id+'/submit',version(created))).item;
   const item = check(await api('ops','POST',desk+'/'+created.id+'/decision',{...version(submitted),...decision})).item;
+  const syntheticEmail = ['buyer', 'example.invalid'].join('@');
   const brief = {
     quantity: 5, optionIds: ['size_2xl','color_white','print_back'], expectedVersion: item.approvedVersion,
-    use: 'Team event', placement: 'outdoor', size: '2XL', notes: 'Wrap individually', referenceFileIds: ['art'], ...delivery,
+    use: `Team event 0917 000 0000 or ${syntheticEmail}`, placement: 'outdoor',
+    size: '24x36 in 0917 000 0000', notes: 'Wrap individually', referenceFileIds: ['art'], ...delivery,
   };
   const req = check(await api('client','POST',products+'/'+item.id+'/request',brief),201).quoteRequest;
   const staff = '/ops/quote-requests/'+req.id;
   const {reply} = check(await api('ops','POST',staff+'/replies',{
-    supplierId: 'supplier', priceMinor: 21500, productionTime, recommendedOptions: 'Use tarpaulin with grommets',
+    supplierId: 'supplier', priceMinor: 21500, productionTime,
+    recommendedOptions: 'Use tarpaulin 3x5 ft with grommets, ping @shoptest',
   }),201);
   check(await api('ops','POST',staff+'/publish',{replyIds:[reply.id]}));
   const accepted = check(await api('client','POST','/me/quote-requests/'+req.id+'/accept',{option:'A'}),201);
@@ -893,18 +896,27 @@ test('Ask preview product after acceptance preserves productSelection and agreed
   await db.query("UPDATE orders SET rider_id='rider' WHERE id=$1",[orderId]);
   await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
 
-  const expectedTerms = {use: 'Team event', placement: 'outdoor', recommendedOptions: 'Use tarpaulin with grommets'};
+  const rawTerms = {
+    use: `Team event 0917 000 0000 or ${syntheticEmail}`,
+    placement: 'outdoor',
+    recommendedOptions: 'Use tarpaulin 3x5 ft with grommets, ping @shoptest',
+  };
+  const maskedTerms = {
+    use: 'Team event [contact hidden] or [contact hidden]',
+    placement: 'outdoor',
+    recommendedOptions: 'Use tarpaulin 3x5 ft with grommets, ping [contact hidden]',
+  };
   const staffHeaders = {headers: {'X-GRIDGO-Role': 'supplier', 'X-GRIDGO-Shop-Id': 'supplier'}};
-  for (const [label, actor, opts] of [
-    ['client', 'client', undefined],
-    ['supplier', 'supplier', undefined],
-    ['staff', 'other', staffHeaders],
-    ['ops', 'ops', undefined],
+  for (const [label, actor, opts, masked] of [
+    ['client', 'client', undefined, false],
+    ['supplier', 'supplier', undefined, true],
+    ['staff', 'other', staffHeaders, true],
+    ['ops', 'ops', undefined, false],
   ]) {
     const order = check(await api(actor,'GET','/orders/'+orderId,null,opts)).order;
     const [line] = order.productionItems;
     assert.deepEqual(line.productSelection, placed.invoice.lines[0].productSelection, label);
-    assert.deepEqual(line.agreedTerms, expectedTerms, label);
+    assert.deepEqual(line.agreedTerms, masked ? maskedTerms : rawTerms, label);
     assert.equal(line.productSelection.mode, 'ask');
     assert.equal(line.productSelection.quantity, 5);
     assert.deepEqual(line.options, [
@@ -912,14 +924,33 @@ test('Ask preview product after acceptance preserves productSelection and agreed
       {groupName: 'Color', label: 'White'},
       {groupName: 'Finishing', label: 'Back print'},
     ]);
-    assert.equal(line.structuredSpec.size, '2XL');
+    const expectedSize = masked ? '24x36 in [contact hidden]' : '24x36 in 0917 000 0000';
+    assert.equal(line.structuredSpec.size, expectedSize, label);
+    assert.equal(order.size, expectedSize, label);
     assert.equal(line.specialInstructions, 'Wrap individually');
     assert.doesNotMatch(JSON.stringify(line), /"quoteRequestId"|"quoteOption"/);
+    if (masked) {
+      const text = JSON.stringify(order);
+      assert.equal(text.includes('0917 000 0000'), false, label);
+      assert.equal(text.includes(syntheticEmail), false, label);
+      assert.equal(text.includes('@shoptest'), false, label);
+    }
     if (label === 'staff') assert.equal(order.supplierSubtotalMinor, undefined);
   }
   const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
   assert.equal(riderOrder.productionItems[0].productSelection, undefined);
   assert.equal(riderOrder.productionItems[0].agreedTerms, undefined);
+  assert.equal(riderOrder.productionItems[0].structuredSpec.size, '24x36 in [contact hidden]');
+  assert.equal(riderOrder.size, '24x36 in [contact hidden]');
+  const riderText = JSON.stringify(riderOrder);
+  assert.equal(riderText.includes('0917 000 0000'), false);
+  assert.equal(riderText.includes(syntheticEmail), false);
+  assert.equal(riderText.includes('@shoptest'), false);
+  // Stored snapshot remains untouched.
+  const storedLine = (await loadStore(db)).orderLineItems.find(l => l.orderId === orderId);
+  assert.equal(storedLine.structuredSpecSnapshot.use, rawTerms.use);
+  assert.equal(storedLine.structuredSpecSnapshot.recommendedOptions, rawTerms.recommendedOptions);
+  assert.equal(storedLine.structuredSpecSnapshot.size, '24x36 in 0917 000 0000');
 });
 
 test('preview table, pack, area and length modes project details without false material alerts, while non-preview delivery carts strip spoofed productSelection', integration, async t => {

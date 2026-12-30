@@ -57,6 +57,7 @@ import { deliveryChatProjection } from "./delivery-chat.js";
 import { organizationFeeMoney, validateOrganizationFee } from "./organization-money.js";
 import { publicReschedule, rescheduleHold } from './order-reschedule-policy.js';
 import { supplierArtworkReleased, fileCheckProjection } from "./artwork-gates.js";
+import { maskChatContacts } from "./chat-contact-masking.js";
 import { hubPickupSettings, validateHubPickup } from "./hub-pickup.js";
 import { publicOrderCoverSpine } from "./hardbound-cover.js";
 import { defaultArtworkGuidance, publicArtworkGuidance } from "./artwork-guidance.js";
@@ -1281,12 +1282,19 @@ function lineProductSelection(line) {
   return publicProductSelection(spec.productSelection);
 }
 
-function lineAgreedTerms(spec) {
+function lineAgreedTerms(spec, { maskContacts = false } = {}) {
   const terms = {};
   for (const key of ["use", "placement", "recommendedOptions"]) {
-    if (typeof spec?.[key] === "string" && spec[key].trim()) terms[key] = spec[key].trim();
+    if (typeof spec?.[key] === "string" && spec[key].trim()) {
+      const value = spec[key].trim();
+      terms[key] = maskContacts ? maskChatContacts(value).text : value;
+    }
   }
   return Object.keys(terms).length ? terms : null;
+}
+
+function maskPreviewText(value, maskContacts) {
+  return maskContacts && typeof value === "string" && value ? maskChatContacts(value).text : value;
 }
 
 export function jobDetailLinesFor(store, order) {
@@ -1315,7 +1323,7 @@ export function jobDetailLinesFor(store, order) {
  * reads the older order-level fields. Fill those from the line snapshot when
  * they are missing so a placed job does not render "undefined items".
  */
-function fillOrderSpecFromLineItems(store, order) {
+function fillOrderSpecFromLineItems(store, order, user = null) {
   const lines = (store?.orderLineItems || [])
     .filter((line) => line.orderId === order.id)
     .sort((left, right) => (left.sortOrder ?? 0) - (right.sortOrder ?? 0) || String(left.id).localeCompare(String(right.id)));
@@ -1326,6 +1334,7 @@ function fillOrderSpecFromLineItems(store, order) {
     ? first.structuredSpecSnapshot
     : {};
   const productSelection = lineProductSelection(first);
+  const maskPreview = Boolean(productSelection && ["supplier", "rider"].includes(user?.role));
   const artworkIds = [...new Set(lines.flatMap(artworkFileIdsFor))];
   const mockupIds = lines.map((line) => line.mockupFileId).filter(Boolean);
   const lastArtworkId = artworkIds[artworkIds.length - 1] || null;
@@ -1338,7 +1347,7 @@ function fillOrderSpecFromLineItems(store, order) {
     order.quantity = lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
   }
   if (emptySpec(order.unit)) order.unit = catalogUnitFromLine(first);
-  if (emptySpec(order.size)) order.size = spec.size || productSelection?.size || "";
+  if (emptySpec(order.size)) order.size = maskPreviewText(spec.size, maskPreview) || productSelection?.size || "";
   if (emptySpec(order.material)) order.material = spec.material || productSelection?.material || "";
   if (order.finish == null || order.finish === "") order.finish = spec.finish || null;
   if (emptySpec(order.address)) {
@@ -1371,7 +1380,8 @@ function productionItemsFor(store, order, user) {
     .map((line) => {
       const spec = line.structuredSpecSnapshot || {};
       const productSelection = lineProductSelection(line);
-      const agreedTerms = productSelection ? lineAgreedTerms(spec) : null;
+      const maskPreview = Boolean(productSelection && ["supplier", "rider"].includes(user?.role));
+      const agreedTerms = productSelection ? lineAgreedTerms(spec, { maskContacts: maskPreview }) : null;
       const measurement = line.measurement ? {
         ...(line.measurement.pages == null ? {} : { pages: line.measurement.pages }),
         ...(line.measurement.width == null ? {} : { widthMilli: line.measurement.width }),
@@ -1426,7 +1436,7 @@ function productionItemsFor(store, order, user) {
           ...Object.fromEntries(
             ["size", "material", "finish", "colorMode", "colourMode", "sides", "bleed", "layout", "binding", "instructions", "notes", "specialInstructions"]
               .filter((key) => !(scanPlan && key === "layout") && ["string", "number", "boolean"].includes(typeof spec[key]))
-              .map((key) => [key, spec[key]]),
+              .map((key) => [key, key === "size" ? maskPreviewText(spec[key], maskPreview) : spec[key]]),
           ),
           ...(productSelection?.size && typeof spec.size !== "string" ? { size: productSelection.size } : {}),
           ...(productSelection?.material && typeof spec.material !== "string" ? { material: productSelection.material } : {}),
@@ -1598,7 +1608,7 @@ export function publicOrderFor(order, user, store = null) {
     publicRecord.clientItemSubtotalMinor = order.supplierSubtotalMinor + (order.grossServiceFeeMinor ?? order.serviceFeeMinor);
     for (const field of ["supplierId", "subtotalMinor", "serviceFeeMinor", "serviceFeeRateBps", "grossServiceFeeMinor", "organizationDiscountRateBps"]) delete publicRecord[field];
   }
-  if (store) fillOrderSpecFromLineItems(store, publicRecord);
+  if (store) fillOrderSpecFromLineItems(store, publicRecord, user);
   const hideProductionFiles = user?.role === 'supplier' && (!supplierArtworkReleased(order) || replacementAwaitingPayment(order));
   publicRecord.productionItems = hideProductionFiles ? [] : productionItemsFor(store, order, user);
   if (["ops_admin", "super_admin", "client"].includes(user?.role) && order.fileCheck) {
