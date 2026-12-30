@@ -750,6 +750,14 @@ export function quoteRequestFulfillment(store, user, body) {
   return { fulfillmentMode, dropoff };
 }
 
+/** Strip server-owned preview selection snapshots from caller-supplied structuredSpec. */
+function sanitizeCallerStructuredSpec(spec) {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return {};
+  const cleaned = structuredClone(spec);
+  delete cleaned.productSelection;
+  return cleaned;
+}
+
 /**
  * Accepting a quote option: a fresh draft cart holding the option's private
  * whole-job listing, locked to the request's fulfillment like a matched cart.
@@ -1491,7 +1499,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
         quantityMode: line.quantityMode,
         artworkFileId: line.artworkFileId, artworkAttachments: line.artworkAttachments,
         documentPages: line.documentPages, printLayout: line.printLayout,
-        structuredSpec: line.structuredSpec || {},
+        structuredSpec: isProductCart(cart.id) ? (line.structuredSpec || {}) : sanitizeCallerStructuredSpec(line.structuredSpec),
         pricedLine: sampleFirstPricedLine(store, item, line),
         createdAt: at,
         sortOrder: line.sortOrder,
@@ -3023,7 +3031,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       fail(409, "select_token_delivery_mismatch", "Match again to change whether this is delivered separately.");
     }
     const measurement = measurementFor(item, body);
-    const structuredSpec = body.structuredSpec == null ? {} : structuredClone(record(body.structuredSpec, "structuredSpec"));
+    const structuredSpec = body.structuredSpec == null ? {} : sanitizeCallerStructuredSpec(record(body.structuredSpec, "structuredSpec"));
     assertPrinterCap(store, item, { measurement, structuredSpec, optionIds: body.optionIds, printLayout: body.printLayout });
     const line = {
       id: id("cline"), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
@@ -3147,7 +3155,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
       const measured = measurementFor(item, body, { required: false });
       if (measured !== undefined) line.measurement = measured;
     }
-    if (Object.hasOwn(body, "structuredSpec")) line.structuredSpec = structuredClone(record(body.structuredSpec, "structuredSpec"));
+    if (Object.hasOwn(body, "structuredSpec")) line.structuredSpec = sanitizeCallerStructuredSpec(record(body.structuredSpec, "structuredSpec"));
     if (Object.hasOwn(body, "dropoff")) line.dropoff = point(body.dropoff, "dropoff", { required: false });
     const patchedItem = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
     if (Object.hasOwn(body, "specialInstructions")) line.specialInstructions = specialInstructions(body.specialInstructions);

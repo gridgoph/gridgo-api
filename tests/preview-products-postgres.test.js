@@ -777,3 +777,197 @@ test('Ask retry recovers from rollback and lost responses and fails closed on re
   assert.equal(check(await send(),404).error,'quote_request_not_found');
   assert.deepEqual((await db.query('SELECT id FROM quote_requests')).rows,[{id:original.id}]);
 });
+
+test('fixed-price preview product order preserves confirmed productSelection after reload across all reader roles', integration, async t => {
+  const {api,db} = await setup(t);
+  const shirtDraft = {
+    ...draft,
+    name: 'Shirts',
+    description: 'Cotton tee',
+    pricing: {mode: 'each', tiers: [{minQty: 1, priceMinor: 20000}]},
+    groups: [
+      {kind: 'spec', name: 'Size', options: [{id: 'size_2xl', name: '2XL', extraMinor: 1500}]},
+      {kind: 'spec', name: 'Color', options: [{id: 'color_white', name: 'White', extraMinor: 0}]},
+      {kind: 'addon', name: 'Finishing', options: [{id: 'print_back', name: 'Back print', extraMinor: 0}]},
+    ],
+    productionTime: {mode: 'days', minDays: 2, maxDays: 3},
+    rush: {productionTime: {mode: 'same_day', hours: 4}, feeMinor: 5000},
+  };
+  const created = check(await api('supplier','POST',board,{draft:shirtDraft}),201).item;
+  const submitted = check(await api('supplier','POST',board+'/'+created.id+'/submit',version(created))).item;
+  const item = check(await api('ops','POST',desk+'/'+created.id+'/decision',{...version(submitted),...decision})).item;
+  const path = products+'/'+item.id;
+  const input = {
+    quantity: 1, optionIds: ['size_2xl','color_white','print_back'], rush: true,
+    expectedVersion: item.approvedVersion, ...delivery,
+  };
+  const quote = check(await api('client','POST',path+'/quote',input)).quote;
+  const cart = check(await api('client','POST',path+'/cart',{...input,expectedClientItemSubtotalMinor:quote.clientItemSubtotalMinor}),201).cart;
+  const cartPath = '/me/carts/'+cart.id;
+  check(await api('client','PATCH',cartPath+'/lines/'+cart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+  const placed = check(await api('client','POST',cartPath+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof', reference: 'SHIRT-001'},
+  }),201);
+  const orderId = placed.order.id;
+  check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
+  check(await api('ops','POST','/orders/'+orderId+'/transition',{
+    state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
+  }));
+  // Immutable snapshot must survive product deletion and tester removal.
+  check(await api('supplier','DELETE',board+'/'+item.id,version(item)));
+  await roster(db,'client','--off');
+  await roster(db,'supplier','--off');
+  await db.query("UPDATE orders SET rider_id='rider' WHERE id=$1",[orderId]);
+  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
+
+  const expectedSelection = placed.invoice.lines[0].productSelection;
+  assert.deepEqual(expectedSelection, {
+    productId: item.id, version: item.approvedVersion, name: 'Shirts', description: 'Cotton tee',
+    mode: 'each', quantity: 1, rush: true,
+    choices: [
+      {id: 'size_2xl', group: 'Size', name: '2XL'},
+      {id: 'color_white', group: 'Color', name: 'White'},
+      {id: 'print_back', group: 'Finishing', name: 'Back print'},
+    ],
+  });
+  const expectedOptions = [
+    {groupName: 'Size', label: '2XL'},
+    {groupName: 'Color', label: 'White'},
+    {groupName: 'Finishing', label: 'Back print'},
+  ];
+
+  for (const actor of ['client','supplier','ops']) {
+    const order = check(await api(actor,'GET','/orders/'+orderId)).order;
+    const [line] = order.productionItems;
+    assert.equal(line.pricingUnit,'whole_job');
+    assert.equal(line.quantity,1);
+    assert.deepEqual(line.productSelection,expectedSelection,actor);
+    assert.deepEqual(line.options,expectedOptions,actor);
+    assert.equal(order.totalMinor,placed.order.totalMinor);
+    if (actor === 'client') {
+      assert.equal(line.effectiveUnitPriceMinor,undefined);
+      assert.equal(line.lineSubtotalMinor,undefined);
+      assert.doesNotMatch(JSON.stringify(line), /"supplierServiceId"|"quoteRequestId"|"sourceCatalogItemId"|"priceMinor"|"extraMinor"|"feeMinor"/);
+    }
+  }
+  const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
+  assert.equal(riderOrder.productionItems[0].productSelection,undefined);
+});
+
+test('Ask preview product after acceptance preserves productSelection on reload across reader roles', integration, async t => {
+  const {api} = await setup(t);
+  const askDraft = {
+    ...draft,
+    name: 'Custom shirts',
+    pricing: {mode: 'ask'},
+    groups: [
+      {kind: 'spec', name: 'Size', options: [{id: 'size_2xl', name: '2XL', extraMinor: 0}]},
+      {kind: 'spec', name: 'Color', options: [{id: 'color_white', name: 'White', extraMinor: 0}]},
+      {kind: 'addon', name: 'Finishing', options: [{id: 'print_back', name: 'Back print', extraMinor: 0}]},
+    ],
+  };
+  const created = check(await api('supplier','POST',board,{draft:askDraft}),201).item;
+  const submitted = check(await api('supplier','POST',board+'/'+created.id+'/submit',version(created))).item;
+  const item = check(await api('ops','POST',desk+'/'+created.id+'/decision',{...version(submitted),...decision})).item;
+  const brief = {
+    quantity: 5, optionIds: ['size_2xl','color_white','print_back'], expectedVersion: item.approvedVersion,
+    use: 'Team event', placement: 'outdoor', size: '2XL', notes: 'Wrap individually', referenceFileIds: ['art'], ...delivery,
+  };
+  const req = check(await api('client','POST',products+'/'+item.id+'/request',brief),201).quoteRequest;
+  const staff = '/ops/quote-requests/'+req.id;
+  const {reply} = check(await api('ops','POST',staff+'/replies',{supplierId:'supplier',priceMinor:21500,productionTime}),201);
+  check(await api('ops','POST',staff+'/publish',{replyIds:[reply.id]}));
+  const accepted = check(await api('client','POST','/me/quote-requests/'+req.id+'/accept',{option:'A'}),201);
+  const placed = check(await api('client','POST','/me/carts/'+accepted.cart.id+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof', reference: 'ASK-SHIRT-001'},
+  }),201);
+  const orderId = placed.order.id;
+  check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
+  check(await api('ops','POST','/orders/'+orderId+'/transition',{
+    state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
+  }));
+
+  for (const actor of ['client','supplier','ops']) {
+    const order = check(await api(actor,'GET','/orders/'+orderId)).order;
+    const [line] = order.productionItems;
+    assert.deepEqual(line.productSelection, placed.invoice.lines[0].productSelection, actor);
+    assert.equal(line.productSelection.mode, 'ask');
+    assert.equal(line.productSelection.quantity, 5);
+    assert.deepEqual(line.options, [
+      {groupName: 'Size', label: '2XL'},
+      {groupName: 'Color', label: 'White'},
+      {groupName: 'Finishing', label: 'Back print'},
+    ]);
+    assert.equal(line.structuredSpec.size, '2XL');
+    assert.equal(line.specialInstructions, 'Wrap individually');
+  }
+});
+
+test('preview table, pack and area modes project dimensions and units, while non-preview carts strip spoofed productSelection', integration, async t => {
+  const {api} = await setup(t, store => {
+    for (const proofId of ['proof_table', 'proof_pack', 'proof_area', 'proof_regular']) {
+      store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: proofId, objectKey: 'private/' + proofId, references: []});
+    }
+  });
+  const placeMode = async (pricing, extraSelection, proofId, ref) => {
+    const item = await approved(api, pricing);
+    const input = {quantity: 2, optionIds: ['blue'], expectedVersion: item.approvedVersion, ...delivery, ...extraSelection};
+    const {clientItemSubtotalMinor} = check(await api('client','POST',products+'/'+item.id+'/quote',input)).quote;
+    const {cart} = check(await api('client','POST',products+'/'+item.id+'/cart',{...input,expectedClientItemSubtotalMinor:clientItemSubtotalMinor}),201);
+    check(await api('client','PATCH','/me/carts/'+cart.id+'/lines/'+cart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+    const placed = check(await api('client','POST','/me/carts/'+cart.id+'/checkout',{
+      payment: {method: 'qr_manual', proofFileId: proofId, reference: ref},
+    }),201);
+    const orderId = placed.order.id;
+    check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
+    check(await api('ops','POST','/orders/'+orderId+'/transition',{
+      state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
+    }));
+    return {placed, supplier: check(await api('supplier','GET','/orders/'+orderId)).order, client: check(await api('client','GET','/orders/'+orderId)).order};
+  };
+
+  const table = await placeMode(
+    {mode: 'table', cells: [{id: 'c1', size: 'A5', material: 'Matte', priceMinor: 1000}]},
+    {cellId: 'c1'}, 'proof_table', 'TABLE-001',
+  );
+  assert.equal(table.supplier.productionItems[0].productSelection.cellId, 'c1');
+  assert.equal(table.supplier.productionItems[0].productSelection.size, 'A5');
+  assert.equal(table.supplier.productionItems[0].productSelection.material, 'Matte');
+  assert.equal(table.supplier.productionItems[0].structuredSpec.size, 'A5');
+  assert.equal(table.supplier.productionItems[0].structuredSpec.material, 'Matte');
+  assert.equal(table.supplier.jobDetails.material, 'Matte');
+
+  const pack = await placeMode({mode: 'pack', priceMinor: 5000, packQty: 100}, {}, 'proof_pack', 'PACK-001');
+  assert.equal(pack.client.productionItems[0].productSelection.packQty, 100);
+  assert.equal(pack.client.productionItems[0].packageQty, 100);
+
+  const area = await placeMode(
+    {mode: 'area', priceMinor: 2500, printerMaxWidthFeet: 10, minWidthMilli: 1000, minHeightMilli: 1000},
+    {widthMilli: 4000, heightMilli: 6000}, 'proof_area', 'AREA-001',
+  );
+  assert.equal(area.supplier.productionItems[0].productSelection.widthMilli, 4000);
+  assert.equal(area.supplier.productionItems[0].productSelection.heightMilli, 6000);
+  assert.equal(area.supplier.productionItems[0].productSelection.unit, 'foot');
+  assert.deepEqual(area.supplier.productionItems[0].measurement, {widthMilli: 4000, heightMilli: 6000, unit: 'ft'});
+
+  // Non-preview regular cart must ignore caller-supplied productSelection.
+  const regularCart = check(await api('client','POST','/me/carts',{fulfillmentMode: 'pickup'}),201).cart;
+  const added = check(await api('client','POST','/me/carts/'+regularCart.id+'/lines',{
+    catalogItemId: 'item_supplier', optionIds: [], quantity: 2,
+    artworkAttachments: [{kind: 'file', fileId: 'art'}],
+    structuredSpec: {
+      size: 'A4',
+      quoteRequestId: 'qreq_spoofed',
+      productSelection: {productId: 'prod_spoofed', version: 1, name: 'Spoofed', mode: 'each', quantity: 2, choices: [{group: 'Size', name: 'Fake'}]},
+    },
+  }),201);
+  assert.equal(added.cart.lines[0].structuredSpec.productSelection, undefined);
+  assert.equal(added.cart.lines[0].structuredSpec.size, 'A4');
+  const regularPlaced = check(await api('client','POST','/me/carts/'+regularCart.id+'/checkout',{
+    payment: {method: 'qr_manual', proofFileId: 'proof_regular', reference: 'REG-001'},
+  }),201);
+  const regularOrder = check(await api('client','GET','/orders/'+regularPlaced.order.id)).order;
+  assert.equal(regularOrder.productionItems[0].productSelection, undefined);
+  assert.equal(regularOrder.productionItems[0].structuredSpec.size, 'A4');
+  assert.deepEqual(regularOrder.productionItems[0].options, []);
+});

@@ -1234,6 +1234,53 @@ function emptySpec(value) {
   return value == null || value === "";
 }
 
+const PRODUCT_SELECTION_MODES = new Set(["each", "table", "pack", "area", "length", "unit", "job", "ask"]);
+const PRODUCT_MEASUREMENT_UNITS = { foot: "ft", metre: "m" };
+
+function publicProductSelection(selection) {
+  if (!selection || typeof selection !== "object" || Array.isArray(selection)) return null;
+  if (typeof selection.name !== "string" || !selection.name.trim()
+    || !PRODUCT_SELECTION_MODES.has(selection.mode)
+    || !Number.isSafeInteger(selection.quantity) || selection.quantity < 1
+    || !Array.isArray(selection.choices)) return null;
+  if (typeof selection.productId !== "string" || !selection.productId.startsWith("prod_")
+    || !Number.isSafeInteger(selection.version) || selection.version < 1) return null;
+  const choices = selection.choices
+    .filter((choice) => choice && typeof choice === "object" && !Array.isArray(choice)
+      && typeof choice.group === "string" && choice.group.trim()
+      && typeof choice.name === "string" && choice.name.trim())
+    .map((choice) => ({
+      ...(typeof choice.id === "string" && choice.id.trim() ? { id: choice.id.trim() } : {}),
+      group: choice.group.trim(),
+      name: choice.name.trim(),
+    }));
+  return {
+    productId: selection.productId.trim(),
+    version: selection.version,
+    name: selection.name.trim(),
+    ...(typeof selection.description === "string" ? { description: selection.description } : {}),
+    mode: selection.mode,
+    quantity: selection.quantity,
+    choices,
+    ...(selection.rush === true ? { rush: true } : {}),
+    ...(typeof selection.cellId === "string" && selection.cellId.trim() ? { cellId: selection.cellId.trim() } : {}),
+    ...(typeof selection.size === "string" && selection.size.trim() ? { size: selection.size.trim() } : {}),
+    ...(typeof selection.material === "string" && selection.material.trim() ? { material: selection.material.trim() } : {}),
+    ...(Number.isSafeInteger(selection.widthMilli) && selection.widthMilli >= 1 ? { widthMilli: selection.widthMilli } : {}),
+    ...(Number.isSafeInteger(selection.heightMilli) && selection.heightMilli >= 1 ? { heightMilli: selection.heightMilli } : {}),
+    ...(Number.isSafeInteger(selection.lengthMilli) && selection.lengthMilli >= 1 ? { lengthMilli: selection.lengthMilli } : {}),
+    ...(Number.isSafeInteger(selection.packQty) && selection.packQty >= 2 ? { packQty: selection.packQty } : {}),
+    ...(typeof selection.unit === "string" && selection.unit.trim() ? { unit: selection.unit.trim() } : {}),
+  };
+}
+
+function lineProductSelection(line) {
+  const spec = line?.structuredSpecSnapshot;
+  if (line?.pricingUnitSnapshot !== "whole_job"
+    || typeof spec?.quoteRequestId !== "string" || !spec.quoteRequestId.startsWith("qreq_")) return null;
+  return publicProductSelection(spec.productSelection);
+}
+
 /**
  * Checkout writes quantity, size, material, finish and artwork onto
  * `orderLineItems`, not the order row. The client specification card still
@@ -1250,6 +1297,7 @@ function fillOrderSpecFromLineItems(store, order) {
   const spec = first.structuredSpecSnapshot && typeof first.structuredSpecSnapshot === "object"
     ? first.structuredSpecSnapshot
     : {};
+  const productSelection = lineProductSelection(first);
   const artworkIds = [...new Set(lines.flatMap(artworkFileIdsFor))];
   const mockupIds = lines.map((line) => line.mockupFileId).filter(Boolean);
   const lastArtworkId = artworkIds[artworkIds.length - 1] || null;
@@ -1262,8 +1310,8 @@ function fillOrderSpecFromLineItems(store, order) {
     order.quantity = lines.reduce((sum, line) => sum + Number(line.quantity || 0), 0);
   }
   if (emptySpec(order.unit)) order.unit = catalogUnitFromLine(first);
-  if (emptySpec(order.size)) order.size = spec.size || "";
-  if (emptySpec(order.material)) order.material = spec.material || "";
+  if (emptySpec(order.size)) order.size = spec.size || productSelection?.size || "";
+  if (emptySpec(order.material)) order.material = spec.material || productSelection?.material || "";
   if (order.finish == null || order.finish === "") order.finish = spec.finish || null;
   if (emptySpec(order.address)) {
     order.address = order.dropoff?.label || first.dropoff?.label || "";
@@ -1294,6 +1342,7 @@ function productionItemsFor(store, order, user) {
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)))
     .map((line) => {
       const spec = line.structuredSpecSnapshot || {};
+      const productSelection = lineProductSelection(line);
       const measurement = line.measurement ? {
         ...(line.measurement.pages == null ? {} : { pages: line.measurement.pages }),
         ...(line.measurement.width == null ? {} : { widthMilli: line.measurement.width }),
@@ -1301,12 +1350,20 @@ function productionItemsFor(store, order, user) {
         ...(line.measurement.length == null ? {} : { lengthMilli: line.measurement.length }),
         // Old snapshots did not keep the unit. Never substitute today's listing unit.
         unit: ["mm", "cm", "m", "in", "ft"].includes(spec.measureUnit) ? spec.measureUnit : null,
+      } : productSelection && (productSelection.widthMilli != null || productSelection.heightMilli != null || productSelection.lengthMilli != null) ? {
+        ...(productSelection.widthMilli == null ? {} : { widthMilli: productSelection.widthMilli }),
+        ...(productSelection.heightMilli == null ? {} : { heightMilli: productSelection.heightMilli }),
+        ...(productSelection.lengthMilli == null ? {} : { lengthMilli: productSelection.lengthMilli }),
+        unit: PRODUCT_MEASUREMENT_UNITS[productSelection.unit] ?? null,
       } : null;
       const production = ["client", "supplier", "ops_admin", "super_admin"].includes(user?.role);
       // Early preview orders stored placement only on the ticket. Project
       // those frozen instructions without rewriting finalized lines.
       const scanPlan = order.scanCopy?.paperPreview && order.scanCopy.planType ? order.scanCopy : null;
       const layout = scanPlan ? (production ? scanPlan.layout : null) : line.printLayout?.code;
+      const lineOptions = line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
+        .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
+        .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot }));
       return {
         id: line.id, itemName: line.itemNameSnapshot || "", quantity: line.quantity,
         ...(order.groupOrder&&['supplier','ops_admin','super_admin'].includes(user?.role)?{groupMember:{id:line.expressPrint?.groupMemberId,name:line.expressPrint?.groupMemberName}}:{}),
@@ -1317,7 +1374,7 @@ function productionItemsFor(store, order, user) {
         } : {}),
         turnaroundDays: line.turnaroundDaysSnapshot ?? null,
         turnaroundMinutes: line.turnaroundMinutesSnapshot ?? (line.turnaroundHoursSnapshot == null ? null : line.turnaroundHoursSnapshot * 60),
-        pricingUnit: line.pricingUnitSnapshot || null, packageQty: line.packageQtySnapshot ?? null,
+        pricingUnit: line.pricingUnitSnapshot || null, packageQty: line.packageQtySnapshot ?? productSelection?.packQty ?? null,
         measurement,
         documentPages: structuredClone(line.documentPages ?? null),
         quantityMode: line.quantityMode ?? null,
@@ -1325,6 +1382,7 @@ function productionItemsFor(store, order, user) {
         colourPricing: publicColourQuote(line.colourPricing,user?.role,line.colourPricing ? orderColourClientAmount(store,order,line) : null),
         ...(production ? {
           specialInstructions: line.specialInstructions || '',
+          ...(productSelection ? { productSelection } : {}),
           ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
           ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
             sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
@@ -1340,15 +1398,16 @@ function productionItemsFor(store, order, user) {
               .filter((key) => !(scanPlan && key === "layout") && ["string", "number", "boolean"].includes(typeof spec[key]))
               .map((key) => [key, spec[key]]),
           ),
+          ...(productSelection?.size && typeof spec.size !== "string" ? { size: productSelection.size } : {}),
+          ...(productSelection?.material && typeof spec.material !== "string" ? { material: productSelection.material } : {}),
           ...(scanPlan && production ? { trueScale: scanPlan.trueScale, ...(layout ? { layout } : {}) } : {}),
         },
         ...(["ops_admin", "super_admin"].includes(user?.role) ? {
           effectiveUnitPriceMinor: line.effectiveUnitPriceMinor ?? null,
           lineSubtotalMinor: line.lineSubtotalMinor ?? null,
         } : {}),
-        options: line.replacementOptions ?? (store.orderLineItemOptions || []).filter((option) => option.orderLineItemId === line.id)
-          .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
-          .map((option) => ({ groupName: option.groupNameSnapshot, label: option.optionLabelSnapshot })),
+        options: lineOptions.length ? lineOptions
+          : (productSelection?.choices || []).map((choice) => ({ groupName: choice.group, label: choice.name })),
         artworkFileId: line.artworkFileId || null, mockupFileId: line.mockupFileId || null,
         artworkLinks: structuredClone(line.artworkLinks || []),
         artworkAttachments: artworkAttachmentsFor(line),

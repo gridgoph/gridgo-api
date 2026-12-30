@@ -283,6 +283,56 @@ paused, removed or superseded product still returns 409 product_stale on
 acceptance or checkout. Clients keep access to their own artwork. File reads
 and library changes omit any Ask IDs the client can no longer open.
 
+### Order reads (`GET /orders/:id` and order lists)
+
+On placed preview product orders (both fixed-price cart checkout and Ask after
+acceptance, including already-stored snapshots), each line in
+`order.productionItems[]` carries the immutable confirmed `productSelection`
+for production parties (`client`, `supplier` owner and shop staff, `ops_admin`,
+`super_admin`); it is omitted for `rider` and for non-preview orders:
+
+```json
+{
+  "productId": "prod_…",
+  "version": 1,
+  "name": "Shirts",
+  "description": "Cotton tee",
+  "mode": "each",
+  "quantity": 1,
+  "choices": [
+    {"id": "size_2xl", "group": "Size", "name": "2XL"},
+    {"id": "color_white", "group": "Color", "name": "White"},
+    {"id": "print_back", "group": "Finishing", "name": "Back print"}
+  ],
+  "rush": true
+}
+```
+
+Mode-specific fields are included when present on the confirmed selection:
+`cellId`, `size`, `material` (`table`), `packQty` (`pack`), `widthMilli`,
+`heightMilli`, `unit` (`area`), `lengthMilli`, `unit` (`length`), `unit`
+(`unit`), and `rush: true` when rush was selected. No prices, payouts or
+internal IDs (`supplierServiceId`, `catalogItemId`, `quoteRequestId`) appear on
+`productSelection`.
+
+Backward-compatible fields on `productionItems[]` remain populated from the
+same stored snapshot so older apps can still fulfill the job without changing
+billed amounts or `pricingUnit: "whole_job"`:
+
+- `options`: `{groupName, label}[]` mapped from `productSelection.choices` when
+  no catalogue option rows exist. Updated apps that render
+  `productionItems[].productSelection` should treat `productSelection` as the
+  source of truth and not also render `options` separately for that line.
+- `packageQty`: `productSelection.packQty` in `pack` mode.
+- `measurement`: `{widthMilli, heightMilli, unit: "ft"}` in `area` mode and
+  `{lengthMilli, unit: "m" | "ft"}` in `length` mode.
+- `structuredSpec.size` / `structuredSpec.material` (and order-level `size` /
+  `material` when empty): `productSelection.size` / `productSelection.material`
+  in `table` mode when not already set on the line.
+
+Non-preview carts ignore any caller-supplied `productSelection` key in
+`structuredSpec` on write and checkout.
+
 ## Compatibility
 
 Migration 1798570500000 adds empty private product storage and allows
