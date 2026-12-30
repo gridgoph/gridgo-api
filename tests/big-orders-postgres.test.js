@@ -48,8 +48,8 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
   // Verify partial index from migration 1796610000000 is valid and ready
   const idx = await db.query(`
     SELECT i.indisvalid, i.indisready
-    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-    WHERE c.relname = 'orders_big_order_idx'
+    FROM pg_index i
+    WHERE i.indexrelid = to_regclass('orders_big_order_idx')
   `);
   assert.equal(idx.rows.length, 1, "orders_big_order_idx exists");
   assert.deepEqual(idx.rows[0], { indisvalid: true, indisready: true });

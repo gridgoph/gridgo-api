@@ -109,8 +109,14 @@ export function readParityEnv(full, at, { sourceRef = null, planner = null, stab
   // Force plain index scans only in the targeted child, so parity cannot rely
   // on both queries accidentally returning the same physical heap order.
   const databaseUrl = new URL(process.env.DATABASE_URL);
-  if (planner) databaseUrl.searchParams.set('options', planner);
-  else if (!full && !sourceRef && !stableFixture) databaseUrl.searchParams.set('options', '-c enable_seqscan=off -c enable_bitmapscan=off -c jit=off');
+  const plan = planner || (!full && !sourceRef && !stableFixture
+    ? '-c enable_seqscan=off -c enable_bitmapscan=off -c jit=off' : '');
+  if (plan) {
+    // A URL option replaces PGOPTIONS. Keep the parent's isolated schema
+    // (and any explicit connection settings) when changing the query plan.
+    const inherited = databaseUrl.searchParams.get('options') ?? process.env.PGOPTIONS;
+    databaseUrl.searchParams.set('options', [inherited, plan].filter(Boolean).join(' '));
+  }
   return { DATABASE_URL: databaseUrl.href, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hook)}`, MINIO_PUBLIC_URL: 'https://storage.example.invalid' };
 }
 
