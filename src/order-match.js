@@ -1,3 +1,4 @@
+import { catalogPaperCheck } from './paper-catalog.js';
 import { documentRequestSupported } from './document-capabilities.js';
 import { supplierVerified, rankVerifiedWithinDistance } from "./supplier-verification.js";
 import { sameReviewData, reportOrderAllowed } from './review-data.js';
@@ -541,6 +542,7 @@ function candidateRows(store, { subcategoryCode, supplierId: onlySupplierId, dro
     if (onlySupplierId && item.supplierId !== onlySupplierId) continue;
     if (excluded.has(item.supplierId) || !shops.has(item.supplierId)) continue;
     if(!documentRequestSupported(store,item,widthRequest||{}))continue;
+    if (catalogPaperCheck(store, item, widthRequest)?.supported === false) continue;
     const held = itemsBySupplier.get(item.supplierId);
     if (held) held.push(item);
     else itemsBySupplier.set(item.supplierId, [item]);
@@ -873,6 +875,7 @@ export function matchShop(store, input = {}) {
       widthFeet: input.widthFeet,
       measurement: input.measurement,
       structuredSpec: input.structuredSpec,
+      printLayout: input.printLayout,
       optionIds: input.optionIds,
       cartLines: input.cartLines,
     },

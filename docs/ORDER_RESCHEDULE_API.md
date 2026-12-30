@@ -72,3 +72,15 @@ Backend only: supplier/client screens and dashboard rendering must consume these
 Use each basket group’s `orderId` for these endpoints. The one-request limit, changed dates, holds and replacement apply only to that group; sibling orders and the immutable basket deadline, payment and receipt stay unchanged. Basket responses expose the group’s effective date through its role-safe order projection.
 
 An unresolved shop recovery blocks deadline answers and replacement acceptance. A declined deadline hold blocks shop cancellation and shop-recovery acceptance, so neither workflow bypasses the other. A consented reschedule replacement starts a fresh shop-acceptance window. Earlier shops’ lapse history is retained.
+
+### Preview Plans placement
+
+Deadline rematches for a regular preview Plans order must match each line's
+frozen placement or scale on the equivalent approved listing. Another
+listing at the same shop cannot supply that capability. Recheck on refresh
+and consent. If the selection changes, consent returns 409
+`reschedule_offer_stale`. At shop acceptance the accepted offer's selected
+listing must still support the placement or the API returns 409
+`paper_unavailable`. The original price, files and instructions remain
+unchanged. Orders without frozen preview requirements keep the existing
+rematch rules.

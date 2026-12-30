@@ -1,3 +1,4 @@
+import { changedConversion } from './paper-legacy-prices.js';
 import { templateNotice } from './product-template-common.js';
 import { rememberShopBasePrice } from "./signup-document-prices.js";
 import { retainApprovedPhotos } from "./catalog-review-state.js";
@@ -72,6 +73,10 @@ export function prepareCatalogDecision(store, item, body, context) {
   let reason = null;
   if (body.status === "approved") {
     if (item.templateData?.shopConfirmed === false) fail(409, "shop_confirmation_required", "The shop must confirm the prepared prices first.");
+    const paper = changedConversion(store, item);
+    if (paper) fail(409, "paper_listing_read_only", "Return the changed paper prices for revision.", {
+      reason: "legacy_conversion_changed", paper,
+    });
     complete(store, item);
     if (item.templateData?.managed && item.basePriceMinor <= 0) fail(400, "template_price_required", "Enter positive prices.");
     const priceOnly = item.templateData?.expressAskPrice || (item.templateData?.managed && item.templateData?.priceOnly);

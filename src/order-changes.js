@@ -1,3 +1,5 @@
+import { supplierArtworkReleased } from './artwork-gates.js';
+import { canPrintPaperOrder } from './paper-express.js';
 import { assertSupplierPayoutAllowed } from './supplier-payout-policy.js';
 import { supplierCanWork } from './supplier-verification.js';
 import { parseColourCorrection } from './colour-correction.js';
@@ -34,7 +36,7 @@ function event(store, order, row, kind, user, at, id, audit, reason) {
   audit(store, { actor: user, action: `order.change_${kind}`, entityType: 'order', entityId: order.id, orderId: order.id,
     detail: { changeId: row.id, version: row.version, status: row.status, terms: publicChange(store, row, 'ops_admin') }, reason });
   const recipients = [{ userId: order.clientId, role: 'client' },
-    ...(!row.data.expressReplacement ? [{ userId: row.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
+    ...(!row.data.expressReplacement && supplierArtworkReleased(order) ? [{ userId: row.supplierId, role: 'supplier' }] : []), ...privilegedAdminMemberships(store)];
   for (const { userId, role } of recipients) store.notifications.push({ id: id('ntf'), userId, appRole: role, orderId: order.id,
     type: `order_change_${row.status === 'applied' ? 'applied' : kind}`, title: 'Order change request',
     body: 'An order change request was updated. Open the order to review its terms and status.', read: false, at });
@@ -63,6 +65,17 @@ function completeShopMoveTopUp(store, order, row, at, id) {
   const recovery = order.shopRecovery;
   const move = (order.shopMoves || []).find((entry) => entry.id === row.data.shopMoveTopUp.moveId);
   if (move) { move.status = 'applied'; move.topUpPaidAt = at; }
+  // A paid move has already adjusted the order. As for a second failure
+  // after a priced move, hold for Operations rather than pricing it again.
+  if (!canPrintPaperOrder(store, order, order.supplierId, at, { reassignment: true })) {
+    recovery.status = 'ops_review';
+    recovery.proposal = null;
+    recovery.holdReason = 'paper_unavailable';
+    (order.timeline ||= []).push({ at, state: order.state, by: 'system',
+      note: 'Price difference received. Replacement shop cannot print the job. Operations review required.' });
+    notifyRecovery(store, order, 'ops_review', at, id);
+    return;
+  }
   recovery.status = 'accepted'; recovery.acceptedAt = at;
   (order.timeline ||= []).push({ at, state: order.state, by: 'system', note: 'Price difference received; replacement shop may start.' });
   startShopAcceptance(store, order, at);
@@ -92,6 +105,9 @@ export async function routeOrderChanges({ req, url, store, user, readBody, now, 
   const supplier = user.role === 'supplier' && user.id === order.supplierId && supplierCanWork(store, user.id);
   const client = user.role === 'client' && user.id === order.clientId;
   if (!staff(user) && !supplier && !client) fail(403, 'forbidden');
+  // A held move already has the new supplier ID. Check work visibility
+  // before selecting a change, including when the caller knows its ID.
+  if (supplier && req.method === 'GET' && !supplierArtworkReleased(order)) fail(403, 'forbidden');
   const rows = changesFor(store, order).filter(row => !supplier || !row.data.expressReplacement || row.status === 'applied');
   const row = match[2] ? rows.find(r => r.id === match[2]) : null;
   const reviewReplacement = isReviewData(order) && row?.data.expressReplacement;

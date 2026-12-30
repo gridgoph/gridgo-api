@@ -30,6 +30,17 @@ test('image and design headers alone never pass the file check', () => {
   ]) assert.equal(checkArtworkBytes(bytes, bytes, bytes.length, type, AT).status, 'failed');
 });
 
+test('preview moves keep files private through incomplete payment and refund decisions', () => {
+  for (const preview of [{ catalogPaper: [{}] }, { expressOrder: { paperPreview: true } }, { scanCopy: { paperPreview: true } }]) {
+    const order = { ...preview, fileCheck: { status: 'passed' } };
+    for (const shopRecovery of [
+      { status: 'awaiting_payment' },
+      { status: 'refund_requested', topUp: { changeRequestId: 'change' } },
+      { status: 'accepted', holdReason: 'paper_unavailable' },
+    ]) assert.equal(supplierArtworkReleased({ ...order, shopRecovery }), false);
+  }
+});
+
 function fixture() {
   const order = { id: 'order', clientId: 'client', supplierId: 'shop', state: 'initial_payment_review',
     timeline: [], createdAt: AT, fileCheck: { status: 'pending', requestedAt: AT } };

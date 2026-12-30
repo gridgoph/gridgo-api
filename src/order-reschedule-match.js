@@ -1,3 +1,5 @@
+import { supportsPlanLine } from './paper-catalog.js';
+import { canPrintPaperOrder } from './paper-express.js';
 import { sameReviewData } from './review-data.js';
 import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -10,6 +12,7 @@ const normalize = (text) => String(text || '').trim().toLowerCase();
 function equivalentSelection(store, order, line, item) {
   const source = store.catalogItems.find((row) => row.id === line.sourceCatalogItemId);
   if (!source || item.subcategoryCode !== source.subcategoryCode
+      || !supportsPlanLine(order, line, item)
       || normalize(item.name) !== normalize(line.itemNameSnapshot)
       || normalize(item.description) !== normalize(line.descriptionSnapshot)
       || (item.pricingUnit || 'per_unit') !== line.pricingUnitSnapshot
@@ -60,6 +63,7 @@ export function findRescheduleReplacement(store, order, at, onlySupplierId = nul
     if (!selections.has(item.supplierId)) selections.set(item.supplierId, []);
   }
   for (const [supplierId] of selections) {
+    if (!canPrintPaperOrder(store,order,supplierId,at)) { selections.delete(supplierId); continue; }
     const chosen = lines.map((line) => (store.catalogItems || []).filter((item) => item.supplierId === supplierId)
       .map((item) => equivalentSelection(store, order, line, item)).filter(Boolean)
       .sort((a, b) => a.subtotalMinor - b.subtotalMinor || a.catalogItemId.localeCompare(b.catalogItemId))[0]);

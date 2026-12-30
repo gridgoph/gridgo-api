@@ -101,7 +101,7 @@ const TABLES = [
   { name: "client_match_selections", keys: ["token_hash"], columns: ["token_hash", "client_id", "request_id", "expires_at", "selection"] },
   { name: "client_match_preferences", keys: ["client_id"], columns: ["client_id", "ranking", "version", "updated_at"] },
   { name: "client_saved_addresses", keys: ["id"], columns: ["id", "client_id", "label", "address_line", "lat", "lng", "is_default", "version", "created_at", "updated_at", "deleted_at"] },
-  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "week_from_default", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version"] },
+  { name: "supplier_profiles", keys: ["user_id"], columns: ["user_id", "shop_name", "contact_name", "shop_lat", "shop_lng", "shop_label", "pickup_available", "is_closed", "express_enabled", "availability", "schedule", "week_from_default", "home_printer", "version", "updated_at", "visible_to_clients", "visible_to_shops", "visible_to_riders", "map_visibility_version", "paper_preferences"] },
   { name: 'supplier_signups', keys: ['clerk_user_id'], columns: ['clerk_user_id','supplier_id','version','steps','updated_at'] },
   { name: 'supplier_payout_policies', keys: ['supplier_id'], columns: ['supplier_id','holder','consent','paused_until','updated_at'] },
   { name: 'shop_leaderboard_months', keys: ['month'], columns: ['month','closed_at','data'], appendOnly: true },
@@ -201,6 +201,7 @@ export function emptyStore() {
   return {
     ...emptyStaffStore(),
     ...emptyShopTeam(),
+    paperPreferences: {},
     expressGroups: [],
     expressGroupMembers: [],
     supplierVerificationLedger: [],
@@ -406,7 +407,7 @@ function rowsFromStore(store) {
   for (const profile of (store.supplierProfiles || [])) {
     const visibility = shopMapVisibility(profile);
     rows.supplier_profiles.push({ user_id: profile.userId, shop_name: profile.shopName, contact_name: profile.contactName, shop_lat: profile.shop.lat, shop_lng: profile.shop.lng, shop_label: profile.shop.label, pickup_available: Boolean(profile.pickupAvailable), is_closed: Boolean(profile.isClosed), express_enabled: profile.expressEnabled !== false, availability: profile.availability ?? null, schedule: profile.schedule ?? null, week_from_default: profile.weekFromDefault === true, home_printer: profile.homePrinter ?? null, version: profile.version || 1, updated_at: profile.updatedAt,
-      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version });
+      visible_to_clients: visibility.clients, visible_to_shops: visibility.shops, visible_to_riders: visibility.riders, map_visibility_version: visibility.version, paper_preferences: store.paperPreferences?.[profile.userId] ?? null });
   }
   rows.supplier_signups=(store.supplierSignups||[]).map(s=>({clerk_user_id:s.clerkUserId,supplier_id:s.supplierId,version:s.version,steps:s.steps,updated_at:s.updatedAt}));
   rows.supplier_payout_policies=(store.supplierPayoutPolicies||[]).map(p=>({supplier_id:p.supplierId,holder:p.holder??null,consent:p.consent??null,paused_until:p.pausedUntil??null,updated_at:p.updatedAt}));
@@ -2314,7 +2315,8 @@ export const isOrderSubresourceReadPath = pathname => ORDER_SUBRESOURCE_READ.tes
 // The shop app's Home polls. Their targeted graph is readShopHomeGraph.
 export const SHOP_HOME_READ_PATHS = new Set(['/me/shop-status', '/me/home-printer', '/me/shop-chats', '/me/clients-waiting']);
 const TEAM_READ_PATHS = new Set(['/me/shop-memberships', '/me/shop-team', '/me/shop-team/stats', '/me/shop-team/settings', '/me/shop-team/working', '/me/shop-team/invites', '/me/shop-team/members']);
-export const isTeamReadPath = pathname => TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
+const paperPricePath = /^\/(?:me|ops\/shops\/([^/]+))\/paper-prices$/;
+export const isTeamReadPath = pathname => paperPricePath.test(pathname) || TEAM_READ_PATHS.has(pathname) || /^\/ops\/shops\/[^/]+\/team$/.test(pathname);
 const TRACKER_NAMED_STATES = new Set(['supplier_accepted', 'payment_authorized', 'awaiting_initial_payment', 'initial_payment_review', 'production', 'supplier_self_qc', 'ready_for_dispatch', 'awaiting_collection']);
 const BASKET_READ = /^\/baskets(?:\/[^/]+(?:\/invoice)?)?$/;
 const QUOTE_READ = /^\/(me|ops)\/quote-requests(?:\/([^/]+))?$/;
@@ -2915,10 +2917,12 @@ export async function finishPendingUpload(database, file) {
  */
 export async function saveColourAnalysisDirect(database, sourceFile, outputFile = null) {
   if (outputFile) await insertPendingUpload(database, outputFile);
-  const { data } = fileRow(sourceFile, null);
+  // Preview publication uses a separate lock and may have committed since
+  // the worker read this file. Merge only the analysis and measured metadata.
+  const { colourAnalyses, detected } = sourceFile;
   const result = await database.query(
-    `UPDATE files SET data = $2 WHERE file_id = $1 AND state = 'ready' AND object_key = $3`,
-    [sourceFile.fileId, data, sourceFile.objectKey],
+    `UPDATE files SET data = data || $2::jsonb WHERE file_id = $1 AND state = 'ready' AND object_key = $3`,
+    [sourceFile.fileId, { colourAnalyses, detected }, sourceFile.objectKey],
   );
   if (!result.rowCount) throw new Error('Source file changed during colour save');
 }
@@ -4330,6 +4334,22 @@ export async function loadHotReadStore(database, clerkSubject, pathname, { after
   if (!isHotReadPath(pathname) && !preview) throw new Error('Unsupported targeted read path');
   return database.snapshot(async () => {
     const graph = readGraph(database), { loaded, read } = graph;
+    const paper = paperPricePath.exec(pathname);
+    if (paper) {
+      await readUploadIdentity(graph, clerkSubject, { includeTeam: true });
+      const actors = loaded.users.map(row => row.id);
+      const caller = loaded.users.find(row => row.clerk_user_id === clerkSubject);
+      if (!caller) return graph.finish();
+      let shops = actors;
+      if (paper[1]) {
+        if (!loaded.user_role_memberships.some(row => row.user_id === caller.id && ['ops_admin','super_admin'].includes(row.role))) return graph.finish();
+        try { shops = [decodeURIComponent(paper[1])]; } catch { return graph.finish(); }
+        if (shops[0].includes('\0')) return graph.finish();
+      }
+      await readCatalogueGraph(graph,actors,{supplierIds:shops,ratings:false,includeShopMedia:false});
+      await read('supplier_scan_copy_services','WHERE supplier_id=ANY($1::text[])',[shops]);
+      return graph.finish();
+    }
     if (isDispatchLocationRead(pathname)) {
       // Resolve the caller, shop and bound worker in this same snapshot.
       // Location never grants access through an offer or secondary job.
@@ -4933,6 +4953,9 @@ function storeFromRows(loaded, { legalPenaltyGate, surveyLaunchedAt = null, supp
     ...(row.deleted_at ? { deletedAt: row.deleted_at } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at,
   }));
+  // Keep private equipment settings out of the shared profile projections.
+  store.paperPreferences = Object.fromEntries(loaded.supplier_profiles.filter(row => row.paper_preferences)
+    .map(row => [row.user_id, row.paper_preferences]));
   store.supplierProfiles = orderedBy(loaded.supplier_profiles, "user_id").map((row) => {
     const item = { userId: row.user_id, shopName: row.shop_name, contactName: row.contact_name, shop: { lat: row.shop_lat, lng: row.shop_lng, label: row.shop_label }, pickupAvailable: row.pickup_available, expressEnabled: row.express_enabled !== false, version: row.version || 1, updatedAt: row.updated_at };
     if (row.map_visibility_version > 1 || row.visible_to_clients === false || row.visible_to_shops === false || row.visible_to_riders === false) item.mapVisibility = {

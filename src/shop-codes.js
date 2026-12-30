@@ -1,3 +1,6 @@
+import { directoryRestriction } from './paper-express.js';
+import { approvedCatalogView } from './catalog-review-state.js';
+import { paperProduct } from './paper-eligibility.js';
 import { appendDirectAudit, loadShopCodeCatalogue } from './postgres-store.js';
 import { designPreview } from './design-preview.js';
 import { selectedShop, assertActiveShop } from './shop-team.js';
@@ -55,6 +58,11 @@ function openCounter(store, supplierId, viewer, location, at) {
     return null;
   const services = profile.services
     .filter((s) => Number.isSafeInteger(s.fromPriceMinor))
+    .filter(service => {
+      const type = paperProduct(service);
+      if (!viewer.paperPreview || !type) return true;
+      return !directoryRestriction(approvedCatalogView(store),supplierId,type,null,at);
+    })
     .map(({ serviceKey, name, fromPriceMinor, unit, packageQty }) => ({
       serviceKey,
       name,
@@ -72,7 +80,7 @@ function openCounter(store, supplierId, viewer, location, at) {
   };
 }
 
-async function resolveCode(db, code, client, at) {
+async function resolveCode(db, code, client, at, paperPreview) {
   const review = client?.reviewData === true;
   const {
     rows: [target],
@@ -92,7 +100,7 @@ async function resolveCode(db, code, client, at) {
   if (!target) fail(404, 'shop_code_not_found');
   // Never use a hidden or residential location as a distance oracle.
   if (!target.visible) return { code, status: 'unavailable', nearest: null };
-  const viewer = { role: 'client', reviewData: review };
+  const viewer = { role: 'client', reviewData: review, paperPreview };
   if (!target.paused && target.active) {
     const store = await loadShopCodeCatalogue(db, [target.id]);
     const shop = openCounter(store, target.id, viewer, null, at);
@@ -288,7 +296,8 @@ export async function routeShopCode({ db, req, path, at, identity, store, body }
     if (req.method !== (scan[2] ? 'POST' : 'GET')) fail(405, 'method_not_allowed');
     const key = identity?.id || requestClientKey(req);
     if (tooManyRequests('shop-code:' + key, 60, 60000)) fail(429, 'rate_limited');
-    const result = await resolveCode(db, readableCode(scan[1]), identity, at);
+    const result = await resolveCode(db, readableCode(scan[1]), identity, at,
+      Boolean(identity && req.headers['x-gridgo-paper-preview'] === '1'));
     if (scan[2]) await recordScan(db, result, identity, at);
     return { body: result };
   }
