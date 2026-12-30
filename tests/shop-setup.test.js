@@ -124,6 +124,21 @@ test('a saved option rate counts on a generated listing', () => {
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
+for (const [name, method, change] of [
+  ['Paper size', 'DELETE', {}],
+  ['Colour', 'PATCH', { name: 'Ink', required: false }],
+  ['Colour', 'DELETE', {}],
+]) test(method + ' on ' + name + ' alone leaves a generated price incomplete', async () => {
+  const { store, item, save } = legacySignup();
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === name);
+  const result = await save(method, `/me/catalog-items/${item.id}/option-groups/${group.id}`,
+    { expectedVersion: group.version, ...change });
+  assert.equal(result.status, 200);
+  assert.equal(hasOwnPaperPrices(store), false);
+  await save('PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor: 987 });
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
 for (const [label, patch, done] of [
   ['a doubled price', { priceMultiplierBps: 20000 }, true],
   ['an unchanged multiplier', { priceMultiplierBps: 10000 }, false],

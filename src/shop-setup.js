@@ -43,16 +43,23 @@ function generatedSignupRate(store, item) {
   if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
     || item.createdAt !== service.createdAt) return false;
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
-  // Express can still match a paper-size label after its spec binding is removed.
-  const sizes = groups.find(group => group.kind !== 'addon'
-    && (/size/i.test(group.name) || group.options.some(option => option.specBinding?.fieldCode === 'size')));
-  if (!sizes || sizes.options.some(option => /\ba3\b/i.test(option.specBinding?.value || option.label))) return false;
+  // The signup capability outlives group renames and deletions. A3 prices
+  // were entered by the owner, even if they match a platform default.
+  if (capability.papers.includes('a3') && (capability.papers.length === 1 ||
+    groups.some(group => group.kind !== 'addon' && group.options.some(option =>
+      /\ba3\b/i.test(option.specBinding?.value || option.label))))) return false;
   if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
     (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000)))
     return false;
-  const colour = groups.find(group => /colou?r/i.test(group.name))?.options[0]?.label;
   const rates = store.signupRates?.get(service.id) ?? expressRates(store.settings);
-  return item.basePriceMinor === (/black|b&w|b\/?w|monochrome/i.test(colour) ? rates.bwMinor : rates.colourMinor);
+  // An absent or relabelled variant is not evidence of a price edit. In the
+  // ambiguous case compare against both defaults the shop signed up with.
+  const colour = groups.flatMap(group => group.options)
+    .find(option => /^(b&w|colour)$/i.test(option.label))?.label.toLowerCase();
+  return capability.colours.some(code => {
+    if (capability.colours.length > 1 && colour && (code === 'bw') !== (colour === 'b&w')) return false;
+    return item.basePriceMinor === (code === 'bw' ? rates.bwMinor : rates.colourMinor);
+  });
 }
 
 export function hasOwnPaperPrices(store) {
