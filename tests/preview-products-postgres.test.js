@@ -1263,9 +1263,10 @@ test('preview product counter pickup compares against confirmed productSelection
     store.orders.push({
       ...structuredClone(baseOrder),
       id: 'ord_bad_count', state: 'ready_for_dispatch', riderId: null,
+      dispatchOffer: undefined, dispatchOfferAttempts: undefined, riderAssignedAt: undefined, riderProgress: undefined,
       pickupChecklist: undefined, shopHandover: undefined, invoiceNumber: 'INV-BAD-001',
     });
-    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_bad_count', orderId: 'ord_bad_count', riderId: null });
+    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_bad_count', orderId: 'ord_bad_count', state: 'ready_for_dispatch', riderId: null });
     store.orderLineItems.push({
       ...structuredClone(baseLine),
       id: 'oli_bad_count', orderId: 'ord_bad_count', jobId: 'job_bad_count',
@@ -1310,9 +1311,11 @@ test('preview product counter pickup compares against confirmed productSelection
     const baseLine = store.orderLineItems.find(l => l.orderId === 'order');
     store.orders.push({
       ...structuredClone(baseOrder),
-      id: 'ord_reg_pack', state: 'ready_for_dispatch', riderId: null, invoiceNumber: 'INV-REG-PACK-001',
+      id: 'ord_reg_pack', state: 'ready_for_dispatch', riderId: null,
+      dispatchOffer: undefined, dispatchOfferAttempts: undefined, riderAssignedAt: undefined, riderProgress: undefined,
+      pickupChecklist: undefined, shopHandover: undefined, invoiceNumber: 'INV-REG-PACK-001',
     });
-    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_reg_pack', orderId: 'ord_reg_pack', riderId: null });
+    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_reg_pack', orderId: 'ord_reg_pack', state: 'ready_for_dispatch', riderId: null });
     store.orderLineItems.push({
       ...structuredClone(baseLine),
       id: 'oli_reg_pack', orderId: 'ord_reg_pack', jobId: 'job_reg_pack',
