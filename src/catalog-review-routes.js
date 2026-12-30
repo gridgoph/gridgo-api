@@ -1,5 +1,6 @@
 import { changedConversion } from './paper-legacy-prices.js';
 import { templateNotice } from './product-template-common.js';
+import { rememberShopBasePrice } from "./signup-document-prices.js";
 import { retainApprovedPhotos } from "./catalog-review-state.js";
 import { isQuoteListing } from "./quote-listings.js";
 import { standardSignupDocument } from "./supplier-onboarding.js";
@@ -88,6 +89,7 @@ export function prepareCatalogDecision(store, item, body, context) {
   return () => {
     if (body.status === "approved") {
       if (item.templateData?.managed && item.templateData.priceCheck) item.templateData.priceCheck = { ...item.templateData.priceCheck, required: false, reviewedAt: context.now() };
+      rememberShopBasePrice(store, item);
       item.approvedSnapshot = null;
       retainApprovedPhotos(store, item);
     }

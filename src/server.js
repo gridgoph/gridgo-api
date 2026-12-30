@@ -11,6 +11,7 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { isShopSetupRoute, routeShopSetup } from './shop-setup.js';
 import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
 import { PAPER_PREVIEW } from './paper-eligibility.js';
 import { routePaperPrices } from './paper-prices.js';
@@ -3063,7 +3064,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
     }
-    if (isShopCodeRoute(pathname)) {
+    if (isShopCodeRoute(pathname) || isShopSetupRoute(pathname)) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
       const body = ['POST','PATCH'].includes(req.method) ? await readBody(req) : null;
@@ -3077,7 +3078,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
           if (held) return {status:403,body:held};
           identity = auth.user;
         }
-        return routeShopCode({db:database, req, path:pathname, at:now(), identity, store, body});
+        const route = isShopSetupRoute(pathname) ? routeShopSetup : routeShopCode;
+        return route({db:database, req, path:pathname, at:now(), identity, store, body});
       };
       // Public scans lock only their own counters. Management uses the domain
       // transaction, so a stale check, registry update and audit commit together.
