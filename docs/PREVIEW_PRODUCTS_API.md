@@ -375,8 +375,10 @@ mode only; never by area, length or pages), failing closed with
 selection count is invalid. Dispatch offer cargo (`GET /dispatch/offers`
 `cargoSummary`, see [Rider map home](RIDER_MAP_HOME_API.md)) uses the same
 validated `productSelection.quantity` (pack count in `pack` mode, not expanded,
-with `(packs of N)` in the description) and returns `null` quantities instead
-of falling back to `whole_job` `1` on malformed snapshots.
+with `(packs of N)` in the description and optional structured `packageQty` on
+`cargoSummary.lines[]` for valid preview `pack` and regular `per_package`
+lines) and returns `null` quantities instead of falling back to `whole_job` `1`
+on malformed snapshots.
 
 ## Compatibility
 

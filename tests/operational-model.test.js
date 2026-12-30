@@ -988,11 +988,11 @@ test("preview product counter counts use confirmed productSelection quantity and
     }, JSON.stringify(badSelection));
   }
 
-  // Dispatch cargoSummary uses checkout quantities (pack count for pack mode with pack label, not expanded).
+  // Dispatch cargoSummary uses checkout quantities and structured packageQty (pack count for pack/per_package, not expanded).
   assert.deepEqual(cargoSummaryFor(store, order), {
     lines: [
       { lineItemId: "shirts", description: "Shirts", quantity: 25 },
-      { lineItemId: "packs", description: "Stickers (packs of 100)", quantity: 3 },
+      { lineItemId: "packs", description: "Stickers (packs of 100)", quantity: 3, packageQty: 100 },
       { lineItemId: "ask", description: "Custom", quantity: 5 },
       { lineItemId: "area", description: "Tarpaulin", quantity: 4 },
       { lineItemId: "length", description: "Banner", quantity: 3 },
@@ -1001,6 +1001,28 @@ test("preview product counter counts use confirmed productSelection quantity and
     ],
     totalQuantity: 75,
   });
+  const regularPackOrder = { id: "order_reg_pack", supplierId: "shop", riderId: "rider" };
+  const regularPackStore = {
+    orderLineItems: [
+      { id: "reg_packs", orderId: regularPackOrder.id, quantity: 10, pricingUnitSnapshot: "per_package", packageQtySnapshot: 100, itemNameSnapshot: "Flyers", sortOrder: 0 },
+    ],
+  };
+  assert.deepEqual(cargoSummaryFor(regularPackStore, regularPackOrder), {
+    lines: [{ lineItemId: "reg_packs", description: "Flyers", quantity: 10, packageQty: 100 }],
+    totalQuantity: 10,
+  });
+  assert.deepEqual(publicOrderFor(regularPackOrder, { id: "rider", role: "rider" }, regularPackStore).pickupCountItems, [
+    { lineItemId: "reg_packs", itemName: "Flyers", expectedQuantity: 1000 },
+  ]);
+  for (const badPackQty of [null, 0, Number.MAX_SAFE_INTEGER]) {
+    const badRegPack = {
+      orderLineItems: [{ ...regularPackStore.orderLineItems[0], packageQtySnapshot: badPackQty }],
+    };
+    assert.deepEqual(cargoSummaryFor(badRegPack, regularPackOrder), {
+      lines: [{ lineItemId: "reg_packs", description: "Flyers", quantity: null }],
+      totalQuantity: null,
+    });
+  }
   assert.deepEqual(cargoSummaryFor(ordinaryStore, ordinaryOrder), {
     lines: [
       { lineItemId: "spoof_unit", description: "Flyers", quantity: 2 },

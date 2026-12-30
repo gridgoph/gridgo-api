@@ -156,8 +156,9 @@ export function pickupCountItemsFor(store, order) {
 }
 
 /** Rider dispatch cargo summary using committed line descriptions and checkout quantities.
- * Preview product lines use validated productSelection.quantity (pack count in pack mode, not expanded);
- * malformed preview lines return quantity: null and totalQuantity: null instead of falling back to whole_job 1.
+ * Preview product lines use validated productSelection.quantity (pack count in pack mode, not expanded)
+ * and include structured packageQty for valid preview pack and regular per_package lines;
+ * malformed or overflowed pack/preview lines return quantity: null and totalQuantity: null instead of guessing.
  */
 export function cargoSummaryFor(store, order) {
   const lines = (store?.orderLineItems || []).filter((line) => line.orderId === order.id)
@@ -169,10 +170,22 @@ export function cargoSummaryFor(store, order) {
             && Number.isSafeInteger(selection.quantity * selection.packQty));
         const quantity = selection && packValid ? selection.quantity : null;
         const name = line.itemNameSnapshot || selection?.name || "";
-        const description = selection?.mode === "pack" && packValid
-          ? `${name} (packs of ${selection.packQty})`.trim()
-          : name;
-        return { lineItemId: line.id, description, quantity };
+        const isPack = selection?.mode === "pack" && packValid;
+        const description = isPack ? `${name} (packs of ${selection.packQty})`.trim() : name;
+        return {
+          lineItemId: line.id, description, quantity,
+          ...(isPack ? { packageQty: selection.packQty } : {}),
+        };
+      }
+      if (line.pricingUnitSnapshot === "per_package") {
+        const packValid = Number.isSafeInteger(line.packageQtySnapshot) && line.packageQtySnapshot > 0
+          && Number.isSafeInteger(line.quantity) && line.quantity > 0
+          && Number.isSafeInteger(line.quantity * line.packageQtySnapshot);
+        return {
+          lineItemId: line.id, description: line.itemNameSnapshot,
+          quantity: packValid ? line.quantity : null,
+          ...(packValid ? { packageQty: line.packageQtySnapshot } : {}),
+        };
       }
       return { lineItemId: line.id, description: line.itemNameSnapshot, quantity: line.quantity };
     });

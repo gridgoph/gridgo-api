@@ -1150,11 +1150,15 @@ test('preview product counter pickup compares against confirmed productSelection
   const {api,db} = await setup(t, store => {
     store.files.push({...store.files.find(f => f.fileId === 'proof'), fileId: 'proof_pack_count', objectKey: 'private/proof_pack_count', references: []});
   });
-  const toRider = async orderId => {
+  const toReady = async orderId => {
     check(await api('ops','POST','/orders/'+orderId+'/payments/initial/confirm',{}));
     check(await api('ops','POST','/orders/'+orderId+'/transition',{
       state: 'supplier_assigned', qaChecklist: {artwork: true, spec: true, quantity: true, address: true},
     }));
+    await db.query("UPDATE orders SET state='ready_for_dispatch', rider_id=NULL WHERE id=$1",[orderId]);
+    await db.query("UPDATE order_jobs SET rider_id=NULL WHERE order_id=$1",[orderId]);
+  };
+  const assignRider = async orderId => {
     await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id=$1",[orderId]);
     await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id=$1",[orderId]);
   };
@@ -1163,7 +1167,7 @@ test('preview product counter pickup compares against confirmed productSelection
   };
   const checks = PICKUP_CHECK_CODES.map(code => ({code, passed: true}));
 
-  // 1) Multi-piece (25 shirts): dispatch offer cargoSummary + honest count 25 passes, count 1 mismatches.
+  // 1) Multi-piece (25 shirts): unassigned ready_for_dispatch offer has productionItems:[] yet accurate cargoSummary & pickupCountItems.
   const shirtDraft = {
     ...draft,
     name: 'Shirts',
@@ -1185,25 +1189,27 @@ test('preview product counter pickup compares against confirmed productSelection
     payment: {method: 'qr_manual', proofFileId: 'proof', reference: 'SHIRT-25-001'},
   }),201);
   const orderId = placed.order.id;
-  await toRider(orderId);
-
-  const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
-  const supplierOrder = check(await api('supplier','GET','/orders/'+orderId)).order;
-  const opsOrder = check(await api('ops','GET','/orders/'+orderId)).order;
-  const clientOrder = check(await api('client','GET','/orders/'+orderId)).order;
-  const lineItemId = riderOrder.productionItems[0].id;
-  for (const order of [riderOrder, supplierOrder, opsOrder]) {
-    assert.deepEqual(order.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
-  }
-  assert.equal(clientOrder.pickupCountItems, undefined);
+  await toReady(orderId);
 
   const shirtOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === orderId);
+  assert.equal(shirtOffer.state, 'ready_for_dispatch');
+  assert.deepEqual(shirtOffer.productionItems, []);
+  const lineItemId = shirtOffer.pickupCountItems[0].lineItemId;
   assert.deepEqual(shirtOffer.cargoSummary, {
     lines: [{lineItemId, description: 'Shirts', quantity: 25}],
     totalQuantity: 25,
   });
   assert.deepEqual(shirtOffer.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
-  assert.equal(shirtOffer.productionItems[0].productSelection, undefined);
+
+  await assignRider(orderId);
+  const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
+  const supplierOrder = check(await api('supplier','GET','/orders/'+orderId)).order;
+  const opsOrder = check(await api('ops','GET','/orders/'+orderId)).order;
+  const clientOrder = check(await api('client','GET','/orders/'+orderId)).order;
+  for (const order of [riderOrder, supplierOrder, opsOrder]) {
+    assert.deepEqual(order.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
+  }
+  assert.equal(clientOrder.pickupCountItems, undefined);
 
   const wrong = check(await api('rider','POST','/dispatch/'+orderId+'/pickup-checklist',{
     checks, counts: [{lineItemId, countedQuantity: 1}],
@@ -1218,7 +1224,7 @@ test('preview product counter pickup compares against confirmed productSelection
   assert.deepEqual(passed.order.pickupChecklist.counts, [{lineItemId, expectedQuantity: 25, countedQuantity: 25}]);
   await finishOrder(orderId);
 
-  // 2) Pack mode (3 packs x 100 = 300 pieces): cargoSummary shows 3 packs of 100, counter checks 300 pieces.
+  // 2) Pack mode (3 packs x 100 = 300 pieces): unassigned offer carries structured packageQty: 100 with productionItems:[].
   const packItem = await approved(api, {mode: 'pack', priceMinor: 5000, packQty: 100});
   const packInput = {quantity: 3, optionIds: ['blue'], expectedVersion: packItem.approvedVersion, ...delivery};
   const packQuote = check(await api('client','POST',products+'/'+packItem.id+'/quote',packInput)).quote;
@@ -1227,14 +1233,17 @@ test('preview product counter pickup compares against confirmed productSelection
   const packOrderId = check(await api('client','POST','/me/carts/'+packCart.id+'/checkout',{
     payment: {method: 'qr_manual', proofFileId: 'proof_pack_count', reference: 'PACK-300-001'},
   }),201).order.id;
-  await toRider(packOrderId);
-  const packLineId = check(await api('rider','GET','/orders/'+packOrderId)).order.productionItems[0].id;
+  await toReady(packOrderId);
   const packOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === packOrderId);
+  assert.equal(packOffer.state, 'ready_for_dispatch');
+  assert.deepEqual(packOffer.productionItems, []);
+  const packLineId = packOffer.pickupCountItems[0].lineItemId;
   assert.deepEqual(packOffer.cargoSummary, {
-    lines: [{lineItemId: packLineId, description: `${draft.name} (packs of 100)`, quantity: 3}],
+    lines: [{lineItemId: packLineId, description: `${draft.name} (packs of 100)`, quantity: 3, packageQty: 100}],
     totalQuantity: 3,
   });
   assert.deepEqual(packOffer.pickupCountItems, [{lineItemId: packLineId, itemName: draft.name, expectedQuantity: 300}]);
+  await assignRider(packOrderId);
   assert.deepEqual(check(await api('rider','POST','/dispatch/'+packOrderId+'/pickup-checklist',{
     checks, counts: [{lineItemId: packLineId, countedQuantity: 3}],
   }),400).failedCheckCodes, ['quantity_match']);
@@ -1243,7 +1252,7 @@ test('preview product counter pickup compares against confirmed productSelection
   }),200).order.pickupChecklist.counts, [{lineItemId: packLineId, expectedQuantity: 300, countedQuantity: 300}]);
   await finishOrder(packOrderId);
 
-  // 3) Malformed saved preview line (injected after valid checkout): no fallback to whole_job 1, fails closed.
+  // 3) Malformed saved preview line (unassigned ready_for_dispatch offer): no fallback to whole_job 1, fails closed.
   await db.transaction(async () => {
     const store = await loadStore(db);
     const baseOrder = store.orders.find(o => o.id === orderId);
@@ -1253,10 +1262,10 @@ test('preview product counter pickup compares against confirmed productSelection
     badSpec.productSelection.quantity = 0;
     store.orders.push({
       ...structuredClone(baseOrder),
-      id: 'ord_bad_count', state: 'rider_assigned', riderId: 'rider',
+      id: 'ord_bad_count', state: 'ready_for_dispatch', riderId: null,
       pickupChecklist: undefined, shopHandover: undefined, invoiceNumber: 'INV-BAD-001',
     });
-    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_bad_count', orderId: 'ord_bad_count', riderId: 'rider' });
+    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_bad_count', orderId: 'ord_bad_count', riderId: null });
     store.orderLineItems.push({
       ...structuredClone(baseLine),
       id: 'oli_bad_count', orderId: 'ord_bad_count', jobId: 'job_bad_count',
@@ -1265,11 +1274,14 @@ test('preview product counter pickup compares against confirmed productSelection
     await saveStore(db, store);
   });
   const badOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === 'ord_bad_count');
+  assert.equal(badOffer.state, 'ready_for_dispatch');
+  assert.deepEqual(badOffer.productionItems, []);
   assert.deepEqual(badOffer.cargoSummary, {
     lines: [{lineItemId: 'oli_bad_count', description: 'Shirts', quantity: null}],
     totalQuantity: null,
   });
   assert.equal(badOffer.pickupCountItems, null);
+  await assignRider('ord_bad_count');
   assert.equal(check(await api('rider','GET','/orders/ord_bad_count')).order.pickupCountItems, null);
   const unavailable = check(await api('rider','POST','/dispatch/ord_bad_count/pickup-checklist',{
     checks, counts: [{lineItemId: 'oli_bad_count', countedQuantity: 25}],
@@ -1277,13 +1289,43 @@ test('preview product counter pickup compares against confirmed productSelection
   assert.equal(unavailable.error, 'pickup_count_unavailable');
   await finishOrder('ord_bad_count');
 
-  // 4) Ordinary non-preview order retains standard cargoSummary and pickupCountItems.
-  await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id='order'");
-  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id='order'");
+  // 4) Ordinary non-preview order (unassigned ready_for_dispatch) retains standard cargoSummary and pickupCountItems,
+  // and regular per_package carries structured packageQty on cargoSummary.lines[].
+  await db.query("UPDATE orders SET state='ready_for_dispatch', rider_id=NULL WHERE id='order'");
+  await db.query("UPDATE order_jobs SET rider_id=NULL WHERE order_id='order'");
   const ordinaryOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === 'order');
+  assert.equal(ordinaryOffer.state, 'ready_for_dispatch');
+  assert.deepEqual(ordinaryOffer.productionItems, []);
   assert.deepEqual(ordinaryOffer.cargoSummary, {
     lines: [{lineItemId: 'line', description: 'Standard flyer', quantity: 10}],
     totalQuantity: 10,
   });
   assert.deepEqual(ordinaryOffer.pickupCountItems, [{lineItemId: 'line', itemName: 'Standard flyer', expectedQuantity: 10}]);
+  await finishOrder('order');
+
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    const baseOrder = store.orders.find(o => o.id === 'order');
+    const baseJob = store.orderJobs.find(j => j.orderId === 'order');
+    const baseLine = store.orderLineItems.find(l => l.orderId === 'order');
+    store.orders.push({
+      ...structuredClone(baseOrder),
+      id: 'ord_reg_pack', state: 'ready_for_dispatch', riderId: null, invoiceNumber: 'INV-REG-PACK-001',
+    });
+    store.orderJobs.push({ ...structuredClone(baseJob), id: 'job_reg_pack', orderId: 'ord_reg_pack', riderId: null });
+    store.orderLineItems.push({
+      ...structuredClone(baseLine),
+      id: 'oli_reg_pack', orderId: 'ord_reg_pack', jobId: 'job_reg_pack',
+      pricingUnitSnapshot: 'per_package', packageQtySnapshot: 100, quantity: 10, snapshotFinalized: true,
+    });
+    await saveStore(db, store);
+  });
+  const regPackOffer = check(await api('rider','GET','/dispatch/offers')).offers.find(o => o.id === 'ord_reg_pack');
+  assert.equal(regPackOffer.state, 'ready_for_dispatch');
+  assert.deepEqual(regPackOffer.productionItems, []);
+  assert.deepEqual(regPackOffer.cargoSummary, {
+    lines: [{lineItemId: 'oli_reg_pack', description: 'Standard flyer', quantity: 10, packageQty: 100}],
+    totalQuantity: 10,
+  });
+  assert.deepEqual(regPackOffer.pickupCountItems, [{lineItemId: 'oli_reg_pack', itemName: 'Standard flyer', expectedQuantity: 1000}]);
 });
