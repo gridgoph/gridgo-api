@@ -114,6 +114,10 @@ export async function routeShopHours({ req, url, store, user, readBody, now, id,
       schedule.extension = extensionFor(schedule, body.extension, at);
     }
   }
+  // A closure or extension can persist the fallback week. Keep that clock
+  // for existing orders and clients without treating it as a weekly edit.
+  if (Object.hasOwn(body, 'schedule')) delete profile.weekFromDefault;
+  else if (!profile.schedule) profile.weekFromDefault = true;
   profile.schedule = schedule;
   if (Object.hasOwn(body, 'temporarilyClosed')) profile.isClosed = body.temporarilyClosed;
   profile.version = (profile.version || 1) + 1;

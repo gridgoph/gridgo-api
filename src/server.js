@@ -11,6 +11,7 @@ import { syncShopChatEvents } from './shop-chat.js';
 import { leaderboardSettings, nextLeaderboardSettings } from './shop-leaderboard.js';
 import { closeLeaderboardMonth, leaderboardMonthDue } from './shop-leaderboard-months.js';
 import { routeShopLeaderboard } from './shop-leaderboard-routes.js';
+import { isShopSetupRoute, routeShopSetup } from './shop-setup.js';
 import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
 import { PAPER_PREVIEW } from './paper-eligibility.js';
 import { routePaperPrices } from './paper-prices.js';
@@ -3061,6 +3062,36 @@ async function handleAuditedRequest(req, res, expectContinue) {
     if (!testOperationsRouteAllowed(req.method, pathname) && await testOperationsSession(req)) {
       return send(res, 403, ORDER_REMOVAL_ROUTE.test(pathname) ? { error: 'forbidden' } : TEST_OPERATIONS_FORBIDDEN);
     }
+    if (isShopCodeRoute(pathname) || isShopSetupRoute(pathname)) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const verified = await verifiedClerkClaimsFor(req);
+      const body = ['POST','PATCH'].includes(req.method) ? await readBody(req) : null;
+      const run = async () => {
+        let identity = null, store = null;
+        if (req.headers.authorization || req.headers['x-gridgo-worker-token']) {
+          store = await loadTesterProgramIdentityStore(database, verified?.claims?.sub || null);
+          const auth = await authenticateRequest(req, store);
+          if (!auth.user) return {status:auth.status || 401, body:authFailureBody(auth)};
+          const held = accountHoldDenial(auth.user);
+          if (held) return {status:403,body:held};
+          identity = auth.user;
+        }
+        const route = isShopSetupRoute(pathname) ? routeShopSetup : routeShopCode;
+        return route({db:database, req, path:pathname, at:now(), identity, store, body});
+      };
+      // Public scans lock only their own counters. Management uses the domain
+      // transaction, so a stale check, registry update and audit commit together.
+      const result = req.method === 'GET' ? await database.snapshot(run)
+        : pathname.startsWith('/shop-codes/') ? await database.transaction(run,{lockKey:scanLock(pathname)})
+        : await run();
+      if (result.bytes) {
+        res.writeHead(200, { 'Content-Type':result.contentType,
+          'Content-Disposition':`attachment; filename="${result.filename}"`, 'Content-Length':result.bytes.length,
+          'X-Content-Type-Options':'nosniff', 'Content-Security-Policy':"default-src 'none'; sandbox", ...res.gridgoCorsHeaders });
+        return res.end(result.bytes);
+      }
+      return send(res,result.status || 200,result.body);
+    }
     if (pathname === '/me/team-chats' || pathname.startsWith('/me/team-chats/')) {
       res.setHeader('Cache-Control', 'private, no-store');
       const verified = await verifiedClerkClaimsFor(req);
@@ -3078,35 +3109,6 @@ async function handleAuditedRequest(req, res, expectContinue) {
       };
       const result = req.method === 'GET' ? await database.snapshot(run) : await run();
       return send(res, result.status ?? 200, result.body);
-    }
-    if (isShopCodeRoute(pathname)) {
-      res.setHeader('Cache-Control', 'private, no-store');
-      const verified = await verifiedClerkClaimsFor(req);
-      const body = ['POST','PATCH'].includes(req.method) ? await readBody(req) : null;
-      const run = async () => {
-        let identity = null, store = null;
-        if (req.headers.authorization || req.headers['x-gridgo-worker-token']) {
-          store = await loadTesterProgramIdentityStore(database, verified?.claims?.sub || null);
-          const auth = await authenticateRequest(req, store);
-          if (!auth.user) return {status:auth.status || 401, body:authFailureBody(auth)};
-          const held = accountHoldDenial(auth.user);
-          if (held) return {status:403,body:held};
-          identity = auth.user;
-        }
-        return routeShopCode({db:database, req, path:pathname, at:now(), identity, store, body});
-      };
-      // Public scans lock only their own counters. Management uses the domain
-      // transaction, so a stale check, registry update and audit commit together.
-      const result = req.method === 'GET' ? await database.snapshot(run)
-        : pathname.startsWith('/shop-codes/') ? await database.transaction(run,{lockKey:scanLock(pathname)})
-        : await run();
-      if (result.bytes) {
-        res.writeHead(200, { 'Content-Type':result.contentType,
-          'Content-Disposition':`attachment; filename="${result.filename}"`, 'Content-Length':result.bytes.length,
-          'X-Content-Type-Options':'nosniff', 'Content-Security-Policy':"default-src 'none'; sandbox", ...res.gridgoCorsHeaders });
-        return res.end(result.bytes);
-      }
-      return send(res,result.status || 200,result.body);
     }
     if (pathname.startsWith('/legal/') && await legalResponse(req, res, url)) return;
     if (pathname === '/account-deletion-requests' || pathname === '/api/account-deletion-requests') {

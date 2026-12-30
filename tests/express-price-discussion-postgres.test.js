@@ -51,6 +51,34 @@ async function setup(t, { startAt = AT, productType = 'documents', paper = 'a4',
   return { db, api, orderId, path, post: (actor, action, body = {}) => api(actor, 'POST', `${path}/express/${action}`, body) };
 }
 
+test('setup yields to the shop during an open discussion and resumes when the client decides next', { skip }, async t => {
+  const { db, api, post } = await setup(t, { configure: store => { store.settings.designPreview = { enabled: true }; } });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('supplier',true)");
+  const check = async (request, waiting) => {
+    const result = await request('supplier', 'GET', '/me/shop-setup');
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(result.body.setup.jobWaiting, waiting);
+    assert.equal(result.body.setup.show, !waiting);
+  };
+  await check(api, true);
+  assert.equal((await post('supplier', 'price-discussion')).status, 200);
+  await check(api, true);
+  assert.equal((await post('supplier', 'price-offer', offer)).status, 200);
+  await check(api, false);
+});
+
+test('setup resumes at the exact deadline of an unanswered discussion', { skip }, async t => {
+  const { db, post } = await setup(t, { configure: store => { store.settings.designPreview = { enabled: true }; } });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('supplier',true)");
+  const started = await post('supplier', 'price-discussion');
+  assert.equal(started.status, 200);
+  const due = await apiForTest(t, domainClockEnv(started.body.expressOrder.priceDiscussion.deadlineAt));
+  const result = await due('supplier', 'GET', '/me/shop-setup');
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.setup.jobWaiting, false);
+  assert.equal(result.body.setup.show, true);
+});
+
 test('Agree commits a single higher-price card with the listed colour and price snapshots preserved', { skip }, async t => {
   const { db, api, orderId, path, post } = await setup(t);
   assert.equal((await api('client', 'GET', path)).body.order.expressOrder.acceptBy, at(60));
