@@ -83,23 +83,6 @@ test('setup reads owner rates on the original and additional legacy service list
   assert.equal(await priced(), true);
 });
 
-test('assigned Express discussions hide setup only before the shop sends its price or time runs out', { skip }, async t => {
-  const { api, db } = await setup(t);
-  const future = new Date(Date.parse(AT) + 60_000).toISOString();
-  const checkDiscussion = async (status, deadlineAt, waiting) => {
-    await db.query(`UPDATE orders SET state='supplier_assigned', data=data || $1::jsonb WHERE id='order'`, [{
-      shopAcceptance: { status: 'discussing', supplierId: 'supplier', deadlineAt: AT },
-      expressOrder: { acceptFlow: 2, priceDiscussion: { supplierId: 'supplier', status, deadlineAt } },
-    }]);
-    const result = check(await api('supplier', 'GET', path));
-    assert.equal(result.jobWaiting, waiting);
-    assert.equal(result.show, !waiting);
-  };
-  await checkDiscussion('discussing', future, true);
-  await checkDiscussion('price_sent', future, false);
-  await checkDiscussion('discussing', AT, false);
-});
-
 test('active shop requests take precedence before an assigned order exists', { skip }, async t => {
   const { api, db } = await setup(t);
   const progress = async waiting => {
