@@ -1148,6 +1148,7 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     if (!Array.isArray(store.catalogOptionGroups)) store.catalogOptionGroups = [];
     if (!Array.isArray(store.catalogOptions)) store.catalogOptions = [];
     if (!Array.isArray(store.catalogItemFileFormats)) store.catalogItemFileFormats = [];
+    if (item.basePriceMinor > 0) item.shopBasePriceSet = true;
     store.catalogItems.push(item);
     catalogReviewNotice(store, item, { id, now }, "catalog_review_pending");
     if (starter) copyStarterIntoItem(store, starter, item, id, at);
@@ -1198,7 +1199,12 @@ async function routeSupplierCatalogExisting({ req, url, store, user, readBody, i
     }
     if (body.name != null) item.name = requiredText(body.name, "name", 120);
     if (body.description != null) item.description = optionalText(body.description, "description", 4000);
-    if (body.basePriceMinor != null) item.basePriceMinor = moneyMinor(body.basePriceMinor, "basePriceMinor");
+    if (body.basePriceMinor != null) {
+      const price = moneyMinor(body.basePriceMinor, "basePriceMinor");
+      // Editors can echo an untouched signup price with cosmetic changes.
+      if (price !== item.basePriceMinor) item.shopBasePriceSet = price > 0;
+      item.basePriceMinor = price;
+    }
     if (body.subcategoryCode != null) item.subcategoryCode = subcategoryCode;
     const turnaround = readyTimeKey(item);
     Object.assign(item, pricingFields(body, item, shopProductionDayMinutes(store, item.supplierId)));

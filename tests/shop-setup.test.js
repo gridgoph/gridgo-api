@@ -82,7 +82,7 @@ test('old signups generated from platform rates do not complete the own-prices s
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
-function legacySignup(colours = ['bw']) {
+function legacySignup(colours = ['bw'], savedAt = '2026-10-06T00:00:00.000Z') {
   const store = fixture();
   store.taxonomy = defaultTaxonomy();
   const [service] = createSignupDocuments(store, 'supplier', {
@@ -91,7 +91,7 @@ function legacySignup(colours = ['bw']) {
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
   const save = (method, path, body) => routeSupplierCatalog({
     store, user: actors.supplier, req: { method, headers: {} }, url: new URL(path, 'http://api.test'),
-    readBody: async () => body, id, now: () => '2026-10-06T00:00:00.000Z',
+    readBody: async () => body, id, now: () => savedAt,
   });
   return { store, item, save };
 }
@@ -109,6 +109,50 @@ for (const [label, code, price] of [
   assert.equal(hasOwnPaperPrices(store), false);
   assert.equal((await save('PATCH', '/me/catalog-items/' + item.id,
     { expectedVersion: item.version, basePriceMinor: price })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a deleted colour group cannot hide a saved change to the other signup rate', async () => {
+  const { store, item, save } = legacySignup(['bw', 'colour']);
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  const path = '/me/catalog-items/' + item.id;
+  assert.equal((await save('DELETE', path + '/option-groups/' + group.id, { expectedVersion: group.version })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), false);
+  assert.equal((await save('PATCH', path, { expectedVersion: item.version, basePriceMinor: 500 })).status, 200);
+  assert.equal(item.approvedSnapshot, null);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('an older pending price change can be identified from its approved snapshot', async () => {
+  const { store, item, save } = legacySignup(['bw', 'colour']);
+  item.reviewStatus = 'approved';
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  await save('DELETE', `/me/catalog-items/${item.id}/option-groups/${group.id}`, { expectedVersion: group.version });
+  assert.equal(hasOwnPaperPrices(store), false);
+  item.basePriceMinor = 500;
+  assert.equal(hasOwnPaperPrices(store), true);
+  assert.equal(item.approvedSnapshot.item.basePriceMinor, 300);
+});
+
+for (const label of ['Colour', 'Custom ink']) test('renaming B&W to ' + label + ' alone leaves the signup price unchanged', async () => {
+  const { store, item, save } = legacySignup(['bw', 'colour']);
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  assert.equal((await save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+    { expectedVersion: group.version, label })).status, 200);
+  assert.equal(hasOwnPaperPrices(store), false);
+  const patch = basePriceMinor => save('PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor });
+  assert.equal((await patch(300)).status, 200);
+  assert.equal(hasOwnPaperPrices(store), false);
+  assert.equal((await patch(500)).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a separate listing saved at signup time still counts at the default rate', async () => {
+  const { store, item, save } = legacySignup(['bw', 'colour'], AT);
+  const response = await save('POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,
+    subcategoryCode: 'document_printing', name: 'Separate print', pricingUnit: 'per_page', basePriceMinor: 300 });
+  assert.equal(response.status, 201);
   assert.equal(hasOwnPaperPrices(store), true);
 });
 

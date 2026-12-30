@@ -17,7 +17,7 @@ const check = (response, expected = 200) => {
   return response.body.setup;
 };
 
-async function setup(t, { legacy = false } = {}) {
+async function setup(t, { legacy = false, approved = false } = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -29,6 +29,11 @@ async function setup(t, { legacy = false } = {}) {
   if (!legacy) documents.pricesMinor = { a4: { bw: 200, light: 400, full: 600 } };
   const [service] = createSignupDocuments(store, 'supplier', documents, { id, at: '2026-10-04T00:00:00.000Z' });
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
+  if (approved) {
+    item.reviewStatus = 'approved';
+    store.files.push({ ...store.files[0], fileId: 'document-photo', objectKey: 'private/document-photo' });
+    store.catalogItemPhotos.push({ catalogItemId: item.id, fileId: 'document-photo', sortOrder: 0, createdAt: AT });
+  }
   for (const [fileId, purpose] of [['qr', 'supplier_payout_qr'], ['logo', 'supplier_shop_image']]) {
     store.files.push({ ...store.files[0], fileId, purpose, objectKey: 'private/' + fileId });
   }
@@ -80,6 +85,32 @@ test('setup reads owner rates on the original and additional legacy service list
   check(await api('supplier', 'DELETE', '/me/catalog-items/' + extra.body.item.id, { expectedVersion: extra.body.item.version }));
   assert.equal(await priced(), false);
   check(await api('supplier', 'PATCH', '/me/catalog-items/' + item.id, { expectedVersion: item.version, basePriceMinor: 987 }));
+  assert.equal(await priced(), true);
+});
+
+test('setup remembers a saved base price after colour removal while the approved price stays unchanged', { skip }, async t => {
+  const { api, item, db } = await setup(t, { legacy: true, approved: true });
+  const listing = '/me/catalog-items/' + item.id;
+  const priced = async () => check(await api('supplier', 'GET', path)).steps.find(step => step.key === 'prices').done;
+  const original = await api('supplier', 'GET', listing);
+  check(original);
+  const group = original.body.item.optionGroups.find(row => row.name === 'Colour');
+  const removed = await api('supplier', 'DELETE', listing + '/option-groups/' + group.id, { expectedVersion: group.version });
+  check(removed);
+  assert.equal(await priced(), false);
+  const edit = await api('supplier', 'PATCH', listing, { expectedVersion: removed.body.itemVersion, basePriceMinor: 500 });
+  check(edit);
+  assert.equal(edit.body.item.reviewStatus, 'pending');
+  assert.equal(Object.hasOwn(edit.body.item, 'shopBasePriceSet'), false);
+  assert.equal(await priced(), true);
+  const { rows: [row] } = await db.query(`
+    SELECT base_price_minor, shop_base_price_set, approved_snapshot FROM supplier_catalog_items WHERE id=$1`, [item.id]);
+  assert.equal(row.base_price_minor, 500);
+  assert.equal(row.shop_base_price_set, true);
+  assert.equal(row.approved_snapshot.item.basePriceMinor, 300);
+  // Approval clears the snapshot, so this read needs the persisted edit.
+  check(await api('ops', 'POST', '/ops/catalog-reviews/' + item.id + '/decision',
+    { expectedVersion: edit.body.item.version, status: 'approved', photosUnbranded: true }));
   assert.equal(await priced(), true);
 });
 

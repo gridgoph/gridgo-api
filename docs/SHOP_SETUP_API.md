@@ -37,9 +37,14 @@ Snoozing never marks a step done.
   document options, plans and enabled scan fees (including a saved zero).
   Generated signup defaults alone do not count, even if platform rates later
   change. A saved base or option price change and separately priced listings
-  on that service count, including edits awaiting review. Setup leaves the
-  approved catalogue and existing orders unchanged. The separate market
-  banner can still apply to mixed prices.
+  on that service count, including edits awaiting review. Changing a base price
+  to the other signup rate counts even after removing or renaming a colour
+  option. Label edits and resaving an unchanged default alone do not count.
+  Migration 1798570400002 records whether the shop set the listing's base
+  price. Existing rows retain their prices and setup can also compare a pending
+  edit with its approved snapshot. Setup leaves the approved catalogue and
+  existing orders unchanged. The separate market banner can still apply to
+  mixed prices.
 - payoutQr checks the shop's ready receiving QR from /me/payout-account.
   No account details or payout authorization are returned.
 - photo counts the existing ready shop cover. A logo alone does not count.

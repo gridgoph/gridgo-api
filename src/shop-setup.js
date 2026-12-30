@@ -38,11 +38,15 @@ export async function setupOwner(db, req, store, user) {
 // Legacy signup created fixed size/colour variants alongside the service.
 // Only those variants started at platform prices, with zero option modifiers.
 // A3 always required a shop price, as did later ordinary catalogue listings.
-function generatedSignupRate(store, item) {
+function legacySignupCapability(store, item) {
   const service = store.supplierServices.find(row => row.id === item.supplierServiceId);
   const capability = service?.documentCapabilities;
   if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
-    || item.createdAt !== service.createdAt) return false;
+    || item.createdAt !== service.createdAt) return null;
+  return capability;
+}
+
+function generatedSignupRate(store, item, capability) {
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
   // The signup capability outlives group renames and deletions. A3 prices
   // were entered by the owner, even if they match a platform default.
@@ -52,10 +56,11 @@ function generatedSignupRate(store, item) {
   if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
     (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000)))
     return false;
-  const rates = store.signupRates?.get(service.id) ?? expressRates(store.settings);
-  // An absent or relabelled variant is not evidence of a price edit. In the
-  // ambiguous case compare against both defaults the shop signed up with.
-  const variants = new Set(groups.filter(group => group.kind !== 'addon')
+  const rates = store.signupRates?.get(item.supplierServiceId) ?? expressRates(store.settings);
+  // Only untouched signup groups can identify the original colour. Editing
+  // an option bumps the group's version, even if the price stayed the same.
+  const variants = new Set(groups
+    .filter(group => group.kind !== 'addon' && group.version === 1 && group.createdAt === item.createdAt)
     .flatMap(group => group.options.map(option => documentColourCode(option.label)))
     .filter(code => code === 'bw' || code === 'colour'));
   const colour = variants.size === 1 ? [...variants][0] : null;
@@ -71,10 +76,18 @@ export function hasOwnPaperPrices(store) {
   // Quote the saved revision, even while clients still see its approved snapshot.
   const saved = { ...store, catalogItems: store.catalogItems.map(item =>
     item.approvedSnapshot ? { ...item, approvedSnapshot: null } : item) };
-  return saved.catalogItems.some(item => {
+  return store.catalogItems.some(item => {
     if (isQuoteListing(item)) return false;
     const type = ['documents', 'plans'].find(type => expressProductListing(item, type));
-    if (!type || (type === 'documents' && generatedSignupRate(saved, item))) return false;
+    if (!type) return false;
+    const capability = type === 'documents' && legacySignupCapability(saved, item);
+    if (capability) {
+      // A saved per-page price still counts when renamed options can no longer
+      // be matched by Express. Older pending edits may only have the prior price.
+      const approved = item.approvedSnapshot?.item?.basePriceMinor;
+      if (item.basePriceMinor > 0 && (item.shopBasePriceSet || (approved != null && approved !== item.basePriceMinor))) return true;
+      if (generatedSignupRate(saved, item, capability)) return false;
+    }
     return listingOffersPaper(saved, item, expressPriceSettings(type));
   });
 }
