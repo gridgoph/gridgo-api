@@ -43,7 +43,9 @@ Snoozing never marks a step done.
   change. A saved base or option price change and separately priced listings
   on that service count, including edits awaiting review. Changing a base price
   to the other signup rate counts even after removing or renaming a colour
-  option. A changed paper option price still counts after renaming. Label edits and resaving an unchanged default alone do not count.
+  option. A changed paper option price, an explicit A3 price, or an older
+  price distinct from the signup defaults still counts after renaming.
+  Label edits and resaving an unchanged default alone do not count.
   Migration 1798570400002 records whether the shop set the listing's base
   price. Existing rows retain their prices and setup can also compare a pending
   edit with its approved snapshot. On approval the server remembers the

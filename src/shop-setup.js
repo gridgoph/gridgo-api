@@ -75,7 +75,9 @@ export function hasOwnPaperPrices(store) {
       // Price evidence belongs to the option, independent of its display label.
       if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
         (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000))) return true;
-      if (generatedSignupRate(saved, item, capability, groups)) return false;
+      // A3 always required an explicit rate. Other older edits can also be
+      // identified by comparing against the rates at the time of signup.
+      return item.basePriceMinor > 0 && !generatedSignupRate(saved, item, capability, groups);
     }
     return listingOffersPaper(saved, item, expressPriceSettings(type));
   });

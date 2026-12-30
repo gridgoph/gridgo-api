@@ -82,11 +82,12 @@ test('old signups generated from platform rates do not complete the own-prices s
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
-function legacySignup(colours = ['bw'], savedAt = '2026-10-06T00:00:00.000Z') {
+function legacySignup(colours = ['bw'], savedAt = '2026-10-06T00:00:00.000Z', paper = 'a4') {
   const store = fixture();
   store.taxonomy = defaultTaxonomy();
   const [service] = createSignupDocuments(store, 'supplier', {
-    papers: ['a4'], colours, duplex: true, finishing: {},
+    papers: [paper], colours, duplex: true, finishing: {},
+    ...(paper === 'a3' ? { a3PricesMinor: { bw: 1200, colour: 2400 } } : {}),
   }, { id, at: AT });
   const item = store.catalogItems.find(row => row.supplierServiceId === service.id);
   const save = (method, path, body) => routeSupplierCatalog({
@@ -145,6 +146,20 @@ for (const label of ['Colour', 'Custom ink']) test('renaming B&W to ' + label + 
   assert.equal((await patch(300)).status, 200);
   assert.equal(hasOwnPaperPrices(store), false);
   assert.equal((await patch(500)).status, 200);
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+for (const paper of ['a4', 'a3']) test('older ' + paper + ' shop prices count after a custom colour label', async () => {
+  const { store, item, save } = legacySignup(['bw'], AT, paper);
+  if (paper === 'a4') item.basePriceMinor = 987; // An ordinary edit saved before price evidence was recorded.
+  const amount = paper === 'a4' ? 987 : 1200;
+  assert.equal(item.basePriceMinor, amount);
+  assert.equal(hasOwnPaperPrices(store), true);
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Colour');
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  assert.equal((await save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+    { expectedVersion: group.version, label: 'Custom ink' })).status, 200);
+  assert.equal(item.basePriceMinor, amount);
   assert.equal(hasOwnPaperPrices(store), true);
 });
 
