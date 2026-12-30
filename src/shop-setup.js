@@ -127,6 +127,10 @@ export async function routeShopSetup({ db, req, path, at, identity, store, body 
       EXISTS (SELECT FROM supplier_shop_media m JOIN files f ON f.file_id=m.file_id
         WHERE m.supplier_id=$1 AND m.slot='cover' AND f.owner_id=$1 AND f.purpose='supplier_shop_image'
           AND f.state='ready' AND f.data->>'deleteRequestedAt' IS NULL AND f.data->>'deletedAt' IS NULL) AS cover,
+      EXISTS (SELECT FROM shop_photos p JOIN files f ON f.file_id=p.file_id
+        WHERE p.shop_id=$1 AND p.review_data=$3 AND p.slot='front' AND p.status IN ('pending','approved')
+          AND f.owner_id=$1 AND f.purpose='shop_photo' AND f.state='ready'
+          AND f.data->>'deleteRequestedAt' IS NULL AND f.data->>'deletedAt' IS NULL) AS front,
       EXISTS (SELECT FROM express_knocks k JOIN users u ON u.id=k.client_id
         WHERE k.supplier_id=$1 AND k.status='waiting' AND k.expires_at>$2 AND u.review_data=$3) AS knock,
       EXISTS (SELECT FROM order_flow_requests r JOIN users u ON u.id=r.client_id
@@ -149,7 +153,7 @@ export async function routeShopSetup({ db, req, path, at, identity, store, body 
     hours: actor.hours,
     prices: hasOwnPaperPrices(await loadShopSetupRates(db, actor.id)),
     payoutQr: readyPayoutQr(qr, 'supplier_payout_qr', actor.id),
-    photo: facts.cover,
+    photo: facts.cover || facts.front,
     jobWaiting: facts.knock || facts.request || assignments.some(order => waitingAssignment(order, at)),
     snoozedUntil: facts.snoozedUntil,
   }, at);

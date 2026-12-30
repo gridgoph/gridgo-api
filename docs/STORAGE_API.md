@@ -114,6 +114,7 @@ Parents contain IDs only:
 | `service_image` | `supplierService.imageFileIds: string[]` |
 | `catalog_item_photo` | listing photo rows on `supplier_catalog_item` (`sortOrder` 0–7, optional `altText`) |
 | `supplier_shop_image` | shop media slot `logo` or `cover` |
+| `shop_photo` | [preview shop photos](SHOP_SETUP_API.md), bound through PATCH /me/shop-photos only |
 | `verification_document` | `supplier.verificationDocumentFileIds: string[]` (private; never part of `PublicUser`) |
 | `supplier_payout_qr` | `supplierPayoutAccount.qr.fileId` (private to that shop and Operations; bound through `PATCH /me/payout-account`, never through attach) |
 | `refund_qr` | refund destination plate; owning client and ops/super only |
@@ -152,6 +153,7 @@ Validation uses the filename extension, the declared part MIME when it is specif
 | `service_image` | supplier | JPEG, PNG, WebP | 20 MiB (`20971520`) |
 | `catalog_item_photo` | supplier | JPEG, PNG, WebP | 15 MiB (`15728640`) |
 | `supplier_shop_image` | supplier | JPEG, PNG, WebP | 15 MiB (`15728640`) |
+| `shop_photo` | preview storefront owner | JPEG, PNG, WebP | 15 MiB (`15728640`), retained as sanitized WebP only |
 | `verification_document` | supplier, including pending | JPEG, PNG, WebP, PDF | 20 MiB (`20971520`) |
 | `supplier_payout_qr` | supplier, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
 | `rider_payout_qr` | rider, including pending | JPEG, PNG, WebP | 5 MiB (`5242880`) |
