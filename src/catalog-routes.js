@@ -619,7 +619,7 @@ function itemReferenced(store, itemId) {
 // Phone and email live on the account, not the shop record, but the app shows
 // them on one details screen, so both reads answer with the joined view.
 function privateSupplierProfile(store, profile, owner) {
-  const { availability, ...visibleProfile } = profile;
+  const { availability, weekFromDefault, ...visibleProfile } = profile;
   return {
     ...visibleProfile,
     phone: owner?.phone ?? null,

@@ -3281,7 +3281,14 @@ export async function loadShopSetupRates(database, shopId) {
   });
   await read('supplier_catalog_items', 'WHERE supplier_id=$1', [shopId]);
   const items = loaded.supplier_catalog_items.map(item => item.id);
-  await read('supplier_catalog_option_groups', 'WHERE catalog_item_id=ANY($1::text[])', [items]);
+  const colourItems = loaded.supplier_catalog_items.filter(item => item.priced_by_colour).map(item => item.id);
+  for (const name of ['supplier_catalog_option_groups', 'supplier_catalog_price_tiers', 'supplier_catalog_speed_tiers']) {
+    await read(name, 'WHERE catalog_item_id=ANY($1::text[])', [items]);
+  }
+  if (colourItems.length) {
+    await read('supplier_catalog_colour_sizes', 'WHERE catalog_item_id=ANY($1::text[])', [colourItems]);
+    await read('supplier_catalog_colour_prices', 'WHERE catalog_item_id=ANY($1::text[])', [colourItems]);
+  }
   await read('supplier_catalog_options', 'WHERE option_group_id=ANY($1::text[])',
     [loaded.supplier_catalog_option_groups.map(group => group.id)]);
   const store = graph.finish();

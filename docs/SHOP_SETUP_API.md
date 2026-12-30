@@ -37,6 +37,7 @@ Snoozing never marks a step done.
   week. Migration 1798570400003 distinguishes a default week saved during
   these changes from an explicit selection, even when the hours are the same.
   Previously saved weeks still count as their origin is unknown.
+  The default-week marker stays internal when reading or editing the shop profile.
 - prices checks for shop-set paper rates in the catalogue, including legacy
   document options, plans and enabled scan fees (including a saved zero).
   Generated signup defaults alone do not count, even if platform rates later
@@ -45,11 +46,15 @@ Snoozing never marks a step done.
   defaults, even when that update changed an unrelated setting. Without a
   later update, the current schedule still applies.
   A saved base or option price change and separately priced listings on that
-  service count, including edits awaiting review. An active document spec
-  can supply the entire per-page price on a zero base. A multiplier on zero,
-  inactive options and add-ons alone do not count. Renaming a spec option
-  cannot erase its per-page rate. Plan rates
-  count by saved size and ink. An enabled paper table needs a filled price
+  service count, including edits awaiting review. On regular documents, an
+  active spec, a positive volume rate available at an allowed quantity or a
+  speed with its own positive page rate can supply the whole price on a zero
+  base. A flat rush fee, a multiplier on zero, inactive options and add-ons
+  alone do not count. Renaming a spec option cannot erase its per-page rate.
+  With [colour pricing](COLOUR_PRICING_API.md) enabled, only offered sheet
+  rates count for regular printing, including an explicit zero. Clearing the
+  last cell leaves no regular rate even if ordinary prices remain stored.
+  Plan rates count by saved size and ink. An enabled paper table needs a filled price
   cell, even if it retains a derived base. Express still checks each file
   against the shop's actual options. Changing a base price
   to the other signup rate counts even after removing or renaming a colour

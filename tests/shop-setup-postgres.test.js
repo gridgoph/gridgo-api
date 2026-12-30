@@ -81,10 +81,47 @@ test('temporary closures do not confirm a default week, even after reopening', {
   const { schedule } = await read();
   assert.equal(await update({ temporarilyClosed: true }), 'hours');
   assert.equal((await read()).temporarilyClosed, true);
+  const profile = await api('supplier', 'GET', '/me/supplier-profile');
+  check(profile);
+  assert.equal(Object.hasOwn(profile.body.profile, 'weekFromDefault'), false);
+  const edit = await api('supplier', 'PATCH', '/me/supplier-profile', {
+    expectedVersion: profile.body.profile.version, pickupAvailable: false,
+  });
+  check(edit);
+  assert.equal(Object.hasOwn(edit.body.profile, 'weekFromDefault'), false);
+  assert.equal(check(await api('supplier', 'GET', path)).current, 'hours');
   assert.equal(await update({ temporarilyClosed: false }), 'hours');
   assert.deepEqual((await read()).schedule, schedule);
   assert.equal(await update({ schedule }), 'photo');
   assert.equal(await update({ temporarilyClosed: true }), 'photo');
+});
+
+test('setup reads saved regular document colour, volume and speed prices and their removal', { skip }, async t => {
+  const { api, item } = await setup(t, { legacy: true });
+  const created = await api('supplier', 'POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,
+    subcategoryCode: 'document_printing', pricingUnit: 'per_page', name: 'Regular print', basePriceMinor: 0,
+    printLayouts: ['fit_to_paper'] });
+  check(created, 201);
+  const listing = '/me/catalog-items/' + created.body.item.id;
+  let version = created.body.item.version;
+  const save = async (body, expected) => {
+    const result = await api('supplier', 'PATCH', listing, { expectedVersion: version, ...body });
+    check(result);
+    version = result.body.item.version;
+    assert.equal(result.body.item.basePriceMinor, 0);
+    const setup = check(await api('supplier', 'GET', path));
+    assert.equal(setup.steps.find(step => step.key === 'prices').done, expected, JSON.stringify(body));
+  };
+  const colourPricing = prices => ({ sizes: [{ paperSize: 'A4', tierSet: 'large_format', prices }] });
+  await save({ pricedByColour: true, colourPricing: colourPricing({ none: 650 }) }, true);
+  await save({ colourPricing: colourPricing({ none: 0 }) }, true);
+  await save({ colourPricing: colourPricing({ none: null }) }, false);
+  await save({ pricedByColour: false, priceTiers: [{ minQuantity: 1, unitPriceMinor: 550 }] }, true);
+  await save({ priceTiers: [] }, false);
+  const rush = { label: 'Rush', turnaroundMinutes: 30 };
+  await save({ speedTiers: [{ ...rush, priceMinor: 850 }] }, true);
+  await save({ speedTiers: [{ ...rush, surchargeMinor: 850 }] }, false);
+  await save({ speedTiers: [] }, false);
 });
 
 test('setup reads owner rates on the original and additional legacy service listings', { skip }, async t => {

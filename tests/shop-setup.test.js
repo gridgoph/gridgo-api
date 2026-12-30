@@ -440,6 +440,71 @@ for (const explicitTiers of [false, true]) {
   });
 }
 
+const colourTable = prices => ({ sizes: [{ paperSize: 'A4', tierSet: 'large_format', prices }] });
+const rush = { label: 'Rush', turnaroundMinutes: 30 };
+
+for (const [name, rates, clear] of [
+  ['colour', { pricedByColour: true, colourPricing: colourTable({ up_to_25: 750 }) },
+    { colourPricing: colourTable({ up_to_25: null }) }],
+  ['volume', { priceTiers: [{ minQuantity: 1, unitPriceMinor: 550 }] }, { priceTiers: [] }],
+  ['speed', { speedTiers: [{ ...rush, priceMinor: 850 }] }, { speedTiers: [{ ...rush, surchargeMinor: 850 }] }],
+]) test('a zero-base document counts its saved ' + name + ' rate only until cleared', async () => {
+  const { store, item, patch, approve } = approvedLegacySignup();
+  await patch({ express: false, basePriceMinor: 0 });
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch(rates);
+  assert.equal(hasOwnPaperPrices(store), true);
+  await approve();
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch(clear);
+  assert.equal(hasOwnPaperPrices(store), false);
+  assert.equal(item.basePriceMinor, 0);
+  assert.equal(hasOwnPaperPrices(approvedCatalogView(store)), true);
+});
+
+test('only enabled colour tables supply sheet prices, including an explicitly free tier', async () => {
+  const { store, patch } = approvedLegacySignup();
+  await patch({ express: false, basePriceMinor: 0, colourPricing: colourTable({ none: 600 }) });
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch({ pricedByColour: true, colourPricing: colourTable({ none: 0 }) });
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch({ colourPricing: colourTable({}), basePriceMinor: 800,
+    priceTiers: [{ minQuantity: 1, unitPriceMinor: 700 }], speedTiers: [{ ...rush, priceMinor: 900 }] });
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
+test('volume rates count at any orderable quantity, including a break below the minimum', async () => {
+  const { store, patch } = approvedLegacySignup();
+  const first = { minQuantity: 1, unitPriceMinor: 500 };
+  const next = { minQuantity: 10, unitPriceMinor: 0 };
+  await patch({ basePriceMinor: 0, minimumOrderQuantity: 10, priceTiers: [first] });
+  assert.equal(hasOwnPaperPrices(store), true);
+  await patch({ priceTiers: [first, next] });
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch({ priceTiers: [first, next, { minQuantity: 20, unitPriceMinor: 400 }] });
+  assert.equal(hasOwnPaperPrices(store), true);
+});
+
+test('a flat rush fee alone cannot price a page or confirm an unchanged signup default', async () => {
+  const { store, patch } = approvedLegacySignup();
+  await patch({ speedTiers: [{ ...rush, surchargeMinor: 400 }] });
+  assert.equal(hasOwnPaperPrices(store), false);
+  await patch({ basePriceMinor: 0 });
+  assert.equal(hasOwnPaperPrices(store), false);
+});
+
+test('the supplier profile omits the internal week marker without clearing it on edits', async () => {
+  const { store, save } = legacySignup();
+  const profile = store.supplierProfiles.find(row => row.userId === 'supplier');
+  profile.weekFromDefault = true;
+  for (const method of ['GET', 'PATCH']) {
+    const response = await save(method, '/me/supplier-profile', { expectedVersion: 1, pickupAvailable: false });
+    assert.equal(response.status, 200);
+    assert.equal(Object.hasOwn(response.body.profile, 'weekFromDefault'), false);
+    assert.equal(profile.weekFromDefault, true);
+  }
+});
+
 test('an approved per-page spec can supply the entire price until removed', async () => {
   const { store, item, save } = legacySignup(['bw', 'colour']);
   const added = await save('POST', '/me/catalog-items', { supplierServiceId: item.supplierServiceId,

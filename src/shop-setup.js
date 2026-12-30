@@ -5,7 +5,7 @@ import { designPreview } from './design-preview.js';
 import { expressProductListing } from './express-orders.js';
 import { readyPayoutQr } from './payout-qr.js';
 import { appendDirectAudit, loadShopSetupRates, readFileRecord } from './postgres-store.js';
-import { applyOptions } from './pricing.js';
+import { applicableVolumeTier, applyOptions } from './pricing.js';
 import { isQuoteListing } from './quote-listings.js';
 import { manilaDay } from './shop-availability.js';
 import { assertActiveShop, selectedShop } from './shop-team.js';
@@ -36,8 +36,8 @@ export async function setupOwner(db, req, store, user) {
 }
 
 export function hasOwnPaperPrices(store) {
-  if (store.supplierScanCopyServices.some(row => row.enabled
-    && Object.values(row.scanFeesMinor).some(rate => Number.isSafeInteger(rate) && rate >= 0))) return true;
+  const offered = rate => Number.isSafeInteger(rate) && rate >= 0;
+  if (store.supplierScanCopyServices.some(row => row.enabled && Object.values(row.scanFeesMinor).some(offered))) return true;
   // Setup checks what the shop saved. Express separately decides which
   // combinations of paper and options a particular file can use.
   const priced = rate => Number.isSafeInteger(rate) && rate > 0;
@@ -53,6 +53,16 @@ export function hasOwnPaperPrices(store) {
     if (Object.entries(item.expressPricing ?? {}).some(([paper, tiers]) =>
       paper !== 'plans' && (!capability || capability.papers.includes(paper)) && pricedTier(tiers))) return true;
     if (item.templateData?.expressAskPrice) return false;
+    // Colour pricing replaces the entire regular sheet rate, including
+    // options and tiers. An explicitly free sheet is still offered.
+    if (item.pricedByColour) return (item.colourPricing?.sizes ?? [])
+      .some(size => Object.values(size.prices).some(offered));
+    if ((store.catalogSpeedTiers ?? []).some(tier => tier.catalogItemId === item.id && priced(tier.priceMinor))) return true;
+    // A break below the minimum can still apply there unless superseded.
+    const minimum = item.minimumOrderQuantity ?? 1;
+    const breaks = (store.catalogPriceTiers ?? []).filter(tier => tier.catalogItemId === item.id);
+    if (priced(applicableVolumeTier(breaks, minimum)?.unitPriceMinor)
+      || breaks.some(tier => tier.minQuantity > minimum && priced(tier.unitPriceMinor))) return true;
     if (capability ? savedShopBasePrice(store, item, capability) : priced(item.basePriceMinor)) return true;
 
     // A spec can supply the whole page price. Use the same rounding and zero
