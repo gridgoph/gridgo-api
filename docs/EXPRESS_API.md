@@ -794,7 +794,7 @@ Success returns `200` with `orderId`, `state` and `expressOrder`, including
 to the client. Omitting `expectedUpdatedAt` preserves the existing authorized
 reset behavior for both client and rider PINs.
 
-Success records `expressOrder.pickedUpAt` and `expressOrder.pickupHandover`
+Successful pickup records `expressOrder.pickedUpAt` and `expressOrder.pickupHandover`
 `{at, method:"pickup_pin", byUserId, cashReceived}`, then uses the same
 handover completion as version 1 (issue window, job delivered, payouts and their
 Operations gates unchanged). The PIN disappears from the client view.
