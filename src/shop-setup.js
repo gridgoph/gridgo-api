@@ -43,9 +43,12 @@ function generatedSignupRate(store, item) {
   if (!capability || capability.pricesMinor || item.expressPricing || item.templateData?.expressAskPrice
     || item.createdAt !== service.createdAt) return false;
   const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
-  const size = groups.flatMap(group => group.options).find(option => option.specBinding?.fieldCode === 'size');
-  if (!size || String(size.specBinding.value).toLowerCase() === 'a3') return false;
-  if (groups.some(group => group.kind !== 'addon' && group.options.some(option => option.priceModifierMinor !== 0)))
+  // Express can still match a paper-size label after its spec binding is removed.
+  const sizes = groups.find(group => group.kind !== 'addon'
+    && (/size/i.test(group.name) || group.options.some(option => option.specBinding?.fieldCode === 'size')));
+  if (!sizes || sizes.options.some(option => /\ba3\b/i.test(option.specBinding?.value || option.label))) return false;
+  if (groups.some(group => group.kind !== 'addon' && group.options.some(option =>
+    (option.priceModifierMinor ?? 0) !== 0 || (option.priceMultiplierBps ?? 10000) !== 10000)))
     return false;
   const colour = groups.find(group => /colou?r/i.test(group.name))?.options[0]?.label;
   const rates = store.signupRates?.get(service.id) ?? expressRates(store.settings);

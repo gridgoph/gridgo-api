@@ -123,3 +123,18 @@ test('a saved option rate counts on a generated listing', () => {
   store.catalogOptions.find(row => row.optionGroupId === group.id).priceModifierMinor = 125;
   assert.equal(hasOwnPaperPrices(store), true);
 });
+
+for (const [label, patch, done] of [
+  ['a doubled price', { priceMultiplierBps: 20000 }, true],
+  ['an unchanged multiplier', { priceMultiplierBps: 10000 }, false],
+  ['an unbound A4 label', { specBinding: null }, false],
+  ['an unbound A4 label with a discount', { specBinding: null, priceMultiplierBps: 7500 }, true],
+]) test('a legacy size option with ' + label + ' reflects the saved price', async () => {
+  const { store, item, save } = legacySignup();
+  const group = store.catalogOptionGroups.find(row => row.catalogItemId === item.id && row.name === 'Paper size');
+  const option = store.catalogOptions.find(row => row.optionGroupId === group.id);
+  assert.equal(hasOwnPaperPrices(store), false);
+  await save('PATCH', `/me/catalog-option-groups/${group.id}/options/${option.id}`,
+    { expectedVersion: option.version, ...patch });
+  assert.equal(hasOwnPaperPrices(store), done);
+});
