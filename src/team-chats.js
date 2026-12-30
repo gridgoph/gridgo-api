@@ -107,7 +107,8 @@ async function inbox(db, {shop, self, peers}, user, search, at) {
       project: () => ({type: 'team', threadId: row.thread_id, kind: row.thread_id === GROUP ? 'group' : 'direct',
         lastMessage: message(row, self.user_id), updatedAt: row.created_at, unread: row.unread})});
   }
-  entries.sort((a, b) => Number(b.needsReply) - Number(a.needsReply) || compare(b.at, a.at)
+  const unansweredFirst = filter === 'all' || filter === 'clients';
+  entries.sort((a, b) => (unansweredFirst && Number(b.needsReply) - Number(a.needsReply)) || compare(b.at, a.at)
     || (b.position ?? 0) - (a.position ?? 0) || compare(a.key, b.key));
   const teamUnreadCount = rows.reduce((sum, row) => sum + row.unread, 0);
   return homePrinterResponse(store, {

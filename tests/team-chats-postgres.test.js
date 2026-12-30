@@ -16,7 +16,7 @@ const check = (result, status = 200) => {
   return result.body;
 };
 
-async function setup(t, {reviewShop = false} = {}) {
+async function setup(t, {reviewShop = false, secondJob = false} = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -39,6 +39,7 @@ async function setup(t, {reviewShop = false} = {}) {
     expressOrder: {version: 1, acceptFlow: 2, originalSupplierId: 'supplier', pickupCode: '123456',
       events: [{state: 'sending', at: AT}], printSettings: []},
     shopAcceptance: {supplierId: 'supplier', status: 'pending', assignedAt: AT, deadlineAt: '2026-10-05T00:01:00Z'}});
+  if (secondJob) store.orders.push({...structuredClone(store.orders[0]), id: 'newer'});
   await db.transaction(() => saveStore(db, store));
   for (const id of ['supplier', 'other', 'manager', 'pending', 'review', 'replacement', 'client', 'rider', 'ops', 'admin'])
     await enroll(db, id);
@@ -192,6 +193,19 @@ test('mixed inbox pins unanswered clients before paging and preserves legacy Min
   check(await get('manager', '?limit=101'), 400);
   assert.deepEqual(await legacy('other'), before);
   assert.deepEqual((await legacy('supplier')).threads, []);
+});
+
+test('Mine keeps newest first while All and Clients put an unanswered job first', integration, async t => {
+  const {db, api, inbox} = await setup(t, {secondJob: true});
+  check(await api('client', 'POST', '/orders/order/client-shop-chat/messages', {body: 'Ready?'}), 201);
+  check(await api('supplier', 'POST', '/orders/newer/client-shop-chat/messages', {body: 'Ready now'}, shop()), 201);
+  await db.query("UPDATE client_shop_chat_threads SET owner_worker_key='user:supplier',owner_first_name='Supplier'");
+  await db.query("UPDATE client_shop_chat_messages SET created_at=created_at-interval '1 minute' WHERE order_id='order'");
+  const jobs = async filter => (await inbox('supplier', filter)).threads.map(row => row.orderId);
+  assert.deepEqual(await jobs('mine'), ['newer', 'order']);
+  assert.deepEqual(await jobs('all'), ['order', 'newer']);
+  assert.deepEqual(await jobs('clients'), ['order', 'newer']);
+  assert.deepEqual(await jobs('needs_reply'), ['order']);
 });
 
 test('shop transfer removes the original owner from the preview audience', integration, async t => {
