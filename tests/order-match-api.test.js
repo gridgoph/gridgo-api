@@ -3160,7 +3160,7 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     store.userRoleMemberships.push({ userId: 'preview_admin', role: 'super_admin', createdAt: AT });
     await saveStore(database, store);
   });
-  const objects = new Map(); let writes = 0;
+  const objects = new Map(), writes = [];
   let releaseFirstRender;
   const firstRenderBarrier = new Promise(resolve => { releaseFirstRender = resolve; });
   t.after(releaseFirstRender);
@@ -3169,7 +3169,7 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     if (url.searchParams.has('location')) { res.writeHead(200, { 'content-type': 'application/xml' }); res.end('<LocationConstraint></LocationConstraint>'); return; }
     if (req.method === 'PUT') {
       const chunks = []; req.on('data', chunk => chunks.push(chunk));
-      req.on('end', () => { objects.set(url.pathname, Buffer.concat(chunks)); writes++; res.writeHead(200, { ETag: '"fixture"' }); res.end(); }); return;
+      req.on('end', () => { objects.set(url.pathname, Buffer.concat(chunks)); writes.push(url.pathname); res.writeHead(200, { ETag: '"fixture"' }); res.end(); }); return;
     }
     if (req.method === 'DELETE') { objects.delete(url.pathname); res.writeHead(204); res.end(); return; }
     if (['/gridgo-uploads/', '/gridgo-uploads'].includes(url.pathname)) { res.writeHead(200); res.end(); return; }
@@ -3198,6 +3198,7 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     }
     assert.fail('Storage did not initialize');
   };
+  const expectedWrites = [];
   for (const [bytes, type, name] of [
     [previewPdf(), 'application/pdf', 'two-pages.pdf'],
     [readFileSync(new URL('./fixtures/artwork-check/pixel.jpg', import.meta.url)), 'image/jpeg', 'art.jpg'],
@@ -3207,7 +3208,10 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     assert.equal(file.preview.status, type === 'application/pdf' ? 'pending' : 'ready', JSON.stringify(file));
     assert.ok(!JSON.stringify(file).includes('objectKey'));
     const record = (await loadStore(database)).files.find(row => row.fileId === file.fileId);
-    const count = writes;
+    const original = `/gridgo-uploads/${record.objectKey}`;
+    const rendition = `${original}.preview-v1.png`;
+    expectedWrites.push(original);
+    assert.deepEqual(writes, expectedWrites);
     let refresh;
     if (type === 'application/pdf') {
       const stream = await fetch(`${instance.api}/notifications/stream`, {
@@ -3237,25 +3241,27 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
     const rendered = Buffer.from(await (await fetch(signed.body.url)).arrayBuffer());
     if (type !== 'image/jpeg') assert.equal(rendered.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
     else assert.deepEqual(rendered, bytes);
-    const cachedWrites = count + (type === 'application/pdf' ? 1 : 0);
-    assert.equal(writes, cachedWrites);
+    if (type === 'application/pdf') expectedWrites.push(rendition);
+    assert.deepEqual(writes, expectedWrites);
     if (refresh) await refresh;
     assert.equal((await call(file.preview.downloadUrlPath)).status, 200);
-    assert.equal(writes, cachedWrites, 'cached reads never reconvert');
+    assert.deepEqual(writes, expectedWrites, 'cached reads never reconvert');
     assert.equal((await call(file.preview.downloadUrlPath, { subject: 'clerk_supplier_b' })).status, 403);
     assert.equal((await call(file.preview.retryPath, { method: 'POST', subject: 'clerk_supplier_b', body: {} })).status, 403);
     assert.equal((await call(file.preview.downloadUrlPath, { subject: undefined })).status, 401);
+    assert.deepEqual(writes, expectedWrites, 'denied requests never render');
     if (type === 'application/pdf') {
       // Legacy row: no cached metadata, the original already exists in MinIO.
       await database.transaction(async () => {
         const store = await loadStore(database); delete store.files.find(row => row.fileId === file.fileId).preview;
         await saveStore(database, store);
       });
-      objects.delete(`/gridgo-uploads/${record.objectKey}.preview-v1.png`);
+      objects.delete(rendition);
       const lazy = await Promise.all([call(file.preview.downloadUrlPath), call(file.preview.downloadUrlPath)]);
       assert.ok(lazy.every(result => result.status === 200), JSON.stringify(lazy));
-      assert.equal(writes, cachedWrites + 1, 'concurrent legacy reads render once');
-      objects.delete(`/gridgo-uploads/${record.objectKey}.preview-v1.png`);
+      expectedWrites.push(rendition);
+      assert.deepEqual(writes, expectedWrites, 'concurrent legacy reads render once');
+      objects.delete(rendition);
       assert.equal((await call(file.preview.downloadUrlPath)).body.error, 'storage_object_missing');
       // Advance the bounded retry interval without slowing the suite.
       await database.transaction(async () => {
@@ -3263,19 +3269,21 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
         await saveStore(database, store);
       });
       assert.equal((await call(file.preview.retryPath, { method: 'POST', body: {} })).status, 200);
+      expectedWrites.push(rendition);
+      assert.deepEqual(writes, expectedWrites, 'retry restores the missing rendition once');
       const deleted = await call(`/files/${file.fileId}`, { method: 'DELETE', subject: 'clerk_preview_admin', body: { reason: 'Preview deletion regression test' } });
       assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
-      assert.ok(!objects.has(`/gridgo-uploads/${record.objectKey}`));
-      assert.ok(!objects.has(`/gridgo-uploads/${record.objectKey}.preview-v1.png`));
+      assert.ok(!objects.has(original));
+      assert.ok(!objects.has(rendition));
       assert.equal((await call(file.preview.downloadUrlPath)).status, 404);
     }
   }
   for (const [type, name] of [
     ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'art.docx'],
   ]) {
-    const bytes = docx(null), count = writes;
+    const bytes = docx(null), count = writes.length;
     const word = await upload(bytes, type, name);
-    assert.equal(writes, count + 1, 'Word upload writes only the original');
+    assert.equal(writes.length, count + 1, 'Word upload writes only the original');
     assert.equal(word.preview.status, 'unsupported');
     assert.equal(word.preview.error, 'preview_word_not_available');
     for (const [pathname, method] of [[word.preview.downloadUrlPath, 'GET'], [word.preview.retryPath, 'POST']]) {
@@ -3286,17 +3294,17 @@ test('artwork previews persist PDF renditions, defer Word, authorize reads, retr
       assert.equal((await call(pathname, { method, subject: 'clerk_supplier_b' })).status, 403);
       assert.equal((await call(pathname, { method, subject: undefined })).status, 401);
     }
-    assert.equal(writes, count + 1, 'Word reads and Retry never generate a rendition');
+    assert.equal(writes.length, count + 1, 'Word reads and Retry never generate a rendition');
     const original = await call(`/files/${word.fileId}/download-url`);
     assert.equal(original.status, 200);
     assert.deepEqual(Buffer.from(await (await fetch(original.body.url)).arrayBuffer()), bytes);
   }
   // Filename/declared MIME cannot opt Word bytes into the PDF renderer.
-  const writesBeforeMismatch = writes;
+  const writesBeforeMismatch = writes.length;
   const disguised = await upload(docx(null), 'application/pdf', 'disguised.pdf', 415);
   assert.equal(disguised.error, 'invalid_file_type');
   assert.equal(disguised.reason, 'file_type_mismatch');
-  assert.equal(writes, writesBeforeMismatch, 'disguised Word is rejected before storing or rendering');
+  assert.equal(writes.length, writesBeforeMismatch, 'disguised Word is rejected before storing or rendering');
   const broken = await upload(Buffer.from('%PDF-1.4 broken\n%%EOF'), 'application/pdf', 'broken.pdf');
   assert.equal(broken.preview.status, 'pending');
   const settleUntil = Date.now() + 15_000;
