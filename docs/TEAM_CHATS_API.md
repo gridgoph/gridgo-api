@@ -10,6 +10,8 @@ when preview is unavailable.
 The shop must be approved and active with an active enrolled owner. Each
 participant must independently be an active, enrolled account in the same
 review audience with an active Owner, Manager or Staff membership there.
+Test Operations identities are excluded from the directory and deliveries,
+including in review shops.
 No access through a business ID, invitation, shared PIN, another role, support
 or a previous membership. A transferred shop excludes its former owner at
 the original business ID. Manager registrations use the recorded sign-up

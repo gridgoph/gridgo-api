@@ -16,7 +16,7 @@ const check = (result, status = 200) => {
   return result.body;
 };
 
-async function setup(t) {
+async function setup(t, {reviewShop = false} = {}) {
   const db = createDatabase(process.env);
   t.after(() => db.close());
   await resetDatabase(db, 'TRUNCATE users, platform_settings, taxonomy_categories, accepted_file_formats RESTART IDENTITY CASCADE');
@@ -24,6 +24,12 @@ async function setup(t) {
   store.settings.designPreview = {enabled: true};
   store.users.find(u => u.id === 'other').name = 'Worker Private';
   store.users.find(u => u.id === 'review').reviewData = true;
+  if (reviewShop) {
+    for (const id of ['supplier', 'ops', 'client', 'rider'])
+      store.users.find(u => u.id === id).reviewData = true;
+    store.shopMemberships.push({shopId: 'supplier', userId: 'ops', role: 'staff',
+      status: 'active', createdAt: AT, updatedAt: AT});
+  }
   for (const userId of ['other', 'manager', 'pending', 'outside', 'review']) {
     store.shopMemberships.push({shopId: 'supplier', userId, role: 'staff',
       status: userId === 'pending' ? 'pending' : 'active', createdAt: AT, updatedAt: AT});
@@ -152,6 +158,14 @@ test('foreground activity is per shop, expires at five minutes and sorts before 
   assert.ok((await inbox('supplier')).members.every(m => !m.online && m.lastActiveAt === null));
 });
 
+test('a review shop cannot list or deliver messages to a Test Operations identity', integration, async t => {
+  const {db, inbox, send} = await setup(t, {reviewShop: true});
+  assert.deepEqual((await inbox('supplier')).members.map(m => m.firstName), ['review']);
+  await send('supplier', 'group', 'Ready');
+  const {rows} = await db.query('SELECT user_id FROM team_chat_deliveries ORDER BY user_id');
+  assert.deepEqual(rows.map(row => row.user_id), ['review', 'supplier']);
+});
+
 test('mixed inbox pins unanswered clients before paging and preserves legacy Mine and owner assignment', integration, async t => {
   const {db, api, get, send, inbox} = await setup(t);
   check(await api('client', 'POST', '/orders/order/client-shop-chat/messages', {body: 'Still open?'}), 201);
@@ -168,7 +182,11 @@ test('mixed inbox pins unanswered clients before paging and preserves legacy Min
   assert.equal(check(await get('other', '?filter=all&limit=1&offset=1')).threads[0].type, 'team');
   for (const filter of ['mine', 'clients', 'needs_reply'])
     assert.deepEqual((await inbox('other', filter)).threads, page.threads);
-  assert.deepEqual((await inbox('manager', 'mine')).threads, []);
+  const mine = await inbox('manager', 'mine');
+  assert.deepEqual(mine.threads, []);
+  assert.equal(mine.clientUnreadCount, 1);
+  assert.equal(mine.unreadCount, (await inbox('manager')).unreadCount);
+  assert.equal((await legacy('manager')).unreadCount, 0);
   assert.deepEqual((await inbox('manager', 'team')).threads.map(row => row.type), ['team']);
   check(await get('manager', '?filter=unrecognized'), 400);
   check(await get('manager', '?limit=101'), 400);

@@ -4,7 +4,7 @@ import { loadShopChatStore } from './postgres-store.js';
 import { parseDeliveryMessage } from './delivery-chat.js';
 import { tooManyRequests } from './support-rate-limit.js';
 import { actorUserId, shopTeamError as fail } from './shop-team.js';
-import { firstName, clientInboxRows } from './shop-chat.js';
+import { chatWorkerKey, firstName, clientInboxRows } from './shop-chat.js';
 import { mapMessage as clientMessage } from './client-shop-chat-routes.js';
 import { homePrinterResponse } from './home-printers.js';
 
@@ -43,6 +43,10 @@ async function audience(db, user, identity, at) {
     LEFT JOIN team_chat_presence p ON p.shop_id=m.shop_id AND p.user_id=m.user_id AND p.review_data=shop.review_data
       AND p.last_active_at > $2::timestamptz - interval '5 minutes' AND p.last_active_at <= $2
     WHERE m.shop_id=$1 AND m.status='active'
+      -- Test Operations sessions cannot open team chats, even in a review shop.
+      AND NOT (u.review_data
+        AND EXISTS (SELECT 1 FROM user_role_memberships x WHERE x.user_id=u.id AND x.role='ops_admin')
+        AND NOT EXISTS (SELECT 1 FROM user_role_memberships x WHERE x.user_id=u.id AND x.role='super_admin'))
       -- The original business account may now be a former owner. A shop
       -- registered by its manager has a legitimate non-owner business ID.
       AND (m.user_id<>m.shop_id OR m.role='owner' OR EXISTS (
@@ -65,7 +69,9 @@ async function inbox(db, {shop, self, peers}, user, search, at) {
   if (!['all', 'clients', 'team', 'needs_reply', 'mine'].includes(filter)) fail(400, 'invalid_chat_filter');
   const {limit, offset} = paging(search);
   const store = await loadShopChatStore(db, shop);
-  const clients = await clientInboxRows(db, store, user, filter, at, clientMessage);
+  // The legacy Mine query narrows its total too. Here the badge always
+  // includes every accessible job, so apply assignment only to the rows.
+  const clients = await clientInboxRows(db, store, user, filter === 'mine' ? 'all' : filter, at, clientMessage);
   const {rows} = await db.query(`
     SELECT thread_id, m.*, (
       SELECT count(*)::int FROM team_chat_deliveries d
@@ -92,6 +98,7 @@ async function inbox(db, {shop, self, peers}, user, search, at) {
   // behind a newer team conversation. Break equal timestamps deterministically.
   const entries = [];
   if (filter !== 'team') for (const row of clients.rows) {
+    if (filter === 'mine' && row.owner_worker_key !== chatWorkerKey(user)) continue;
     entries.push({needsReply: Boolean(row.unanswered_since), at: row.activity_at, key: row.id,
       project: () => ({type: 'client', ...clients.project(row)})});
   }
