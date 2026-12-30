@@ -5,6 +5,10 @@ Implementation: `src/scan-copy-settings.js`, `src/scan-copy.js`, migration `1797
 
 ## Platform switch and Admin controls
 
+Each route requires current membership for the selected role, even if an
+older app omits the role header. Service configuration also checks membership
+when client booking is disabled. Missing membership returns 403.
+
 Everything client-facing sits behind `settings.scanAndCopy`:
 
 ```json

@@ -28,7 +28,7 @@ import { approvedCatalogView } from './catalog-review-state.js';
 import { expressPricingOf } from './add-products-express.js';
 import { completeHandover } from './hub-handover.js';
 import { notifyAdmins } from './domain-events.js';
-import { copyCustodyOwnerIds, privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
+import { copyCustodyOwnerIds, hasRole, privilegedAdminMemberships, queueInvalidate, queueOrderInvalidate } from './notifications.js';
 import {
   distanceMetersBetween,
   distanceZoneForDistance,
@@ -1302,6 +1302,9 @@ export async function routeScanCopy({ req, url, store, user, readBody, now, id, 
   }
 
   if (!user) fail(401, 'unauthorized');
+  // Older clients may omit the role header. The inferred role still needs
+  // current membership, including for configuration while booking is off.
+  if (!hasRole(store, user.id, user.role)) fail(403, 'forbidden');
   const at = now();
   const cfg = scanCopySettings(store.settings);
 
