@@ -126,6 +126,11 @@ export const PURPOSE_POLICIES = Object.freeze({
     maxBytes: 15 * 1024 * 1024,
     contentTypes: ["image/jpeg", "image/png", "image/webp"],
   },
+  shop_photo: {
+    roles: ["supplier"],
+    maxBytes: 15 * 1024 * 1024,
+    contentTypes: ["image/jpeg", "image/png", "image/webp"],
+  },
   supplier_shop_image: {
     roles: ["supplier"],
     maxBytes: 15 * 1024 * 1024,
@@ -326,7 +331,7 @@ export async function parseMultipartStream(stream, contentType, options = {}) {
       }
       const { purpose } = fields;
       const policy = Object.hasOwn(PURPOSE_POLICIES, purpose) ? PURPOSE_POLICIES[purpose] : null;
-      if (purpose !== undefined) options.authorizePurpose?.(purpose);
+      if (purpose !== undefined) await options.authorizePurpose?.(purpose);
       const isArtworkDocx = purpose === "artwork" && path.extname(disposition.filename).toLowerCase() === ".docx";
       const limit = Math.min(maxFileSize, policy?.maxBytes ?? maxFileSize, isArtworkDocx ? DOCX_MAX_BYTES : maxFileSize);
       // The request length includes framing and optional trailing fields.
@@ -637,7 +642,7 @@ export function authorizeFileUpload(user, purpose) {
   if (!Object.hasOwn(PURPOSE_POLICIES, purpose)) {
     fail(400, "invalid_file_purpose", "Choose a supported file purpose, including rider_verification_document for rider evidence.", {
       allowedPurposes: Object.entries(PURPOSE_POLICIES)
-        .filter(([name, candidate]) => (name !== 'organization_logo' || organization)
+        .filter(([name, candidate]) => name !== 'shop_photo' && (name !== 'organization_logo' || organization)
           && candidate.roles.some(role => hasRole(user, role)))
         .map(([name]) => name),
     });
@@ -784,7 +789,7 @@ export function markFileDeleted(file, at) {
 
 export function publicFile(file, user = null, settings = null) {
   if (!file) return null;
-  if (file.purpose === 'organization_logo') return { fileId: file.fileId, purpose: file.purpose, state: file.state,
+  if (file.purpose === 'organization_logo' || file.purpose === 'shop_photo') return { fileId: file.fileId, purpose: file.purpose, state: file.state,
     detectedContentType: file.detectedContentType, size: file.size, createdAt: file.createdAt, readyAt: file.readyAt };
   if (file.purpose === CLIENT_SHOP_CHAT_PURPOSE) return { fileId: file.fileId, purpose: file.purpose,
     originalFilename: file.detectedContentType === 'application/pdf' ? 'document.pdf' : 'image.png',
@@ -896,6 +901,7 @@ export function resolveFileTarget(store, purpose, body, user = null) {
     );
   }
   if (purpose === 'product_setup') fail(400, 'product_setup_not_attachable', 'Send file IDs through the product setup request.');
+  if (purpose === 'shop_photo') fail(400, 'shop_photo_not_attachable', 'Save through the shop photos editor.');
   if (purpose==='shop_team_photo') fail(400,'shop_team_photo_not_attachable','Save this photo through the shop team member route.');
   if (!KINDS.has(purpose)) {
     fail(400, "invalid_file_purpose", "Choose one supported file purpose and try again.");
@@ -1462,6 +1468,8 @@ export function authorizeFileRead(user, store, file) {
     fail(404, "file_not_found", "That ready file no longer exists. Refresh the record and try again.");
   }
   if (!user) forbidden();
+  // These bytes require the current preview and album or review authorization.
+  if (file.purpose === 'shop_photo') forbidden();
   const riderReceipt = file.purpose === 'payout_receipt'
     ? (file.references || []).find(ref => ref.type === 'rider_payout' && ref.field === 'receipt') : null;
   if (riderReceipt || file.purpose === RIDER_PAYOUT_QR_PURPOSE) {

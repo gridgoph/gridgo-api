@@ -42,4 +42,5 @@ the switch and that account must be enabled. Disabling the switch leaves the
 roster intact. No role, entitlement or review-data flag is changed. Migration
 1798569000000 creates the empty table, with no changes to existing accounts.
 
-See [shop setup](SHOP_SETUP_API.md) for the owner checklist and reminders.
+See [shop setup and map photos](SHOP_SETUP_API.md) for the owner checklist,
+review queue, gated upload purpose and signed-in client gallery.
