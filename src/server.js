@@ -402,6 +402,7 @@ import {
   issueWindowExpiresAt,
   jobDetailLinesFor,
   checklistDigest,
+  cargoSummaryFor,
   pickupCountItemsFor,
   downpaymentPercentSetting,
   paymentSettled,
@@ -9210,10 +9211,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       return send(res, 200, { serverTime: now(), offers: await Promise.all(offers.map(async order => {
         const projected = await publicOrder(order, user, store);
-        const lines = (store.orderLineItems || []).filter(line => line.orderId === order.id)
-          .map(line => ({ lineItemId: line.id, description: line.itemNameSnapshot, quantity: line.quantity }));
-        if (!lines.length && order.quantity) lines.push({ lineItemId: order.id, description: order.title || null, quantity: order.quantity });
-        return { ...projected, cargoSummary: { lines, totalQuantity: lines.reduce((sum, line) => sum + line.quantity, 0) },
+        return { ...projected, cargoSummary: cargoSummaryFor(store, order),
           travelEstimate: { distanceMeters: projected.deliveryDistanceMeters ?? null, durationSeconds: null, source: 'order_snapshot' } };
       })) });
     }

@@ -121,6 +121,14 @@ export function checklistDigest(orderId, checks, counts) {
     .digest("hex");
 }
 
+function previewLineRecord(line) {
+  const spec = line?.structuredSpecSnapshot;
+  const isPreview = line?.pricingUnitSnapshot === "whole_job"
+    && typeof spec?.quoteRequestId === "string" && spec.quoteRequestId.startsWith("qreq_")
+    && Object.hasOwn(spec, "productSelection");
+  return isPreview ? { isPreview: true, selection: publicProductSelection(spec.productSelection) } : { isPreview: false, selection: null };
+}
+
 /** Counter pieces use committed quantities, never today's listing or rider input.
  * Pages/area/length describe one copy; only packages (and preview pack mode) multiply piece quantity.
  * Null means the old snapshot cannot establish a safe expected count.
@@ -130,13 +138,9 @@ export function pickupCountItemsFor(store, order) {
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || String(a.id).localeCompare(String(b.id)));
   const effective = expressProductionLines(order, lines);
   const items = effective.length ? effective.map((line) => {
-    const spec = line.structuredSpecSnapshot;
-    const isPreviewLine = line.pricingUnitSnapshot === "whole_job"
-      && typeof spec?.quoteRequestId === "string" && spec.quoteRequestId.startsWith("qreq_")
-      && Object.hasOwn(spec, "productSelection");
+    const { isPreview, selection } = previewLineRecord(line);
     let expectedQuantity;
-    if (isPreviewLine) {
-      const selection = publicProductSelection(spec.productSelection);
+    if (isPreview) {
       const quantity = selection?.quantity;
       const multiplier = selection?.mode === "pack" ? selection.packQty : 1;
       expectedQuantity = selection && Number.isSafeInteger(quantity) && Number.isSafeInteger(multiplier)
@@ -149,6 +153,38 @@ export function pickupCountItemsFor(store, order) {
     return { lineItemId: line.id, itemName: line.itemNameSnapshot || "", expectedQuantity };
   }) : [{ lineItemId: null, itemName: order.title || "", expectedQuantity: order.quantity }];
   return items.every((item) => Number.isSafeInteger(item.expectedQuantity) && item.expectedQuantity > 0) ? items : null;
+}
+
+/** Rider dispatch cargo summary using committed line descriptions and checkout quantities.
+ * Preview product lines use validated productSelection.quantity (pack count in pack mode, not expanded);
+ * malformed preview lines return quantity: null and totalQuantity: null instead of falling back to whole_job 1.
+ */
+export function cargoSummaryFor(store, order) {
+  const lines = (store?.orderLineItems || []).filter((line) => line.orderId === order.id)
+    .map((line) => {
+      const { isPreview, selection } = previewLineRecord(line);
+      if (isPreview) {
+        const packValid = selection?.mode !== "pack"
+          || (Number.isSafeInteger(selection.packQty) && selection.packQty >= 2
+            && Number.isSafeInteger(selection.quantity * selection.packQty));
+        const quantity = selection && packValid ? selection.quantity : null;
+        const name = line.itemNameSnapshot || selection?.name || "";
+        const description = selection?.mode === "pack" && packValid
+          ? `${name} (packs of ${selection.packQty})`.trim()
+          : name;
+        return { lineItemId: line.id, description, quantity };
+      }
+      return { lineItemId: line.id, description: line.itemNameSnapshot, quantity: line.quantity };
+    });
+  if (!lines.length && order.quantity) {
+    lines.push({ lineItemId: order.id, description: order.title || null, quantity: order.quantity });
+  }
+  const validTotals = lines.every((line) => Number.isSafeInteger(line.quantity) && line.quantity > 0);
+  const totalQuantity = validTotals ? lines.reduce((sum, line) => sum + line.quantity, 0) : null;
+  return {
+    lines,
+    totalQuantity: totalQuantity != null && Number.isSafeInteger(totalQuantity) ? totalQuantity : null,
+  };
 }
 
 /**

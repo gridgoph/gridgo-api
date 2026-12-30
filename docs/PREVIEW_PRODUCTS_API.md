@@ -372,7 +372,11 @@ order reads and `POST /orders/:id/pickup-checklist`, see
 `productSelection.quantity` (multiplied by `productSelection.packQty` in `pack`
 mode only; never by area, length or pages), failing closed with
 `pickupCountItems: null` (`409 pickup_count_unavailable`) if the stored
-selection count is invalid.
+selection count is invalid. Dispatch offer cargo (`GET /dispatch/offers`
+`cargoSummary`, see [Rider map home](RIDER_MAP_HOME_API.md)) uses the same
+validated `productSelection.quantity` (pack count in `pack` mode, not expanded,
+with `(packs of N)` in the description) and returns `null` quantities instead
+of falling back to `whole_job` `1` on malformed snapshots.
 
 ## Compatibility
 

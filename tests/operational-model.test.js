@@ -5,6 +5,7 @@ import {
   OperationalError,
   calculateOrderMoney,
   clientRiderLocationPing,
+  cargoSummaryFor,
   checklistDigest,
   confirmIssueWindow,
   createPaymentSchedule,
@@ -981,7 +982,37 @@ test("preview product counter counts use confirmed productSelection quantity and
   ]) {
     const badStore = { orderLineItems: [previewLine("bad", "Shirts", badSelection)] };
     assert.equal(publicOrderFor(order, { id: "rider", role: "rider" }, badStore).pickupCountItems, null, JSON.stringify(badSelection));
+    assert.deepEqual(cargoSummaryFor(badStore, order), {
+      lines: [{ lineItemId: "bad", description: "Shirts", quantity: null }],
+      totalQuantity: null,
+    }, JSON.stringify(badSelection));
   }
+
+  // Dispatch cargoSummary uses checkout quantities (pack count for pack mode with pack label, not expanded).
+  assert.deepEqual(cargoSummaryFor(store, order), {
+    lines: [
+      { lineItemId: "shirts", description: "Shirts", quantity: 25 },
+      { lineItemId: "packs", description: "Stickers (packs of 100)", quantity: 3 },
+      { lineItemId: "ask", description: "Custom", quantity: 5 },
+      { lineItemId: "area", description: "Tarpaulin", quantity: 4 },
+      { lineItemId: "length", description: "Banner", quantity: 3 },
+      { lineItemId: "table", description: "Flyers", quantity: 10 },
+      { lineItemId: "nonpack", description: "Cards", quantity: 25 },
+    ],
+    totalQuantity: 75,
+  });
+  assert.deepEqual(cargoSummaryFor(ordinaryStore, ordinaryOrder), {
+    lines: [
+      { lineItemId: "spoof_unit", description: "Flyers", quantity: 2 },
+      { lineItemId: "spoof_job", description: "Job", quantity: 1 },
+      { lineItemId: "ordinary_quote", description: "Quote", quantity: 7 },
+    ],
+    totalQuantity: 10,
+  });
+  assert.deepEqual(cargoSummaryFor({}, { id: "legacy", quantity: 5, title: "Banner" }), {
+    lines: [{ lineItemId: "legacy", description: "Banner", quantity: 5 }],
+    totalQuantity: 5,
+  });
 });
 
 test("handoff digest binds the recorded counts as well as checks and preserves legacy hashes", () => {

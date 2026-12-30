@@ -1241,4 +1241,34 @@ test('preview product counter pickup compares against confirmed productSelection
     checks, counts: [{lineItemId: badLineId, countedQuantity: 25}],
   }),409);
   assert.equal(unavailable.error, 'pickup_count_unavailable');
+
+  // 4) GET /dispatch/offers cargoSummary matches preview checkout quantities (25 shirts, 3 packs of 100, null on malformed) and ordinary lines.
+  await db.query("UPDATE orders SET state='rider_assigned', rider_id='rider' WHERE id='order'");
+  await db.query("UPDATE order_jobs SET rider_id='rider' WHERE order_id='order'");
+  const offers = check(await api('rider','GET','/dispatch/offers')).offers;
+  const offerById = id => offers.find(o => o.id === id);
+  const shirtOffer = offerById(orderId);
+  assert.deepEqual(shirtOffer.cargoSummary, {
+    lines: [{lineItemId, description: 'Shirts', quantity: 25}],
+    totalQuantity: 25,
+  });
+  assert.deepEqual(shirtOffer.pickupCountItems, [{lineItemId, itemName: 'Shirts', expectedQuantity: 25}]);
+  assert.equal(shirtOffer.productionItems[0].productSelection, undefined);
+  const packOffer = offerById(packOrderId);
+  assert.deepEqual(packOffer.cargoSummary, {
+    lines: [{lineItemId: packLineId, description: `${draft.name} (packs of 100)`, quantity: 3}],
+    totalQuantity: 3,
+  });
+  assert.deepEqual(packOffer.pickupCountItems, [{lineItemId: packLineId, itemName: draft.name, expectedQuantity: 300}]);
+  const badOffer = offerById(badOrderId);
+  assert.deepEqual(badOffer.cargoSummary, {
+    lines: [{lineItemId: badLineId, description: 'Shirts', quantity: null}],
+    totalQuantity: null,
+  });
+  assert.equal(badOffer.pickupCountItems, null);
+  const ordinaryOffer = offerById('order');
+  assert.deepEqual(ordinaryOffer.cargoSummary, {
+    lines: [{lineItemId: 'line', description: 'Standard flyer', quantity: 10}],
+    totalQuantity: 10,
+  });
 });
