@@ -362,6 +362,25 @@ echoed on order-level `size` when empty), and brief notes stay in
 `agreedTerms`, `structuredSpec.size` and `specialInstructions` alongside
 `productSelection` for Ask lines.
 
+The assigned rider gets `confirmedProduct` on each `order.productionItems[]`
+line instead of the selection. It is a JSON boolean, and no other role receives
+it:
+
+- `true`: the stored line is a `whole_job` preview product line with a valid
+  confirmed `productSelection`, including accepted Ask lines and orders placed
+  before this field existed.
+- `false`: every other line. That includes scan and copy, regular `whole_job`
+  listings, quotes without a product, and lines whose stored selection is
+  missing or malformed.
+- Absent: the server predates the field. Treat it as `false`.
+
+Rider apps use product quantity labels only when the value is exactly `true`,
+and keep their existing rows otherwise. Do not infer a product from
+`pricingUnit: "whole_job"`. The marker says what kind of line it is, not how
+many pieces to count: read those from `pickupCountItems`, which can still be
+`null` on a marked order. Offers a rider has not accepted carry no
+`productionItems`, so they carry no marker.
+
 Contact details in Ask free-text fields (`agreedTerms.use`,
 `agreedTerms.recommendedOptions`, `structuredSpec.size` and the order-level
 `size` echo) are masked for `supplier` (owner and shop staff) and `rider`

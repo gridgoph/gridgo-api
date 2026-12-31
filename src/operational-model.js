@@ -1434,6 +1434,10 @@ function productionItemsFor(store, order, user) {
         turnaroundMinutes: line.turnaroundMinutesSnapshot ?? (line.turnaroundHoursSnapshot == null ? null : line.turnaroundHoursSnapshot * 60),
         pricingUnit: line.pricingUnitSnapshot || null, packageQty: line.packageQtySnapshot ?? productSelection?.packQty ?? null,
         measurement,
+        // Riders never get the selection itself. Tell their app only whether this
+        // line has a valid confirmed one; pricingUnit alone cannot, because scan
+        // and copy, regular listings and older quotes also use whole_job.
+        ...(user?.role === "rider" ? { confirmedProduct: productSelection !== null } : {}),
         documentPages: structuredClone(line.documentPages ?? null),
         quantityMode: line.quantityMode ?? null,
         totalSheets: line.colourPricing?.totalSheets ?? (line.measurement?.pages ? line.measurement.pages * line.quantity : null),

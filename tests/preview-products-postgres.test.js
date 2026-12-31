@@ -864,6 +864,7 @@ test('fixed-price preview product order preserves confirmed productSelection aft
   }
   const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
   assert.equal(riderOrder.productionItems[0].productSelection,undefined);
+  assert.equal(riderOrder.productionItems[0].confirmedProduct,true);
 });
 
 test('Ask preview product after acceptance preserves productSelection and agreedTerms on reload across reader roles', integration, async t => {
@@ -951,6 +952,7 @@ test('Ask preview product after acceptance preserves productSelection and agreed
   }
   const riderOrder = check(await api('rider','GET','/orders/'+orderId)).order;
   assert.equal(riderOrder.productionItems[0].productSelection, undefined);
+  assert.equal(riderOrder.productionItems[0].confirmedProduct, true);
   assert.equal(riderOrder.productionItems[0].agreedTerms, undefined);
   assert.equal(riderOrder.productionItems[0].structuredSpec.size, '24x36 in [contact hidden]');
   assert.equal(riderOrder.size, '24x36 in [contact hidden]');
