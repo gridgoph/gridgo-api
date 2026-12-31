@@ -45,6 +45,14 @@ export function publicProductSelection(selection) {
   };
 }
 
+/** The validated selection of a confirmed preview product line; null for every other line. */
+export function lineProductSelection(line) {
+  const spec = line?.structuredSpecSnapshot;
+  if (line?.pricingUnitSnapshot !== 'whole_job'
+    || typeof spec?.quoteRequestId !== 'string' || !spec.quoteRequestId.startsWith('qreq_')) return null;
+  return publicProductSelection(spec.productSelection);
+}
+
 export function maskPreviewText(value, maskContacts) {
   if (!maskContacts || typeof value !== 'string' || !value) return value;
   if (!HAS_VULGAR_FRACTION.test(value)) {

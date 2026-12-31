@@ -1,7 +1,8 @@
 import { clientInvoice } from './invoice-projection.js';
 import { basketForOrder } from './baskets.js';
 import { riderCanWork, privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
-import { lineProductSelection, paymentSettled } from './operational-model.js';
+import { paymentSettled } from './operational-model.js';
+import { lineProductSelection } from './preview-product-selection.js';
 import { textDocumentPdf } from './text-document-pdf.js';
 import { assignmentTime } from './rider-tracking.js';
 

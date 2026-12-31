@@ -57,7 +57,7 @@ import { deliveryChatProjection } from "./delivery-chat.js";
 import { organizationFeeMoney, validateOrganizationFee } from "./organization-money.js";
 import { publicReschedule, rescheduleHold } from './order-reschedule-policy.js';
 import { supplierArtworkReleased, fileCheckProjection } from "./artwork-gates.js";
-import { publicProductSelection, maskPreviewText } from "./preview-product-selection.js";
+import { lineProductSelection, publicProductSelection, maskPreviewText } from "./preview-product-selection.js";
 import { hubPickupSettings, validateHubPickup } from "./hub-pickup.js";
 import { publicOrderCoverSpine } from "./hardbound-cover.js";
 import { defaultArtworkGuidance, publicArtworkGuidance } from "./artwork-guidance.js";
@@ -1298,14 +1298,6 @@ function emptySpec(value) {
 }
 
 const PRODUCT_MEASUREMENT_UNITS = { foot: "ft", metre: "m" };
-
-/** The validated selection of a confirmed preview product line; null for every other line. */
-export function lineProductSelection(line) {
-  const spec = line?.structuredSpecSnapshot;
-  if (line?.pricingUnitSnapshot !== "whole_job"
-    || typeof spec?.quoteRequestId !== "string" || !spec.quoteRequestId.startsWith("qreq_")) return null;
-  return publicProductSelection(spec.productSelection);
-}
 
 function lineAgreedTerms(spec, { maskContacts = false } = {}) {
   const terms = {};
