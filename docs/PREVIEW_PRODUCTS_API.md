@@ -186,8 +186,8 @@ from addon groups. Include at least one spec group.
 | pack | priceMinor per pack and packQty (2–10000) |
 | area | priceMinor per square foot, printerMaxWidthFeet (1–20), minWidthMilli and minHeightMilli in thousandths of a foot |
 | length | priceMinor, unit (metre or foot), minLengthMilli |
-| unit | priceMinor, unit (free text) |
-| job | priceMinor, quantity must be 1 |
+| unit | priceMinor, unit (free text). Counts 1 each toward big order limits, whatever the text says. Use pack for a fixed count such as a box of 100 |
+| job | priceMinor, quantity must be 1. Counts 1 toward big order limits |
 | ask | No base price, the shop reply includes the requested extras |
 
 New each, pack and table base prices for custom_apparel, flyers, business_cards,
@@ -268,6 +268,11 @@ are locked in a private whole-job line. Attach artwork with PATCH
 fields. Pausing, removal, withdrawal of preview access or a newer approval
 blocks placing a stale cart. A fixed cart inherits quote validity and never
 appears as a brief in the queue. Start a new cart for a changed selection.
+
+At or above the big order limit a priced product goes to GRIDGO with the same
+selection. See [A shop's own product](BIG_ORDERS_API.md#a-shops-own-product).
+An Ask product keeps the brief below at any quantity. Its `quoteRequest` carries
+`bigOrderDecision`, and every Ask order is [paid online](BIG_ORDERS_API.md#an-ask-product).
 
 For ask, POST /preview/products/:id/request
 with the selection plus the usual quote brief (use, placement, size,

@@ -53,6 +53,8 @@ account and keep review-data isolation. No switch is enabled by migration.
   include `date` and `bigOrderDecision`. Detail with `?include=request`
   includes `request.date` and `request.need`. Use the deal status and
   order ID for the four steps (send, quote, agree and pay, fulfillment).
+- A shop's own [configured product](PREVIEW_PRODUCTS_API.md) at its limit uses
+  [its own request format](#a-shops-own-product), without a category service.
 - Direct sends including older cart and Express checkouts sum multiple lines
   of the same product across the entire checkout — including when split across
   different shops or separate deliveries — before creating any group order,
@@ -102,6 +104,180 @@ account and keep review-data isolation. No switch is enabled by migration.
   and payout-released entries go to Done. Of the rest, pending review goes
   to Requests and the remainder to In progress. Use the
   existing detail, assignment, notes, status and offer routes below.
+
+### A shop's own product
+
+An enrolled client can send an approved [configured product](PREVIEW_PRODUCTS_API.md#client)
+at or above its limit to GRIDGO. Send `product` in place of `serviceId`, `specs`
+and `quantity` to `POST /me/order-flow/requests`, with an `Idempotency-Key`:
+
+```json
+{
+  "target": "admin",
+  "product": {"productId": "prod_…", "expectedVersion": 3, "quantity": 20, "optionIds": ["square"]},
+  "fileIds": ["file_…"],
+  "need": "Event stickers",
+  "date": "2027-01-20",
+  "specialInstructions": "Pack by hundreds"
+}
+```
+
+`product` takes the same selection as `POST /preview/products/:id/quote`:
+`expectedVersion` is the client item version, `quantity` counts packs for a
+pack product, and `cellId`, `widthMilli`, `heightMilli`, `lengthMilli` and
+`rush` apply as they do there. 20 packs of 50 count as 1,000 pieces. The limit
+is the one for the product's own type. `artworkLinks` is optional and follows
+the approved formats. At least one own, checked artwork file is required.
+
+The server reads the shop, name, version, options, pack size and price from
+the approved product. It never looks for a category service or another
+listing, so it works while that service is still `soon`. Any other field is
+refused, so nothing sent is silently ignored:
+
+| Error | Meaning |
+|---|---|
+| `400 invalid_request` | An extra body field, for example `serviceId`, `specs`, `sizeCounts`, `sourceCart` or `replaces` |
+| `400 invalid_product` | An extra `product` field such as a price or pack size, or an unknown, inactive or missing choice |
+| `404 not_found` | Not enrolled, `target` is not `admin`, or the product is paused, removed or not visible to this client |
+| `409 product_stale` | A newer version was approved. Load the product and choose again |
+| `409 product_price_required` | An Ask product. Use [its own brief](#an-ask-product) at any quantity |
+| `409 order_flow_target_changed` | Below the limit. Order it from its product page |
+| `404 file_not_found`, `409 artwork_file_check_failed`, `409 artwork_file_format_not_accepted` | The artwork is not this client's, not ready or not accepted |
+
+The same product version, choices, quantity, files, links, `need` and
+`specialInstructions` resume the first active request, even with a new key.
+This is the [category job rule](ORDER_FLOW_API.md#client). Letter case and
+spacing of `need` make no difference, and neither does another `date`: the
+first date stays. Anything else, including instructions added or left out, is
+a different request. The earlier one stays open until it is cancelled.
+
+`deal.productSelection` repeats the confirmed choice for the client and staff,
+in the shape of `productionItems[].productSelection`. With `?include=request` the
+client also gets `request.product` (`productId`, `version`, `supplierId`,
+`supplierServiceId`). In the queue, `bigOrder.supplier` is the chosen shop and
+`bigOrder.request` has `productSelection`, `supplierId` and `quantity` in
+pieces. `request.serviceId` and `job.service.serviceId` are display IDs here,
+never a service to order from.
+
+Staff use the existing assign and offer routes. `supplierId` must be the
+chosen shop (`409 shop_ineligible` otherwise). Without `unitMinor` the offer is
+the approved price. With it, `unitMinor` replaces the shop's rate per piece,
+pack, square foot, metre or foot, and the chosen extras and the rush fee are
+added as approved. The client must accept the offer and then check out, by QR
+only. The chosen shop does not receive the request and gets the order under
+the usual rules.
+
+The product is checked again when staff mark files checked or send an offer,
+and when the client accepts or checks out. A paused, removed or newly approved
+version returns `409 product_stale`. Both sides can still read, message and
+close the request. Checkout places the order through the same private listing
+as the product's cart, so options, packs and rush appear on the order, receipt
+and job as [documented](PREVIEW_PRODUCTS_API.md#order-reads-get-ordersid-and-order-lists).
+No migration is needed. The product facts are in the request's `data`.
+
+Not covered: a product cart is not linked or emptied, and several products or
+several size mixes need one request each.
+
+### An Ask product
+
+A shop's [Ask product](PREVIEW_PRODUCTS_API.md#client) keeps its own brief at
+any quantity. It never uses the Admin request above. Operations already prices
+and publishes each brief, and that is the decision a big order needs.
+
+- `POST /preview/products/:id/request` saves `bigOrderDecision` with the brief,
+  from the limits on that day. The client and Operations read it on
+  `quoteRequest`. A sent decision, price or limit is ignored.
+- The client accepts the published option and checks out as usual. The order
+  takes the saved decision, even if a limit has changed since. The payments
+  are the same as for any Ask order.
+- Every Ask order is paid online, at any quantity. Its cart's `clientQuote.pay`
+  has the breakdown, `methods: ["qr"]` and `cashReason: "quote_qr_only"`. Show
+  only those methods. Older apps that still offer cash are refused at checkout:
+  delivery returns `409 cash_disabled` and pickup returns
+  `409 payment_method_not_allowed`. The cart stays and can be paid by QR. An
+  order already placed keeps the payment it was placed with.
+- The saved decision counts only for the client's own accepted, unexpired
+  option, alone in its cart, with the shop, service, price, product version
+  and quantity that Operations published. Otherwise the current limits apply
+  and return `409 big_order_request_required`. A quote that is not accepted,
+  has expired or names an older product keeps its own error.
+- The order is not added to the big order queue. Operations handles it in
+  Quotes and in the usual payment and file checks.
+- A brief sent before decisions were saved has none. Operations' next publish
+  saves it. One already accepted at a limit still returns
+  `409 big_order_request_required`: cancel it and send a new brief. Below the
+  limit it checks out as before. Placed orders never change.
+
+**Published before decisions were saved, and not accepted yet.** If the quantity
+is at or above the current limit, Operations must publish it again before the
+client accepts. Otherwise checkout refuses it.
+
+1. Open the quote in Quotes. Check that `status` is `published`,
+   `quoteRequest.bigOrderDecision` is missing and `quantity` is at the limit.
+2. Publish again with the same reply:
+   `POST /ops/quote-requests/:id/publish` with the current `expectedVersion` and
+   the same `replyIds`. The person publishing must be in the design preview.
+   Without that, nothing is saved.
+3. Check that the answer has `bigOrderDecision`. Then the client reloads and
+   accepts the new option.
+
+Publishing again does not edit the shop's reply. It makes a new option at the
+shop's saved price, stops the old one and starts a new validity period. Preview
+quotes send no notification, so tell the client. The client total and ready date are worked out again, so compare
+them with the earlier option first. If the product has changed, publishing
+returns `409 product_stale`: cancel the quote and ask for a new brief.
+
+Never do this to an accepted quote. While it is accepted, publishing returns
+`409 quote_request_closed` and its agreed terms stay as they are. Once it has
+expired, publish it again and the client accepts the new option, or the client
+sends a new brief. Renewing its validity brings back the same accepted terms,
+so checkout still refuses it. Placed and paid orders never change. Never add a
+decision to a saved row by hand. This read-only check lists the quotes to look
+at:
+
+```sql
+SELECT id, subcategory_code, quantity, valid_until
+FROM quote_requests
+WHERE status = 'published' AND valid_until > now()
+  AND data ? 'product' AND NOT data ? 'bigOrderDecision';
+```
+
+### What counts as a piece
+
+Only `pack` pricing multiplies: 20 packs with `packQty` 50 are 1,000 pieces.
+Every other mode counts the ordered quantity. A `unit` product with the free
+text "box of 100" counts 1 for each box, because the server never reads a
+number from a label, and a `job` product always counts 1. Such a product can
+pass a limit its pieces would reach. Shops should use `pack` for anything sold
+in a fixed count, and reviewers should send back a `unit` or `job` product
+whose name or unit states one.
+
+### Rollback
+
+No migration or switch is involved, and stored rows need no change. Placed
+orders are safe with older code. Open requests are not all usable there:
+
+- Code from before product requests reads an open one as a request for the
+  service `product_<id>`. Offer, accept and checkout then return
+  `409 service_unavailable`. Reading, messages and cancelling still work.
+- Code from before saved Ask decisions refuses checkout of an accepted Ask
+  quote at a limit with `409 big_order_request_required`. The quote and its
+  cart stay.
+- Code from before the online-only rule offers delivery cash again on an Ask
+  quote below the limit. An order placed that way keeps its cash terms when
+  this version returns. Orders placed here are ordinary online orders.
+
+Finish or close open product requests first, or keep this version serving them.
+Never edit or delete the rows. Going forward again makes them usable, within
+their own validity. Read-only check for open product requests:
+
+```sql
+SELECT id, status, data->>'expiresAt' AS expires_at
+FROM order_flow_requests
+WHERE data ? 'product' AND status IN ('waiting', 'discussing', 'agreed')
+  AND (data->>'expiresAt')::timestamptz > now()
+  AND data #>> '{bigOrder,status}' IS DISTINCT FROM 'closed';
+```
 
 ## Release switch
 

@@ -111,7 +111,8 @@ import {
 } from "./client-order-notifications.js";
 import { queueOrderInvalidate } from "./notifications.js";
 import { grantQuoteListings, isQuoteListing, isProductCart } from "./quote-listings.js";
-import { assertProductAvailable, assertQuoteCheckout, markQuoteOrdered } from "./quote-requests.js";
+import { askProductCart, payBreakdown, refuseDeliveryCash } from "./preview-pay.js";
+import { agreedAskDecision, assertProductAvailable, assertQuoteCheckout, markQuoteOrdered } from "./quote-requests.js";
 import { notifyAdmins } from "./domain-events.js";
 import {
   assertHeldPriceUsable, heldBatchPrice, heldPricingSnapshot, ownSampleBatch, publicSampleOffer,
@@ -981,6 +982,11 @@ export function clientCartQuote(store, cart, lines, at) {
           unitPriceMinor: line.expressPrint?.rateMinor ?? null, amountMinor: subtotals[index] })) });
     }
   }
+  if (askProductCart(cart, lines) && totalMinor != null) {
+    const printingMinor = addMinor(subtotals, 'quote.printing');
+    projected.pay = payBreakdown({ printingMinor, gridgoFeeMinor: clientItemSubtotalMinor - printingMinor,
+      totalMinor, deliveryFeeMinor, dueMinor: downpaymentMinor, methods: totalMinor ? ['qr'] : [], cashReason: 'quote_qr_only' });
+  }
   return cart.orderType === "express" ? expressClientProjection(projected) : projected;
 }
 
@@ -1489,7 +1495,8 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   }
 
   const limitEntries = [...grouped.values()].flat();
-  const limitDecision = agreement?.bigOrderDecision ?? decision ?? directOrderDecision(policy, limitEntries, at);
+  const limitDecision = agreement?.bigOrderDecision ?? decision ?? agreedAskDecision(store, limitEntries, cart)
+    ?? directOrderDecision(policy, limitEntries, at);
   if (limitDecision) {
     if (cash && limitDecision.isBigOrder) fail(409, "payment_method_not_allowed", "Big orders are paid online.");
     order.bigOrderDecision = structuredClone(limitDecision);
@@ -1970,6 +1977,10 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
 }
 
 export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null, approvalByEditCount = false, policy = null, decision = null, bigOrder = null } = {}) {
+  if (body.payment?.method === 'cash' && askProductCart(cart, store.cartLines.filter(line => line.cartId === cart.id))) {
+    if (cart.fulfillmentMode === 'delivery') refuseDeliveryCash();
+    fail(409, 'payment_method_not_allowed', 'An agreed quote is paid online.');
+  }
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.

@@ -374,6 +374,16 @@ export function catalogue(store, client, at, category, serviceId, one = false) {
   return result.sort((a, b) => a.sort - b.sort);
 }
 
+/** A checked artwork file of this client, in a format the product accepts. */
+export function ownedArtwork(store, client, fileId, formats) {
+  const file = store.files.find(row => row.fileId === fileId && row.ownerId === client.id && row.purpose === 'artwork');
+  if (!file) fail('file_not_found', 404);
+  if (file.state !== 'ready' || file.deletedAt || file.deleteRequestedAt || file.savedFileDeletionRequestedAt || file.artworkCheck?.status !== 'passed') fail('artwork_file_check_failed');
+  const formatCode = artworkCodeForContentType(file.detectedContentType);
+  if (!formats.some(format => format.code === formatCode)) fail('artwork_file_format_not_accepted');
+  return { file, formatCode };
+}
+
 export function prepareJob(store, client, input, at, one = false, policy = null, includePreviewFacts = one) {
   const { serviceId, quantity, specs, fileIds, artworkLinks = [] } = input;
   if (typeof serviceId !== 'string' || !serviceId || !positive(quantity) || quantity > 2147483647 || !specs || typeof specs !== 'object' || Array.isArray(specs)
@@ -387,11 +397,7 @@ export function prepareJob(store, client, input, at, one = false, policy = null,
   assertArtworkAttachmentLimit([...fileIds, ...links]);
   let pages = 0;
   const files = fileIds.map(fileId => {
-    const f = store.files.find(row => row.fileId === fileId && row.ownerId === client.id && row.purpose === 'artwork');
-    if (!f) fail('file_not_found', 404);
-    if (f.state !== 'ready' || f.deletedAt || f.deleteRequestedAt || f.savedFileDeletionRequestedAt || f.artworkCheck?.status !== 'passed') fail('artwork_file_check_failed');
-    const formatCode = artworkCodeForContentType(f.detectedContentType);
-    if (!print.formats.some(format => format.code === formatCode)) fail('artwork_file_format_not_accepted');
+    const { file: f, formatCode } = ownedArtwork(store, client, fileId, print.formats);
     const { originalFilename, detectedContentType, size, state } = f;
     const pageCount = print.perPage ? documentPagesFor(store, { pricingUnit: 'per_page' }, { artworkFileId: fileId }, null, { required: true }).printed : f.detected?.pageCount;
     if (print.perPage) pages += pageCount;
@@ -540,7 +546,8 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
   const row = ctx.listings.find(r => r.item.supplierId === supplierId && (!selection.itemId || selection.itemId === r.item.id)
     && (!r.custom || r.options.has(ctx.job.specs.box)));
   if (!row || supplierId === client.id) fail('shop_ineligible');
-  const { item, profile } = row;
+  const { profile } = row;
+  let { item } = row;
   const origin = selection.origin ? expressPoint(selection.origin) : gridgoOfficePoint();
   const express = print.express && !selection.dated;
   const deliveryOnly = selection.deferFulfillment && express && profile.homePrinter && !homePrinterStatus(store, profile, at).allowHomePickup;
@@ -548,7 +555,14 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
     : selection.deferFulfillment || (addressId === null && express) ? { fulfillmentMode: 'pickup', dropoff: null }
     : quoteRequestFulfillment(store, client, addressId === null ? { fulfillmentMode: 'pickup' }
       : addressId ? { addressId } : { dropoff: { ...origin, label: 'Map location' } });
-  const { cart, lines, shop } = draft(store, ctx, row, { ...destination, origin }, id, selection.dated, { allowPendingOutput, allowUnseenStage2Failure });
+  // A shop's own product is priced through the same private listing as its cart.
+  const own = ctx.product?.draft(store, destination, unitMinor, id);
+  if (own) {
+    store = own.store;
+    item = own.agreed.item;
+  }
+  const { cart, lines, shop } = own ? { cart: own.agreed.cart, lines: [own.agreed.line] }
+    : draft(store, ctx, row, { ...destination, origin }, id, selection.dated, { allowPendingOutput, allowUnseenStage2Failure });
   if (ctx.job.specialInstructions) lines[0].specialInstructions = ctx.job.specialInstructions;
   if (selection.deferFulfillment) {
     // Check delivery-only printers against Express using the map location.
@@ -565,8 +579,8 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
     }
   }
   const listed = print.express ? lines[0].expressPrint.rateMinor : selectedCatalogPrice(store, item, lines[0].optionIds).effectiveUnitPriceMinor;
-  const privateRates = {};
-  if (unitMinor != null) {
+  const privateRates = own ? { catalogItems: store.catalogItems, catalogItemFileFormats: store.catalogItemFileFormats } : {};
+  if (unitMinor != null && !own) {
     if (!positive(unitMinor)) fail('invalid_shop_price', 400);
     if (print.express) {
       for (const { expressPrint: print, quantity } of lines) {
@@ -599,7 +613,7 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
   }
   if (readyAt) cart.deadline = readyAt;
   const timing = { now: at, deadline: readyAt ?? null, datedAgreement: selection.dated && !!readyAt, datedRequest: ctx.datedRequest };
-  const pricingStore = Object.keys(privateRates).length ? { ...store, ...privateRates } : store;
+  const pricingStore = Object.keys(privateRates).length && !own ? { ...store, ...privateRates } : store;
   const { projection, projectAt } = projectListingGroup(pricingStore, lines, timing);
   if (ctx.datedRequest && projection.scheduling?.reason === 'before_shortest_time') {
     const { shop, createdAt, acceptBy } = ctx.datedRequest;
@@ -658,7 +672,9 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
     held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
-  return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };
+  return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, destination, shopPoint: profile.shop,
+    // The private listing is new on every pricing. Bind the product and version.
+    ...(own ? { agreed: own.agreed, itemVersion: ctx.product.version, itemId: ctx.product.id } : { itemVersion: item.version, itemId: item.id }) };
 }
 
 // A regular category request has one option and one line. Search whole
