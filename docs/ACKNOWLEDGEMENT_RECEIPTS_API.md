@@ -149,6 +149,15 @@ current trial enrolment. Every other line keeps its recorded unit price,
 including ordinary quotes, `whole_job` listings and scan-and-copy, and issued
 receipts are never rewritten. Show “Not recorded”, never invent a unit price.
 
+A confirmed preview product line sold by the pack names the pack size in
+`description`, for example `Stickers (pack of 50)` with `quantity: 4` for 200
+pieces. `quantity` stays the pack count and every amount is unchanged, so apps
+print the line as before. The size comes only from the frozen product selection
+on the stored order line, when its pack count equals the receipt quantity.
+Older, incomplete or disagreeing snapshots keep the plain name and never block
+issuance. This applies to receipts first issued after this change. A receipt
+already issued, signed or not, keeps its stored wording, number and signature.
+
 Existing unit prices are indicative (measured products, quantity pricing and
 progressive fees can make unit price × quantity differ from the line subtotal).
 Render the stored **line subtotal**; never recalculate it from the unit price.
