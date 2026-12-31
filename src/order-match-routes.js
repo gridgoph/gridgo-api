@@ -61,7 +61,8 @@ import { publicShopRating } from "./shop-rating.js";
 import { validateArtworkLinks, hasShortArtworkLinks, resolveArtworkLinks, checkArtworkLinkForUser, EXPRESS_LINK_FORMATS } from "./artwork-links.js";
 import { gridgoOfficePoint } from "./gridgo-office.js";
 import { heldPayment } from './held-payments.js';
-import { applyBigOrderAtCheckout, snapshotExpressPriceMode } from "./big-orders.js";
+import { bigOrderPreview } from "./big-order-preview.js";
+import { applyBigOrderAtCheckout, directOrderDecision, snapshotExpressPriceMode } from "./big-orders.js";
 import { publicBigOrderFor } from "./big-orders-settings.js";
 import { measurementKindFor } from "./pricing.js";
 import { acceptArtworkWarnings, artworkGuidanceSnapshot, evaluateLineArtwork } from "./artwork-guidance.js";
@@ -1191,6 +1192,18 @@ function pricedCartVersion(cart, quote, plan) {
   return ((cart.version || 1) % 2 ** 21) * 2 ** 32 + createHash("sha256").update(JSON.stringify(amounts)).digest().readUInt32BE(0);
 }
 
+/** Match either the raw edit version or the priced version returned by publicCart. */
+export function matchesCartVersion(store, cart, version, at) {
+  if (!Number.isSafeInteger(version) || version < 1) return false;
+  if (version === (cart.version || 1)) return true;
+  const lines = (store.cartLines || []).filter((line) => line.cartId === cart.id)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
+  const quote = withSettledCatalogView(store, () => clientCartQuote(store, cart, lines, at));
+  if (!quote) return false;
+  const plan = cartVoucherPlan(store, cart, lines, at);
+  return version === pricedCartVersion(cart, quote, plan);
+}
+
 /** What the client says it was shown, or null when an older app does not say. */
 function expectedAmount(body, field) {
   const value = body[field] ?? null;
@@ -1337,6 +1350,7 @@ function matchedOrderInternal(store, order) {
     organizationOfficer: structuredClone(order.organizationOfficer || null),
     fileCheck: { status: order.fileCheck.status, requestedAt: order.fileCheck.requestedAt, waitingSeconds: fileCheckProjection(order).waitingSeconds },
     ...(payment ? { heldPayment: payment } : {}),
+    ...(order.bigOrderDecision ? { bigOrderDecision: structuredClone(order.bigOrderDecision) } : {}),
     ...(order.bigOrder ? { bigOrder: publicBigOrderFor(order, { id: order.clientId, role: "client" }) } : {}),
     createdAt: order.createdAt,
   };
@@ -1347,7 +1361,7 @@ function invoiceNumber(orderId, at) {
   return `GG-${stamp}-${orderId.replace(/^ord_/, "").toUpperCase()}`;
 }
 
-function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null, agreement = null } = {}) {
+function checkout(store, user, cart, body, createId, at, req, { groupLines = null, basketId = null, groupLabel = null, delivery = null, pickupFeeMinor = null, voucher = null, voucherAllocation = null, memberPerk = null, offeredProjection = null, zeroCashBoundary = false, askPrice = false, knock = null, agreement = null, policy = null, decision = null, bigOrder = null } = {}) {
   assertRequestFulfillment(cart, body);
   const cartLines = (groupLines || store.cartLines || [])
     .filter((line) => line.cartId === cart.id)
@@ -1430,7 +1444,6 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
   };
   store.orders ||= [];
   if (askPrice) order.expressOrder.askPrice = true;
-  store.orders.push(order);
 
   const grouped = new Map();
   for (const line of cartLines) {
@@ -1439,7 +1452,7 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     if (!listing || listing.supplierId !== line.supplierId) {
       fail(409, "catalog_item_stale", "A cart listing changed or is no longer public. Refresh the cart before checkout.", { lineId: line.id });
     }
-    if (isQuoteListing(item)) assertQuoteCheckout(store, item, { user, cart, line, at });
+    const productSelection = isQuoteListing(item) ? assertQuoteCheckout(store, item, { user, cart, at }) : null;
     const paper = assertPrinterCap(store, item, { line, optionIds: line.optionIds, measurement: line.measurement, structuredSpec: line.structuredSpec });
     if (paper) (order.catalogPaper ||= []).push(...paper);
     if (line.expressPrint?.dated && line.expressPrint.paperPreview === true) {
@@ -1472,8 +1485,16 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     if (line.mockupFileId) fileFor(store, user, line.mockupFileId, "mockup", "mockupFileId");
     assertSampleFirstCheckout(store, user, item, line, at);
     if (!grouped.has(line.supplierId)) grouped.set(line.supplierId, []);
-    grouped.get(line.supplierId).push({ line, item, listing });
+    grouped.get(line.supplierId).push({ line, item, listing, productSelection });
   }
+
+  const limitEntries = [...grouped.values()].flat();
+  const limitDecision = agreement?.bigOrderDecision ?? decision ?? directOrderDecision(policy, limitEntries, at);
+  if (limitDecision) {
+    if (cash && limitDecision.isBigOrder) fail(409, "payment_method_not_allowed", "Big orders are paid online.");
+    order.bigOrderDecision = structuredClone(limitDecision);
+  }
+  store.orders.push(order);
 
   const jobs = [];
   const snapshots = [];
@@ -1808,10 +1829,12 @@ function checkout(store, user, cart, body, createId, at, req, { groupLines = nul
     updateCart(cart, at);
   }
   linkSampleFirstOrder(store, user, order, cartLines, { at, createId });
-  const limitEntries = [...grouped.values()].flat();
   if (agreement?.bigOrder) {
-    Object.assign(order, { bigOrder: { ...structuredClone(agreement.bigOrder), requestId: agreement.id } });
-  } else applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
+    Object.assign(order, { bigOrder: { ...structuredClone(agreement.bigOrder), requestId: agreement.id,
+      ...(agreement.bigOrderDecision ? { date: agreement.date } : {}) } });
+  } else if (bigOrder) {
+    order.bigOrder = structuredClone(bigOrder);
+  } else if (!order.bigOrderDecision) applyBigOrderAtCheckout(store, order, limitEntries, { user, at, createId });
   snapshotExpressPriceMode(store, order, limitEntries);
   store.auditLog ||= [];
   store.auditLog.push({
@@ -1946,7 +1969,7 @@ function linkSampleFirstOrder(store, user, order, cartLines, { at, createId }) {
   notifyAdmins(store, "sample_batch_ordered", "Batch ordered from an approved sample", order, `sample_batch_ordered:${draft.id}`, { createId, at });
 }
 
-export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null, approvalByEditCount = false } = {}) {
+export function checkoutBasket(store, user, cart, body, createId, at, req, { knock = null, agreement = null, approvalByEditCount = false, policy = null, decision = null, bigOrder = null } = {}) {
   if (cart.orderType === 'express') {
     const lines=store.cartLines.filter(l=>l.cartId===cart.id);
     // New drafts lock this rule on their lines; released drafts remain valid.
@@ -2027,7 +2050,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     addMinor(orders.map(order => cash ? order.totalMinor : order.payments.initial.amountMinor), "checkout.dueNow"));
   const zeroCashBoundary = !cash && Boolean(voucher?.data?.coversOrderTotal && quote.downpaymentMinor === 0);
   if (groups.length < 2) {
-    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock, agreement });
+    const result = checkout(store, user, cart, body, createId, at, req, { voucher, voucherAllocation: plan?.groups[0], memberPerk, offeredProjection: honouredOffers[0], zeroCashBoundary, knock, agreement, policy, decision, bigOrder });
     if (cash) { const order = store.orders.find(o => o.id === result.order.id); requireCashCheckout(store.settings, user, order.supplierSubtotalMinor + order.serviceFeeMinor); }
     if (memberPerk) reserveMemberPerk(store, memberPerk, memberPerk.useId, [store.orders.find(o => o.id === result.order.id)], { id: createId, at });
     if (voucher) reserveVoucher(store, voucher, cart, { id: createId, at, orderIds: [result.order.id], amountMinor: plan.voucherDiscountMinor });
@@ -2055,6 +2078,32 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     return result;
   }
   if (lines.some(line => !lineDeadline(cart, line))) fail(400, "basket_deadline_required", "Set a deadline for every product before checkout.");
+  let cartDecision = agreement?.bigOrderDecision ?? decision ?? null;
+  if (policy && !cartDecision) {
+    // Decide per-product limits once across the whole checkout for trial
+    // accounts before creating any group order, so splitting across shops or
+    // deliveries cannot bypass a product threshold or leave partial orders
+    // behind. Non-trial checkouts skip this preflight and retain per-group
+    // order evaluation and validation sequence.
+    const allLimitEntries = lines.map((rawLine) => {
+      const line = { ...rawLine };
+      const item = (store.catalogItems || []).find((row) => row.id === line.catalogItemId);
+      const listing = item && publicCatalogItem(store, item, { selectedOptionIds: line.optionIds || [], express: Boolean(line.expressPrint) });
+      if (!listing || listing.supplierId !== line.supplierId) {
+        fail(409, "catalog_item_stale", "A cart listing changed or is no longer public. Refresh the cart before checkout.", { lineId: line.id });
+      }
+      const productSelection = isQuoteListing(item) ? assertQuoteCheckout(store, item, { user, cart, at }) : null;
+      syncDocumentPages(store, item, line, {}, { required: !!line.expressPrint || !item.pricedByColour });
+      if (item.pricedByColour && !line.expressPrint) {
+        const colour = colourQuoteFor(store, item, line);
+        if (colour?.status !== "priced") fail(409, colour?.status === "needs_price_check" ? "colour_price_check_required" : "colour_analysis_required", "Finish the artwork colour and price check before checkout.", { lineId: line.id, colourPricing: publicColourQuote(colour, "client") });
+        line.measurement = { pages: colour.pages.length };
+      }
+      return { line, item, listing, productSelection };
+    });
+    cartDecision = directOrderDecision(policy, allLimitEntries, at);
+  }
+  if (cash && cartDecision?.isBigOrder) fail(409, "payment_method_not_allowed", "Big orders are paid online.");
   const basketId = createId("bsk");
   const hubPickup = cart.requestFulfillment?.fulfillmentMode === "pickup" ? publicHubPickup(store.settings) : null;
   const pickupShares = splitBasketFee(hubPickup?.feeMinor ?? 0, groups.length);
@@ -2066,7 +2115,7 @@ export function checkoutBasket(store, user, cart, body, createId, at, req, { kno
     results[index] = checkout(store, user, cart, body, createId, at, req, {
       groupLines: group.lines, basketId, groupLabel: shopLabel(suppliers.indexOf(group.supplierId)), delivery: group,
       pickupFeeMinor: hubPickup ? pickupShares[index] : null, voucher, voucherAllocation: plan?.groups[index], memberPerk,
-      offeredProjection: honouredOffers[index], zeroCashBoundary,
+      offeredProjection: honouredOffers[index], zeroCashBoundary, policy, decision: cartDecision,
     });
   }
   const orders = results.map((result) => store.orders.find((order) => order.id === result.order.id));
@@ -2400,7 +2449,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     return {status:files.some(f=>f.status==='pending')?202:200,body:{files},mutated};
   }
   if (pathname === '/express/ask-price' && req.method === 'POST') {
-    return createAskPriceOrder(store, user, record(await readBody(req)), id, now(), req);
+    return createAskPriceOrder(store, user, record(await readBody(req)), id, now(), req, { policy: await bigOrderPreview(database, user) });
   }
   if (pathname === '/express/shops/locations' && req.method === 'GET') {
     const productType = url.searchParams.get('productType') ?? 'documents';
@@ -2956,7 +3005,7 @@ async function routeOrderMatchApproved({ req, url, store, user, readBody, id, no
     if((store.cartLines||[]).some(line=>line.cartId===cart.id&&line.expressPrint?.groupMemberId))fail(409,'group_checkout_required');
     if (cart.orderType === 'express' && paperTrial(store) !== store.cartLines.some(line => line.cartId === cart.id && line.expressPrint?.paperPreview))
       fail(409,'express_preview_required');
-    const result = checkoutBasket(store, user, cart, record(await readBody(req)), id, now(), req);
+    const result = checkoutBasket(store, user, cart, record(await readBody(req)), id, now(), req, { policy: await bigOrderPreview(database, user) });
     result.invoice = clientInvoice(result.invoice, { hideSupplierAmounts: Boolean(cart.orderType === "express" || result.basket || result.invoice.organizationDiscountRateBps > 0 || groupLevelFee(result.invoice.serviceFeeSchedule)) });
     return { status: 201, body: cart.orderType === "express" ? expressClientProjection(result) : result, mutated: true };
   }
@@ -3388,7 +3437,7 @@ const EXPRESS_UNQUOTED_SHOP_ERRORS=['paper_unavailable','express_listing_unavail
 /** Shared quote builder for both open Express shops and closed-for-hours shops
  * (`allowClosedKnock: true`), so a closed shop's price cannot differ from its
  * open price for the same files and settings. */
-function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPreviews,shopRows,allowClosedKnock=false,capacityBlocked=null,profilesById=null,cashBarred=null,previewStates=null,paperRefusals=null}) {
+function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPreviews,shopRows,decision,allowClosedKnock=false,capacityBlocked=null,profilesById=null,cashBarred=null,previewStates=null,paperRefusals=null}) {
  const preview=cloneApprovedCatalogView(store,{carts:[],cartLines:[],foundingTesters:[]});let sequence=0;
  const recordRefusal=error=>{
   if(!EXPRESS_UNQUOTED_SHOP_ERRORS.includes(error.code))throw error;
@@ -3413,7 +3462,7 @@ function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPrevi
   return {...shop,selectable:shop.selectable&&deliveryMinimumMet,deliveryMinimumMet,
    ...(!deliveryMinimumMet?{unavailabilityReason:'express_delivery_minimum_not_met'}:{}),readyAt:result.shop.readyAt,quote:result.quote,paymentTiming:result.paymentTiming,
    price:expressCardPrice(result.quote,preview.cartLines),
-   paymentMethods:expressPaymentMethods(store,user,{home:shop.printerType==='home',verified:shop.verified,fulfillmentMode:body.fulfillmentMode,printAndFeeMinor:result.quote.clientItemSubtotalMinor,cashBarred}),
+   paymentMethods:expressPaymentMethods(store,user,{home:shop.printerType==='home',verified:shop.verified,fulfillmentMode:body.fulfillmentMode,printAndFeeMinor:result.quote.clientItemSubtotalMinor,cashBarred,bigOrder:decision?.isBigOrder===true}),
    deliveryFareMinor:deliveryFeeForDistance(distanceMetersBetween(privatePoint,location),store.settings)};
  } catch(error) {
   recordRefusal(error);
@@ -3423,7 +3472,7 @@ function quoteExpressShop(store,user,body,at,{shop,location,minimum,pendingPrevi
 
 /** Preview the same draft builder with isolated draft arrays. No carts, missions,
  * vouchers, notifications or IDs are persisted by the printer-list read. */
-export function quotedExpressPrinters(store,user,body,at,{forMap=false,knocks=null}={}) {
+export function quotedExpressPrinters(store,user,body,at,{forMap=false,knocks=null,decision=null}={}) {
  if(!Array.isArray(body.files)||!body.files.length||body.files.length>20)fail(400,'invalid_express_files');
  for (const file of body.files) record(file, 'file');
  if(Object.hasOwn(body,'includeUnavailable')&&typeof body.includeUnavailable!=='boolean')fail(400,'invalid_express_filter');
@@ -3460,7 +3509,7 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false,knocks=nu
     // Closed pins and Knock cards need the exact file check even on servers
     // where displaying the closed price is disabled.
     if (!shop.selectable) {
-      const card = quoteExpressShop(view,user,body,at,{shop,location,minimum,pendingPreviews,shopRows:()=>[{...shop}],
+      const card = quoteExpressShop(view,user,body,at,{shop,location,minimum,pendingPreviews,decision,shopRows:()=>[{...shop}],
         allowClosedKnock:true,profilesById,cashBarred,previewStates,paperRefusals:hidden});
       if (!card) continue;
       closedQuotes.set(shop.supplierId,card);
@@ -3472,12 +3521,12 @@ export function quotedExpressPrinters(store,user,body,at,{forMap=false,knocks=nu
     continue;
    }
    const shopRows=()=>[{...shop}];
-   const card=quoteExpressShop(view,user,body,at,{shop,location,minimum,pendingPreviews,shopRows,capacityBlocked,profilesById,cashBarred,previewStates,paperRefusals:trial?hidden:null});
+   const card=quoteExpressShop(view,user,body,at,{shop,location,minimum,pendingPreviews,decision,shopRows,capacityBlocked,profilesById,cashBarred,previewStates,paperRefusals:trial?hidden:null});
    if(card)quoted.push(card);
   }
   const options={...body,location};
   const read=expressPrinterChoices(view,user,options,at,quoted);
-  const priceClosedShop=candidate=>trial ? closedQuotes.get(candidate.supplierId) : quoteExpressShop(view,user,body,at,{shop:candidate,location,minimum,pendingPreviews,shopRows:()=>[{...candidate}],allowClosedKnock:true,profilesById,cashBarred,previewStates});
+  const priceClosedShop=candidate=>trial ? closedQuotes.get(candidate.supplierId) : quoteExpressShop(view,user,body,at,{shop:candidate,location,minimum,pendingPreviews,decision,shopRows:()=>[{...candidate}],allowClosedKnock:true,profilesById,cashBarred,previewStates});
   const map = includeUnavailable ? appendUnavailableExpressShops(view,user,options,at,read,rows,quoted,{priceClosedShop,knocks,capacityBlocked}) : read;
   const excludeSupplierIds = forMap ? new Set(map.shops.filter(shop => shop.quote?.status === 'priced' || shop.pricePending === true).map(shop => shop.supplierId)) : null;
   if (trial) {
@@ -3552,8 +3601,8 @@ function pendingPreviewOffer(store,user,body,at,pendingPreviews,shopRows,{allowC
 
 /** Use the standard Express draft and checkout checks with transient product facts.
  * An unpaid request has no listed price or catalogue reference to persist. */
-export function createAskPriceOrder(store, user, body, id, at, req) {
-  if (paperTrial(store,body)) paperUnavailable();
+export function createAskPriceOrder(store, user, body, id, at, req, { policy = null, decision = null, bigOrder = null } = {}) {
+  if (paperTrial(store, body)) paperUnavailable();
   const key = req.headers?.['idempotency-key'];
   if (key != null && (typeof key !== 'string' || !key.trim() || key.length > 200)) fail(400, 'invalid_idempotency_key');
   const keyHash = key ? createHash('sha256').update(key).digest('hex') : null;
@@ -3596,7 +3645,7 @@ export function createAskPriceOrder(store, user, body, id, at, req) {
     }
     const { cart, lines } = createExpressDraft(store, user, body, id, at, null, null, { askPriceShop: { ...shop, catalogItemIds } });
     store.cartLines.push(...lines);
-    placed = checkout(store, user, cart, body, id, at, req, { askPrice: true }).order;
+    placed = checkout(store, user, cart, body, id, at, req, { askPrice: true, policy, decision, bigOrder }).order;
   } finally {
     Object.assign(store, original);
   }

@@ -6,6 +6,103 @@ and Shirts/Jackets catalog rows). See
 [held payments and fixed-price Express](HELD_PAYMENTS_API.md) for the separate
 release switches and payment workflow.
 
+## Design preview (R11)
+
+[Design preview](DESIGN_PREVIEW_API.md) accounts use the following contract
+on the same URLs, even with `bigOrders`, `oneOrderFlow` and `newOrderFlow`
+off. Only Admin intake opens in that case. A build number or a request
+header cannot opt in or out. All other accounts retain the release contract
+below. Preview queue entries require a preview Operations or Super Admin
+account and keep review-data isolation. No switch is enabled by migration.
+
+- `GET /me/big-order-limits` returns `{limits}`. Each row has `serviceId`,
+  `name`, `subcategoryCode`, `express`, `version` and `bigOrderLimit`
+  (`quantity`, `unit`). The seven starting limits are the table below
+  **except Business cards start at 500 pcs**. Preview uses its own policy.
+  Editing a legacy service or reseeding the catalogue cannot change it.
+- `POST /me/big-order-limits/check` accepts the identifiers and items below.
+  Quantity is pieces or total printed units. Alternatively send `quantity`
+  as copies with positive integer `pages` per copy for documents or plans.
+  Returns `{isBigOrder, products, triggers}`. Each product is
+  `{serviceId, serviceName, subcategoryCode, express, orderedQuantity,
+  limitQuantity, limitUnit, version}`. Products with no limit are omitted.
+  Triggers are the inclusive subset. This check is advisory.
+- At or above a limit, keep the job intact when offering to lower quantity.
+  Send the [category job](ORDER_FLOW_API.md#client) with `target:"admin"`,
+  `need` (job summary), `date` (today or later, YYYY-MM-DD Manila),
+  and an Idempotency-Key to `POST /me/order-flow/requests`. Use the
+  approved `specs`, owned `fileIds`, `serviceId` and `quantity` (pieces
+  or copies). `GET /me/order-flow/services?categoryCode=…` supplies the
+  supported options. Page counts come from the files. A repeat of the
+  [same job](ORDER_FLOW_API.md#client) resumes the active request, even with a
+  fresh key, another date or a changed/omitted `sourceCart`. Its date,
+  options and original `sourceCart` stay unchanged. Another table choice, print
+  detail, note, size, link or file is another job with its own request. So is
+  another `need`, unless cart lines on both sends prove the same job.
+  When handing off a split draft cart, pass `sourceCart: { cartId, lineIds, cartVersion }`
+  only for matching lines of the same product, exact file set, table choice,
+  options/specs, deadline and fulfillment whose quantities sum to `quantity`.
+  The lines may be at different shops, so 500 of one product at each of two
+  shops count as 1,000. Lines that differ from each other or from the request
+  are refused with `409 source_cart_lines_incompatible`, and so are lines
+  whose listing has no Add products table choice to compare. Send those
+  without `sourceCart`; the cart stays as it is. They still count towards the
+  checkout limit. A single linked line may differ in quantity. See the [reasons](ORDER_FLOW_API.md#client).
+  The response is `201 {deal}`. List, resume, reply and checkout use
+  [the existing deal routes](ORDER_FLOW_API.md). List entries and deals
+  include `date` and `bigOrderDecision`. Detail with `?include=request`
+  includes `request.date` and `request.need`. Use the deal status and
+  order ID for the four steps (send, quote, agree and pay, fulfillment).
+- Direct sends including older cart and Express checkouts sum multiple lines
+  of the same product across the entire checkout — including when split across
+  different shops or separate deliveries — before creating any group order,
+  matching `POST /me/big-order-limits/check` (unrelated products are counted
+  independently). Hitting any product threshold refuses checkout with
+  `409 big_order_request_required`, `target:"admin"` and `triggers` before
+  writing any group order, leaving the draft cart intact. When the checkout
+  stays below all limits, the same cart-wide `bigOrderDecision` is snapshotted
+  onto every order in the basket. [Group Express](GROUP_EXPRESS_API.md#design-preview-page-limit)
+  instead returns `target:"group"` to keep member files private.
+  A large deal offers only `qr` and refuses cash with
+  `409 payment_method_not_allowed`. Express printer cards for a big order omit
+  `cash`, Express counter cash stays unavailable on the resulting order, and
+  rerouting or file-replacement moves preserve the order's Admin queue entry
+  (`bigOrder`) alongside `bigOrderDecision`. Regular (non-preview) checkouts retain per-order
+  evaluation below with either value of `bigOrders.enabled`. No change to
+  installments, payout stages, held-payment switches, automatic remedies or
+  existing orders.
+  An order without a saved big decision keeps the release rule: each move is
+  checked against the live limits again and never copies an old queue entry.
+- A knock counts the draft's selected pages times copies, including older
+  document drafts with no product type. Shop acceptance inherits that check.
+  For configured [pack products](PREVIEW_PRODUCTS_API.md), checkout counts
+  packs times pieces per pack from the accepted quote. The listing keeps
+  its whole-job price.
+- A sent job freezes `bigOrderDecision` as the check result plus `checkedAt`.
+  The accepted order inherits it, including a negative result. Read this
+  field on the owning client and enrolled Operations order detail for Pay
+  and Refund. Ordinary orders, jobs and baskets remain accessible under
+  the usual role checks. Staff without current preview access receive
+  neither preview decisions nor preview queue records on those reads.
+  The owning client retains the saved decision even after switch-off.
+  An absent decision means legacy terms. Never re-evaluate a stored decision
+  against current limits.
+- `GET /ops/big-order-limits` adds `canEdit`. Only the single active preview
+  Super Admin whose GRIDGO user ID is explicitly configured server-side in
+  `GRIDGO_CEO_USER_ID` can change a preview quantity. Unset means nobody.
+  Use `PATCH /ops/big-order-limits/:serviceId/preview` so a revoked session
+  cannot accidentally update the live policy.
+  Send `{expectedVersion, reason, bigOrderLimit:{quantity,unit}}` with the
+  same unit and an integer from 1 to 1000000. Stale writes return
+  `409 big_order_limit_stale`. Successful writes return `{limit}` and audit
+  the previous and current limit, version, actor and reason. Migration
+  `1798570600000` creates an empty override table, with no data changes.
+- Use `GET /ops/big-orders?tab=requests|in_progress|done` for the other
+  tabs. `tabs` gives counts. Closed, declined, expired, completed, cancelled
+  and payout-released entries go to Done. Of the rest, pending review goes
+  to Requests and the remainder to In progress. Use the
+  existing detail, assignment, notes, status and offer routes below.
+
 ## Release switch
 
 Stored on `platform_settings.settings.bigOrders` as `{ "enabled": false }` (defaults off;
@@ -65,14 +162,17 @@ Other services (including ID photos and `soon` services such as Jackets) start w
 
 ## Big-order flagging rule
 
-When `bigOrders.enabled` is `true`, checkout evaluates all lines in the order against the
-active `add_products_services` limits:
+When `bigOrders.enabled` is `true`, non-preview checkout evaluates all lines in each
+order against the active `add_products_services` limits:
 
 - Express / `per_page` lines count total printed pages/sheets (`colourPricing.totalSheets`,
   or `documentPages.printed * copies`, or `measurement.pages * copies`).
 - `per_package` listings multiply ordered packs by `packageQty`.
 - Other listings use `line.quantity`.
 - Multiple lines of the same service in one order are summed before comparison.
+  Cart-wide summing across shops or separate deliveries applies only to Design preview
+  trial checkouts above; regular customers retain per-order evaluation with either value
+  of `bigOrders.enabled`.
 - A product triggers when its ordered quantity is at or above the limit
   (`orderedQuantity >= bigOrderLimit.quantity`).
 

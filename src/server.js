@@ -29,7 +29,7 @@ import { riderCommissionFreeEnabled } from './rider-commission-policy.js';
 import { homePrinterResponse, homePrinterStatus, homeSettings, homeProfile, snapshotHomePrinter } from './home-printers.js';
 import { routeHomePrinters } from './home-printer-routes.js';
 import { routeExpressGroups } from './express-group-routes.js';
-import { sweepGroups, validateGroupSettings } from './express-groups.js';
+import { validateGroupSettings } from './express-groups.js';
 import { templatePhotoKey } from './product-template-media.js';
 import {routeShopMoney,syncShopMoney,sweepShopMoney,shopMoneySettings,shopMoneyWorkDue,shopMoneyChanged} from './shop-money.js';
 import {validateShopMoneySettings} from './shop-money-settings.js';
@@ -54,7 +54,8 @@ import { bigOrdersSettings } from './big-orders-settings.js';
 import { scanCopySettings, scanCopyPendingCorrection } from './scan-copy-settings.js';
 import { checkDatedPayment, datedPaymentDue } from './dated-payment-window.js';
 import { routeOrderFlow, isOrderFlowOfferPreview, prepareFlowLinks, orderFlowExpiryDue, expireOrderFlowRequests } from './order-flow.js';
-import { routeBigOrders } from './big-orders.js';
+import { routeBigOrders, directOrderDecision } from './big-orders.js';
+import { bigOrderPreview, previewOrderAccess, previewStaff } from './big-order-preview.js';
 import {
   routeScanCopy,
   onScanCopyPaymentConfirmed,
@@ -494,7 +495,7 @@ import {
   saveStore,
 } from "./postgres-store.js";
 import { sweepCallLifecycle, purgeCallHistory, callSweepProbe } from './call-sweeps.js';
-import { sweepExpressGroups } from './express-group-sweeps.js';
+import { sweepExpressGroups, sweepGroupsWithLimits } from './express-group-sweeps.js';
 import { PLAY_OPTIN_COPY, runPlayOptinReminders } from './play-optin.js';
 import { isTesterProgramRoute, routeTesterProgram as routePlayTesterProgram } from './tester-program.js';
 
@@ -900,7 +901,7 @@ async function saveDomain(view, { notificationsOnly = false, finalSave = false, 
     SELECT 1 FROM user_role_memberships m WHERE m.user_id=u.id AND m.role='supplier'
   ) AS supplier FROM users u ORDER BY u.position`)).rows : null;
   deriveDomainEvents(store, originalDomainStore(store), { createId: id, at: now(), catalogueAudience });
-  sweepGroups(store,{id,at:now()});
+  await sweepGroupsWithLimits(database,store,{id,at:now()});
   notifyShopStaff(store, originalDomainStore(store), { id });
   labelReviewNotifications(store, originalDomainStore(store));
   const ordersById=firstById(store.orders);
@@ -1582,6 +1583,19 @@ function shopBootstrap(req, store, user, pathname) {
   return { user: { id: user.id, name: user.name, role: 'supplier' }, shop: {...shopSummary(store, member),...(worker?{role:worker.role,worker}: {})},
     memberships: [{ role: 'supplier' }], approvalCases: [] };
 }
+// The retired product catalogue sells packs of 100 flyers and boxes of
+// 100 cards. A draft takes the policy in force when its owner submits it.
+async function checkLegacySend(database, user, order, at) {
+  const policy = await bigOrderPreview(database, user);
+  if (!policy) return;
+  const serviceId = { prod_sticker: 'ap_stickers', prod_flyer: 'ap_flyers',
+    prod_card: 'ap_business_cards', prod_apparel: 'ap_shirts' }[order.productId];
+  const packageQty = ['prod_flyer', 'prod_card'].includes(order.productId) ? 100 : 1;
+  order.bigOrderDecision = directOrderDecision(policy, [{
+    serviceId, item: { pricingUnit: 'per_package', packageQty }, line: { quantity: order.quantity },
+  }], at);
+}
+
 function shopRequestActor(req, store, user, role) {
   if (!wantsShop(req, store, user, role)) return null;
   const member = selectedShop(store, user, req.headers['x-gridgo-shop-id']);
@@ -2618,8 +2632,10 @@ function attachedReadyOrderFile(store, order, fileId, purpose, ownerId) {
   return referenced ? file : null;
 }
 
-async function publicOrder(order, user, orderStore, unreadCounts = null, signingConcurrency = 1) {
-  const record = publicOrderFor(order, user, orderStore);
+async function publicOrder(order, user, orderStore, unreadCounts = null, signingConcurrency = 1, previewAccess = null) {
+  const record = publicOrderFor(order, user, orderStore, {
+    previewStaff: previewAccess ?? await previewOrderAccess(database, user, [order]),
+  });
   const fileStore = orderFileReadStore(orderStore);
   if (record.pickupChat) record.pickupChat.unread = unreadCounts
     ? unreadCounts.get(order.id) ?? 0 : await pickupChatUnread(database, order, actorUserId(user));
@@ -2648,7 +2664,8 @@ async function publicOrderList(orders, user, orderStore) {
   const unreadCounts = await pickupChatUnreadCounts(database, orders, user, orderStore);
   // Four orders, each with at most four file signers: at most sixteen active
   // presigns in this response, irrespective of its historical order count.
-  return mapConcurrent(orders, 4, order => publicOrder(order, user, orderStore, unreadCounts, 4));
+  const previewAccess = await previewOrderAccess(database, user, orders);
+  return mapConcurrent(orders, 4, order => publicOrder(order, user, orderStore, unreadCounts, 4, previewAccess));
 }
 
 function taxonomyCodeSet(taxonomy, kind) {
@@ -3437,7 +3454,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         const at = now();
         const trial = req.headers['x-gridgo-paper-preview'];
         if (trial && (trial !== '1' || !(await designPreview(database,auth.user,'client')))) return send(res,404,{error:'not_found'});
-        const result = await createKnock(database, { client, paperPreview: trial === '1', body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
+        const result = await createKnock(database, { client, policy: await bigOrderPreview(database, client), paperPreview: trial === '1', body: await readBody(req), at, id, settings: req.gridgoKnockSettings,
           loadStore: (cartId, supplierId) => timeRequestPhase("load", () => loadKnockStore(database, client.id, { cartId, supplierId, at })),
           onNotifications: deliverDirectNotifications });
         return send(res, 201, result);
@@ -4633,7 +4650,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       return send(res, statementResponse.status, statementResponse.body);
     }
-    const basketResponse = await routeBaskets({ req, url, store, user, readBody, id, now });
+    const basketResponse = await routeBaskets({ req, url, store, user, readBody, id, now, database });
     if (basketResponse) {
       if (basketResponse.mutated) await save(store);
       await signArtworkAttachments(basketResponse.body, {
@@ -4681,7 +4698,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       return send(res, 200, heldPaymentList(store, url.searchParams));
     }
-    const flowResponse = await routeOrderFlow({ req, url, store, user, readBody, now, id, audit,
+    const flowResponse = await routeOrderFlow({ req, url, store, user, readBody, now, id, audit, database,
       presign: key => objectStorage.presignGet(key) });
     if (flowResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
@@ -4689,7 +4706,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (flowResponse.order) await recordArtworkConsent(database, flowResponse.client, flowResponse.order, await readBody(req));
       return send(res, flowResponse.status, flowResponse.body);
     }
-    const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit });
+    const bigOrdersResponse = await routeBigOrders({ req, url, store, user, readBody, now, id, audit, database });
     if (bigOrdersResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (bigOrdersResponse.mutated) await save(store);
@@ -8353,6 +8370,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         updatedAt: ts,
         timeline: [{ at: ts, state: body.submit ? "submitted" : "draft", by: actorUserId(user), note: body.submit ? "Submitted" : "Draft saved" }],
       };
+      if (body.submit) await checkLegacySend(database, user, order, ts);
       store.orders.unshift(order);
       await save(store);
       return send(res, 201, { order: await publicOrder(order, user, store) });
@@ -9062,6 +9080,9 @@ async function handleAuditedRequest(req, res, expectContinue) {
       }
       notifyMissingJobDetails(store, order);
       const previousState = order.state;
+      if (previousState === 'draft' && next === 'submitted' && order.clientId === user.id) {
+        await checkLegacySend(database, user, order, now());
+      }
       const previousFileCheck = JSON.stringify(order.fileCheck);
       order.state = next;
       order.updatedAt = now();
@@ -10296,7 +10317,8 @@ function dispatchDomainMutation(req, res, pathname) {
           && (body?.artworkLinks?.length || pathname.endsWith('/checkout'))) {
           const store = await loadReadOnlyStore(database);
           const auth = await authenticateRequest(req, store, { recordSignIn: false });
-          if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user);
+          if (auth.user && !accountHoldDenial(auth.user)) await prepareFlowLinks(req, pathname, body, store, auth.user, undefined,
+            await bigOrderPreview(database, auth.user));
         }
       }
       if (req.method === 'POST' && /^\/supplier\/(?:one-)?order-flow\/requests\/[^/]+\/(?:reply|offer-preview)$/.test(pathname)) {
@@ -10472,6 +10494,7 @@ async function runLifecycleWork() {
         await enqueueMutation(async () => {
           const store = await load();
           const ctx = { at: now(), id, audit };
+          if (store.settings.designPreview?.enabled) ctx.audience = await previewStaff(database);
           let changed = expireOrderFlowRequests(store, ctx);
           for (const order of store.orders) {
             if (checkDatedPayment(store, order, ctx)) changed = true;

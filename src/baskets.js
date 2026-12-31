@@ -1,3 +1,4 @@
+import { previewOrderAccess } from './big-order-preview.js';
 import { staffPageBody } from './staff-list-pages.js';
 import { assertPaymentProofUnused } from './payment-proof-use.js';
 import { markReviewPayment } from './review-data.js';
@@ -30,7 +31,7 @@ export function basketForOrder(store, orderId) {
 const staff = (user) => ['ops_admin', 'super_admin'].some((role) => identityHasMembership(user, role));
 const fail = (status, code, message) => { throw new MatchError(status, code, message); };
 
-export function publicBasket(store, basket, user) {
+export function publicBasket(store, basket, user, previewStaff = false) {
   const privileged = staff(user);
   const orderReader = privileged && user.role === 'super_admin' ? user : { ...user, role: privileged ? 'ops_admin' : 'client' };
   const orders = basket.orderIds.map((id) => store.orders.find((order) => order.id === id));
@@ -52,25 +53,26 @@ export function publicBasket(store, basket, user) {
       ...(privileged ? { itemSubtotalMinor: order.supplierSubtotalMinor, serviceFeeMinor: order.serviceFeeMinor } : {}),
       deliveryFeeMinor: order.deliveryFeeMinor, totalMinor: order.totalMinor,
       ...(order.pickupFeeMinor != null ? { pickupFeeMinor: order.pickupFeeMinor } : {}),
-      order: publicOrderFor(order, orderReader, store),
+      order: publicOrderFor(order, orderReader, store, { previewStaff }),
     })),
   };
 }
 
 /** The sole payment mutation boundary for multi-shop orders. The caller saves once. */
-export async function routeBaskets({ req, url, store, user, readBody, id, now }) {
+export async function routeBaskets({ req, url, store, user, readBody, id, now, database }) {
   const match = /^\/baskets(?:\/([^/]+)(?:\/(invoice|payment\/(submit|confirm|reject)))?)?$/.exec(url.pathname);
   if (!match) return null;
   if (!user) fail(401, 'unauthorized', 'Sign in to view this basket.');
   const privileged = staff(user);
   if (!privileged && !identityHasMembership(user, 'client')) fail(403, 'forbidden', 'Client or Operations access is required.');
+  const previewStaff = privileged && await previewOrderAccess(database, user, store.orders);
   if (req.method === 'GET' && !match[1]) {
     return { status: 200, body: staffPageBody(store, url, { baskets: (store.baskets || []).filter((basket) => privileged || basket.clientId === user.id)
-      .map((basket) => publicBasket(store, basket, user)) }) };
+      .map((basket) => publicBasket(store, basket, user, previewStaff)) }) };
   }
   const basket = (store.baskets || []).find((row) => row.id === match[1]);
   if (!basket || (!privileged && basket.clientId !== user.id)) fail(404, 'basket_not_found', 'That basket is unavailable.');
-  if (req.method === 'GET' && !match[2]) return { status: 200, body: { basket: publicBasket(store, basket, user) } };
+  if (req.method === 'GET' && !match[2]) return { status: 200, body: { basket: publicBasket(store, basket, user, previewStaff) } };
   if (req.method === 'GET' && match[2] === 'invoice') {
     return { status: 200, body: { invoice: clientInvoice(store.orderInvoices.find((row) => row.orderId === basket.receiptOrderId).snapshot, { hideSupplierAmounts: !privileged, exposeWorking: privileged }) } };
   }
@@ -134,5 +136,5 @@ export async function routeBaskets({ req, url, store, user, readBody, id, now })
   store.auditLog.push({ id: id('aud'), at, actorId: user.id, actorRole: user.role,
     action: `basket.payment_${action}`, entityType: 'basket', entityId: basket.id,
     detail: { orderIds: basket.orderIds, amountMinor: basket.totalMinor, ...(payment.simulated ? { simulated: true } : {}) }, reason: body.reason || null });
-  return { status: 200, body: { basket: publicBasket(store, basket, user) }, mutated: true };
+  return { status: 200, body: { basket: publicBasket(store, basket, user, previewStaff) }, mutated: true };
 }

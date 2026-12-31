@@ -86,7 +86,7 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
       artworkCheck: { status: "passed", checkedAt: AT },
       createdAt: AT,
     },
-    ...[1500, 799, 900].map((quantity) => ({
+    ...[1500, 799, 900, 999, 1000].map((quantity) => ({
       fileId: `proof_${quantity}`,
       ownerId: "client",
       purpose: "payment_proof",
@@ -299,4 +299,22 @@ test("Big orders over HTTP + PostgreSQL: switch off, settings, limit edit, check
       "settings.big_orders_update",
     ],
   );
+
+  // The legacy switch is on and its threshold is now 2000. A client on an
+  // older build still gets the trial decision at send without a preview header.
+  const current = await api("admin", "GET", "/settings");
+  const preview = await api("admin", "PATCH", "/settings", { expectedVersion: current.body.version,
+    reason: "Exercise preview isolation", designPreview: { enabled: true } });
+  assert.equal(preview.status, 200);
+  await db.query("INSERT INTO design_preview_accounts(user_id, enabled) VALUES ('client',true)");
+  const below = await checkoutFlyers(api, { quantity: 999 });
+  assert.equal(below.status, 201, JSON.stringify(below.body));
+  assert.equal(below.body.order.bigOrderDecision.isBigOrder, false);
+  assert.equal(below.body.order.bigOrderDecision.products[0].limitQuantity, 1000);
+  const blocked = await checkoutFlyers(api, { quantity: 1000 });
+  assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
+  assert.equal(blocked.body.error, "big_order_request_required");
+  assert.equal(blocked.body.triggers[0].orderedQuantity, 1000);
+  assert.equal((await api("client", "GET", "/orders/" + bigOrderId)).body.order.bigOrderDecision, undefined);
+  assert.deepEqual(await readOrderMoney(), moneyBefore);
 });

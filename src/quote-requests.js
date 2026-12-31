@@ -361,6 +361,7 @@ export function assertQuoteCheckout(store, item, { user, cart, at }) {
   if (request.status !== 'accepted' || request.cartId !== cart.id || option?.catalogItemId !== item.id) {
     fail(409, 'quote_not_accepted', 'Accept this quote option before checkout.', { quoteRequestId: request.id });
   }
+  return request.product?.selection;
 }
 
 export function markQuoteOrdered(store, item, order, { user, at, createId }) {

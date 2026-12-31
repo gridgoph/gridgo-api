@@ -99,6 +99,23 @@ characters). Each participant gets one private feedback record, returned only
 in their own `me.review`; these do not add duplicate shop-ranking reviews for
 one paid order. The existing host review remains the public shop-rating source.
 
+## Design preview page limit
+
+For an enrolled host, close, prepare and checkout check the current document
+limit against all active members’ selected pages times copies. At the limit
+they return `409 big_order_request_required` with `target:"group"`, aggregate
+`triggers` and `canReopen`. Keep editing the open group. A host cannot send
+other members’ artwork to Admin.
+
+When `canReopen` is true, the host can `POST /express/groups/:id/reopen`
+to return an oversized, unordered group to `open` before `payBy`. The old
+draft and quote are discarded and voucher reservations released. Member
+files stay private. Each person can change their own files and the host can
+remove members. The invite stays closed. Close and prepare again before
+paying. An oversized group at automatic closing gets the same editing
+window. Neither path extends the original payment deadline. An unpaid
+group still expires at that deadline.
+
 ## Money and privacy
 
 All amounts are integer PHP centavos, using BigInt for allocation products.

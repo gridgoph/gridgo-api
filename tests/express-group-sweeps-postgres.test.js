@@ -280,3 +280,24 @@ test('positive scoped decisions persist exactly the legacy group, inbox and audi
     assert.deepEqual(await outcome(true),await outcome(false),at);
   }
 });
+
+test('the group deadline leaves oversized preview files editable only until the payment deadline', { skip }, async t => {
+  const database = await setup(t);
+  await database.transaction(async () => {
+    const store = await loadStore(database);
+    store.settings.designPreview = { enabled: true };
+    store.expressGroups[0].amounts = [{ userId: 'client', pageCount: 1000, fileCount: 1 }];
+    await saveStore(database, store);
+    await database.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true)");
+  });
+  const sweep = at => sweepExpressGroups({ database, id, now: () => at,
+    load: () => loadStore(database), save: store => saveStore(database, store) });
+  await sweep(later(900000));
+  const [g] = (await loadStore(database)).expressGroups;
+  assert.equal(g.state, 'open');
+  assert.equal(g.payBy, later(1500000));
+  assert.equal(g.closesAt, g.payBy);
+  assert.equal(await expressGroupSweepNeeded(database, later(900001)), false);
+  await sweep(g.payBy);
+  assert.equal((await loadStore(database)).expressGroups[0].state, 'cancelled');
+});

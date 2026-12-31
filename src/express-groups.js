@@ -64,11 +64,11 @@ export function lookupGroupInvite(store,token,at) {
   if(typeof token!=='string'||!/^[-\w]{43}$/.test(token))fail(404,'group_not_found');
   const g=(store.expressGroups||[]).find(g=>g.tokenHash===hash(token));
   if(!g)fail(404,'group_not_found');
-  if(g.state!=='open'||Date.parse(at)>=Date.parse(g.closesAt)||groupMembers(store,g).length>=15)fail(409,'group_closed');
+  if(g.state!=='open'||g.payBy||Date.parse(at)>=Date.parse(g.closesAt)||groupMembers(store,g).length>=15)fail(409,'group_closed');
   return g;
 }
 export function joinGroup(store,g,user,ctx) {
-  if(g.state!=='open'||Date.parse(ctx.at)>=Date.parse(g.closesAt))fail(409,'group_closed');
+  if(g.state!=='open'||g.payBy||Date.parse(ctx.at)>=Date.parse(g.closesAt))fail(409,'group_closed');
   if(groupMembers(store,g).some(m=>m.userId===user.id))return;
   if(groupMembers(store,g).length>=15)fail(409,'group_full');
   assertNoOpenGroup(store,user.id,g.id);
@@ -88,11 +88,41 @@ export function removeGroupMember(store,g,user,userId,ctx) {
   member.active=false;member.files=[];g.updatedAt=ctx.at;g.version++;
   audit(store,g,'member_removed',ctx,user.id);
 }
+function paymentDeadline(store, at) {
+  validateGroupSettings(store.settings);
+  return new Date(Date.parse(at) + groupPaymentMinutes(store.settings) * 60000).toISOString();
+}
+
+// An oversized group can edit until the original payment deadline. Invitations
+// stay closed. The prepared cart and confirmation cannot follow a file edit.
+export function allowGroupCorrections(store, g, ctx) {
+  if (g.orderId || !isOpenGroup(g) || (g.payBy && Date.parse(ctx.at) >= Date.parse(g.payBy))) fail(409, 'group_locked');
+  if (g.cartId) {
+    const cart = store.carts.find(c => c.id === g.cartId && c.clientId === g.hostId && c.state === 'draft');
+    if (!cart) fail(409, 'group_locked');
+    releaseVoucherReservations(store, ctx, r => r.cartId === cart.id);
+    store.cartLines = store.cartLines.filter(line => line.cartId !== cart.id);
+    cart.state = 'discarded';
+    cart.version = (cart.version || 1) + 1;
+    cart.updatedAt = ctx.at;
+    g.cartId = null;
+    g.quoteStatus = 'pending';
+  }
+  g.payBy ??= paymentDeadline(store, ctx.at);
+  Object.assign(g, { state: 'open', closesAt: g.payBy, checkoutOpenedAt: null,
+    closingNotifiedAt: ctx.at, updatedAt: ctx.at, version: g.version + 1 });
+  audit(store, g, 'files_reopened', ctx, ctx.actorId);
+  groupNotice(store, g, 'files_reopened', {
+    host: 'Reduce the group page count, then close and review the group again before the payment deadline.',
+    member: 'Group files are open for changes. You can reduce your own pages or copies.',
+  }, ctx);
+}
+
 export function openGroupCheckout(store,g,ctx) {
   if(g.state==='checkout_open')return;
   if(g.state!=='open')fail(409,'group_locked');
-  validateGroupSettings(store.settings);
-  g.state='checkout_open';g.checkoutOpenedAt=ctx.at;g.payBy=new Date(Date.parse(ctx.at)+groupPaymentMinutes(store.settings)*60000).toISOString();g.updatedAt=ctx.at;g.version++;
+  if (g.payBy && Date.parse(ctx.at) >= Date.parse(g.payBy)) fail(409, 'group_locked');
+  g.state='checkout_open';g.checkoutOpenedAt=ctx.at;g.payBy??=paymentDeadline(store,ctx.at);g.updatedAt=ctx.at;g.version++;
   audit(store,g,'checkout_opened',ctx);
   groupNotice(store,g,'checkout_due',{host:'Time to check out. Pay for the group before the payment deadline.',member:'Files are locked. The host can now check out.'},ctx);
 }
@@ -156,7 +186,12 @@ export function flushGroupPushes(store,ctx) {
 export function sweepGroups(store,ctx) {
   let changed=false;
   for(const g of store.expressGroups||[]) {
-    if(g.state==='open'&&Date.parse(ctx.at)>=Date.parse(g.closesAt)) {openGroupCheckout(store,g,ctx);changed=true;}
+    if(g.state==='open'&&Date.parse(ctx.at)>=Date.parse(g.closesAt)) {
+      if (g.payBy) cancelGroup(store, g, 'not_paid', ctx);
+      else if (ctx.oversized?.has(g.id)) allowGroupCorrections(store, g, ctx);
+      else openGroupCheckout(store, g, ctx);
+      changed=true;
+    }
     else if(g.state==='open'&&!g.closingNotifiedAt&&Date.parse(ctx.at)>=Date.parse(g.closesAt)-5*60000) {
       g.closingNotifiedAt=ctx.at;groupNotice(store,g,'closing',{host:'Five minutes left to add group files.',member:'Five minutes left to add your files.'},ctx);changed=true;
     }

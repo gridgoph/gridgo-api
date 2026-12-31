@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDatabase, DOMAIN_MUTATION_LOCK } from '../src/database.js';
 import { loadStore, saveStore } from '../src/postgres-store.js';
+import { directOrderDecision } from '../src/big-orders.js';
+import { previewServices } from '../src/big-order-preview.js';
+
 import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
 import { acceptFirstWorkDue, sweepAcceptFirst } from '../src/express-accept-first.js';
@@ -1430,6 +1433,41 @@ test('replacing a pending Ask price file keeps the same shop and restarts pricin
   const prices = await api('supplier', 'POST', next + '/express/ask-price', { pricesMinor: { documents: { bwMinor: 400, colourMinor: 700 } } });
   assert.equal(prices.status, 200, JSON.stringify(prices.body));
   assert.equal(prices.body.expressOrder.priceDiscussion.status, 'price_sent');
+});
+
+for (const askPrice of [false, true]) test('unpaid preview replacement uses the saved limit before superseding ' +
+  (askPrice ? 'Ask price' : 'a listed price'), { skip }, async t => {
+  const { db, post, lineId, orderId } = await setup(t, { askPrice, configure(store) {
+    if (!askPrice) return;
+    store.settings.expressAskPriceVisible = true;
+    store.settings.expressAskPriceAutoLive = true;
+    for (const listing of store.catalogItems) listing.express = false;
+  } });
+  // The limit at send was 20. There is no current enrollment or override.
+  const policy = { services: previewServices([{ service_id: 'ap_document_printing', quantity: 20, version: 3 }]) };
+  const saved = directOrderDecision(policy, [{ express: 'documents', quantity: 12 }], AT);
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    store.orders[0].bigOrderDecision = saved;
+    await saveStore(db, store);
+  });
+  const over = replace(lineId, file('new_art', '1-10', 'a4', 2));
+  for (const action of ['file-replacement/preview', 'file-replacement']) {
+    const refused = await post('client', action, over);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, 'big_order_request_required');
+    assert.deepEqual(refused.body.triggers[0], { ...saved.products[0], orderedQuantity: 20 });
+  }
+  const before = await loadStore(db);
+  assert.equal(before.orders.length, 1);
+  assert.equal(before.orders[0].state, 'supplier_assigned');
+  assert.equal(before.orders[0].expressOrder.fileReplacements, undefined);
+  const sent = await post('client', 'file-replacement', replace(lineId, file('new_art', '1-9', 'a4', 2)));
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  const after = await loadStore(db);
+  assert.deepEqual(after.orders.find(o => o.id === orderId).bigOrderDecision, saved);
+  assert.deepEqual(after.orders.find(o => o.id === sent.body.orderId).bigOrderDecision.products,
+    [{ ...saved.products[0], orderedQuantity: 18 }]);
 });
 
 for (const mode of ['verified', 'simulated', 'released']) {

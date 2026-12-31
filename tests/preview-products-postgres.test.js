@@ -436,6 +436,30 @@ test('Ask hides stale briefs, options, artwork and carts across either participa
   assert.deepEqual(queue.quoteRequests.map(row => row.id),[request.id]);
 });
 
+test('whole-job preview quotes check approved business card packs without multiplying the price', integration, async t => {
+  const {api, db} = await setup(t);
+  const item = await approved(api, {mode:'pack', packQty:100, priceMinor:30000}, {...decision, subcategoryCode:'business_cards'});
+  const path = products+'/'+item.id;
+  for (const quantity of [5, 4]) {
+    const input = {...selection, quantity, expectedVersion:item.approvedVersion};
+    const {quote} = check(await api('client','POST',path+'/quote',input));
+    const {cart} = check(await api('client','POST',path+'/cart',{...input,expectedClientItemSubtotalMinor:quote.clientItemSubtotalMinor}),201);
+    const base = '/me/carts/'+cart.id;
+    check(await api('client','PATCH',base+'/lines/'+cart.lines[0].id,{artworkAttachments:[{kind:'file',fileId:'art'}]}));
+    const response = await api('client','POST',base+'/checkout',{productSelection:{mode:'pack',packQty:1},
+      payment:{method:'qr_manual',proofFileId:'proof',reference:'PACK-001'}});
+    if (quantity === 5) {
+      assert.equal(check(response,409).error,'big_order_request_required');
+      assert.equal(response.body.triggers[0].orderedQuantity,500);
+      assert.equal((await loadStore(db)).carts.find(c=>c.id===cart.id).state,'draft');
+    } else {
+      const {order} = check(response,201);
+      assert.equal(order.bigOrderDecision.products[0].orderedQuantity,400);
+      assert.equal((await loadStore(db)).orders.find(o=>o.id===order.id).supplierSubtotalMinor,4 * (30000 + 25));
+    }
+  }
+});
+
 test('file mutations hide withdrawn Ask references and preserve ordinary briefs on shared artwork', integration, async t => {
   const {api,db} = await setup(t, store => {
     store.taxonomy.subcategories.push({id:'signage',code:'business_store_signages',categoryCode:draft.categoryCode,name:'Signage',active:true});

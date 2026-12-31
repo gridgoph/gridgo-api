@@ -36,10 +36,13 @@ export function validateBigOrdersSettings(settings) {
  *   flag, queue status, timestamp and triggered limits.
  * - Riders and unrelated callers never see `bigOrder`.
  */
-export function publicBigOrderFor(order, user) {
+export function publicBigOrderFor(order, user, previewStaff = false) {
   if (!order?.bigOrder) return undefined;
   const role = user?.role;
-  if (role === "ops_admin" || role === "super_admin") return structuredClone(order.bigOrder);
+  if (role === "ops_admin" || role === "super_admin") {
+    if (order.bigOrderDecision && !previewStaff) return undefined;
+    return structuredClone(order.bigOrder);
+  }
   const ownsClient = role === "client" && user?.id === order.clientId;
   const isSupplier = role === "supplier" || role === "staff";
   if (ownsClient || isSupplier) {
