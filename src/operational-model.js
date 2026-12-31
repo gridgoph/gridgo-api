@@ -1436,8 +1436,9 @@ function productionItemsFor(store, order, user) {
         measurement,
         // Riders never get the selection itself. Tell their app only whether this
         // line has a valid confirmed one; pricingUnit alone cannot, because scan
-        // and copy, regular listings and older quotes also use whole_job.
-        ...(user?.role === "rider" ? { confirmedProduct: productSelection !== null } : {}),
+        // and copy, regular listings and older quotes also use whole_job. Omit it
+        // on every other line, so those rows keep their released shape.
+        ...(user?.role === "rider" && productSelection !== null ? { confirmedProduct: true } : {}),
         documentPages: structuredClone(line.documentPages ?? null),
         quantityMode: line.quantityMode ?? null,
         totalSheets: line.colourPricing?.totalSheets ?? (line.measurement?.pages ? line.measurement.pages * line.quantity : null),

@@ -757,7 +757,7 @@ test("production items show every assigned line and options without payment evid
 });
 
 
-test("assigned riders get a boolean marker for confirmed product lines only", () => {
+test("assigned riders get a true marker on confirmed product lines and unchanged rows elsewhere", () => {
   const order = { id: "marked", clientId: "client", supplierId: "shop", riderId: "rider", state: "rider_assigned", timeline: [] };
   const rider = { id: "rider", role: "rider" };
   const selection = {
@@ -771,7 +771,10 @@ test("assigned riders get a boolean marker for confirmed product lines only", ()
   });
   const product = (productSelection) => ({ quoteRequestId: "qreq_1", quoteOption: "A", productSelection });
   const read = (lines, user = rider, source = order) => publicOrderFor(source, user, { orderLineItems: lines });
-  const marker = (item, source) => read([item], rider, source).productionItems[0].confirmedProduct;
+  const marker = (item, source) => {
+    const [row] = read([item], rider, source).productionItems;
+    return Object.hasOwn(row, "confirmedProduct") ? row.confirmedProduct : "absent";
+  };
 
   // Every selection mode a client can confirm, on already-stored orders too.
   for (const mode of ["each", "table", "pack", "area", "length", "unit", "job", "ask"]) {
@@ -780,25 +783,29 @@ test("assigned riders get a boolean marker for confirmed product lines only", ()
 
   // whole_job is shared with lines that are not products.
   const scan = { ...order, orderType: "scan_copy", scanCopy: { originalPages: 12, copies: 2 } };
-  assert.equal(marker(line("scan", {}), scan), false);
-  assert.equal(marker(line("listing", { size: "A4" }, { sourceCatalogItemId: "item" })), false);
-  assert.equal(marker(line("older_quote", { quoteRequestId: "qreq_old", size: "A4" }, { quantity: 25 })), false);
+  assert.equal(marker(line("scan", {}), scan), "absent");
+  assert.equal(marker(line("listing", { size: "A4" }, { sourceCatalogItemId: "item" })), "absent");
+  assert.equal(marker(line("older_quote", { quoteRequestId: "qreq_old", size: "A4" }, { quantity: 25 })), "absent");
 
   // A selection without its server-owned quote, or on another unit, is not trusted.
-  assert.equal(marker(line("no_quote", { productSelection: selection })), false);
-  assert.equal(marker(line("bad_quote", { quoteRequestId: "other", productSelection: selection })), false);
-  assert.equal(marker(line("per_unit", product(selection), { pricingUnitSnapshot: "per_unit" })), false);
-  assert.equal(marker(line("no_unit", product(selection), { pricingUnitSnapshot: undefined })), false);
-  assert.equal(marker(line("no_spec", undefined)), false);
+  assert.equal(marker(line("no_quote", { productSelection: selection })), "absent");
+  assert.equal(marker(line("bad_quote", { quoteRequestId: "other", productSelection: selection })), "absent");
+  assert.equal(marker(line("per_unit", product(selection), { pricingUnitSnapshot: "per_unit" })), "absent");
+  assert.equal(marker(line("no_unit", product(selection), { pricingUnitSnapshot: undefined })), "absent");
+  assert.equal(marker(line("no_spec", undefined)), "absent");
   for (const bad of [null, true, "yes", [], {}, { ...selection, quantity: 0 }, { ...selection, mode: "new" },
     { ...selection, productId: "item_1" }, { ...selection, version: null }, { ...selection, choices: null }]) {
-    assert.equal(marker(line("bad", product(bad))), false, JSON.stringify(bad));
+    assert.equal(marker(line("bad", product(bad))), "absent", JSON.stringify(bad));
   }
 
   // One bad line blocks the order's count but does not relabel the good ones.
   const mixed = read([line("a_product", product(selection)), line("b_bad", product(null)), line("c_regular", {})]);
-  assert.deepEqual(mixed.productionItems.map((item) => item.confirmedProduct), [true, false, false]);
+  assert.deepEqual(mixed.productionItems.map((item) => ["confirmedProduct" in item, item.confirmedProduct]), [[true, true], [false, undefined], [false, undefined]]);
   assert.equal(mixed.pickupCountItems, null);
+
+  // The marker is the only thing it adds: a regular row has the keys it always had.
+  const keys = (row) => Object.keys(row).filter((key) => key !== "confirmedProduct");
+  assert.deepEqual(Object.keys(mixed.productionItems[2]), keys(mixed.productionItems[0]));
 
   // The marker adds one boolean and none of the selection's private values.
   const [item] = read([line("shirts", product(selection))]).productionItems;

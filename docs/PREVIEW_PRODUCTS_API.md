@@ -363,16 +363,18 @@ echoed on order-level `size` when empty), and brief notes stay in
 `productSelection` for Ask lines.
 
 The assigned rider gets `confirmedProduct` on each `order.productionItems[]`
-line instead of the selection. It is a JSON boolean, and no other role receives
-it:
+line that is a confirmed product, instead of the selection. No other role
+receives it:
 
 - `true`: the stored line is a `whole_job` preview product line with a valid
   confirmed `productSelection`, including accepted Ask lines and orders placed
   before this field existed.
-- `false`: every other line. That includes scan and copy, regular `whole_job`
-  listings, quotes without a product, and lines whose stored selection is
-  missing or malformed.
-- Absent: the server predates the field. Treat it as `false`.
+- Absent: every other line, which keeps the shape it had before the field. That
+  includes scan and copy, regular `whole_job` listings, quotes without a
+  product, and lines whose stored selection is missing or malformed. A server
+  that predates the field omits it too. Read absent as not a product.
+
+The server never sends `false`.
 
 Rider apps use product quantity labels only when the value is exactly `true`,
 and keep their existing rows otherwise. Do not infer a product from
