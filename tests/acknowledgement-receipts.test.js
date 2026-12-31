@@ -120,6 +120,187 @@ test('legacy aggregate quotes retain quantity and total without inventing a unit
   const receipt = acknowledgementSnapshot(store, order, at);
   assert.deepEqual(receipt.lines, [{ id: 'order', description: 'Quoted flyers', quantity: 3, unitPriceMinor: null, subtotalMinor: 11000 }]);
 });
+const previewSpec = (quantity, selection = {}) => ({ quoteRequestId: 'qreq_1', quoteOption: 'A',
+  productSelection: { productId: 'prod_1', version: 1, name: 'T-shirts', mode: 'each', quantity, choices: [], ...selection } });
+test('confirmed preview product lines with quantity above 1 record null unit price without dividing or rewriting older receipts', async () => {
+  // 25 shirts at PHP 6,650.00 (client subtotal) + PHP 89.00 delivery = PHP 6,739.00 total.
+  const order = {
+    id: 'ord_shirts', clientId: 'client', fulfillmentMode: 'delivery', state: 'out_for_delivery', riderId: 'rider',
+    supplierSubtotalMinor: 500000, serviceFeeMinor: 165000, grossServiceFeeMinor: 165000,
+    serviceFeeSchedule: { version: 2, rounding: 'half_up_once', brackets: [{ upToMinor: 200000, rateBps: 4500 }, { upToMinor: 2000000, rateBps: 2500 }, { upToMinor: null, rateBps: 1500 }] },
+    deliveryFeeMinor: 8900, totalMinor: 673900,
+    payments: { initial: { method: 'qr_manual', reference: 'QR-6739', amountMinor: 673900, status: 'confirmed' },
+      final_online: { method: 'qr_manual', amountMinor: 0, status: 'not_required' } },
+  };
+  const snapshot = {
+    ...order, itemSubtotalMinor: 500000,
+    lines: [{ id: 'line_shirts', itemName: 'Custom quote: T-shirts', quantity: 25, unitPriceMinor: 500000, amountMinor: 500000 }],
+  };
+  const store = {
+    users: [{ id: 'client', name: 'Client name' }],
+    orderInvoices: [{ orderId: order.id, snapshot }],
+    orderLineItems: [{ id: 'line_shirts', orderId: order.id, itemNameSnapshot: 'Custom quote: T-shirts', quantity: 25,
+      effectiveUnitPriceMinor: 500000, lineSubtotalMinor: 500000, pricingUnitSnapshot: 'whole_job', structuredSpecSnapshot: previewSpec(25) }],
+  };
+  const receipt = acknowledgementSnapshot(store, order, at);
+  assert.deepEqual(receipt.lines, [{
+    id: 'line_shirts', description: 'Custom quote: T-shirts', quantity: 25,
+    unitPriceMinor: null, subtotalMinor: 665000,
+  }]);
+  assert.equal(receipt.deliveryFeeMinor, 8900);
+  assert.equal(receipt.grandTotalMinor, 673900);
+  assert.equal(receipt.roundingAdjustmentMinor, 0);
+  const pdf = acknowledgementPdf({ ...receipt, arNumber: 'AR-0000000042' }).toString();
+  assert.match(pdf, /Quantity: 25\s+Unit price: not recorded\s+Subtotal: PHP 6650\.00/);
+  assert.match(pdf, /Grand total: PHP 6739\.00/);
+
+  // An older order with line snapshots but no invoice follows the same rule.
+  assert.deepEqual(acknowledgementSnapshot({ ...store, orderInvoices: [] }, order, at).lines, receipt.lines);
+
+  // Quantity 1 on whole_job keeps its unit price (the single job is one unit).
+  snapshot.lines[0].quantity = 1;
+  store.orderLineItems[0].quantity = 1;
+  const singleQty = acknowledgementSnapshot(store, order, at);
+  assert.equal(singleQty.lines[0].unitPriceMinor, 665000);
+
+  // An already-issued older receipt is returned untouched (no rewrite).
+  const olderIssued = {
+    version: 1, orderId: order.id, orderNumber: order.id, arNumber: 'AR-0000000009',
+    issuedAt: '2026-10-01T00:00:00.000Z', issuedTo: 'Client name', currency: 'PHP',
+    lines: [{ id: 'line_shirts', description: 'Custom quote: T-shirts', quantity: 25, unitPriceMinor: 665000, subtotalMinor: 665000 }],
+    deliveryFeeMinor: 8900, organizationDiscountMinor: 0, voucherDiscountMinor: 0, roundingAdjustmentMinor: 0,
+    grandTotalMinor: 673900, payments: [], note: ACKNOWLEDGEMENT_NOTE,
+  };
+  const { issueAcknowledgement } = await import('../src/acknowledgement-receipts.js');
+  const fakeDb = {
+    inWriteTransaction: () => true,
+    query: async () => ({ rows: [{ snapshot: olderIssued }] }),
+  };
+  const retried = await issueAcknowledgement({ database: fakeDb, store, order, user: { id: 'rider', role: 'rider' }, now: () => at, id: p => `${p}_1`, audit: () => {} });
+  assert.equal(retried.created, false);
+  assert.equal(retried.receipt, olderIssued);
+  assert.equal(retried.receipt.lines[0].unitPriceMinor, 665000);
+});
+
+test('every line that is not a confirmed preview product keeps its unit price above quantity 1', () => {
+  const quote = previewSpec(37);
+  const lineWith = structuredSpecSnapshot => ({ pricingUnitSnapshot: 'whole_job', structuredSpecSnapshot });
+  const cases = {
+    'ordinary quote without a selection': lineWith({ quoteRequestId: 'qreq_1', quoteOption: 'A', use: 'Shop sign' }),
+    'ordinary whole_job listing': lineWith({ size: 'A4' }),
+    'whole_job listing without a spec': lineWith(null),
+    'selection without a quote request': lineWith({ productSelection: quote.productSelection }),
+    'selection that is not an object': lineWith({ ...quote, productSelection: 'T-shirts' }),
+    'selection without a product': lineWith(previewSpec(37, { productId: null })),
+    'selection with an unknown mode': lineWith(previewSpec(37, { mode: 'whole' })),
+    'per-unit listing': { pricingUnitSnapshot: 'per_unit', structuredSpecSnapshot: quote },
+  };
+  const stored = (orderId, fields) => ({ id: 'line0', orderId, itemNameSnapshot: 'Item 0', quantity: 37,
+    effectiveUnitPriceMinor: 10000, lineSubtotalMinor: 10000, ...fields });
+  const build = orderLineItems => {
+    const { store, order } = fixture([10000]);
+    store.orderInvoices[0].snapshot.lines[0].quantity = 37;
+    return { order, store: { ...store, orderLineItems } };
+  };
+  const expected = [{ id: 'line0', description: 'Item 0', quantity: 37, unitPriceMinor: 11000, subtotalMinor: 11000 }];
+  for (const [name, fields] of Object.entries(cases)) {
+    const { store, order } = build([stored('order', fields)]);
+    assert.deepEqual(acknowledgementSnapshot(store, order, at).lines, expected, name);
+    assert.deepEqual(acknowledgementSnapshot({ ...store, orderInvoices: [] }, order, at).lines, expected, `${name}, no invoice`);
+  }
+  for (const [name, lines] of [['no order lines', undefined], ['no matching line', [{ ...stored('order', lineWith(quote)), id: 'other' }]],
+    ['same line ID on another order', [stored('other', lineWith(quote))]]]) {
+    const { store, order } = build(lines);
+    assert.deepEqual(acknowledgementSnapshot(store, order, at).lines, expected, name);
+  }
+});
+
+test('a basket receipt hides the unit price of its preview product line only', () => {
+  const { store, order } = fixture([10000, 10000]);
+  const { snapshot } = store.orderInvoices[0];
+  for (const line of snapshot.lines) line.quantity = 37;
+  order.basketId = 'basket';
+  store.baskets = [{ id: 'basket', receiptOrderId: 'first', orderIds: ['first', order.id], payment: { method: 'qr_manual', reference: 'BASKET', status: 'confirmed' } }];
+  store.orderInvoices = [{ orderId: 'first', snapshot: { ...snapshot, groups: [{ ...snapshot, orderId: order.id }] } }];
+  store.orderLineItems = [{ id: 'line0', orderId: order.id, pricingUnitSnapshot: 'whole_job', structuredSpecSnapshot: previewSpec(37) },
+    { id: 'line1', orderId: order.id, pricingUnitSnapshot: 'whole_job', structuredSpecSnapshot: { quoteRequestId: 'qreq_2' } }];
+  const receipt = acknowledgementSnapshot(store, order, at);
+  assert.deepEqual(receipt.lines.map(line => [line.unitPriceMinor, line.subtotalMinor]), [[null, 11000], [11000, 11000]]);
+  assert.equal(receipt.grandTotalMinor, 27000);
+});
+
+test('scan-and-copy delivery orders with multiple prints preserve their recorded per-print unit price', () => {
+  for (const [sheets, copies] of [[1, 1], [2, 1], [1, 2], [3, 4], [12, 6], [40, 3]]) {
+    const totalPrints = sheets * copies;
+    const scanTotalMinor = sheets * 2000;
+    const printUnitPriceMinor = 4000;
+    const printTotalMinor = totalPrints * printUnitPriceMinor;
+    const supplierSubtotalMinor = scanTotalMinor + printTotalMinor;
+    const serviceFeeMinor = Math.round(supplierSubtotalMinor * 0.45);
+    const deliveryFeeMinor = 8900;
+    const totalMinor = supplierSubtotalMinor + serviceFeeMinor + deliveryFeeMinor;
+    const lineId = `line_sc_${sheets}_${copies}`;
+    const order = {
+      id: `ord_sc_${sheets}_${copies}`,
+      orderType: 'scan_copy',
+      clientId: 'client',
+      supplierId: 'supplier',
+      fulfillmentMode: 'delivery',
+      supplierSubtotalMinor,
+      serviceFeeMinor,
+      grossServiceFeeMinor: serviceFeeMinor,
+      serviceFeeRateBps: 4500,
+      deliveryFeeMinor,
+      totalMinor,
+      payments: {
+        initial: { amountMinor: totalMinor, method: 'qr_manual', status: 'confirmed', reference: 'SC-REF-1' },
+        final_online: { amountMinor: 0, method: 'qr_manual', status: 'not_required' },
+      },
+      createdAt: at,
+    };
+    const store = {
+      users: [{ id: 'client', name: 'Client Name' }],
+      orderLineItems: [{
+        id: lineId,
+        orderId: order.id,
+        itemNameSnapshot: `Scan & copy (A1, ${sheets} sheets × ${copies})`,
+        pricingUnitSnapshot: 'whole_job',
+        quantity: 1,
+        effectiveUnitPriceMinor: supplierSubtotalMinor,
+        lineSubtotalMinor: supplierSubtotalMinor,
+      }],
+      orderInvoices: [{
+        orderId: order.id,
+        snapshot: {
+          orderId: order.id,
+          orderType: 'scan_copy',
+          itemSubtotalMinor: supplierSubtotalMinor,
+          serviceFeeMinor,
+          grossServiceFeeMinor: serviceFeeMinor,
+          serviceFeeRateBps: 4500,
+          deliveryFeeMinor,
+          totalMinor,
+          lines: [{
+            id: lineId,
+            itemName: `Scan & copy (A1, ${sheets} sheets × ${copies})`,
+            quantity: totalPrints,
+            unitPriceMinor: printUnitPriceMinor,
+            amountMinor: supplierSubtotalMinor,
+            scanFeePerSheetMinor: 2000,
+            scanTotalMinor,
+            printTotalMinor,
+          }],
+        },
+      }],
+    };
+    const snapshot = acknowledgementSnapshot(store, order, at);
+    assert.equal(snapshot.lines.length, 1);
+    assert.equal(snapshot.lines[0].quantity, totalPrints);
+    assert.equal(snapshot.lines[0].unitPriceMinor, 5800, `sheets=${sheets} copies=${copies} must preserve per-print client unit price`);
+    assert.equal(snapshot.grandTotalMinor, totalMinor);
+  }
+});
+
 test('download has the disclaimer, exact money, signatures and nonzero adjustment only', () => {
   const { store, order } = fixture();
   const receipt = { ...acknowledgementSnapshot(store, order, at), arNumber: 'AR-0000000001' };

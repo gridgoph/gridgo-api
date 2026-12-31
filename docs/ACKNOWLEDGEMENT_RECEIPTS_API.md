@@ -142,7 +142,12 @@ only the matching invoice group is projected. Older orders without an invoice
 use their immutable order-line snapshots and the order's own fee snapshot.
 Legacy aggregate quoted orders without item snapshots retain their stored title,
 quantity and combined item amount as one line; `unitPriceMinor: null` means no
-unit price was recorded. Show “Not recorded”, never invent a unit price.
+unit price was recorded. New snapshots of confirmed preview product
+lines with quantity greater than 1 also record `unitPriceMinor: null`, because
+their stored price is for the whole job. The stored order line decides this, not
+current trial enrolment. Every other line keeps its recorded unit price,
+including ordinary quotes, `whole_job` listings and scan-and-copy, and issued
+receipts are never rewritten. Show “Not recorded”, never invent a unit price.
 
 Existing unit prices are indicative (measured products, quantity pricing and
 progressive fees can make unit price × quantity differ from the line subtotal).

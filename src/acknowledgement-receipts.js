@@ -1,7 +1,7 @@
 import { clientInvoice } from './invoice-projection.js';
 import { basketForOrder } from './baskets.js';
 import { riderCanWork, privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
-import { paymentSettled } from './operational-model.js';
+import { lineProductSelection, paymentSettled } from './operational-model.js';
 import { textDocumentPdf } from './text-document-pdf.js';
 import { assignmentTime } from './rider-tracking.js';
 
@@ -57,11 +57,14 @@ export function acknowledgementSnapshot(store, order, at) {
   }
   if (source.totalMinor !== order.totalMinor || source.deliveryFeeMinor !== order.deliveryFeeMinor) fail('acknowledgement_amount_mismatch');
   if (!quotedLines && !source.lines?.length) fail('acknowledgement_amount_unavailable');
+  const orderLines = new Map((store.orderLineItems || []).filter(line => line.orderId === order.id).map(line => [line.id, line]));
   const projected = quotedLines ? null : clientInvoice(source, { hideSupplierAmounts: true });
   const lines = quotedLines ?? projected.lines.map(line => {
     if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0 || !line.itemName) fail('acknowledgement_amount_unavailable');
+    // A preview product's stored unit price is the price of the whole job. Read the stored line, never current enrolment.
+    const wholeJobPrice = line.quantity > 1 && lineProductSelection(orderLines.get(line.id)) !== null;
     return { id: line.id, description: line.itemName, quantity: line.quantity,
-      unitPriceMinor: money(line.clientUnitPriceMinor), subtotalMinor: money(line.clientAmountMinor) };
+      unitPriceMinor: wholeJobPrice ? null : money(line.clientUnitPriceMinor), subtotalMinor: money(line.clientAmountMinor) };
   });
   const redelivery=order.cashProgress?.redelivery?.paidAt ? order.cashProgress.redelivery : null;
   const deliveryFeeMinor = sum([order.deliveryFeeMinor,redelivery?.feeMinor||0]);

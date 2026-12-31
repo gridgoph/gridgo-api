@@ -1299,7 +1299,8 @@ function emptySpec(value) {
 
 const PRODUCT_MEASUREMENT_UNITS = { foot: "ft", metre: "m" };
 
-function lineProductSelection(line) {
+/** The validated selection of a confirmed preview product line; null for every other line. */
+export function lineProductSelection(line) {
   const spec = line?.structuredSpecSnapshot;
   if (line?.pricingUnitSnapshot !== "whole_job"
     || typeof spec?.quoteRequestId !== "string" || !spec.quoteRequestId.startsWith("qreq_")) return null;
