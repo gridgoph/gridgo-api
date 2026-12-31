@@ -34,7 +34,7 @@ export function paperRestriction(store, supplierId, print, { allowUnknownSize = 
   return null;
 }
 
-// Reserved for market pricing. Legacy visibility alone is never an opt-in
+// Legacy visibility alone is never an opt-in
 // to fill an empty price. The caller must still verify equipment and approval.
 export function paperMarketOptIn(store, supplierId, print) {
   const prefs = store.paperPreferences?.[supplierId];
@@ -58,7 +58,7 @@ export function paperPlanRate(prices, print) {
 
 // Pass a public approved listing, never a private revision. Only a successful
 // legacy option quote can supply a rate where no Express matrix ever existed.
-// A future market resolver must run AFTER both equipment gates and never fill
+// The market resolver must check equipment and never fill
 // an explicitly disabled size or overwrite a rate.
 export function paperEligibility(
   store,

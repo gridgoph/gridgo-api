@@ -20,6 +20,14 @@ export function acknowledgeReplacementRule(settings, order, value, at) {
     && !e.fileReplacementAcknowledgedAt) fail(409, 'express_file_replacement_acknowledgement_required');
 }
 
+// A cancelled attempt can still quote another printer once the replacement
+// refund is paid. Closed and superseded attempts no longer need live rates.
+const heldStatuses = ['price_check', 'exhausted', 'retrying', 'discussion_choice', 'discussion_map'];
+export const heldReroute = order => heldStatuses.includes(order.expressOrder?.reroute?.status);
+export const replacementRefundPaid = order => order.expressOrder?.fileReplacementRefund?.status === 'paid';
+export const refundedReplacementWaiting = order =>
+  order.state === 'cancelled' && replacementRefundPaid(order) && heldReroute(order);
+
 export const replacementHistory = order => order.expressOrder?.fileReplacements ?? [];
 export const pendingReplacement = order => replacementHistory(order).find(row => row.shopAnswer === 'pending');
 export const replacementAwaitingPayment = order => replacementHistory(order).find(row => row.shopAnswer === 'awaiting_payment');

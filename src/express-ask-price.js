@@ -142,7 +142,7 @@ export function listingOffersPaper(store, item, config, paper, { paperPreview = 
         const rates = pricing?.[size];
         const tier = choice.colour === 'bw' ? 'bw' : paperPreview && !positive(rates?.full) ? 'light' : 'full';
         const options = expressCatalogOptions(store, item, print, {
-          ownPrice: true, unpriced: config.type === 'plans', tiers: paperPreview && rates ? [tier] : null,
+          ownPrice: true, marketLookup: paperPreview, unpriced: config.type === 'plans', tiers: paperPreview && rates ? [tier] : null,
         });
         return config.type === 'plans' || positive(rates ? rates[tier] : options.rateMinor);
       } catch (error) {

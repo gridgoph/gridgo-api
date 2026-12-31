@@ -376,3 +376,7 @@ execute the recovery script automatically.
 ## Design preview products
 
 The [tester product editor](PREVIEW_PRODUCTS_API.md) uses this service and format registry. Its drafts and approvals do not enter the regular listing index.
+
+## Market prices preview
+
+[Paper and prices](PAPER_PRICES_API.md#gridgo-market-prices-supplier-460) governs trial Express document rates, source tags and map highlights. Regular pricing and stored orders are unchanged.

@@ -1,7 +1,9 @@
+import { signupRatesSql } from './signup-document-prices.js';
+import { loadMarketPolicy } from './market-policy.js';
 import { CatalogError } from "./supplier-catalog.js";
 import { isDeepStrictEqual } from 'node:util';
 import { noteCompleteStoreLoad } from "./request-timing.js";
-import { EXPRESS_SHOP_ARTWORK_ROUTE } from './express-replacement-policy.js';
+import { EXPRESS_SHOP_ARTWORK_ROUTE, refundedReplacementWaiting } from './express-replacement-policy.js';
 import { expressRates } from './express-orders.js';
 import { expressFlag } from './add-products-express.js';
 import { starterWorkActive } from './rider-starter.js';
@@ -1298,6 +1300,10 @@ async function loadCompleteStore(database, readOnly) {
       entry.writableFacts = factsKey;
     }
   }
+  // Automated reroutes and replacement quotes carry a stored preview flag.
+  if (store.orders.some(o => o.expressOrder?.paperPreview &&
+    (!['completed','cancelled','payout_released'].includes(o.state) || refundedReplacementWaiting(o))))
+    await loadMarketPolicy(database, store);
   if (readOnly) notificationReadStores.add(store);
   await attachOrderRemovalContext(database, store, { retention: true });
   Object.defineProperty(store, "listOwnCatalogItems", {
@@ -3283,17 +3289,8 @@ export async function loadShopSetupRates(database, shopId) {
   const { read, loaded } = graph;
   await read('platform_settings', 'WHERE singleton');
   await read('supplier_scan_copy_services', 'WHERE supplier_id=$1', [shopId]);
-  // The first settings update after signup records the rates in force then.
-  // Default inside the subquery. A settings snapshot without rates used
-  // implicit defaults, while no later settings update leaves the pair null.
   await read('supplier_services', 'WHERE supplier_id=$1', [shopId, expressRates()], {
-    select: ['supplier_services.*', `CASE WHEN data ? 'documentCapabilities'
-      AND data #>> '{documentCapabilities,pricesMinor}' IS NULL THEN (
-        SELECT COALESCE(NULLIF(a.data #> '{before,expressRates}', 'null'::jsonb),
-          NULLIF(a.data #> '{detail,previous,expressRates}', 'null'::jsonb), $2::jsonb)
-        FROM audit_log a WHERE a.action='settings.operational_update' AND a.at>supplier_services.created_at
-        ORDER BY a.at, a.id LIMIT 1
-      ) END AS signup_rates`],
+    select: ['supplier_services.*', signupRatesSql],
   });
   await read('supplier_catalog_items', 'WHERE supplier_id=$1', [shopId]);
   const items = loaded.supplier_catalog_items.map(item => item.id);

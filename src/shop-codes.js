@@ -1,3 +1,4 @@
+import { loadMarketPolicy } from './market-policy.js';
 import { directoryRestriction } from './paper-express.js';
 import { approvedCatalogView } from './catalog-review-state.js';
 import { paperProduct } from './paper-eligibility.js';
@@ -103,6 +104,7 @@ async function resolveCode(db, code, client, at, paperPreview) {
   const viewer = { role: 'client', reviewData: review, paperPreview };
   if (!target.paused && target.active) {
     const store = await loadShopCodeCatalogue(db, [target.id]);
+    if (paperPreview) await loadMarketPolicy(db,store);
     const shop = openCounter(store, target.id, viewer, null, at);
     if (shop) return { code, status: 'open', shop };
   }
@@ -121,6 +123,7 @@ async function resolveCode(db, code, client, at, paperPreview) {
     db,
     rows.map((r) => r.id),
   );
+  if (paperPreview) await loadMarketPolicy(db,store);
   const location = { lat: Number(target.lat), lng: Number(target.lng) };
   const nearest =
     rows

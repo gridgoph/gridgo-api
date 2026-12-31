@@ -473,8 +473,11 @@ Include the existing artwork rights consent and approval-proof fields when their
 release gates require them. Enabled cash uses the existing `payment.method:
 "cash"`; a fully funded voucher uses the existing zero-cash boundary. The server
 rechecks shop availability, files, metadata, price and the preview fingerprint.
-A changed preview returns `409 express_preview_required`. Ordinary checkout
-errors, payment confirmation, file review and voucher expiry rules remain.
+A changed preview returns `409 express_preview_required`. Before the first
+send, paper preview checks each applied document rate, including shop-only
+files, legacy options and sibling prices. An approved change to an unused
+tier leaves the preview valid. Ordinary checkout errors, payment
+confirmation, file review and voucher expiry rules remain.
 
 The result is the normal `{order, invoice}`, with `orderType: "express"` and
 `expressOrder`. Stored line snapshots include the rate and print settings; client
@@ -1572,8 +1575,16 @@ No client name, id, phone, email, location or file details
   no automatic reroute), bypassing `shop_closed` for this order only while the
   shop stays closed to every other client. Pricing uses the
   knock's `list_price_minor` / `pricing_snapshot` even if the shop later edited
-  its catalog prices (a missing or mismatched `pricing_snapshot` refuses with
-  `409 knock_price_changed`); ready time is counted from now (`projectKnockFinish`),
+  its catalog prices. In paper preview, each file keeps its saved shop and
+  market rates and sources through Knock acceptance and final confirmation.
+  This includes shop-only files and rates from compatible sibling listings
+  even if an approved edit clears a price or removes a signup surcharge.
+  The shop must still support every printed tier on eligible listings with
+  the selected size, stock, layout and sides. A missing or malformed
+  `pricing_snapshot`, a mismatch with the draft's page choices or an
+  inconsistent total returns
+  `409 knock_price_changed` before an order is created. Ready time is
+  counted from now (`projectKnockFinish`),
   never tomorrow's opening. Marks this knock `accepted` with `order_id`, closes
   the client's original Express draft so it cannot be checked out at another
   shop while the knock order is live, withdraws the client's other waiting
@@ -2179,6 +2190,14 @@ The draft quote and the client's `expressOrder.money` show the breakdown:
 `printingLines[]` (`pages`, `copies`, `unitPriceMinor`, `amountMinor`),
 `deliveryFeeMinor`, `discountMinor` and `totalMinor`. Payout stages and shop
 money stay hidden from the client.
+
+`unitPriceMinor` is for display only, and it can be null. Charge and total from
+`amountMinor`, never from `unitPriceMinor` × `pages` × `copies`. On a trial quote
+with `priceSource` it is the price of one page only when every page of the file
+costs the same. It is null when pages have different rates, for example one at
+PHP 5 and one at PHP 10.01. Show that file's pages, copies and `amountMinor`
+without a price per page, and never work out an average. Quotes without
+`priceSource` keep the value they already had.
 
 How the rule meets other money:
 
@@ -3435,3 +3454,7 @@ inviting the shop. If any file no longer qualifies, the replacement
 ends with `no_shop_price` and enters `replacement_refund_pending`. The
 refund covers the verified difference too. Replaying the confirmation
 cannot collect it twice. The normal reconciliation and reroute rules apply.
+
+## Market prices preview
+
+[Paper and prices](PAPER_PRICES_API.md#gridgo-market-prices-supplier-460) governs trial Express document rates, source tags and map highlights. Regular pricing and stored orders are unchanged.

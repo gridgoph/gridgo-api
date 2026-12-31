@@ -1,3 +1,5 @@
+import { frozenMarketRates, applyFrozenMarket, loadMarketPolicy } from './market-policy.js';
+import { PAPER_PREVIEW } from './paper-eligibility.js';
 import { approvalSnapshotSha256 as hash } from './approval-proof.js';
 import { artworkFileIdsFor } from './artwork-attachments.js';
 import { checkArtworkLinkForUser, EXPRESS_LINK_FORMATS, resolveArtworkLinks } from './artwork-links.js';
@@ -523,6 +525,7 @@ function supplierCard(row, status) {
 function deal(row, side, at) {
   const status = statusOf(row, at);
   const agreed = status === 'agreed';
+  const priceSource = row.shop?.priceSource ?? row.payment?.priceSource;
   return {
     id: row.id, version: row.version, supplierId: row.supplierId, status: status === 'ordered' ? 'agreed' : status,
     ...(row.bigOrderDecision && side !== 'supplier' ? { date: row.date, bigOrderDecision: row.bigOrderDecision } : {}),
@@ -532,6 +535,7 @@ function deal(row, side, at) {
       status: row.cancelled ? 'cancelled' : status,
       ...(!active(row, at) ? { actionBy: null } : {}),
       ...(side === 'client' && agreed ? { fulfillmentModes: row.fulfillmentModes } : {}) } : {}),
+    ...(priceSource ? { priceSource } : {}),
     priceMode: row.fixed ? 'fixed' : 'negotiable', fileChecked: row.fileChecked,
     readyAt: agreed ? row.readyAt : null, agreedMinor: agreed ? row.offerMinor : null, expiresAt: row.expiresAt,
     ...(side === 'supplier' ? { shopPayMinor: row.shopPayMinor ?? null, ...supplierCard(row, status),
@@ -631,9 +635,18 @@ function recheck(ctx, row) {
     if (job.units !== row.units || hash(job.facts) !== hash(row.product)) fail('order_flow_changed');
     return job;
   }
+  const view = {...ctx.store, [PAPER_PREVIEW]:row.paperPreview===true};
   const previewCatalogue = ctx.one || row.customListing;
-  const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, previewCatalogue, null,
-    previewCatalogue || row.bigOrderDecision?.isBigOrder);
+  const storedBox = ctx.frozenShopId && row.paperPreview && row.input?.specs?.box
+    ? {
+      supplierId: ctx.frozenShopId,
+      box: row.input.specs.box,
+      sides: row.input.specs.sides,
+      layout: row.input.specs.layout,
+    }
+    : null;
+  const job = prepareJob(view, ctx.client, row.input, ctx.at, previewCatalogue, null,
+    previewCatalogue || row.bigOrderDecision?.isBigOrder, { storedBox });
   job.paperPreview = row.paperPreview === true;
   if (row.sourceCart?.options) job.sourceOptions = row.sourceCart.options;
   if (row.bigOrderDecision) job.limit = row.bigOrderDecision;
@@ -763,6 +776,10 @@ function submit(ctx) {
     ...(customListing ? { customListing: true } : {}),
     ...(priced ? { original: facts(priced, job.job.structuredSpec), shopPayMinor: priced.shopPayMinor } : {}),
   };
+  if (priced && job.paperPreview && fixed) {
+    const rates = frozenMarketRates(priced.lines.map(line => line.expressPrint));
+    if (rates) row.marketRates = rates;
+  }
   if (ctx.one) {
     // Freeze the opening at send. Once started, the 15 minutes run through
     // closing and do not move with later schedule changes or replies.
@@ -795,6 +812,31 @@ function facts(priced, structuredSpec = null) {
     items: payment.items, total: payment.totalMinor, due: payment.dueMinor });
 }
 
+// Preview versions before the current rule hashed the priced line's spec even
+// when the client sent none. That form binds the same terms and more.
+function sameFacts(priced, row, saved) {
+  return saved != null && (facts(priced, row.job?.structuredSpec) === saved || facts(priced, priced.lines[0]?.structuredSpec) === saved);
+}
+
+// Trial prints saved before market prices carry no price source. Rebuild them
+// the same way, but only when each page is the shop's own unborrowed rate.
+function untaggedShopLines(lines) {
+  if (!lines.every(({ expressPrint: print }) => print?.priceSource === 'shop' && !print.marketResolved
+      && (print.pagePricing?.pages ?? []).every(page => page.priceSource === 'shop'))) return null;
+  return lines.map(line => {
+    const { priceSource: _source, ...print } = line.expressPrint;
+    if (print.pagePricing) print.pagePricing = { ...print.pagePricing,
+      pages: print.pagePricing.pages.map(({ priceSource: _pageSource, ...page }) => page) };
+    return { ...line, expressPrint: print };
+  });
+}
+
+// An agreement saved without a price label keeps it that way. Quotes built from
+// it read the same terms. A market or mixed label is never hidden.
+function keepUnlabelled(payment, unlabelled) {
+  if (unlabelled && payment.priceSource === 'shop') delete payment.priceSource;
+}
+
 function supersede(row) {
   delete row.counter;
   for (const event of row.events) if (event.status === 'open') event.status = 'superseded';
@@ -822,7 +864,7 @@ function offerTerms(ctx, row, { preview = false } = {}) {
   const promise = deadline ?? (direct ? priced.projection.scheduling.securedReadyBy : priced.card.readyAt);
   if (row.oneOrderFlow && (!priced.card.selectable || day(promise) > row.date
       || (direct && !fixed && priced.projection.scheduling.tightDeadline))) fail('deadline_not_met');
-  if ((fixed || direct) && (facts(priced, row.job?.structuredSpec) !== row.original || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
+  if ((fixed || direct) && (!sameFacts(priced, row, row.original) || day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (!priced.payment.methods.length) fail('payment_unavailable');
   return { selection, unitMinor, priced, promise, fixed, direct };
 }
@@ -834,6 +876,10 @@ function offer(ctx, row) {
   Object.assign(row, { selection, fileChecked: true, unitMinor: unitMinor ?? null, offerMinor: priced.payment.totalMinor, shopPayMinor: priced.shopPayMinor,
     readyAt: promise, payment: priced.payment,
     schedule: priced.lines[0].serviceFeeSnapshot.schedule, binding: facts(priced, row.job?.structuredSpec), offeredAt: at, offeredBy: ctx.user.id, offeredRole: ctx.user.role });
+  if (row.bigOrder && row.paperPreview) {
+    if (priced.marketRates) row.marketRates = priced.marketRates;
+    else delete row.marketRates;
+  }
   if (row.express) {
     // Persist the exact IDs used in the preview hash, never an editable draft.
     row.preview = { cartId: priced.cart.id, lineIds: priced.lines.map(l => l.id) };
@@ -861,7 +907,7 @@ function binding(ctx, row) {
   const unavailable = row.oneOrderFlow && row.selection.voucherId && !priced.quote.voucher;
   const expected = unavailable ? row.withoutVoucherBinding : row.binding;
   if ((row.tightDeadline === false && priced.projection.scheduling.tightDeadline) || !row.fileChecked
-      || facts(priced, row.job?.structuredSpec) !== expected || !priced.payment.methods.length ||
+      || !sameFacts(priced, row, expected) || !priced.payment.methods.length ||
       (row.shopPayMinor != null && row.shopPayMinor !== priced.shopPayMinor) ||
       (row.fixed && day(priced.card.readyAt) > row.date)) fail('order_flow_changed');
   if (row.express) {
@@ -870,10 +916,17 @@ function binding(ctx, row) {
       line.cartId = row.preview.cartId;
       line.id = row.preview.lineIds[index];
     });
-    const confirmation = expressConfirmation(priced.cart, priced.lines);
-    if (confirmation !== row.payment.expressConfirmation) fail('express_preview_required');
+    let confirmation = expressConfirmation(priced.cart, priced.lines);
+    if (confirmation !== row.payment.expressConfirmation) {
+      const lines = row.marketRates ? null : untaggedShopLines(priced.lines);
+      confirmation = lines && expressConfirmation(priced.cart, lines);
+      if (!lines || confirmation !== row.payment.expressConfirmation) fail('express_preview_required');
+      Object.assign(priced, { lines, untagged: true });
+    }
     priced.payment.expressConfirmation = confirmation;
   }
+  // Dated prints have no confirmation to compare, so also read the saved payment.
+  keepUnlabelled(priced.payment, priced.untagged || !row.payment.priceSource);
   return priced;
 }
 
@@ -980,7 +1033,10 @@ function paymentQuote(ctx, row, input) {
   const bound = binding(ctx, row);
   const priced = priceJob(ctx.store, recheck(ctx, row), { ...row.selection, deferFulfillment: false,
     addressId, schedule: row.schedule, unitMinor: row.unitMinor, readyAt: row.fixed ? null : row.readyAt }, ctx.id, { allowUnseenStage2Failure: true });
+  // Keep the prints exactly as this agreement saved them.
+  if (bound.untagged) priced.lines = untaggedShopLines(priced.lines) ?? fail('order_flow_changed');
   const { cart, lines, payment, quote: totals, card, destination } = priced;
+  keepUnlabelled(payment, !bound.payment.priceSource);
   if (payment.totalMinor - totals.deliveryFeeMinor !== bound.payment.totalMinor || priced.shopPayMinor !== row.shopPayMinor
     || totals.voucher?.id !== bound.quote.voucher?.id
     || destination.fulfillmentMode !== fulfillmentMode || (fulfillmentMode === 'delivery' && !card.deliveryAvailable)) fail('order_flow_changed');
@@ -999,8 +1055,12 @@ function paymentQuote(ctx, row, input) {
       distanceMeters: distanceMetersBetween(row.selection.origin, office), readyAt: row.readyAt };
   const priceChange = row.selection.voucherId && !bound.quote.voucher
     ? { reason: 'voucher_unavailable', previousPrintMinor: row.offerMinor, printMinor: bound.payment.totalMinor } : null;
-  const quoteId = hash([row.id, row.version, addressId, facts(priced, row.job?.structuredSpec), payment, pickup, priceChange]);
-  const quote = { quoteId, expiresAt: row.expiresAt, fulfillmentMode, pickup, deliveryAddress: payment.deliveryAddress, payment,
+  // A shop price was untagged in quotes issued before market prices.
+  const { priceSource, ...charges } = payment;
+  const quoteId = hash([row.id, row.version, addressId, facts(priced, row.job?.structuredSpec),
+    priceSource && priceSource !== 'shop' ? payment : charges, pickup, priceChange]);
+  const quote = { quoteId, ...(row.shop?.priceSource ? {priceSource:row.shop.priceSource} : {}),
+    expiresAt: row.expiresAt, fulfillmentMode, pickup, deliveryAddress: payment.deliveryAddress, payment,
     ...(priceChange ? { priceChange } : {}) };
   return { quote, addressId, priced };
 }
@@ -1214,7 +1274,7 @@ export async function routeOrderFlow(args) {
   if (typeof productId === 'string' && await designPreview(args.database, ctx.client, 'client')) {
     ctx.product = await orderableProduct(ctx, ctx.client, productId);
   }
-  const result = withClientCatalog(store, ctx.client, () => {
+  const run = () => withClientCatalog(store, ctx.client, () => {
     if (route === 'services' && read && !requestId) {
       const category = url.searchParams.get('categoryCode');
       const query = one && url.searchParams.get('q')?.trim();
@@ -1259,6 +1319,21 @@ export async function routeOrderFlow(args) {
     }
     return write(ctx, row, action || 'request');
   });
+  const frozenShopId = row?.supplierId ?? row?.selection?.supplierId;
+  const freshOffer = Boolean(row?.bigOrder && side === 'ops' && action === 'reply' && ['offer', 'schedule'].includes(ctx.body?.action));
+  const useFrozen = Boolean(row?.paperPreview && frozenShopId && !freshOffer);
+  if (useFrozen) ctx.frozenShopId = frozenShopId;
+  if (row?.paperPreview && !useFrozen && !store.marketPolicies && args.database) {
+    await loadMarketPolicy(args.database, store);
+  }
+  let result;
+  if (useFrozen) {
+    const current = store.marketPolicies;
+    if (row.marketRates) applyFrozenMarket(store, frozenShopId, row.marketRates);
+    else store.marketPolicies = [];
+    try { result = run(); }
+    finally { store.marketPolicies = current; }
+  } else result = run();
   // The order's own private listing. The catalogue view above was temporary.
   if (result.order && ctx.agreedListing) {
     store.catalogItems.push(ctx.agreedListing.item);

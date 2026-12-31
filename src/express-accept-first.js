@@ -24,9 +24,10 @@ import { supplierCanWork } from './supplier-verification.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { assertRefundWorkAllowed } from './refund-policy.js';
 import { homeProfile, homePrinterStatus } from './home-printers.js';
-import { assertReviewMoneyAllowed, isReviewData } from './review-data.js';
+import { assertReviewMoneyAllowed, isReviewData, sameReviewData } from './review-data.js';
 import { activeOrderSql } from './order-removal.js';
-import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold } from './express-replacement-policy.js';
+import { acknowledgeReplacementRule, EXPRESS_REPLACEMENT_WINDOW_MS, expressProductionPrints, replacementCount, replacementWorkHold,
+  heldReroute, replacementRefundPaid, refundedReplacementWaiting } from './express-replacement-policy.js';
 import { sweepExpressReplacement } from './express-file-replacement.js';
 import { EXPRESS_PAY_WINDOW_MS, EXPRESS_CLIENT_DECISION_MS, expressRoutingRules,
   expressPaymentOptions, expressQrTiming, expressCheckoutSettings, expressAnswerTime, isAcceptFirst, voucherPaysShop } from './express-checkout-rules.js';
@@ -42,7 +43,6 @@ import { knockAnswerNotice, knockShopName } from './express-knock-copy.js';
  * higher waits for the client. The request snapshots how many shops are asked per round.
  */
 const ZONES = ['A', 'B', 'C'];
-const HELD = ['price_check', 'exhausted', 'retrying', 'discussion_choice', 'discussion_map'];
 const RETRY_EVERY_MS = 30_000;
 const iso = ms => new Date(ms).toISOString();
 
@@ -137,7 +137,7 @@ const sorters = {
   readyAt: (a, b) => Date.parse(a.readyAt || '9999-01-01') - Date.parse(b.readyAt || '9999-01-01'),
   rating: (a, b) => (b.rating?.average || 0) - (a.rating?.average || 0),
   jobs: (a, b) => (a.jobsAhead ?? 0) - (b.jobsAhead ?? 0),
-  total: (a, b) => clientTotal(a) - clientTotal(b),
+  total: (a, b) => Number(a.cheapestEligible===false)-Number(b.cheapestEligible===false) || clientTotal(a) - clientTotal(b),
 };
 const SORT_BY = { fastest: 'readyAt', ready_soonest: 'readyAt', top_rated: 'rating', fewest_jobs: 'jobs', lowest_price: 'total', cheapest: 'total' };
 const clientTotal = row => row.quote.printingMinor + row.quote.gridgoFeeMinor + (row.quote.deliveryFeeMinor || 0);
@@ -160,12 +160,11 @@ function rerouteDraft(order) {
   }
   return draft;
 }
-const replacementRefundPaid = order => order.expressOrder.fileReplacementRefund?.status === 'paid';
-const waitingForReroute = order => order.state === 'supplier_assigned' || (order.state === 'cancelled' && replacementRefundPaid(order));
+const waitingForReroute = order => (order.state === 'supplier_assigned' && heldReroute(order)) || refundedReplacementWaiting(order);
 
 function quotedCandidates(store, order, at, { forMap = false, hidden } = {}) {
   const client = clientOf(store, order);
-  if (!client) return [];
+  if (!client || (order.expressOrder.paperPreview && !sameReviewData(order, client))) return [];
   const draft = rerouteDraft(order);
   // Quoted with the voucher that moves with the order, so the offered price is the one the move charges.
   const quotes = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at),
@@ -179,7 +178,8 @@ function quotedCandidates(store, order, at, { forMap = false, hidden } = {}) {
   return rows.sort((a, b) => nearestTopShopOrder(sort,a,b) || (by ? by(a, b) : 0) || (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity) || a.supplierId.localeCompare(b.supplierId));
 }
 function candidateView(row, order) {
-  return { supplierId: row.supplierId, name: row.name, printerType: row.printerType, verified: row.verified === true,
+  return { ...(row.priceSource ? {priceSource:row.priceSource, cheapestEligible:row.cheapestEligible, canDiscussPrice:row.canDiscussPrice} : {}),
+    supplierId: row.supplierId, name: row.name, printerType: row.printerType, verified: row.verified === true,
     distanceMeters: row.distanceMeters, zone: row.zone?.code ?? null, readyAt: row.readyAt ?? null,
     printingMinor: row.quote.printingMinor, gridgoFeeMinor: row.quote.gridgoFeeMinor, deliveryFeeMinor: row.quote.deliveryFeeMinor || 0,
     totalMinor: row.quote.totalMinor, previousTotalMinor: order.totalMinor };
@@ -256,7 +256,7 @@ function moveTo(store, order, supplierId, ctx, options) {
 }
 function performMove(store, order, supplierId, ctx, { consent, newRound, approval, expectedTotalMinor, deliveryAllowanceMinor, maximumTotalMinor, askPrice, replacement }) {
   const { at, id } = ctx, e = order.expressOrder, client = clientOf(store, order);
-  if (!client) fail(409, 'express_client_unavailable');
+  if (!client || (e.paperPreview && !sameReviewData(order, client))) fail(409, 'express_client_unavailable');
   const changedFile = replacement || (e.fileReplacementChoiceId && !replacementRefundPaid(order)
     && e.fileReplacements.find(row => row.id === e.fileReplacementChoiceId));
   const decision = changedFile ? replacementDecision(store, order, changedFile.index, changedFile.file ?? changedFile.requestFile, at)
@@ -514,7 +514,7 @@ const heldOrder = (store, user, orderId, action) => {
 function rerouteAction(store, user, order, body, ctx) {
   const e = order.expressOrder, r = e.routing, status = e.reroute?.status;
   if (e.fileReplacementRefund?.status === 'owed') fail(409, 'express_file_replacement_refund_pending');
-  if (!waitingForReroute(order) || !HELD.includes(status)) fail(409, 'express_reroute_not_waiting');
+  if (!waitingForReroute(order)) fail(409, 'express_reroute_not_waiting');
   const action = body.action;
   if (status === 'discussion_choice') {
     if (Date.parse(ctx.at) >= Date.parse(e.reroute.expiresAt)) fail(409, 'express_price_choice_expired');
@@ -564,7 +564,7 @@ function rerouteAction(store, user, order, body, ctx) {
 
 function cancelRequest(store, user, order, ctx) {
   if (order.expressOrder.fileReplacementRefund?.status === 'owed') fail(409, 'express_file_replacement_refund_pending');
-  if (order.state === 'cancelled' && replacementRefundPaid(order) && HELD.includes(order.expressOrder.reroute?.status)) {
+  if (refundedReplacementWaiting(order)) {
     order.expressOrder.reroute.status = 'cancelled';
     order.updatedAt = ctx.at;
     queueOrderInvalidate(store, order, ['orders']);
@@ -574,7 +574,7 @@ function cancelRequest(store, user, order, ctx) {
     || (order.state === 'awaiting_initial_payment' && order.payments?.initial?.status === 'not_submitted');
   if (!unpaid || Object.values(order.payments || {}).some(p => p.status === 'confirmed')) fail(409, 'express_cancel_unavailable');
   closeAttempt(store, order, ctx, { reason: 'The client cancelled the request. Nothing was charged.', by: user.id,
-    reroute: order.expressOrder.reroute && HELD.includes(order.expressOrder.reroute.status) ? { ...order.expressOrder.reroute, status: 'cancelled' } : order.expressOrder.reroute });
+    reroute: heldReroute(order) ? { ...order.expressOrder.reroute, status: 'cancelled' } : order.expressOrder.reroute });
   audit(store, order, 'client_cancelled', { ...ctx, actorId: user.id });
   if (discussionActive(order) || priceDiscussion(order)?.status === 'awaiting_prices') resolvePriceDiscussion(store, order, 'cancelled', { ...ctx, actor: user });
   if (['pending', 'discussing'].includes(order.shopAcceptance?.status)) order.shopAcceptance.status = 'withdrawn';

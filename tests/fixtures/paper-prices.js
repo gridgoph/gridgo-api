@@ -5,6 +5,7 @@ import { defaultTaxonomy } from '../../src/taxonomy.js';
 import { defaultAcceptedFileFormats } from '../../src/reference-data.js';
 import { defaultCategoryAddProducts, defaultAddProductsServices } from '../../src/add-products.js';
 import { saveAddProductsTable } from '../../src/add-products-save.js';
+import { createSignupDocuments } from '../../src/document-capabilities.js';
 import { expressPrintRequest } from '../../src/express-print.js';
 import { analysisKey } from '../../src/colour-analysis.js';
 
@@ -151,6 +152,23 @@ export function paperFixture({ sharedColour = false, documentPrices } = {}) {
   s.auditLog = [];
   s.notifications = [];
   return s;
+}
+
+// Fixed variants generated at signup, before shops entered a price matrix.
+export function signupPaperListings(store) {
+  store.catalogItems.find(row => row.supplierServiceId === 'documents').active = false;
+  const [service] = createSignupDocuments(store, 'supplier', {
+    papers: ['a4'], colours: ['bw', 'colour'], duplex: true, finishing: {},
+  }, { id, at: AT });
+  service.state = 'live';
+  const items = store.catalogItems.filter(row => row.supplierServiceId === service.id);
+  for (const item of items) {
+    Object.assign(item, { reviewStatus: 'approved', reviewedAt: AT, reviewedBy: 'ops' });
+    const fileId = id('photo');
+    store.files.push({ ...store.files.find(f => f.fileId === 'photo_supplier'), fileId, objectKey: 'private/' + fileId });
+    store.catalogItemPhotos.push({ catalogItemId: item.id, fileId, sortOrder: 0, createdAt: AT });
+  }
+  return items;
 }
 
 // Replace the fixture's table with a reviewed, option-priced catalogue listing.

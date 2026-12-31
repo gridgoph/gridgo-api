@@ -231,7 +231,7 @@ paper copies. Eligibility is rechecked on send, routing, Knock and acceptance.
 A newly incompatible offer can fail with 409 `paper_unavailable` or the
 existing route's unavailable error. The server records the trial on the
 order, independent of later headers or enrollment. Existing nontrial orders
-and accepted terms are unchanged. There is no market price fallback in R12.
+and accepted terms are unchanged.
 
 Use the header consistently on directory, quotes, drafts, cart or group
 checkout, Knock, signed-in sign lookups and Express jobs in the order flows.
@@ -274,3 +274,172 @@ require the proposed selections to match.
 print requirements before releasing work. A paid job that loses support
 goes to recovery. A held supplier cannot read either the list or a single
 [change request](ORDER_CHANGES_API.md), even with its ID.
+
+## GRIDGO market prices (supplier #460)
+
+Migration `1798570300000` adds independent ordinary and review preview
+policies, an initial list of existing approved shops and reminder timestamps.
+No order, offer, listing or supplier price is backfilled. An active enrolled
+owner and a preview client are required for new market work. Existing stored
+trial orders keep their terms after withdrawal. Released requests, regular
+products, Scan and copy, Plans and Ask price keep their existing prices.
+
+On the editable Paper and prices response, `market` contains the following.
+
+```json
+{
+  "enabled": true, "systemEnabled": true, "needsChoice": false,
+  "marketCount": 2,
+  "rows": {
+    "a4": {
+      "bw": {"priceMinor":300,"priceSource":"shop"},
+      "light": {"priceMinor":1000,"priceSource":"market"},
+      "full": {"priceMinor":1000,"priceSource":"market"}
+    }
+  }
+}
+```
+
+Count distinct usable paper and tier pairs. Use the count for the banner.
+
+**Market prices apply only to papers the trial shop has switched on itself.**
+`enabled` is the shop's market setting, and it starts true for new and existing
+shops. On its own it prices nothing. A default rate reaches a client only when
+all of these are true:
+
+- the published policy is on and has a rate for that paper and tier
+- the shop has an active owner enrolled in the trial
+- `marketEnabled` is not false
+- the shop saved both `services.documents:true` and that paper's
+  `sizes.documents` switch as true
+- the shop has no approved price of its own for that paper and tier
+
+The migration switches on no service or paper for any shop. A paper that only
+looks on in the form, because the shop's listing supports it, is not switched
+on until it is saved. The starting rates cover A4 and A3 only.
+
+Existing approved shops see the choice until an owner or manager saves
+`marketEnabled:true` or `marketEnabled:false` with the usual version. Only a
+shop owner or manager can make that choice. Save explicit `services.documents:true` and each
+supported `sizes.documents` switch, even when the form initially shows
+inferred support. Inference alone never authorizes a market price.
+Enrolled active shop owners with market gaps receive at most one reminder
+in seven days through the supplier notification queue.
+
+The lookup requires a live approved Express document listing, including
+one with no price for that paper. Check printing equipment, size, colour,
+layout, duplex and normal shop/listing gates. Use the approved shop table
+and valid legacy prices first. For an enrolled shop with market pricing
+enabled for that paper, an unchanged base generated at signup is a gap.
+Identify generated bases using the [rates in effect at signup](SHOP_SETUP_API.md),
+even after platform rates change. An approved shop-set base, a matrix tier or a
+price change on a selected option still takes precedence. For a legacy
+signup variant without a matrix, apply the selected additions and then
+the approved multipliers to its base once per page. Never multiply the
+published market rate. A later approved colour listing can use the
+original B&W signup variant for a mixed file on the same service. Recheck
+both variants at send and acceptance, including after a listing change.
+If no approved rate or published market rate covers a needed tier, the
+shop cannot quote the file. Released and non-enrolled pricing is unchanged.
+
+Resolve the selected stock on the primary listing before borrowing any
+missing tier from an approved sibling. The
+sibling must match the service, size, sides, layout and stock. An unspecified
+stock does not match a named stock. Compatible approved shop rates can
+price a mixed document even when the shop has opted out, no market policy
+or rate applies, or support is inferred from existing listings. Keep the
+source `shop` when every page uses a shop rate. Disabled services or sizes
+still exclude the shop. Only a remaining gap may use a market rate, with
+all market requirements met. Check current prices when sending a new draft.
+After send, the assigned shop can accept at each file's agreed rates even
+if an approved edit clears a price on the main listing or a compatible
+sibling. This includes shop-only files sent alongside market-priced files.
+Recheck the print controls, equipment and matching stock at acceptance.
+A cleared price cannot qualify a new recipient. Never write defaults
+to shop listings. Amounts are per-page printing principal in centavos.
+Use the usual Express fee, rounding and payout rules.
+
+On trial file quotes, `priceSource` is `shop`, `market` or `mixed`.
+It appears on the card, quote, printing lines and draft print preview,
+and on the saved order's Express print settings. A `printingLines[]` entry whose
+pages have different rates has a null `unitPriceMinor`. Show its `amountMinor`
+alone, see [the breakdown](EXPRESS_API.md). Knock summaries carry
+`job.priceSource` and a source on each item. Measured pages each
+carry `shop` or `market`. No price matrix or private page amounts go
+to clients. On cards, `cheapestEligible` requires a selectable, priced,
+shop-only quote. `canDiscussPrice` requires an open selectable standard
+accept-first offer. Hide the hint for closed, unavailable, group, cash
+and fixed-price flows. The existing discussion endpoint decides at action time.
+Refresh an unsent draft on 409 `express_preview_required` if an applied
+shop or market price changes. Check each used tier even if the file total
+stays the same. A negotiated unit price remains bound to its agreement,
+including on market-priced, mixed and compatible-sibling documents, while
+keeping the paper, option, listing and consent checks. Stored `paperPreview`
+Admin requests load the live market policy for Operations checks and offers,
+freeze the chosen shop's applied market rates at offer, surface `priceSource`
+on the offered deal, and keep those frozen rates through client acceptance and
+checkout. Stored `paperPreview` requests (both offered Admin deals and fixed
+Print now requests) retain support for their chosen table box on the selected
+shop whenever `marketOptions` and explicit paper consent still hold, even when
+no frozen rate exists for that box's own tier (for example `light.a4` printing
+only B&W/Full pages, a failed preparation, or an all-B&W file with no market
+rates). Pricing still uses strictly the frozen applied tiers or the shop's own
+rates without consulting the live market policy.
+Sent orders keep their source and charge even if market prices are disabled.
+Order-flow offers and agreements saved before market prices have no source.
+They keep their saved price, confirmation and untagged print facts through
+acceptance, the payment quote and checkout, and are never repriced from the
+market table. The nested `payment` has no `priceSource` either. Treat a
+missing source as unknown and show no label. This applies only when every page still uses the shop's own
+unborrowed rate at the saved amount. Any other difference returns 409, as
+before, and the client can cancel or ask again.
+At assignment and acceptance, a market-priced print still requires explicit
+service and size switches. An approved listing must support the stored size,
+layout, stock, sides and each printed tier. An empty table box can qualify
+for the assigned shop if the table still supports it. A new recipient
+needs live approved shop prices for every shop-priced tier, including
+those available through compatible siblings. Market-priced tiers need
+either a live shop price or an eligible published rate. Those amounts
+determine eligibility only. A replacement shop's own price cannot
+substitute for its explicit service and size choices. Before routing a
+market-priced job to a new shop, including after a timeout, require the
+current market switch, a shop that has not opted out and an active enrolled
+owner in the shop's review audience. These checks apply to new recipients.
+The assigned shop may finish its existing order after opting out or leaving
+preview. A change to the current market amount does not reprice that order.
+
+A pending [Knock](EXPRESS_API.md#knock-a-closed-shop) keeps the prices and
+sources quoted by the requested shop for each file. Clearing a price in
+the editor and approving that change affects new quotes. An empty box can
+still support a saved tier if the shop's approved table and equipment
+offer it. The Knock cannot restore a disabled service, size or print option.
+
+After a file replacement refund is paid, the cancelled attempt can still
+have an open reroute choice. The replacement map and send use the current
+market switch, rates and recipient eligibility for the proposed file,
+even if this is the only preview order. The original order keeps its
+recorded charges and refund. A selected successor starts unpaid.
+
+**Before rolling back.** An API version without market prices cannot finish
+trial Print now agreements or Admin document offers made by this version.
+Accepting or paying returns 409 `express_preview_required` and creates no
+order, even when every page uses the shop's own rate. Stop new trial requests
+and let open ones be paid, cancelled or expire first. Nothing is cancelled,
+converted or repriced automatically. If a rollback cannot wait, tell the
+affected clients to ask again. An unexpired agreement works again once this
+version returns. Dated shop-rate agreements still check out.
+
+### Administration
+
+GET `/admin/market-prices` requires a selected enrolled active Super Admin
+and returns `{marketPrices:{version, enabled, rates, canEdit, shops}}`.
+Each shop entry has `shopId`, `shopName` and `marketCount`. Only shops
+using a market rate in the caller's audience appear. The initial enabled
+policy has `rates:{"a4":{"bw":500,"light":1000,"full":1000},"a3":{"bw":2000,"light":4500,"full":4500}}`.
+Short and Long have no defaults. PATCH only as the same approved Super
+Admin designated by GRIDGO_CEO_USER_ID. No configured ID means no editor.
+Send integer `expectedVersion`, a nonblank `reason` (500 characters maximum)
+and `enabled` and/or sparse `rates`. Use positive whole-peso centavo
+amounts or null to remove one tier. Invalid edits return 400
+`invalid_market_prices`, stale versions 409 `market_prices_stale`.
+Saves are atomic and audited as `market_prices.updated`.

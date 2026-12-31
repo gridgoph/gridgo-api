@@ -327,3 +327,7 @@ posts the six-digit `code` and `cashReceived: true` together to
 Independently of category ordering, staff and manager order views include
 `heldPayment: { "status": "held" }` only while GRIDGO holds payment. This
 adds no amounts or release details. The owner view is unchanged.
+
+## Market prices preview
+
+[Paper and prices](PAPER_PRICES_API.md#gridgo-market-prices-supplier-460) governs trial Express document rates, source tags and map highlights. Regular pricing and stored orders are unchanged.

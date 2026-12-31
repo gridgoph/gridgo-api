@@ -6,6 +6,7 @@ import { routeBigOrders } from '../src/big-orders.js';
 import { publicOrderFor } from '../src/operational-model.js';
 import { prepareFlowLinks, routeOrderFlow } from '../src/order-flow.js';
 import { routeOrderMatch } from '../src/order-match-routes.js';
+import { PAPER_PREVIEW } from '../src/paper-eligibility.js';
 import { productForm } from '../src/preview-product-pricing.js';
 import { routePreviewProducts } from '../src/preview-products.js';
 import { loadQuoteRequestRows, quoteRequestRows } from '../src/quote-request-store.js';
@@ -220,6 +221,46 @@ test('changed instructions or a changed need are their own request, as for a cat
     ['For our event', '', ''], ['For our reunion', 'Fold separately', 'Fold separately']]);
   await assert.rejects(call('client', requests, send(shirt, { need: '' })), { code: 'need_required' });
   assert.equal(store.orderFlowRequests.length, 4);
+});
+
+test('active product requests stay separate and at shop prices while market prices are on', async () => {
+  const { store, call, offer, accept, pay } = trial();
+  // As the server leaves the store for an enrolled client. The database stub
+  // refuses any market read, so a product request never asks for one.
+  store[PAPER_PREVIEW] = true;
+  store.marketPolicies = [{ enabled: true, version: 1, shops: new Set(['supplier']), rates: { a4: { bw: 500, light: 1000, full: 1000 } } }];
+  const chosen = [[{ ...shirt, rush: true }, 50, 50 * 26000 + 30000], [sticker, 1000, 20 * 16000], [flyer, 1000, 1000 * 200]];
+  const deals = [];
+  for (const [product] of chosen) deals.push(await call('client', requests, send(product)));
+  assert.equal(new Set(deals.map(({ deal }) => deal.id)).size, 3);
+  const rows = structuredClone(store.orderFlowRequests);
+
+  // The queue's display ID is not a service, even with the same file and count.
+  await assert.rejects(call('client', requests, { target: 'admin', serviceId: 'product_prod_flyer', quantity: 1000, specs: {},
+    fileIds: ['art'], need: 'For our event', date: '2026-10-14' }), { code: 'service_unavailable' });
+  for (const [index, [product]] of chosen.entries()) {
+    assert.equal((await call('client', requests, send(product))).deal.id, deals[index].deal.id);
+  }
+  // A resumed request records only the new retry key.
+  const terms = ({ writes, ...row }) => row;
+  assert.deepEqual(store.orderFlowRequests.map(terms), rows.map(terms));
+
+  // Finish in another order than they were sent.
+  for (const index of [2, 0, 1]) {
+    const [product, pieces, shopMinor] = chosen[index];
+    const agreed = await accept(await offer(deals[index].deal.id));
+    const row = store.orderFlowRequests.find(r => r.id === deals[index].deal.id);
+    assert.deepEqual([row.units, row.product, row.input], [pieces, rows[index].product, rows[index].input]);
+    for (const key of ['marketRates', 'paperPreview']) assert.equal(row[key], undefined);
+    assert.equal(agreed.deal.priceSource, undefined);
+    const { orderId } = await pay(agreed);
+    const order = store.orders.find(o => o.id === orderId);
+    assert.equal(order.supplierSubtotalMinor, shopMinor);
+    const { productSelection } = store.orderLineItems.find(line => line.orderId === orderId).structuredSpecSnapshot;
+    assert.deepEqual(productSelection, deals[index].deal.productSelection);
+    assert.equal(productSelection.productId, product.productId);
+  }
+  assert.equal(store.orders.length, 3);
 });
 
 test('prices, limits, withdrawn options, other clients\' files and unavailable products are refused', async () => {

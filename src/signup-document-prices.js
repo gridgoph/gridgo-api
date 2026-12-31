@@ -14,11 +14,23 @@ export function legacySignupCapability(store, item) {
   return capability;
 }
 
-// Setup reads already select the first settings change after signup in SQL.
+// Setup and scoped preview reads need the same historical pair. $2 is
+// the implicit schedule when an earlier settings snapshot omitted rates.
+// No later change leaves the pair null, so the current settings still apply.
+export const signupRatesSql = `CASE WHEN data ? 'documentCapabilities'
+      AND data #>> '{documentCapabilities,pricesMinor}' IS NULL THEN (
+        SELECT COALESCE(NULLIF(a.data #> '{before,expressRates}', 'null'::jsonb),
+          NULLIF(a.data #> '{detail,previous,expressRates}', 'null'::jsonb), $2::jsonb)
+        FROM audit_log a WHERE a.action='settings.operational_update' AND a.at>supplier_services.created_at
+        ORDER BY a.at, a.id LIMIT 1
+      ) END AS signup_rates`;
+
+// Scoped reads select the first settings change after signup in SQL.
 // Catalogue writes have the full audit log. Use the same historical pair
 // before recording a base edit, even when platform rates have since changed.
 function signupRates(store, item) {
-  if (store.signupRates) return store.signupRates.get(item.supplierServiceId) ?? expressRates(store.settings);
+  if (store.signupRates?.has(item.supplierServiceId))
+    return store.signupRates.get(item.supplierServiceId) ?? expressRates(store.settings);
   let first;
   for (const event of store.auditLog ?? []) {
     if (event.action !== 'settings.operational_update' || event.at <= item.createdAt) continue;
