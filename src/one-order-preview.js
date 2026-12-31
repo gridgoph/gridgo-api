@@ -13,25 +13,38 @@ const key = s => createHash('sha256').update(normalize(s)).digest('hex').slice(0
 const sintra = /\b(sintra|foam\s*board|pvc\s*board)\b/i;
 const board = /\b(sintra|foam\s*board|pvc\s*board|menu\s*board|standee)\b/i;
 
+/** The preview service and product choice that stand for one custom listing, or null. */
+export function customListingChoice(item) {
+  if (item.templateData?.addProductsServiceId || item.quoteRequestId || item.pricedByColour
+      || !['per_area', 'per_unit'].includes(item.pricingUnit)) return null;
+  const type = item.subcategoryCode;
+  if (!['tarpaulins_outdoor_banners', 'business_store_signages', 'posters_standees'].includes(type)) return null;
+  const family = type === 'tarpaulins_outdoor_banners' ? 'tarpaulin'
+    : type === 'posters_standees' || board.test(item.name) ? 'marketing' : 'signage';
+  const measureUnit = item.pricingUnit === 'per_area' ? item.measureUnit : null;
+  // Marketing groups posters and signs, but their piece limits differ.
+  // Keep the existing keys for services with just one subcategory.
+  return { type, family, measureUnit, serviceId: 'listing_' + family + '_' + (measureUnit ?? 'piece'),
+    box: family === 'marketing' ? key(type + ':' + normalize(item.name)) : key(item.name) };
+}
+
+/** The request control and choice ID for one option of a custom listing. */
+export const customOptionChoice = (group, option) => ['option_' + key(group.name), key(option.label)];
+
 // Some families only have template or custom listings. Keep their prices and
 // capabilities in the approved catalogue. Never seed a new Add products row.
 export function sizedServices(store, client, at, category, serviceId, profiles, blockers) {
   const families = new Map();
   for (const item of store.catalogItems) {
-    if (item.templateData?.addProductsServiceId || item.quoteRequestId || item.pricedByColour
-        || !['per_area', 'per_unit'].includes(item.pricingUnit)) continue;
-    const type = item.subcategoryCode;
-    if (!['tarpaulins_outdoor_banners', 'business_store_signages', 'posters_standees'].includes(type)) continue;
+    const choice = customListingChoice(item);
+    if (!choice) continue;
+    const { type, family, measureUnit, serviceId: id, box } = choice;
     const profile = profiles.get(item.supplierId);
     if (!profile?.shop || profile.homePrinter || profile.supplierType === 'home' || item.supplierId === client.id
         || !shopVisibleTo(profile, client) || blockers(item.supplierId, profile).length) continue;
     const listing = publicCatalogItem(store, item, { at });
     if (!listing || !liveCategoryCode(store.taxonomy, type)) continue;
-    const family = type === 'tarpaulins_outdoor_banners' ? 'tarpaulin'
-      : type === 'posters_standees' || board.test(item.name) ? 'marketing' : 'signage';
     const categoryCode = family === 'signage' ? 'recognition_awards_signage' : 'marketing_collateral';
-    const measureUnit = item.pricingUnit === 'per_area' ? item.measureUnit : null;
-    const id = 'listing_' + family + '_' + (measureUnit ?? 'piece');
     if ((category && category !== categoryCode) || (serviceId && id !== serviceId)) continue;
     const name = { tarpaulin: 'Tarpaulins & banners', signage: 'Signage', marketing: 'Marketing boards & standees' }[family];
     if (!families.has(id)) families.set(id, { categoryCode, sort: 500, listings: [], print: {
@@ -40,9 +53,6 @@ export function sizedServices(store, client, at, category, serviceId, profiles, 
       quantityUnit: 'pcs', perPage: false, controls: [{ key: 'box', label: 'Product', options: [] }],
     } });
     const entry = families.get(id);
-    // Marketing groups posters and signs, but their piece limits differ.
-    // Keep the existing keys for services with just one subcategory.
-    const box = family === 'marketing' ? key(type + ':' + normalize(item.name)) : key(item.name);
     const products = entry.print.controls[0].options;
     if (!products.some(o => o.id === box)) products.push({ id: box, label: item.name, type });
     entry.listings.push({ item, profile, listing, options: new Map([[box, null]]),

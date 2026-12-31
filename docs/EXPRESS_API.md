@@ -3162,6 +3162,12 @@ change the product code and its manual selection policy.
   `confirmNoShopPrice` request returns `409 express_file_replacement_quote_changed`.
 - **Before the first payment is submitted.** For a re-send to the same shop,
   follow the returned new `orderId`.
+  For a small [design preview order](BIG_ORDERS_API.md#design-preview-r11),
+  preview and send count all selected pages or sheets times copies against
+  the saved limit. Reaching it returns `409 big_order_request_required`
+  before the current attempt is withdrawn, including Ask price and
+  unpriced replacements. A smaller successor saves the new count. Moving
+  an unchanged job, paid replacements and online-only orders keep their terms.
   The superseded order points to the successor in `expressOrder.request.nextOrderId`.
   The same shop receives a fresh one-minute offer and uses the existing accept
   or price discussion routes. This also applies during the original open Pay

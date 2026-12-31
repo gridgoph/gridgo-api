@@ -92,11 +92,11 @@ export function expressShopServices(store, supplierId, at, index = null) {
  * (switch on, individual client, delivery, verified shop, under the limit);
  * home printers take QR only.
  */
-export function expressPaymentMethods(store, user, { home, verified, fulfillmentMode, printAndFeeMinor = null, cashBarred = null }) {
+export function expressPaymentMethods(store, user, { home, verified, fulfillmentMode, printAndFeeMinor = null, cashBarred = null, bigOrder = false }) {
   const cash = cashSettings(store.settings);
   const barred = cashBarred != null ? cashBarred
     : (store.orders || []).some(o => o.clientId === user?.id && o.cashProgress?.noShowApprovedAt && !o.cashProgress.repaymentConfirmedAt);
-  const cashAllowed = !home && verified && cash.enabled === true && fulfillmentMode === 'delivery'
+  const cashAllowed = !bigOrder && !home && verified && cash.enabled === true && fulfillmentMode === 'delivery'
     && user?.role === 'client' && user.accountType === 'individual' && !isReviewData(user) && !barred
     && (printAndFeeMinor == null || (Number.isSafeInteger(printAndFeeMinor) && printAndFeeMinor < cash.limitMinor));
   return cashAllowed ? ['cash', 'qr_ph'] : ['qr_ph'];

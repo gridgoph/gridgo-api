@@ -50,7 +50,7 @@ async function setup(t, configure = null, options = {}) {
     newOrderFlow: { enabled: true }, bigOrders: { enabled: true } });
   configure?.(s);
   await db.transaction(() => saveStore(db, s));
-  const api = await apiForTest(t, domainClockEnv(AT), options);
+  const api = await apiForTest(t, { ...domainClockEnv(AT), GRIDGO_CEO_USER_ID: options.policyEditor || '' }, options);
   const call = async (user, method, path, body, status = 200, key) => {
     const res = await api(user, method, path, body, { key });
     assert.equal(res.status, status, [user, method, path, JSON.stringify(res.body).slice(0, 500)].join(' '));
@@ -777,6 +777,96 @@ test('one flow calendar is independent, checks actual packs and separates closed
 });
 
 const datedJob = { ...job, date: '2026-10-14', mode: 'dated', origin: { lat: 7.06, lng: 125.60 } };
+test('a saved cart keeps every line of a refused link and loses only unchanged linked lines at deal checkout', { skip }, async t => {
+  const { db, call, client, reply, add } = await setup(t, s => {
+    Object.assign(s.settings, { designPreview: { enabled: true }, newOrderFlow: { enabled: false },
+      oneOrderFlow: { enabled: false }, bigOrders: { enabled: false } });
+  });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true),('ops',true)");
+  await secondPrinter(add);
+  // Both shops offer the same two papers.
+  const listings = {};
+  await db.transaction(async () => {
+    const store = await loadStore(db);
+    for (const shop of ['supplier', 'replacement']) {
+      const item = store.catalogItems.find(i => i.supplierId === shop && i.templateData?.addProductsServiceId === 'ap_flyers');
+      const group = { id: 'paper_' + shop, catalogItemId: item.id, name: 'Paper', kind: 'addon', required: false,
+        selectionMode: 'single', sortOrder: 5, version: 1, createdAt: AT, updatedAt: AT };
+      const options = ['Matte', 'Glossy'].map((label, sortOrder) => ({ id: `${label}_${shop}`, optionGroupId: group.id, label,
+        priceModifierMinor: 0, priceMultiplierBps: null, specBinding: { fieldCode: 'material', value: label }, active: true, sortOrder,
+        createdAt: AT, updatedAt: AT }));
+      store.catalogOptionGroups.push(group);
+      store.catalogOptions.push(...options);
+      if (item.approvedSnapshot) {
+        (item.approvedSnapshot.optionGroups ||= []).push(structuredClone(group));
+        (item.approvedSnapshot.options ||= []).push(...structuredClone(options));
+      }
+      listings[shop] = { id: item.id, box: Object.keys(item.templateData.optionKeys)[0] };
+    }
+    await saveStore(db, store);
+  });
+  const dropoff = { lat: 7.07, lng: 125.61, label: 'Destination' }, deadline = '2026-10-12T06:00:00.000Z';
+  const { cart: { id: cartId } } = await call('client', 'POST', '/me/carts', { fulfillmentMode: 'delivery', dropoff, deadline }, 201);
+  const cartPath = '/me/carts/' + cartId;
+  const addLine = async (shop, paper, quantity) => {
+    const before = (await call('client', 'GET', cartPath)).cart.lines.map(l => l.id);
+    const { cart } = await call('client', 'POST', cartPath + '/lines', { catalogItemId: listings[shop].id, quantity, dropoff, deadline,
+      optionIds: [listings[shop].box, `${paper}_${shop}`], structuredSpec: { material: paper }, artworkFileId: 'art' }, 201);
+    return cart.lines.find(l => !before.includes(l.id)).id;
+  };
+  const first = await addLine('supplier', 'Matte', 4);
+  const second = await addLine('replacement', 'Matte', 3);
+  const third = await addLine('supplier', 'Matte', 3);
+  const unrelated = await addLine('replacement', 'Glossy', 2);
+  const saved = async () => {
+    const store = await loadStore(db);
+    return { version: store.carts.find(c => c.id === cartId).version, requests: store.orderFlowRequests,
+      lines: store.cartLines.filter(l => l.cartId === cartId).sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id)) };
+  };
+  const link = async (lineIds, status) => client('/requests', { ...largeJob, structuredSpec: { material: 'Matte' },
+    sourceCart: { cartId, lineIds, cartVersion: (await saved()).version } }, status);
+  const refuse = async (lineIds, reason) => {
+    const before = await saved();
+    const body = await link(lineIds, 409);
+    assert.equal(body.error, 'source_cart_lines_incompatible');
+    assert.equal(body.reason, reason);
+    assert.deepEqual(await saved(), before);
+    assert.equal(before.requests.length, 0);
+    assert.equal(before.lines.length, 4);
+  };
+  const linked = [first, second, third];
+  await refuse([first, second, unrelated], 'spec_mismatch');
+  // Only the option changes, so the saved "Matte" is out of date.
+  const paper = name => [listings.replacement.box, name + '_replacement'];
+  await call('client', 'PATCH', cartPath + '/lines/' + second, { optionIds: paper('Glossy') });
+  await refuse(linked, 'spec_mismatch');
+  await call('client', 'PATCH', cartPath + '/lines/' + second, { optionIds: paper('Matte') });
+
+  const { deal } = await link(linked, 201);
+  assert.equal((await saved()).lines.length, 4);
+  // The client edits one linked line while the deal is agreed.
+  await call('client', 'PATCH', cartPath + '/lines/' + third, { quantity: 5 });
+  const path = '/requests/' + deal.id;
+  await call('ops', 'POST', '/ops/big-orders/' + deal.id + '/assign', { expectedVersion: 1 });
+  const offer = await reply('ops', deal.id, { expectedVersion: 1, action: 'offer', readyAt, fileChecked: true,
+    supplierId: 'supplier', addressId: null, shopConfirmed: true });
+  await reply('client', deal.id, { expectedVersion: 2, action: 'accept', offerId: offer.deal.events[0].id });
+  const before = await saved();
+  assert.deepEqual(before.lines.map(l => l.id).sort(), [...linked, unrelated].sort());
+  const checkout = () => client(path + '/checkout', { expectedVersion: 3, payment: { method: 'qr' } }, 200, 'linked-checkout');
+  const placed = await checkout();
+  assert.deepEqual(await checkout(), placed);
+
+  const after = await saved();
+  assert.deepEqual(after.lines, before.lines.filter(l => [third, unrelated].includes(l.id)));
+  assert.equal(after.lines.find(l => l.id === third).quantity, 5);
+  assert.equal(after.version, before.version + 1);
+  const { sourceCart } = (await client(path + '?include=request')).request;
+  assert.deepEqual(sourceCart.lineIds, linked);
+  assert.deepEqual([...sourceCart.removedLineIds].sort(), [first, second].sort());
+  assert.ok(sourceCart.removedAt);
+});
+
 async function secondPrinter(add) {
   await add({ addProductsServiceId: 'ap_flyers', readyTime: '2_3_days', unit: { code: 'pack', packQty: 100 },
     prices: [{ optionKey: 'a6.one_side', priceMinor: 25000 }] }, 'replacement');
@@ -2208,4 +2298,169 @@ test('a large request pauses with its switches, keeps its deadline and expires o
   assert.equal(await orderFlowExpiryDue(db, expiresAt), false);
   const notices = (await loadStore(db)).notifications.filter(n => n.orderFlowRequestId === id && n.title === 'Print request expired');
   assert.deepEqual(notices.map(n => n.appRole).sort(), ['client', 'ops_admin', 'super_admin']);
+});
+
+test('design preview keeps one large request through concurrent sends, a policy edit and checkout with live switches off', { skip }, async t => {
+  const { call, client, db, reply, add } = await setup(t, s => {
+    Object.assign(s.settings, { designPreview: { enabled: true }, newOrderFlow: { enabled: false },
+      oneOrderFlow: { enabled: false }, bigOrders: { enabled: false } });
+  }, { policyEditor: 'admin' });
+  await db.query("INSERT INTO design_preview_accounts(user_id, enabled) VALUES ('client',true), ('ops',true), ('admin',true)");
+  const policy = '/ops/big-order-limits';
+  const edit = policy + '/ap_flyers/preview';
+  const change = { expectedVersion: 1, reason: 'Exercise preview policy', bigOrderLimit: { quantity: 1200, unit: 'pcs' } };
+  assert.equal((await call('ops', 'GET', policy)).canEdit, false);
+  assert.equal((await call('admin', 'GET', policy)).canEdit, true);
+  await call('ops', 'PATCH', edit, change, 403);
+  await call('admin', 'PATCH', edit, { ...change, bigOrderLimit: null }, 400);
+  await call('admin', 'PATCH', edit, { ...change, reason: '' }, 400);
+  await call('other', 'GET', '/me/big-order-limits', null, 404);
+  const limits = await call('client', 'GET', '/me/big-order-limits');
+  assert.equal(limits.limits.find(row => row.serviceId === 'ap_business_cards').bigOrderLimit.quantity, 500);
+  const check = body => call('client', 'POST', '/me/big-order-limits/check', body);
+  assert.equal((await check({ serviceId: 'ap_flyers', quantity: 999 })).isBigOrder, false);
+  assert.equal((await check({ serviceId: 'ap_flyers', quantity: 1000 })).isBigOrder, true);
+  assert.equal((await check({ express: 'plans', pages: 4, quantity: 25 })).isBigOrder, true);
+  await call('client', 'POST', '/me/big-order-limits/check', { express: 'plans', pages: 0, quantity: 25 }, 400);
+  const services = await client('/services?categoryCode=marketing_collateral');
+  assert.ok(services.services.some(row => row.serviceId === job.serviceId && row.status === 'open'));
+  const [sent, duplicate] = await Promise.all(['one', 'two'].map(key => client('/requests', largeJob, 201, key)));
+  const { id, bigOrderDecision } = sent.deal;
+  assert.equal(duplicate.deal.id, id);
+  assert.equal((await client('/requests')).requests.length, 1);
+  const path = '/requests/' + id;
+  assert.equal((await client(path + '?include=request')).request.date, largeJob.date);
+  const queue = '/ops/big-orders';
+  assert.equal((await call('ops', 'GET', queue + '?tab=requests')).items[0].requestId, id);
+  assert.equal((await call('admin', 'PATCH', edit, change)).limit.version, 2);
+  await call('admin', 'PATCH', edit, change, 409);
+  assert.equal((await check({ serviceId: 'ap_flyers', quantity: 1000 })).isBigOrder, false);
+  assert.equal((await client('/requests', largeJob, 201)).deal.id, id);
+  await call('ops', 'POST', queue + '/' + id + '/assign', { expectedVersion: 1 });
+  const offer = await reply('ops', id, { expectedVersion: 1, action: 'offer', readyAt, fileChecked: true,
+    supplierId: 'supplier', addressId: null, shopConfirmed: true });
+  const accepted = await reply('client', id, { expectedVersion: 2, action: 'accept', offerId: offer.deal.events[0].id });
+  assert.deepEqual(accepted.deal.payment.methods, ['qr']);
+  const checkout = method => ({ expectedVersion: 3, payment: { method } });
+  assert.equal((await client(path + '/checkout', checkout('cash'), 409)).error, 'payment_method_not_allowed');
+  const placed = await client(path + '/checkout', checkout('qr'));
+  assert.equal((await call('ops', 'GET', queue + '?tab=in_progress')).items[0].orderId, placed.orderId);
+  const store = await loadStore(db);
+  assert.deepEqual(store.orders[0].bigOrderDecision, bigOrderDecision);
+  assert.equal(store.orders[0].payoutMilestones.length, 3);
+  assert.equal(store.addProductsServices.find(row => row.id === job.serviceId).bigOrderLimit.quantity, 1000);
+  const changes = store.auditLog.filter(row => row.action === 'design_preview.big_order_limit_update');
+  assert.deepEqual(changes.map(row => [row.actorId, row.reason, row.detail.current.quantity]), [['admin', change.reason, 1200]]);
+  assert.equal(store.notifications.filter(row => row.orderFlowRequestId === id && row.type === 'ops_big_order_queued').length, 2);
+
+  await add({ addProductsServiceId: 'ap_document_printing', readyTime: 15, prices: [{ optionKey: 'bw.a4', priceMinor: 300 }] });
+  const docs = { ...largeJob, serviceId: 'ap_document_printing', quantity: 249, pages: 1000,
+    specs: { box: 'bw.a4', sides: 'one', layout: 'fit_to_paper' } };
+  await client('/requests', docs, 409);
+  const large = await client('/requests', { ...docs, quantity: 250, pages: 1 }, 201);
+  assert.equal(large.deal.bigOrderDecision.triggers[0].orderedQuantity, 1000);
+  await db.query("UPDATE design_preview_accounts SET enabled=false WHERE user_id IN ('client','ops','admin')");
+  await call('ops', 'GET', queue, null, 404);
+  await call('admin', 'PATCH', edit, change, 404);
+  await client('/requests/' + large.deal.id, null, 404);
+  assert.deepEqual((await call('client', 'GET', '/orders/' + placed.orderId)).order.bigOrderDecision, bigOrderDecision);
+});
+
+test('design preview Admin intake validates and keeps shirt sizes and masked instructions through checkout', { skip }, async t => {
+  const { db, call, client, reply, add } = await setup(t, s => {
+    Object.assign(s.settings, { designPreview: { enabled: true }, newOrderFlow: { enabled: false },
+      oneOrderFlow: { enabled: false }, bigOrders: { enabled: false } });
+    s.supplierServices.push({ ...s.supplierServices[0], id: 'shirts', categoryCode: 'corporate_event_merch' });
+    s.supplierServiceFileFormats.push({ supplierServiceId: 'shirts', formatCode: 'pdf' });
+  });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true),('ops',true)");
+  await add({ addProductsServiceId: 'ap_shirts', readyTime: '4_7_days', unit: { code: 'shirt' },
+    prices: [{ optionKey: 'plain_shirt.front_only', priceMinor: 25000 }] });
+  const input = { ...largeJob, serviceId: 'ap_shirts', quantity: 50, specs: { box: 'plain_shirt.front_only' },
+    sizeCounts: { S: 10, M: 5, L: 15, XL: 20 }, specialInstructions: 'Fold separately @example' };
+  assert.equal((await client('/requests', { ...input, sizeCounts: { S: 49 } }, 400)).error, 'invalid_order_specs');
+  assert.equal((await client('/requests', { ...input, specialInstructions: 'x'.repeat(301) }, 400)).error, 'invalid_special_instructions');
+  const { id } = (await client('/requests', input, 201)).deal;
+  const check = item => {
+    assert.deepEqual(item.sizeCounts, input.sizeCounts);
+    assert.equal(item.specialInstructions, 'Fold separately [masked]');
+  };
+  check((await client('/requests/' + id + '?include=request')).request.job);
+  check((await call('ops', 'GET', '/ops/big-orders/' + id)).bigOrder.request);
+  await call('ops', 'POST', '/ops/big-orders/' + id + '/assign', { expectedVersion: 1 });
+  const offer = await reply('ops', id, { expectedVersion: 1, action: 'offer', readyAt, fileChecked: true,
+    supplierId: 'supplier', addressId: null, shopConfirmed: true });
+  await reply('client', id, { expectedVersion: 2, action: 'accept', offerId: offer.deal.events[0].id });
+  const { orderId } = await client('/requests/' + id + '/checkout', { expectedVersion: 3, payment: { method: 'qr' } });
+  check((await call('client', 'GET', '/orders/' + orderId)).order.productionItems[0]);
+  const store = await loadStore(db);
+  check(publicOrderFor({ ...store.orders[0], fileCheck: { status: 'passed' } }, actors.supplier, store).productionItems[0]);
+  assert.equal(store.orders[0].oneOrderFlow, undefined);
+});
+
+test('preview Express resumes after switch-off, hides the staff record and confirms QR with counter cash enabled', { skip }, async t => {
+  const { db, call, client, reply, add } = await setup(t, s => {
+    Object.assign(s.settings, { designPreview: { enabled: true }, newOrderFlow: { enabled: false },
+      oneOrderFlow: { enabled: false }, bigOrders: { enabled: false }, cash: { ...s.settings.cash, enabled: true } });
+    s.shopMoneyEvents.push({ id: 'counter', key: 'policy:supplier:1', kind: 'policy', supplierId: 'supplier',
+      at: AT, data: { counterCashEnabled: true, version: 1 } });
+    s.files.push({ fileId: 'preview_proof', ownerId: 'client', purpose: 'payment_proof', state: 'ready',
+      objectKey: 'private/preview-proof', originalFilename: 'receipt.png', declaredContentType: 'image/png',
+      detectedContentType: 'image/png', size: 100, createdAt: AT, references: [] });
+  });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true),('ops',true)");
+  await add(documentTable);
+  const toggle = async enabled => {
+    const { version } = await call('admin', 'GET', '/settings');
+    await call('admin', 'PATCH', '/settings', { expectedVersion: version, reason: 'Check preview access', designPreview: { enabled } });
+  };
+  const { deal } = await client('/requests', { ...documents, target: 'admin', quantity: 250, need: 'Print event copies' }, 201);
+  const path = '/requests/' + deal.id, queue = '/ops/big-orders/' + deal.id;
+  await call('ops', 'POST', queue + '/assign', { expectedVersion: 1 });
+  await call('ops', 'POST', queue + '/notes', { expectedVersion: 2, note: 'Private queue note' });
+  await toggle(false);
+  await client(path, null, 404);
+  await call('ops', 'GET', queue, null, 404);
+  await reply('client', deal.id, { expectedVersion: 1, action: 'cancel' }, 404);
+  await toggle(true);
+  assert.deepEqual((await client(path)).deal, deal);
+  const offer = await reply('ops', deal.id, { action: 'offer', expectedVersion: 1, readyAt, unitMinor: 100,
+    supplierId: 'supplier', addressId: null, shopConfirmed: true, fileChecked: true });
+  const accepted = await reply('client', deal.id, { expectedVersion: 2, action: 'accept', offerId: offer.deal.events[0].id });
+  assert.deepEqual(accepted.deal.payment.methods, ['qr']);
+  const checkout = method => client(path + '/checkout', { expectedVersion: 3, looksRight: true,
+    expressConfirmation: accepted.deal.payment.expressConfirmation, payment: { method } }, method === 'cash' ? 409 : 200);
+  assert.equal((await checkout('cash')).error, 'payment_method_not_allowed');
+  const { orderId } = await checkout('qr');
+  const orderPath = '/orders/' + orderId;
+  const read = async actor => (await call(actor, 'GET', orderPath)).order;
+  const hidden = order => {
+    assert.equal(order.id, orderId);
+    assert.equal(order.bigOrder, undefined);
+    assert.equal(order.bigOrderDecision, undefined);
+    assert.doesNotMatch(JSON.stringify(order), /Private queue note/);
+  };
+  assert.deepEqual((await read('ops')).bigOrderDecision, deal.bigOrderDecision);
+  assert.equal((await read('ops')).bigOrder.notes[0].note, 'Private queue note');
+  hidden(await read('admin'));
+  hidden((await call('admin', 'GET', '/orders')).orders.find(row => row.id === orderId));
+  await toggle(false);
+  hidden(await read('ops'));
+  const own = await read('client');
+  assert.deepEqual(own.bigOrderDecision, deal.bigOrderDecision);
+  assert.equal(own.bigOrder.notes, undefined);
+  assert.equal(own.expressOrder.payment.options.defaultMethod, 'qr_ph');
+  assert.deepEqual(own.expressOrder.payment.options.methods.find(row => row.method === 'cash_at_pickup'),
+    { method: 'cash_at_pickup', available: false, reason: 'big_order_online_only' });
+  const pay = orderPath + '/express/pay';
+  assert.equal((await call('client', 'POST', pay, { method: 'cash_at_pickup' }, 409)).error, 'express_cash_unavailable');
+  await call('client', 'POST', pay, { method: 'qr_ph', proofFileId: 'preview_proof', reference: 'LARGE-EXPRESS-001' });
+  await call('ops', 'POST', orderPath + '/payments/initial/confirm', {});
+  const [order] = (await loadStore(db)).orders;
+  assert.equal(order.payments.initial.status, 'confirmed');
+  assert.equal(order.state, 'payment_authorized');
+  assert.equal(order.totalMinor, accepted.deal.agreedMinor);
+  assert.deepEqual(order.bigOrderDecision, deal.bigOrderDecision);
+  await toggle(true);
+  assert.equal((await read('ops')).bigOrder.notes[0].note, 'Private queue note');
 });

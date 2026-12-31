@@ -3,7 +3,7 @@ import { artworkGuidanceSnapshot } from './artwork-guidance.js';
 import { catalogGroupsForItem } from './supplier-catalog.js';
 import { createHash } from 'node:crypto';
 import { appendAudit } from './audit.js';
-import { closeAttempt, draftBody, openRefundedReplacementChoices, openUnpricedReplacementChoices, resendExpressReplacement } from './express-accept-first.js';
+import { closeAttempt, draftBody, openRefundedReplacementChoices, openUnpricedReplacementChoices, replacementDecision, resendExpressReplacement } from './express-accept-first.js';
 import { documentPagesFor } from './document-pages.js';
 import { extraPrice } from './express-chat-extras.js';
 import { expressPaymentInProgress, loweredLineBasis, PAYMENT_IN_PROGRESS_MESSAGE } from './express-price-discussion.js';
@@ -371,6 +371,10 @@ function create(store, order, body, req, ctx, { preview = false } = {}) {
   }
   const row = { id: ctx.id('exreplace'), keyHash, fingerprint, index, lineItemId: body.lineItemId, at: ctx.at,
     oldUnitCount: countUnits(oldPrint), shopAnswer: 'pending', paidAttempt: paid };
+  if (unpaid && (preview || body.confirmNoShopPrice === true)) {
+    // Unpriced proposals can withdraw the original shop without a checkout.
+    replacementDecision(store, order, index, file, ctx.at);
+  }
   if (unpaid && !preview && body.confirmNoShopPrice !== true) {
     let next;
     try {

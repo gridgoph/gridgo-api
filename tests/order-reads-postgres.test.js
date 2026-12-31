@@ -95,8 +95,8 @@ test('HTTP order bodies including signed galleries equal the original full-store
       }
       if (url.endsWith('/src/server.js')) {
         const source = String(result.source).replace(
-          'return mapConcurrent(orders, 4, order => publicOrder(order, user, orderStore, unreadCounts, 4));',
-          'return Promise.all(orders.map(order => publicOrder(order, user, orderStore, unreadCounts)));');
+          'return mapConcurrent(orders, 4, order => publicOrder(order, user, orderStore, unreadCounts, 4, previewAccess));',
+          'return Promise.all(orders.map(order => publicOrder(order, user, orderStore, unreadCounts, 1, previewAccess)));');
         if (source === String(result.source)) throw new Error('Serial signing baseline was not installed');
         return { ...result, source };
       }

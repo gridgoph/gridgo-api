@@ -4,7 +4,7 @@ import { formatMinorPhp } from './payout-copy.js';
 
 // An Admin request never goes to the selected printer's request inbox.
 // Once assigned, only the operator handling it needs replies.
-function responders(store, row) {
+function responders(store, row, audience) {
   if (!row.bigOrder) {
     const members = (store.shopMemberships || []).filter(m => m.shopId === row.supplierId);
     if (!members.length) return [{ userId: row.supplierId, role: 'supplier' }];
@@ -12,12 +12,13 @@ function responders(store, row) {
       .map(m => ({ userId: m.userId, role: 'supplier', shopId: row.supplierId }));
   }
   const assigned = row.bigOrder.assignedAdminId;
-  return privilegedAdminMemberships(store).filter(m => !assigned || m.userId === assigned);
+  return privilegedAdminMemberships(store).filter(m => (!assigned || m.userId === assigned)
+    && (!row.bigOrderDecision || audience?.has(m.userId)));
 }
 
-export function notifyRequest({ store, id, at, side, submitBy }, row, action) {
+export function notifyRequest({ store, id, at, side, submitBy, audience }, row, action) {
   const client = [{ userId: row.clientId, role: 'client' }];
-  const team = responders(store, row);
+  const team = responders(store, row, audience);
   const recipients = new Set();
   function send(to, title, body, type = 'order_flow_update') {
     for (const { userId, role, shopId } of to) {

@@ -134,7 +134,8 @@ export const voucherPaysShop = order => (order?.voucherSupplierMinor || 0) > 0;
 
 // Use the order's own facts for both newly computed and previously saved payment windows.
 export function restrictPaymentOptions(order, options) {
-  const reason = isReviewData(order) ? 'review_data_money_forbidden' : voucherPaysShop(order) ? 'voucher_qr_only' : null;
+  const reason = isReviewData(order) ? 'review_data_money_forbidden' : order?.bigOrderDecision?.isBigOrder ? 'big_order_online_only'
+    : voucherPaysShop(order) ? 'voucher_qr_only' : null;
   if (!reason || !options) return options;
   // A shop or platform rule that already closed cash keeps its own reason; review orders always show theirs.
   const methods = options.methods.map(option => option.method === 'cash_at_pickup' && (option.available || isReviewData(order))

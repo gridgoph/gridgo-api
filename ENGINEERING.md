@@ -26,6 +26,8 @@ The [design preview](docs/DESIGN_PREVIEW_API.md) is opt-in. Check the authentica
 - First administrator bootstrap is the direct CLI `npm run bootstrap-admin -- --clerk-user-id user_...`. It works only while no ops/super row exists, writes audit plus an immutable completion marker, and then refuses permanently. Never add an HTTP bootstrap path.
 - `publicUser` never exposes `clerkUserId` or verification document IDs.
 
+The [preview big order policy](docs/BIG_ORDERS_API.md#design-preview-r11) is separate from live catalogue edits. Use the saved `bigOrderDecision` for Pay and Refund, including when it says false. Check for legacy orders without a decision. The only preview editor is an enrolled Super Admin explicitly designated by the server.
+
 ## Operational model
 
 Settings writes are Super Admin only, except Operations may edit only `riderOfferTimeoutSeconds` with `expectedVersion` and a reason. Operations audit reads are limited to workspace correction/deletion scopes; account standing changes cannot target privileged memberships. Contracts: `docs/OPERATIONAL_MODEL_V2_API.md#audit-access` and its account/settings sections.

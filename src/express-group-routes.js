@@ -1,7 +1,9 @@
+import { groupLimitTriggers } from './big-orders.js';
+import { bigOrderPreview } from './big-order-preview.js';
 import { PAPER_PREVIEW, paperTrial } from './paper-eligibility.js';
 import { documentPagesFor } from './document-pages.js';
 import { riderCanWork } from './notifications.js';
-import { createGroup, joinGroup, removeGroupMember, lookupGroupInvite, groupMembers, assertGroupHost, assertGroupMember, assertGroupEditable, openGroupCheckout, cancelGroup, groupAmounts, groupNotice, groupTracking, backupReceiver, formatGroupMinor } from './express-groups.js';
+import { createGroup, joinGroup, removeGroupMember, lookupGroupInvite, groupMembers, assertGroupHost, assertGroupMember, assertGroupEditable, allowGroupCorrections, openGroupCheckout, cancelGroup, groupAmounts, groupNotice, groupTracking, backupReceiver, formatGroupMinor } from './express-groups.js';
 import { createExpressDraft, checkoutBasket, expressConfirmation, clientCartQuote, cartVoucherPlan } from './order-match-routes.js';
 import { expressFail as fail, expressShopList, expressLinePrice, expressStatus, expressRates } from './express-orders.js';
 import { approvedCatalogView, CATALOG_REVIEW_TABLES } from './catalog-review-state.js';
@@ -149,7 +151,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
     if(!invite[2]&&req.method==='GET')return {status:200,body:{group:{id:g.id,hostName:store.users.find(u=>u.id===g.hostId)?.name||'Host',quoteStatus:g.quoteStatus||'priced',people:groupMembers(store,g).length,closesAt:g.closesAt,fulfillmentMode:g.fulfillmentMode}}};
     return null;
   }
-  const match=/^\/express\/groups\/([^/]+)(?:\/(files|leave|close|cancel|prepare|checkout|shop-decision|tracking|review|members\/([^/]+)(?:\/(paid-back))?))?$/.exec(path);
+  const match=/^\/express\/groups\/([^/]+)(?:\/(files|leave|close|reopen|cancel|prepare|checkout|shop-decision|tracking|review|members\/([^/]+)(?:\/(paid-back))?))?$/.exec(path);
   if(!match)return null;
   const g=(store.expressGroups||[]).find(g=>g.id===match[1]);if(!g)fail(404,'group_not_found');
   const member=assertGroupMember(store,g,user),action=match[2];
@@ -194,6 +196,20 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
   }
   if(req.method!=='POST')return null;
   assertGroupHost(g,user);
+  const checking = ['close', 'reopen', 'prepare', 'checkout'].includes(action);
+  const policy = checking ? await bigOrderPreview(database, user) : null;
+  const triggers = groupLimitTriggers(policy, g);
+  const canReopen = g.state === 'checkout_open' && !g.orderId && Date.parse(ctx.at) < Date.parse(g.payBy);
+  if (action === 'reopen') {
+    if (!policy) fail(404, 'not_found');
+    if (!canReopen || !triggers.length) fail(409, 'group_locked');
+    allowGroupCorrections(store, g, { ...ctx, actorId: user.id });
+    return response();
+  }
+  if (triggers.length && (canReopen || (action === 'close' && g.state === 'open'))) {
+    fail(409, 'big_order_request_required', 'Reduce the group page count before checkout.',
+      { target: 'group', canReopen, triggers });
+  }
   if(action==='close') {openGroupCheckout(store,g,ctx);return response();}
   if(action==='cancel') {
     if(g.orderId)fail(409,'group_order_cancellation_required');
@@ -220,7 +236,7 @@ async function routeExpressGroupsApproved({req,url,store,user,readBody,id,now,da
     const cart=store.carts.find(c=>c.id===g.cartId&&c.state==='draft');if(!cart)fail(409,'group_preview_required');
     if(paperTrial(store)!==store.cartLines.some(line=>line.cartId===cart.id&&line.expressPrint?.paperPreview))fail(409,'group_preview_required');
     if(b.payment?.method==='cash'&&clientCartQuote(store,cart,store.cartLines.filter(l=>l.cartId===cart.id),ctx.at).totalMinor>=150000)fail(409,'group_cash_limit_exceeded');
-    const result=checkoutBasket(store,user,cart,b,id,ctx.at,req),order=store.orders.find(o=>o.id===result.order.id);
+    const result=checkoutBasket(store,user,cart,b,id,ctx.at,req,{policy}),order=store.orders.find(o=>o.id===result.order.id);
     recalculateGroup(store,g,{...ctx,draft:{lines:store.cartLines.filter(l=>l.cartId===cart.id)},order});
     g.state='ordered';g.orderId=order.id;g.lastOrderState=order.state;g.updatedAt=ctx.at;
     groupNotice(store,g,'placed',{host:`Group order placed. Client total PHP ${formatGroupMinor(order.totalMinor)}.`,member:m=>`Group order placed. You owe the host PHP ${formatGroupMinor(g.amounts.find(a=>a.userId===m.userId).amountOwedMinor)}.`},ctx);

@@ -1440,7 +1440,7 @@ function productionItemsFor(store, order, user) {
           specialInstructions: line.specialInstructions || '',
           ...(productSelection ? { productSelection } : {}),
           ...(agreedTerms ? { agreedTerms } : {}),
-          ...(order.oneOrderFlow && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
+          ...((order.oneOrderFlow || order.bigOrderDecision?.isBigOrder) && spec.sizeCounts ? { sizeCounts: structuredClone(spec.sizeCounts) } : {}),
           ...(order.oneOrderFlow && Array.isArray(spec.sizeOverrideFileIds) ? {
             sizeOverrideFileIds: spec.sizeOverrideFileIds.filter(id => artworkFileIdsFor(line).includes(id)),
           } : {}),
@@ -1519,7 +1519,7 @@ function minimizePartyContact(value, rider = false) {
   }
 }
 
-export function publicOrderFor(order, user, store = null) {
+export function publicOrderFor(order, user, store = null, { previewStaff = false } = {}) {
   if (!order) return null;
   const publicRecord = clone(order);
   if (publicRecord.scheduling?.source === 'agreement') publicRecord.scheduling.readyBy = order.promiseBy;
@@ -1530,6 +1530,10 @@ export function publicOrderFor(order, user, store = null) {
   delete publicRecord.groupOrder;
   delete publicRecord.oneOrderFlow;
   delete publicRecord.bigOrder;
+  const ownsTerms = user?.role === 'client' && user.id === order.clientId;
+  if (!ownsTerms && !(previewStaff && ['ops_admin', 'super_admin'].includes(user?.role))) {
+    delete publicRecord.bigOrderDecision;
+  }
   delete publicRecord.scanCopy;
   delete publicRecord.heldPaymentVersion;
   delete publicRecord.heldPaymentRelease;
@@ -1540,7 +1544,7 @@ export function publicOrderFor(order, user, store = null) {
     const payment = heldPayment(store, order);
     if (payment) publicRecord.heldPayment = payment;
   }
-  const projectedBigOrder = publicBigOrderFor(order, user);
+  const projectedBigOrder = publicBigOrderFor(order, user, previewStaff);
   if (projectedBigOrder) publicRecord.bigOrder = projectedBigOrder;
   const projectedScanCopy = publicScanCopyFor(order, user, store);
   if (projectedScanCopy) publicRecord.scanCopy = projectedScanCopy;
@@ -1865,7 +1869,7 @@ export function publicOrderFor(order, user, store = null) {
   if (ops || assignedSupplier) {
     publicRecord.transitionReadiness = Object.fromEntries(PACKAGING_STATES.map(next =>
       [next, productionTransitionReadiness(store, order, next)]));
-    publicRecord.jobDetails = supplierJobDetails(order, publicRecord.productionItems, store);
+    publicRecord.jobDetails = supplierJobDetails(publicRecord, publicRecord.productionItems, store);
   }
   if (assignedSupplier) {
     publicRecord.promisedDate = publicRecord.jobDetails.missing.includes("promisedDate") ? null : publicRecord.jobDetails.promisedDate;

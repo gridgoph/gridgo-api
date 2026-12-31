@@ -1,3 +1,5 @@
+import { documentPagesFor } from './document-pages.js';
+import { directOrderDecision } from './big-orders.js';
 import { PAPER_PREVIEW } from './paper-eligibility.js';
 import { assertPaperAcceptance } from './paper-express.js';
 import { askPriceShops, notifyAskPriceMissed } from './express-ask-price.js';
@@ -166,7 +168,8 @@ function quotedCandidates(store, order, at, { forMap = false, hidden } = {}) {
   if (!client) return [];
   const draft = rerouteDraft(order);
   // Quoted with the voucher that moves with the order, so the offered price is the one the move charges.
-  const quotes = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at), client, { ...draft, sort: 'all_davao' }, at, { forMap }));
+  const quotes = withClientCatalog(store, client, () => quotedExpressPrinters(storeWithMovedVoucher(store, order, at),
+    client, { ...draft, sort: 'all_davao' }, at, { forMap, decision: order.bigOrderDecision }));
   if (hidden && quotes.paperHidden) hidden.push(...quotes.paperHidden);
   const rows = quotes.shops
     .filter(row => row.selectable && row.quote?.status === 'priced' && Number.isSafeInteger(row.quote.printingMinor));
@@ -219,6 +222,30 @@ export function closeAttempt(store, order, { at, id }, { reason, by = null, rero
   queueOrderInvalidate(store, order, ['orders', 'jobs']);
 }
 
+// Express attempts contain one product family. A changed unpaid job uses
+// the limit in the original send, even if the policy or enrollment changed.
+export function replacementDecision(store, order, index, file, at) {
+  const saved = order.bigOrderDecision;
+  if (!saved || saved.isBigOrder) return saved;
+  const [product] = saved.products;
+  if (!product) return saved;
+  const source = store.files.find(f => f.fileId === file.fileId && f.ownerId === order.clientId);
+  if (source?.state !== 'ready' || source.purpose !== 'artwork' || !source.objectKey || source.savedFileDeletionRequestedAt)
+    fail(409, 'file_not_ready');
+  const pages = documentPagesFor(store, { pricingUnit: 'per_page' }, { artworkFileId: source.fileId }, file.pageRange, { required: true });
+  if (!Number.isSafeInteger(file.copies) || file.copies < 1 || !Number.isSafeInteger(pages.printed * file.copies))
+    fail(400, 'invalid_quantity');
+  const newUnits = pages.printed * file.copies;
+  const prints = expressProductionPrints(order);
+  if (newUnits === prints[index].pages.printed * prints[index].copies) return saved;
+  const service = { id: product.serviceId, name: product.serviceName, version: product.version,
+    subcategoryCode: product.subcategoryCode, express: product.express,
+    bigOrderLimit: { quantity: product.limitQuantity, unit: product.limitUnit } };
+  return directOrderDecision({ services: [service] }, prints.map((print, i) => ({
+    serviceId: service.id, quantity: i === index ? newUnits : print.pages.printed * print.copies,
+  })), at);
+}
+
 /** Cancel-and-replace on a probe first, so a failed move never loses the shop's refusal. */
 function moveTo(store, order, supplierId, ctx, options) {
   let probe = null;
@@ -230,6 +257,13 @@ function moveTo(store, order, supplierId, ctx, options) {
 function performMove(store, order, supplierId, ctx, { consent, newRound, approval, expectedTotalMinor, deliveryAllowanceMinor, maximumTotalMinor, askPrice, replacement }) {
   const { at, id } = ctx, e = order.expressOrder, client = clientOf(store, order);
   if (!client) fail(409, 'express_client_unavailable');
+  const changedFile = replacement || (e.fileReplacementChoiceId && !replacementRefundPaid(order)
+    && e.fileReplacements.find(row => row.id === e.fileReplacementChoiceId));
+  const decision = changedFile ? replacementDecision(store, order, changedFile.index, changedFile.file ?? changedFile.requestFile, at)
+    : order.bigOrderDecision;
+  // Only an order placed under a saved big decision keeps its queue entry.
+  // Every other order is checked again against the live limits at checkout.
+  const bigOrder = order.bigOrderDecision?.isBigOrder && decision?.isBigOrder ? order.bigOrder : null;
   const oldCart = (store.carts || []).find(cart => cart.checkedOutOrderId === order.id);
   // The next order reserves the voucher again, so only that order holds it.
   returnUnpaidVoucher(store, order, { id, at, clientCaused: false, reason: 'Sent to another printer. Nothing was charged.' });
@@ -242,7 +276,7 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
   const next = withClientCatalog(store, client, () => {
     if (askPrice) {
       const request = createAskPriceOrder(store, client, { ...input, supplierId, looksRight: true, approval,
-        ...(e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {}) }, id, at, { method: 'POST', headers: {} });
+        ...(e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {}) }, id, at, { method: 'POST', headers: {} }, { decision, bigOrder });
       return store.orders.find(row => row.id === request.body.order.id);
     }
     const draft = createExpressDraft(store, client, { ...input, supplierId }, id, at, null, null, { designLinks: 'draft' }).body;
@@ -252,7 +286,7 @@ function performMove(store, order, supplierId, ctx, { consent, newRound, approva
     // Keep the client's hand-over choice: an "I'm on my way" PIN order stays one (src/pickup-pin.js).
     const pin = e.handoverVersion === PICKUP_PIN_VERSION ? { expressPickupPin: 'on_my_way' } : {};
     const result = checkoutBasket(store, client, cart, { looksRight: true, expressConfirmation: draft.confirmation, ...pin, ...(approval ? { approval } : {}) }, id, at,
-      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)), { approvalByEditCount: true });
+      checkedArtworkRequest((store.cartLines || []).filter(row => row.cartId === cart.id)), { approvalByEditCount: true, decision, bigOrder });
     return store.orders.find(row => row.id === result.order.id);
   });
   const paidReplacement = replacementRefundPaid(order);
@@ -637,7 +671,7 @@ function pay(store, user, order, body, ctx) {
   if (body.method === 'cash_at_pickup') {
     assertReviewMoneyAllowed(order);
     // A replacement for a rejected receipt is another receipt: never cash that would release the shop.
-    if (resubmit || e.receiptReviewRequired || voucherPaysShop(order) || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
+    if (order.bigOrderDecision?.isBigOrder || resubmit || e.receiptReviewRequired || voucherPaysShop(order) || option('cash_at_pickup')?.available !== true) fail(409, 'express_cash_unavailable');
     // Nothing has been handed over yet, so a stale amount is simply refused.
     if (mismatch) fail(409, 'express_price_changed');
     order.paymentMethod = 'counter_cash';

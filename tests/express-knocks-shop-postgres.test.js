@@ -956,3 +956,29 @@ test('an active opted-in staff device enables Knock and the owner keeps Web Push
   assert.deepEqual(delivered, []);
   assert.equal((await targets()).rows.find(row => row.device_id === 'dev_staff_on_android').status, 'suppressed');
 });
+
+test('legacy document knocks freeze 999 pages on acceptance and refuse 1000 before notifying', { skip }, async t => {
+  const { db, store, api, drafts, shopHeaders } = await setup(t, { http: true, mutate(s) {
+    s.settings.designPreview = { enabled: true };
+    // This knock fixture runs at 19:00, after the default QR review window.
+    s.settings.expressCheckout = { ...s.settings.expressCheckout, manualQrReviewCloses: '23:59' };
+    s.files.find(f => f.fileId === 'art_client').detected.pageCount = 999;
+    s.files.find(f => f.fileId === 'art_other').detected.pageCount = 1000;
+  } });
+  await db.query("INSERT INTO design_preview_accounts(user_id,enabled) VALUES ('client',true),('other',true)");
+  assert.equal(store.cartLines.find(l => l.cartId === drafts.client.cartId).expressPrint.productType, undefined);
+  const knock = actor => api(actor, 'POST', '/express/knocks', { cartId: drafts[actor].cartId, supplierId: 'replacement' });
+  const refused = await knock('other');
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.error, 'big_order_request_required');
+  assert.equal(refused.body.triggers[0].orderedQuantity, 1000);
+  assert.equal((await db.query('SELECT id FROM express_knocks')).rowCount, 0);
+  const sent = await knock('client');
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  const accepted = await api('replacement', 'POST', '/me/knocks/' + sent.body.knock.id + '/accept', {}, shopHeaders);
+  assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
+  const { bigOrderDecision } = (await loadStore(db)).orders.find(o => o.id === accepted.body.orderId);
+  assert.equal(bigOrderDecision.isBigOrder, false);
+  assert.equal(bigOrderDecision.products[0].orderedQuantity, 999);
+  assert.equal(accepted.body.order.bigOrderDecision, undefined);
+});

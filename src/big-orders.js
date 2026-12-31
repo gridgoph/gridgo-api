@@ -2,16 +2,17 @@
  * Per-product big order limits and the Admin big order queue (gridgo-api#562).
  * Contract: docs/BIG_ORDERS_API.md.
  *
- * Per-product limits live on `add_products_services.data.bigOrderLimit` and are
+ * Outside design preview, per-product limits live on `add_products_services.data.bigOrderLimit` and are
  * seeded with the starting values from report 7C573DCD. Staff edit limits
  * through `PATCH /ops/big-order-limits/:serviceId` (or the full service PUT),
  * audited and clearing `seededVersion` so later seeds preserve staff edits.
  *
- * The big-order notice and Admin queue sit behind the Super Admin
+ * The ordinary big-order notice and Admin queue sit behind the Super Admin
  * release switch `bigOrders.enabled` (defaults off). While off, orders are
  * never marked as big orders and client/queue routes return 404. Fixed-price
  * Express can use the limits independently of that switch.
  */
+import { bigOrderPreview, previewStaff, savePreviewLimit } from "./big-order-preview.js";
 import { orderFlowStatus } from "./order-flow-status.js";
 import { adminRequestsOnly, bigOrdersEnabled } from "./big-orders-settings.js";
 import { liveCategoryCode, serviceProjection } from "./add-products.js";
@@ -128,12 +129,19 @@ export function evaluateBigOrder(store, entries) {
 
 // Pricing has its own rollout. Compare the same per-product quantities even
 // when the Admin queue and public big-order notice are still off.
-function compareProductLimits(store, entries) {
+function compareProductLimits(store, entries, preview = false) {
   const totals = new Map();
   for (const entry of entries || []) {
-    const service = resolveBigOrderService(store, entry);
+    const service = resolveBigOrderService(store, entry)
+      || (preview && entry.item && resolveBigOrderService(store, {
+        subcategoryCode: entry.item.subcategoryCode, express: entry.line?.expressPrint?.productType,
+      }));
     if (!service || !service.bigOrderLimit) continue;
-    const qty = entry.quantity != null && !entry.line
+    // Configured packs are priced once as a whole job. Only the accepted
+    // server quote supplies the count and pack size, never a cart spec.
+    const selection = preview && entry.productSelection;
+    const qty = selection?.mode === 'pack' ? selection.quantity * selection.packQty
+      : entry.quantity != null && !entry.line
       ? (Number.isSafeInteger(entry.quantity) && entry.quantity > 0 ? entry.quantity : 0)
       : effectiveLineQuantityForLimit(entry.item, entry.line);
     if (!qty) continue;
@@ -141,10 +149,11 @@ function compareProductLimits(store, entries) {
     current.orderedQuantity += BigInt(qty);
     totals.set(service.id, current);
   }
-  const triggers = [];
+  const products = [];
   for (const { service, orderedQuantity } of totals.values()) {
-    if (orderedQuantity >= BigInt(service.bigOrderLimit.quantity)) {
-      triggers.push({
+    if (preview || orderedQuantity >= BigInt(service.bigOrderLimit.quantity)) {
+      products.push({
+        ...(preview ? { version: service.version } : {}),
         serviceId: service.id,
         serviceName: service.name,
         subcategoryCode: service.subcategoryCode,
@@ -155,18 +164,44 @@ function compareProductLimits(store, entries) {
       });
     }
   }
-  triggers.sort((a, b) => a.serviceId.localeCompare(b.serviceId));
-  return { isBigOrder: triggers.length > 0, triggers };
+  products.sort((a, b) => a.serviceId.localeCompare(b.serviceId));
+  const triggers = products.filter(row => row.orderedQuantity >= row.limitQuantity);
+  return { isBigOrder: triggers.length > 0, triggers, ...(preview ? { products } : {}) };
 }
 
-export function snapshotExpressPriceMode(store, order, entries) {
+// This is the only preview comparison. The same result follows the request
+// into its order, even after policy edits or a change to rollout switches.
+export function previewDecision(policy, entries, checkedAt) {
+  const result = compareProductLimits({ addProductsServices: policy.services }, entries, true);
+  return checkedAt ? { ...result, checkedAt } : result;
+}
+
+// Group amounts are computed from active members' selected pages and copies.
+// These totals are also available to the timer without loading private files.
+export function groupLimitTriggers(policy, group) {
+  if (!policy) return [];
+  return previewDecision(policy, (group.amounts || []).map(row => ({
+    express: 'documents', quantity: row.pageCount,
+  }))).triggers;
+}
+
+export function directOrderDecision(policy, entries, at) {
+  if (!policy) return null;
+  const result = previewDecision(policy, entries, at);
+  if (result.isBigOrder) fail(409, "big_order_request_required",
+    "Send this big order to GRIDGO or lower the quantity.", { target: "admin", triggers: result.triggers });
+  return result;
+}
+
+export function snapshotExpressPriceMode(store, order, entries, policy = null) {
   const express = order.expressOrder;
   if (store.settings?.fixedPriceExpress?.enabled !== true || express?.acceptFlow !== 2 || express.askPrice) return;
-  express.priceMode = compareProductLimits(store, entries).isBigOrder ? "discussion" : "fixed";
+  const decision = order.bigOrderDecision ?? (policy ? previewDecision(policy, entries) : compareProductLimits(store, entries));
+  express.priceMode = decision.isBigOrder ? "discussion" : "fixed";
 }
 
-function notifyAdmins(store, { type, title, body, orderId = null, orderFlowRequestId = null, at, id }) {
-  const admins = privilegedAdminMemberships(store);
+function notifyAdmins(store, { type, title, body, orderId = null, orderFlowRequestId = null, at, id, audience }) {
+  const admins = privilegedAdminMemberships(store).filter(m => !audience || audience.has(m.userId));
   store.notifications ||= [];
   for (const admin of admins) {
     store.notifications.push({
@@ -255,11 +290,13 @@ export function newBigOrder(triggers, at) {
 
 // Requests share queue filters, pagination, assignment, notes and history.
 // They have no order (or order FK in audit/inbox) until commercial checkout.
-function queueEntries(store, at) {
-  const entries = (store.orders || []).filter(o => o.bigOrder);
-  if (store.settings.newOrderFlow?.enabled !== true && !adminRequestsOnly(store.settings)) return entries;
-  return entries.concat((store.orderFlowRequests || []).filter(r => r.bigOrder && !r.orderId && !r.replacedBy)
-    .map(r => ({ id: r.id, request: r, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId,
+function queueEntries(store, at, preview) {
+  const live = bigOrdersEnabled(store.settings);
+  const liveRequests = live && (store.settings.newOrderFlow?.enabled === true || adminRequestsOnly(store.settings));
+  const entries = (store.orders || []).filter(o => o.bigOrder && (o.bigOrderDecision ? preview : live));
+  return entries.concat((store.orderFlowRequests || []).filter(r => r.bigOrder && !r.orderId && !r.replacedBy
+    && (r.bigOrderDecision ? preview : liveRequests))
+    .map(r => ({ id: r.id, request: r, bigOrderDecision: r.bigOrderDecision, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId,
       fulfillmentMode: r.selection ? (r.selection.addressId ? "delivery" : "pickup") : null,
       createdAt: r.createdAt, bigOrder: r.bigOrder, orderType: r.express ? "express" : "regular" })));
 }
@@ -282,6 +319,7 @@ function queueSummary(store, order) {
   const lines = (store.orderLineItems || []).filter((l) => l.orderId === order.id);
   return {
     orderId: order.request ? null : order.id,
+    ...(order.bigOrderDecision ? { bigOrderDecision: order.bigOrderDecision, date: order.request?.date ?? bo.date } : {}),
     ...(order.request ? { requestId: order.id, requestVersion: order.request.version } : {}),
     invoiceNumber: order.invoiceNumber || null,
     orderState: order.state,
@@ -307,7 +345,7 @@ function queueSummary(store, order) {
   };
 }
 
-function queueDetail(store, order, viewer) {
+function queueDetail(store, order, viewer, preview) {
   const bo = order.bigOrder;
   const lines = (store.orderLineItems || [])
     .filter((l) => l.orderId === order.id)
@@ -336,7 +374,7 @@ function queueDetail(store, order, viewer) {
       })),
     },
     lines,
-    order: order.request ? null : publicOrderFor(order, viewer, store),
+    order: order.request ? null : publicOrderFor(order, viewer, store, { previewStaff: !!preview }),
     ...(order.request ? { request: { ...order.request.input, date: order.request.date, need: order.request.need } } : {}),
   };
 }
@@ -348,8 +386,13 @@ function expectBigOrderVersion(body, bigOrder) {
   }
 }
 
-function findBigOrder(store, orderId, at) {
-  const order = queueEntries(store, at).find(o => o.id === orderId);
+function queueTab(order) {
+  if (order.bigOrder.status === "closed" || ["expired", "declined", "completed", "cancelled", "payout_released"].includes(order.state)) return "done";
+  return order.bigOrder.status === "pending_review" ? "requests" : "in_progress";
+}
+
+function findBigOrder(store, orderId, at, preview) {
+  const order = queueEntries(store, at, preview).find(o => o.id === orderId);
   if (!order) fail(404, "big_order_not_found", "Big order not found.");
   return order;
 }
@@ -371,11 +414,12 @@ function isActiveStaffMember(store, userId) {
 /* Route dispatcher                                                   */
 /* ------------------------------------------------------------------ */
 
-export async function routeBigOrders({ req, url, store, user, readBody, now, id, audit }) {
+export async function routeBigOrders({ req, url, store, user, readBody, now, id, audit, database }) {
   const pathname = url.pathname;
   const method = req.method;
 
   const isOpsLimitsList = pathname === "/ops/big-order-limits";
+  const previewWrite = pathname.match(/^\/ops\/big-order-limits\/([^/]+)\/preview$/);
   const opsLimitOne = pathname.match(/^\/ops\/big-order-limits\/([^/]+)$/);
   const isClientLimits = pathname === "/me/big-order-limits";
   const isClientCheck = pathname === "/me/big-order-limits/check";
@@ -383,21 +427,48 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
   const opsQueueOne = pathname.match(/^\/ops\/big-orders\/([^/]+)$/);
   const opsQueueAction = pathname.match(/^\/ops\/big-orders\/([^/]+)\/(assign|notes|status)$/);
 
-  if (!isOpsLimitsList && !opsLimitOne && !isClientLimits && !isClientCheck && !isOpsQueueList && !opsQueueOne && !opsQueueAction) {
+  if (!isOpsLimitsList && !previewWrite && !opsLimitOne && !isClientLimits && !isClientCheck && !isOpsQueueList && !opsQueueOne && !opsQueueAction) {
     return null;
   }
 
   if (!user) fail(401, "unauthorized", "Sign in first.");
 
+  const staffRole = ["super_admin", "ops_admin"].find(role => identityHasMembership(user, role));
+  const role = pathname.startsWith("/ops/") ? staffRole : "client";
+  const preview = role && await bigOrderPreview(database, user, role);
+  if (previewWrite) {
+    if (!preview || method !== "PATCH") fail(404, "not_found");
+    if (!preview.canEdit) fail(403, "forbidden");
+    const service = preview.services.find(row => row.id === previewWrite[1]);
+    if (!service || !store.addProductsServices.some(row => row.id === service.id)) fail(404, "add_products_service_not_found");
+    const body = await readBody(req);
+    if (!isObject(body)) fail(400, "invalid_big_order_limit");
+    assertExpectedVersion(req, body, "big_order_limit_stale", service.version);
+    const reason = trimText(body.reason, "reason", 500, { code: "reason_required" });
+    const next = validateBigOrderLimit(body.bigOrderLimit);
+    if (next?.unit !== service.bigOrderLimit.unit) fail(400, "invalid_big_order_limit");
+    const updated = await savePreviewLimit(database, service, next);
+    audit(store, { actor: user, action: "design_preview.big_order_limit_update",
+      entityType: "add_products_service", entityId: service.id, reason,
+      detail: { previous: service.bigOrderLimit, current: next, version: updated.version } });
+    notifyAdmins(store, { type: "big_order_limit_updated", title: "Big order limit updated",
+      body: service.name + " now starts at " + next.quantity + " " + next.unit + ".",
+      at: now(), id, audience: await previewStaff(database) });
+    return { status: 200, body: { limit: limitRow(store, updated) }, mutated: true };
+  }
+
   // 1. Staff big-order limits configuration (available even while switch is off
   // so Admin can review and edit per-product limits before enabling the rollout).
   if (isOpsLimitsList && method === "GET") {
     if (!isStaff(user)) fail(403, "forbidden", "Operations or Super Admin access required.");
+    if (preview) return { status: 200, body: { enabled: true, canEdit: preview.canEdit,
+      limits: preview.services.map(service => limitRow(store, service)) } };
     const limits = [...(store.addProductsServices || [])].sort(bySort).map((s) => limitRow(store, s));
     return { status: 200, body: { enabled: bigOrdersEnabled(store.settings), limits } };
   }
 
   if (opsLimitOne && method === "PATCH") {
+    if (preview) fail(403, "forbidden");
     if (!isStaff(user)) fail(403, "forbidden", "Operations or Super Admin access required.");
     const serviceId = decodeURIComponent(opsLimitOne[1]);
     const service = (store.addProductsServices || []).find((s) => s.id === serviceId);
@@ -441,12 +512,12 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
     };
   }
 
-  // Every client-facing limit read/check and Admin big-order queue route is
-  // gated behind the `bigOrders` release switch (defaults off).
-  if (!bigOrdersEnabled(store.settings)) fail(404, "not_found", "Not found.");
+  // The preview policy never changes live switch eligibility.
+  if (!preview && !bigOrdersEnabled(store.settings)) fail(404, "not_found", "Not found.");
 
   // 2. Client big-order limit read & pre-checkout check.
   if (isClientLimits && method === "GET") {
+    if (preview) return { status: 200, body: { limits: preview.services.map(service => limitRow(store, service)) } };
     const limits = activeServices(store)
       .filter((s) => s.bigOrderLimit != null)
       .sort(bySort)
@@ -481,9 +552,17 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
       if (!serviceId && !subcategoryCode && !express) {
         fail(400, "invalid_big_order_check", "Provide serviceId, subcategoryCode, or express.", { field: `items[${idx}]` });
       }
-      return { serviceId, subcategoryCode, express, quantity: entry.quantity };
+      let quantity = entry.quantity;
+      if (preview && Object.hasOwn(entry, "pages")) {
+        const service = resolveBigOrderService({ addProductsServices: preview.services }, { serviceId, subcategoryCode, express });
+        if (!service?.express || !Number.isSafeInteger(entry.pages) || entry.pages < 1 || !Number.isSafeInteger(quantity * entry.pages)) {
+          fail(400, "invalid_big_order_check", "Use a positive page count for documents or plans.");
+        }
+        quantity *= entry.pages;
+      }
+      return { serviceId, subcategoryCode, express, quantity };
     });
-    return { status: 200, body: evaluateBigOrder(store, entries) };
+    return { status: 200, body: preview ? previewDecision(preview, entries) : evaluateBigOrder(store, entries) };
   }
 
   // 3. Admin big order queue: list, detail, assign, notes, status.
@@ -491,7 +570,9 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
 
   const at = now();
   if (isOpsQueueList && method === "GET") {
-    const statusParam = url.searchParams.get("status") || "open";
+    const tab = preview && url.searchParams.get("tab");
+    if (tab && !["requests", "in_progress", "done"].includes(tab)) fail(400, "invalid_big_order_tab");
+    const statusParam = url.searchParams.get("status") || (tab ? "all" : "open");
     if (statusParam !== "open" && statusParam !== "all" && !BIG_ORDER_STATUSES.includes(statusParam)) {
       fail(400, "invalid_big_order_status", `status must be open, all, or one of: ${BIG_ORDER_STATUSES.join(", ")}.`);
     }
@@ -506,7 +587,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
     }
     const afterParam = url.searchParams.get("after") || null;
 
-    const allBigOrders = queueEntries(store, at)
+    const allBigOrders = queueEntries(store, at, preview)
       .sort((a, b) => String(b.bigOrder.flaggedAt || "").localeCompare(String(a.bigOrder.flaggedAt || "")) || b.id.localeCompare(a.id));
 
     const counts = {
@@ -518,12 +599,15 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
       open: 0,
       total: allBigOrders.length,
     };
+    const tabs = { requests: 0, in_progress: 0, done: 0 };
     for (const o of allBigOrders) {
+      if (preview) tabs[queueTab(o)]++;
       if (Object.hasOwn(counts, o.bigOrder.status)) counts[o.bigOrder.status] += 1;
       if (OPEN_STATUSES.has(o.bigOrder.status)) counts.open += 1;
     }
 
     let filtered = allBigOrders.filter((o) => {
+      if (tab && queueTab(o) !== tab) return false;
       const bo = o.bigOrder;
       if (statusParam === "open" && !OPEN_STATUSES.has(bo.status)) return false;
       if (statusParam !== "open" && statusParam !== "all" && bo.status !== statusParam) return false;
@@ -561,6 +645,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
       body: {
         items: page.map((o) => queueSummary(store, o)),
         counts,
+        ...(preview ? { tabs } : {}),
         nextCursor,
       },
     };
@@ -568,15 +653,16 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
 
   if (opsQueueOne && method === "GET") {
     const orderId = decodeURIComponent(opsQueueOne[1]);
-    const order = findBigOrder(store, orderId, at);
-    return { status: 200, body: { bigOrder: queueDetail(store, order, user) } };
+    const order = findBigOrder(store, orderId, at, preview);
+    return { status: 200, body: { bigOrder: queueDetail(store, order, user, preview) } };
   }
 
   if (opsQueueAction && method === "POST") {
     const orderId = decodeURIComponent(opsQueueAction[1]);
     const action = opsQueueAction[2];
-    const order = findBigOrder(store, orderId, at);
+    const order = findBigOrder(store, orderId, at, preview);
     const bo = order.bigOrder;
+    const audience = order.bigOrderDecision ? await previewStaff(database) : null;
     const body = await readBody(req);
     if (!isObject(body)) fail(400, "invalid_big_order_action", "Send a JSON object.", { field: "body" });
     expectBigOrderVersion(body, bo);
@@ -585,7 +671,7 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
       if (bo.status === "closed") fail(409, "big_order_closed", "Closed big orders cannot be reassigned.");
       const hasAssignee = Object.hasOwn(body, "assigneeId");
       const targetId = hasAssignee ? body.assigneeId : user.id;
-      if (targetId !== null && (typeof targetId !== "string" || !targetId.trim() || !isActiveStaffMember(store, targetId.trim()))) {
+      if (targetId !== null && (typeof targetId !== "string" || !targetId.trim() || !isActiveStaffMember(store, targetId.trim()) || (audience && !audience.has(targetId.trim())))) {
         fail(400, "invalid_big_order_assignee", "Assignee must be an active Operations or Super Admin member, or null to unassign.", { field: "assigneeId" });
       }
       const nextAssigneeId = targetId === null ? null : targetId.trim();
@@ -615,12 +701,12 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
           ? `Order ${order.invoiceNumber || order.id} was assigned for Admin handling.`
           : `Order ${order.invoiceNumber || order.id} was returned to the unassigned big order queue.`,
         orderId: order.request ? null : order.id,
-        orderFlowRequestId: order.request?.id,
+        orderFlowRequestId: order.request?.id, audience,
         at,
         id,
       });
       if (!order.request) queueOrderInvalidate(store, order, ["orders"]);
-      return { status: 200, body: { bigOrder: queueDetail(store, order, user) }, mutated: true };
+      return { status: 200, body: { bigOrder: queueDetail(store, order, user, preview) }, mutated: true };
     }
 
     if (action === "notes") {
@@ -657,12 +743,12 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
         title: "Big order note added",
         body: `Admin updated coordination notes on big order ${order.invoiceNumber || order.id}.`,
         orderId: order.request ? null : order.id,
-        orderFlowRequestId: order.request?.id,
+        orderFlowRequestId: order.request?.id, audience,
         at,
         id,
       });
       if (!order.request) queueOrderInvalidate(store, order, ["orders"]);
-      return { status: 200, body: { bigOrder: queueDetail(store, order, user) }, mutated: true };
+      return { status: 200, body: { bigOrder: queueDetail(store, order, user, preview) }, mutated: true };
     }
 
     if (action === "status") {
@@ -722,12 +808,12 @@ export async function routeBigOrders({ req, url, store, user, readBody, now, id,
         title: "Big order status updated",
         body: `Big order ${order.invoiceNumber || order.id} moved from ${previousStatus} to ${nextStatus}.`,
         orderId: order.request ? null : order.id,
-        orderFlowRequestId: order.request?.id,
+        orderFlowRequestId: order.request?.id, audience,
         at,
         id,
       });
       if (!order.request) queueOrderInvalidate(store, order, ["orders"]);
-      return { status: 200, body: { bigOrder: queueDetail(store, order, user) }, mutated: true };
+      return { status: 200, body: { bigOrder: queueDetail(store, order, user, preview) }, mutated: true };
     }
   }
 

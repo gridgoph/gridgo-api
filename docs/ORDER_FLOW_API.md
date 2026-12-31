@@ -18,6 +18,15 @@ view or the original checkout result. Reusing a key for different input,
 a stale version, an ended request or a changed agreement returns 409.
 Reread before proceeding. Versions are per request, separate from queue versions.
 
+For selected design preview accounts, [the preview big order contract](BIG_ORDERS_API.md#design-preview-r11)
+also opens Admin intake and the supporting services read. It keeps the
+original limit through checkout and restricts large deals to online payment.
+Include top-level `specialInstructions` and, on `ap_shirts`, `sizeCounts`
+when handing off a job to Admin. Instructions are masked and limited to 300
+characters. S, M, L and XL counts must be nonnegative integers totaling the
+requested quantity. The saved job and production items retain those details
+through offer and checkout. Riders do not receive the counts.
+
 ## Client
 
 All paths in this section start with `/me/order-flow`.
@@ -64,8 +73,132 @@ All paths in this section start with `/me/order-flow`.
 - `POST /requests` sends the job without origin. Include `target: "shop"`,
   `supplierId`, Manila calendar `date` and `addressId` (null for pickup).
   Regular pickup is at GRIDGO Office. Express pickup uses an eligible printer.
-  For Admin send `target: "admin"`, `need` and `date` instead. The server
-  checks the [inclusive limits](BIG_ORDERS_API.md) from the actual files and
+  For Admin send `target: "admin"`, `need` and `date` instead. Admin requests
+  also accept an optional `structuredSpec` object with any of `size`,
+  `material`, `sides` and `finish` (trimmed strings up to 80 characters; unknown
+  keys or invalid values return `400 invalid_order_specs`). Validated
+  `structuredSpec` values are preserved on the request (`request.job.structuredSpec`
+  and `GET /ops/big-orders/:id` `request.structuredSpec`), the deal and offer
+  events (`deal.structuredSpec`, `events[].structuredSpec`), and the checked-out
+  order and shop job (`order.size`, `order.material`, `order.finish`,
+  `productionItems[].structuredSpec`, and matched `productionItems[].options`).
+  When Operations offers a shop listing that cannot match every requested
+  `structuredSpec` field, the server returns `409 quote_required` with
+  `unmatchedSpecs` so Operations creates a custom quote instead of dropping the
+  agreed specification.
+  Admin requests opened from a draft cart may also pass an optional
+  `sourceCart: { cartId, lineId, cartVersion }` (single line) or
+  `sourceCart: { cartId, lineIds: [...], cartVersion }` (multiple matching
+  lines, up to 50). The server checks client ownership
+  (`404 source_cart_not_found`, `404 source_cart_line_not_found`), draft state
+  and version (`409 source_cart_stale`, `400 invalid_source_cart`), snapshots
+  each line's content fingerprint, and derives any missing `structuredSpec`
+  (`size`, `material`, `sides`, `finish`) from the source line when
+  `structuredSpec` is omitted. Every linked line must be the job in the
+  request, because checkout removes it. Otherwise the server returns
+  `409 source_cart_lines_incompatible` with a `reason` and saves nothing:
+
+  | `reason` | The line and the request differ in |
+  |---|---|
+  | `product_mismatch` | Product, or the listing is no longer available |
+  | `artwork_mismatch` | The exact files or design links |
+  | `option_mismatch` | The shop table choice (`specs.box`, for example `a6.one_side`), or a measured listing's product and `option_…` choices. Also returned when a line's choice cannot be proven: a listing not made from the Add products table, or a table listing whose choice cannot be read. For a standard service, listing names, option labels and the shop's own size values are never proof |
+  | `express_print_mismatch` | Express colour mode, plan type or ink, paper, sides or layout. `bw` rows mean all black and white, `light` rows automatic colour and `full` rows whole-file colour. Chosen colour pages, a fixed orientation or a paper stock missing from `structuredSpec.material` cannot be sent |
+  | `measurement_mismatch` | Width, height or unit, or the pages printed per copy. Send a file with only the wanted pages in place of a page range |
+  | `unpreserved_options` | An option or saved detail the request drops or contradicts, including `structuredSpec: null`. Also an option with no field of its own; see below |
+  | `variant_mismatch` | Print layout, shirt size counts or special instructions |
+  | `unsupported_line_variant` | Samples, `coverSpine`, `colorTargets`, a fixed shop product selection or `quantityMode: "document_sets"` |
+  | `spec_mismatch` | Specs between several lines, including different kinds of choice such as `Lamination: Matte` and `Coating: Matte`, or an option on only one of the lines. Also returned for any one non-Express line whose saved `structuredSpec` size, material, sides or finish contradicts its selected option, for example `Matte` saved with a Glossy option. This happens when `optionIds` is changed without `structuredSpec`; update both, or leave the field empty |
+  | `deadline_mismatch`, `fulfillment_mismatch`, `quantity_mismatch` | Several lines only: deadline, drop-off or speed tier between lines, or their total against `quantity` |
+
+  Each chosen option of a table listing is carried by exactly one field, the
+  same whatever the order of groups or `optionIds`. A governed `specBinding`
+  decides first, then the group name. `material` counts only when the name says
+  nothing more specific, so `Paper finish` is `finish` and `Paper size` is
+  `size`. The link is refused with `unpreserved_options`, and the cart stays
+  as it is, when:
+
+  - two options need one field, for example `Paper finish: Matte` with
+    `Fold: Half fold`, even when both say the same words;
+  - the name fits no field or several, for example `Extras`, `Paper colour` or
+    `Lamination sides`;
+  - another option of that listing, in any group, offers the same words for the
+    same field;
+  - the label is longer than 80 characters.
+
+  Send these without `sourceCart` and describe the options in `need`. Say
+  every one of them there. Without a cart line, `need` is part of what makes
+  it the [same job](#client), so another option gets its own request.
+
+  A linked request also stores the kind of each option, privately on the
+  request. The kind is what the group name says beyond plain words such as
+  `Paper`, `Material`, `Size` or `Finish`. So `Paper` and `Material` are the
+  same kind, and `Lamination` is not the same as `Coating` or a plain `Finish`,
+  bound or not. The offered listing must have exactly one option of the same
+  field, kind and words for each of them. That option and its price go on the
+  order. A table choice called `Matte / One side` never stands in for
+  `Lamination: Matte`. Otherwise the offer returns `409 quote_required` with
+  `unmatchedSpecs` and `unmatchedOptions` (for example `["Lamination: Matte"]`),
+  and the cart stays as it is. A saved detail without an option of its own may
+  still be met by the table choice, or by the one option of that field.
+
+  Requests stored before these details existed, and requests without
+  `sourceCart`, keep the looser matching by field and words. At checkout, a
+  linked line of an older request is removed only when the order has each of its
+  options. Otherwise the order is placed as agreed, the line stays in the cart
+  and `removedAt` is not set. An older offer whose options would now be matched
+  differently returns `order_flow_changed` on accept or checkout. Offer again;
+  an agreed request must be cancelled and sent again.
+
+  A line from a listing outside the Add products table cannot be linked to a
+  standard service, alone or with others. Send the request without
+  `sourceCart`; the line stays in the cart. Express lines and `listing_…`
+  services are compared by their own settings and stay linkable.
+
+  One linked line, sent as `lineId` or a single `lineIds` entry, may differ
+  in quantity, with `sizeCounts` for the new quantity. Its deadline, drop-off
+  and speed tier are not compared, because the request sets its own date and
+  delivery is agreed in the deal. Several lines can be at different shops. Two lines of 5 packs of 100 at two shops make one
+  request for 1,000 pieces. The request's own specs are never changed to fit
+  the lines. Special instructions left out of the body come from the lines.
+  To send a request that differs from the cart, omit `sourceCart`; the cart
+  then stays as it is. On successful deal checkout, the server removes
+  only the unchanged linked lines whose options the order has from the source
+  cart in the same transaction
+  and bumps `cart.version` once; edited lines and other designs in the cart are
+  preserved, and carts without `sourceCart` are never modified automatically.
+  Client `GET /requests/:id?include=request` includes `request.sourceCart`
+  (`{ cartId, lineId, cartVersion, removedAt? }` for single-line links, or
+  `{ cartId, lineIds, cartVersion, removedLineIds?, removedAt? }` for
+  multi-line links) when linked.
+
+  In the tester trial, sending the same job again returns the active request,
+  also with a fresh key. Its date, need, options, cart link and any agreed price
+  stay as they were. The same job means the same service, quantity, `specs`,
+  files, artwork links, measurement, size counts, confirmed file sizes,
+  `structuredSpec` and special instructions. Order, letter case and spacing of
+  spec values, `null`, and zero size counts make no difference.
+  - Any other value is another job. It gets its own request, or the refusal a
+    first send would get. So `Lamination: Glossy` never returns the request
+    for `Lamination: Matte`, and neither does `Coating: Matte` from a linked line.
+  - A different `date` alone does not make another job.
+  - A different `need` makes another job, because options that cannot be linked
+    are described only there. Letter case and spacing make no difference. `need`
+    is ignored only when the earlier request and the repeat both have a
+    `sourceCart` and the lines prove the same job. For a table request stored
+    before its options were, only its own unchanged lines prove that.
+  - With the same `need`, `sourceCart` may be left out or added. It may be
+    changed with any `need`. Each line sent must be the
+    requested job as it is in the cart now. Its quantity, deadline and delivery
+    are not compared, and it can be at another shop. A line that differs is
+    handled as a first send, with the same refusals.
+  - A repeat with the same `need` and no `sourceCart` may also leave out the `structuredSpec` and
+    special instructions of a linked request. Send `structuredSpec: null` for a
+    job without them. If several active requests fit, the answer is
+    `409 order_flow_request_ambiguous` and nothing changes. Send the print
+    details or the cart line, or open the request from the list.
+
+  The server checks the [inclusive limits](BIG_ORDERS_API.md) from the actual files and
   quantities. At the limit with big orders enabled, only Admin intake is valid.
   No order or payment exists at intake. To replace an editable request, include
   `replaces` and its `expectedVersion`. The old offers and recipient access end

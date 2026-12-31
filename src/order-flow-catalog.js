@@ -7,7 +7,7 @@ import { READY_TIME_CHIPS } from './product-template-data.js';
 import { ensureExpressPreview } from './express-print.js';
 import { derivedOptions, liveCategoryCode } from './add-products.js';
 import { minimumOrderPieces } from './add-products-projection.js';
-import { catalogGroupsForItem, publicCatalogItem, clientMoneyMinor, selectedCatalogPrice } from './supplier-catalog.js';
+import { catalogGroupsForItem, publicCatalogItem, clientMoneyMinor, selectedCatalogPrice, listingFitsPrinterCap } from './supplier-catalog.js';
 import { supplierMatchBlockersFor } from './supplier-eligibility.js';
 import { supplierVerified } from './supplier-verification.js';
 import { shopHoursStatus } from './shop-hours.js';
@@ -17,7 +17,7 @@ import { documentPagesFor } from './document-pages.js';
 import { artworkCodeForContentType, publicAcceptedFormats } from './file-formats.js';
 import { EXPRESS_LINK_FORMATS, validateArtworkLinks } from './artwork-links.js';
 import { assertArtworkAttachmentLimit, writeArtworkAttachments } from './artwork-attachments.js';
-import { evaluateBigOrder } from './big-orders.js';
+import { evaluateBigOrder, previewDecision } from './big-orders.js';
 import { distanceMetersBetween } from './operational-model.js';
 import { gridgoOfficePoint } from './gridgo-office.js';
 import { projectListingGroup } from './order-match.js';
@@ -40,6 +40,251 @@ const unique = values => [...new Set(values)];
 const pack = item => item.pricingUnit === 'per_package' ? item.packageQty : 1;
 const gcd = (a, b) => b ? gcd(b, a % b) : a;
 const control = (key, label, values) => ({ key, label, options: values.map(id => ({ id, label: id.replaceAll('_', ' ') })) });
+
+export const ORDER_FLOW_STRUCTURED_SPEC_FIELDS = Object.freeze(['size', 'material', 'sides', 'finish']);
+const SPEC_GROUP_PATTERN = {
+  size: /\b(size|dimension|dimensions|format|paper\s*size)\b/i,
+  material: /\b(material|paper|stock|substrate|media|gsm)\b/i,
+  sides: /\b(side|sides|print\s*sides?)\b/i,
+  finish: /\b(finish|finishing|lamination|coating|fold|folding|cut|binding)\b/i,
+};
+const normSpec = (value) => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+const compactSpec = (value) => normSpec(value).replace(/(\d)\s+(gsm|mm|cm|m|in|ft|oz|pt|lb)\b/g, '$1$2');
+export const sameSpec = (a, b) => Boolean(a && b) && (normSpec(a) === normSpec(b) || compactSpec(a) === compactSpec(b));
+
+export function validateOrderFlowStructuredSpec(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) fail('invalid_order_specs', 400);
+  const cleaned = {};
+  for (const [k, raw] of Object.entries(value)) {
+    if (!ORDER_FLOW_STRUCTURED_SPEC_FIELDS.includes(k)) fail('invalid_order_specs', 400);
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== 'string') fail('invalid_order_specs', 400);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 80 || /[\r\n\u0000-\u001f\u007f]/.test(trimmed)) fail('invalid_order_specs', 400);
+    cleaned[k] = trimmed;
+  }
+  return Object.keys(cleaned).length ? cleaned : null;
+}
+
+const SIZE_BINDINGS = new Set(['size', 'paper_size', 'item_size', 'dimensions']);
+const carriedText = value => (typeof value === 'string' && value.trim() && value.trim().length <= 80
+  && !/[\r\n\u0000-\u001f\u007f]/.test(value.trim()) ? value.trim() : null);
+
+/**
+ * The one spec field a group name states, or null when it states none or
+ * several. "Paper finish" is a finish and "Paper size" a size: material counts
+ * only when nothing more specific is named. No field holds a colour.
+ */
+function specFieldForGroup(name) {
+  if (/\bcolou?rs?\b/i.test(name || '')) return null;
+  const named = ORDER_FLOW_STRUCTURED_SPEC_FIELDS.filter(field => SPEC_GROUP_PATTERN[field].test(name || ''));
+  const specific = named.length > 1 ? named.filter(field => field !== 'material') : named;
+  return specific.length === 1 ? specific[0] : null;
+}
+
+/** An option's own field. A governed binding decides before the group name does. */
+function specFieldForOption(group, option) {
+  const bound = option.specBinding?.fieldCode;
+  if (!bound) return specFieldForGroup(group.name);
+  if (SIZE_BINDINGS.has(bound)) return 'size';
+  return ORDER_FLOW_STRUCTURED_SPEC_FIELDS.includes(bound) ? bound : null;
+}
+const optionSays = (option, value) => [option.specBinding?.value, option.specBinding?.valueCode, option.label].some(own => sameSpec(own, value));
+
+/**
+ * The single assignment of a line's options to spec fields, in catalogue order.
+ * Deriving a spec, finding lost options and comparing a saved spec all read it,
+ * so an option is either carried by its own field or reported in `unpreserved`.
+ * The Add products table choice is carried by `specs.box` instead.
+ */
+function assignSpecOptions(store, line) {
+  const optionIds = Array.isArray(line?.optionIds) ? line.optionIds : [];
+  const groups = optionIds.length && line.catalogItemId
+    ? catalogGroupsForItem(store, line.catalogItemId, { includeInactiveOptions: false }) : [];
+  const fields = {}, owners = {}, unpreserved = [], found = new Set();
+  for (const group of groups) {
+    for (const option of group.options) {
+      if (!optionIds.includes(option.id)) continue;
+      found.add(option.id);
+      if (option.specBinding?.fieldCode === 'add_products_box') continue;
+      const field = specFieldForOption(group, option);
+      if (field) (owners[field] ||= []).push({ group, option });
+      const value = field && carriedText(option.specBinding?.fieldCode === field ? option.specBinding.value ?? option.label : option.label);
+      // Another option of this listing offering the same words would make the
+      // field ambiguous: an offer could then pick that option instead.
+      const ambiguous = value && groups.some(other => other.options.some(rival => rival.id !== option.id
+        && rival.specBinding?.fieldCode !== 'add_products_box' && specFieldForOption(other, rival) === field && optionSays(rival, value)));
+      if (!value || ambiguous || fields[field]) unpreserved.push(option.label || option.id);
+      if (value && !fields[field]) fields[field] = { group, option, value };
+    }
+  }
+  unpreserved.push(...optionIds.filter(optionId => !found.has(optionId)));
+  return { fields, owners, unpreserved };
+}
+
+// Words that only name a field, so "Paper" and "Material" are one kind of
+// choice. Any other word, such as "Lamination" or "Cover", is a different job.
+const PLAIN_GROUP_WORDS = new Set(['size', 'sizes', 'dimension', 'dimensions', 'format', 'material', 'materials', 'paper', 'stock',
+  'substrate', 'media', 'gsm', 'side', 'sides', 'print', 'printed', 'printing', 'finish', 'finishes', 'finishing',
+  'type', 'option', 'options', 'choice', 'choose', 'select', 'your', 'the', 'a', 'of']);
+const GROUP_WORD_FORMS = [[/^laminat/, 'lamination'], [/^coat(ed|ings?)$/, 'coating'], [/^fold(s|ed|ing)$/, 'fold'], [/^cut(s|ting)$/, 'cut']];
+const groupKind = name => unique((normSpec(name).match(/[\p{L}\p{N}]+/gu) || [])
+  .filter(word => !PLAIN_GROUP_WORDS.has(word))
+  .map(word => GROUP_WORD_FORMS.find(([form]) => form.test(word))?.[1] ?? word)).sort().join(' ');
+
+/**
+ * The options a table listing's cart line holds beside its table choice. A spec
+ * field alone cannot tell "Lamination: Matte" from "Coating: Matte" or from a
+ * table row called Matte, so a linked request keeps the kind of choice too.
+ */
+export function cartLineSourceOptions(store, line) {
+  return Object.entries(assignSpecOptions(store, line).fields).map(([field, { group, value }]) => (
+    { field, kind: groupKind(group.name), value, label: `${group.name}: ${value}` })).sort((a, b) => a.field < b.field ? -1 : 1);
+}
+const isSourceOption = (source, group, option) => option.specBinding?.fieldCode !== 'add_products_box'
+  && specFieldForOption(group, option) === source.field && groupKind(group.name) === source.kind && optionSays(option, source.value);
+
+/** Whether a priced or ordered line has every one of these options, each as itself. */
+export function lineHasSourceOptions(store, line, sourceOptions) {
+  const chosen = catalogGroupsForItem(store, line.catalogItemId)
+    .flatMap(group => group.options.filter(option => line.optionIds?.includes(option.id)).map(option => ({ group, option })));
+  return sourceOptions.every(source => chosen.some(({ group, option }) => isSourceOption(source, group, option)));
+}
+
+/** Derive validated size/material/sides/finish from an owned source cart line when not explicitly provided. */
+export function structuredSpecFromCartLine(store, line) {
+  if (!line) return null;
+  const raw = {};
+  if (line.structuredSpec && typeof line.structuredSpec === 'object' && !Array.isArray(line.structuredSpec)) {
+    for (const field of ORDER_FLOW_STRUCTURED_SPEC_FIELDS) {
+      if (typeof line.structuredSpec[field] === 'string' && line.structuredSpec[field].trim()) {
+        raw[field] = line.structuredSpec[field].trim();
+      }
+    }
+  }
+  for (const [field, { value }] of Object.entries(assignSpecOptions(store, line).fields)) raw[field] ||= value;
+  return Object.keys(raw).length ? validateOrderFlowStructuredSpec(raw) : null;
+}
+
+/**
+ * The Add products table choice a cart line holds (for example `a6.one_side`).
+ * Null when it cannot be proven: the listing has no such table, or its choice
+ * cannot be read. A shop writes its own names, labels and size values, and an
+ * older template has its own keys, so none of those stand in for the choice.
+ */
+export function cartLineTableChoice(store, item, line) {
+  if (!item.templateData?.addProductsServiceId) return null;
+  const keys = new Set();
+  for (const optionId of line.optionIds || []) {
+    const binding = (store.catalogOptions || []).find(o => o.id === optionId)?.specBinding;
+    const key = item.templateData.optionKeys?.[optionId]
+      ?? (binding?.fieldCode === 'add_products_box' ? binding.value : null);
+    if (key) keys.add(key);
+  }
+  return keys.size === 1 ? [...keys][0] : null;
+}
+
+/** Option labels or IDs on a cart line that the request's spec cannot carry exactly. */
+export function cartLineUnpreservedOptions(store, line) {
+  return assignSpecOptions(store, line).unpreserved;
+}
+
+/**
+ * True when a saved spec says something else than the line's own selected
+ * option, for example "Matte" typed on a line whose option is now Glossy.
+ * `structuredSpecFromCartLine` lets the saved value win, so the option would
+ * go unnoticed. The Add products table choice is compared on its own.
+ */
+export function cartLineSpecContradictsOptions(store, line) {
+  return Object.entries(assignSpecOptions(store, line).owners).some(([field, owners]) => {
+    const typed = line.structuredSpec?.[field];
+    if (typeof typed !== 'string' || !typed.trim()) return false;
+    const says = ({ option }) => optionSays(option, typed);
+    const bound = owners.filter(({ option }) => option.specBinding?.fieldCode === field);
+    return bound.length ? !bound.some(says) : !owners.every(says);
+  });
+}
+
+function optionMatchesSpecField(group, option, field, value) {
+  if (option.specBinding?.fieldCode === field) {
+    return sameSpec(option.specBinding.value, value) || sameSpec(option.specBinding.valueCode, value);
+  }
+  if (option.specBinding?.fieldCode === 'add_products_box') {
+    const segments = String(option.label || '').split(/\s*\/\s*/).filter(Boolean);
+    return segments.some((segment) => sameSpec(segment, value));
+  }
+  if (SPEC_GROUP_PATTERN[field].test(group.name || '')) {
+    return sameSpec(option.label, value);
+  }
+  return false;
+}
+
+/**
+ * `sourceOptions` are the exact options of a linked cart line. Each needs its
+ * one equivalent on this listing, never the table choice or a looser match.
+ * Requests stored without them keep the matching they were made with.
+ */
+function matchListingStructuredSpec(store, item, baseOptionIds, structuredSpec, measurement, sourceOptions = null) {
+  if (!structuredSpec || !Object.keys(structuredSpec).length) return baseOptionIds;
+  const groups = catalogGroupsForItem(store, item.id, { includeInactiveOptions: false });
+  const matchedOptionIds = [...baseOptionIds];
+  const selected = groups.flatMap((group) => group.options
+    .filter((option) => matchedOptionIds.includes(option.id))
+    .map((option) => ({ group, option })));
+  const usedGroupIds = new Set(selected.map((entry) => entry.group.id));
+  const unmatchedSpecs = [], unmatchedOptions = [];
+  for (const source of sourceOptions || []) {
+    const equal = groups.flatMap(group => group.options.filter(option => isSourceOption(source, group, option))
+      .map(option => ({ group, option })));
+    const [found] = equal;
+    if (equal.length !== 1 || usedGroupIds.has(found.group.id)) {
+      unmatchedSpecs.push(source.field);
+      unmatchedOptions.push(source.label);
+      continue;
+    }
+    matchedOptionIds.push(found.option.id);
+    usedGroupIds.add(found.group.id);
+    selected.push(found);
+  }
+  for (const [field, value] of Object.entries(structuredSpec)) {
+    if (sourceOptions?.some(source => source.field === field)) continue;
+    const fits = ({ group, option }) => optionMatchesSpecField(group, option, field, value);
+    // The option whose own field this is comes first. Otherwise "Paper finish:
+    // Matte" could answer for both material and finish and leave "Paper: Matte" off.
+    const owns = entry => fits(entry) && (entry.option.specBinding?.fieldCode === 'add_products_box'
+      || specFieldForOption(entry.group, entry.option) === field);
+    if (selected.some(owns)) continue;
+    const open = groups.filter((group) => !usedGroupIds.has(group.id))
+      .flatMap((group) => group.options.map((option) => ({ group, option })));
+    let found = open.find(owns);
+    if (!sourceOptions) {
+      if (!found && selected.some(fits)) continue;
+      found ??= open.find(fits);
+    } else if (open.filter(owns).length > 1) found = null;
+    if (found) {
+      matchedOptionIds.push(found.option.id);
+      usedGroupIds.add(found.group.id);
+      selected.push(found);
+    } else {
+      unmatchedSpecs.push(field);
+    }
+  }
+  if (unmatchedSpecs.length) {
+    fail('quote_required', 409, {
+      unmatchedSpecs,
+      ...(unmatchedOptions.length ? { unmatchedOptions } : {}),
+      message: 'The chosen listing cannot match all requested print options. Create a custom quote instead.',
+    });
+  }
+  if (!listingFitsPrinterCap(item, { optionIds: matchedOptionIds, measurement, structuredSpec }, store)) {
+    fail('quote_required', 409, {
+      unmatchedSpecs: ['size'],
+      message: 'The chosen listing cannot match all requested print options. Create a custom quote instead.',
+    });
+  }
+  return matchedOptionIds;
+}
 
 export function catalogue(store, client, at, category, serviceId, one = false) {
   const blockers = supplierMatchBlockersFor(store, at);
@@ -129,7 +374,7 @@ export function catalogue(store, client, at, category, serviceId, one = false) {
   return result.sort((a, b) => a.sort - b.sort);
 }
 
-export function prepareJob(store, client, input, at, one = false) {
+export function prepareJob(store, client, input, at, one = false, policy = null, includePreviewFacts = one) {
   const { serviceId, quantity, specs, fileIds, artworkLinks = [] } = input;
   if (typeof serviceId !== 'string' || !serviceId || !positive(quantity) || quantity > 2147483647 || !specs || typeof specs !== 'object' || Array.isArray(specs)
       || !Array.isArray(fileIds) || !fileIds.length || unique(fileIds).length !== fileIds.length) fail('invalid_order_job', 400);
@@ -156,9 +401,17 @@ export function prepareJob(store, client, input, at, one = false) {
   if (!positive(units)) fail('invalid_quantity', 400);
   // Preview groups custom listings under display IDs. Use the selected
   // product's subcategory for the same piece limit as basket checkout.
+  const structuredSpec = validateOrderFlowStructuredSpec(input.structuredSpec);
   const custom = entry.listings.find(r => r.custom && r.options.has(specs.box));
-  const limit = evaluateBigOrder(store, [custom ? { item: custom.item, quantity: units } : { serviceId, quantity: units }]);
-  return { ...entry, paperPreview: Boolean(print.express && paperTrial(store)), limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(one ? previewFacts(print, input, files) : {}) } };
+  const entries = [custom ? { item: custom.item, quantity: units } : { serviceId, quantity: units }];
+  const limit = policy ? previewDecision(policy, entries, at) : evaluateBigOrder(store, entries);
+  return { ...entry, paperPreview: Boolean(print.express && paperTrial(store)), limit, units, client, at, job: { service: print, files, links, specs, quantity, ...(structuredSpec ? { structuredSpec } : {}), ...(includePreviewFacts ? previewFacts(print, input, files) : {}) } };
+}
+
+/** The settings an Express request prints with, as its shop draft will send them. */
+export function requestedExpressPrint({ job, listings }) {
+  const box = listings.find(r => r.options.has(job.specs.box))?.item.templateData.expressBoxes?.[job.specs.box];
+  return box ? expressFiles(job, box)[0] : null;
 }
 
 function expressFiles(job, box) {
@@ -210,6 +463,16 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
   if (print.express) {
     const box = item.templateData.expressBoxes?.[specs.box];
     if (!box) fail('express_listing_unavailable');
+    if (job.structuredSpec) {
+      const expressSides = specs.sides === 'two' ? ['two', 'two sides', 'double sided', 'duplex', 'back to back'] : ['one', 'one side', 'single sided', 'simplex'];
+      const remaining = {};
+      for (const [field, value] of Object.entries(job.structuredSpec)) {
+        if (field === 'size' && (box.sizes || box.papers || []).some((s) => sameSpec(s, value))) continue;
+        if (field === 'sides' && expressSides.some((s) => sameSpec(s, value))) continue;
+        remaining[field] = value;
+      }
+      matchListingStructuredSpec(store, item, [optionId], remaining, job.measurement);
+    }
     const body = { [PAPER_PREVIEW]: ctx.paperPreview === true, acceptFirst: true, supplierId: item.supplierId, productType: print.express,
       location: destination.origin, fulfillmentMode, dropoff,
       files: expressFiles(job, box).map(input => ({ ...input, catalogItemId: item.id })),
@@ -222,7 +485,10 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
       const cart = regularCart(client, destination, id, at);
       const lines = expressDraftLines(store, client, { supplierId: item.supplierId, catalogItemIds: [item.id] },
         body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft', allowPendingOutput, allowUnseenStage2Failure });
-      for (const line of lines) line.expressPrint.dated = true;
+      for (const line of lines) {
+        line.expressPrint.dated = true;
+        if (job.structuredSpec) line.structuredSpec = { ...(line.structuredSpec || {}), ...job.structuredSpec };
+      }
       lockCartFeeSchedules({ ...store, cartLines: lines }, cart, at);
       return { cart, lines };
     }
@@ -231,12 +497,18 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
     // engine has checked every measured tier on this exact approved listing.
     if (scratch.cartLines.some(line => line.catalogItemId !== item.id ||
         (!line.expressPrint.pagePricing && !line.optionIds.includes(optionId)))) fail('express_listing_unavailable');
+    if (job.structuredSpec) {
+      for (const line of scratch.cartLines) line.structuredSpec = { ...(line.structuredSpec || {}), ...job.structuredSpec };
+    }
     return { cart: scratch.carts[0], lines: scratch.cartLines, shop: result.body.shop };
   }
   const cart = regularCart(client, destination, id, at);
+  const baseOptionIds = row.extras ? previewOptionIds(row, specs, job.measurement, store) : [optionId];
+  const optionIds = matchListingStructuredSpec(store, item, baseOptionIds, job.structuredSpec, job.measurement, ctx.sourceOptions);
   const line = { id: id('cline'), cartId: cart.id, supplierId: item.supplierId, catalogItemId: item.id,
-    optionIds: row.extras ? previewOptionIds(row, specs, job.measurement, store) : [optionId],
+    optionIds,
     quantity: quantity / pack(item), sortOrder: 0, structuredSpec: { ...specs,
+      ...(job.structuredSpec ? { ...job.structuredSpec } : {}),
       ...(job.sizeCounts ? { sizeCounts: job.sizeCounts } : {}),
       ...(job.sizeOverrideFileIds?.length ? { sizeOverrideFileIds: job.sizeOverrideFileIds } : {}) },
     ...(job.measurement ? { measurement: job.measurement } : {}),
@@ -382,7 +654,8 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
   if (reduction) items.push({ label: 'Discount', amountMinor: -reduction });
   if (deliveryFeeMinor) items.push({ label: fulfillmentMode === 'pickup' ? 'Pickup' : 'Delivery', amountMinor: deliveryFeeMinor });
   const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: express ? totalMinor : quote.downpaymentMinor,
-    methods, held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
+    methods: ctx.limit?.checkedAt && ctx.limit.isBigOrder ? methods.filter(m => m === 'qr') : methods,
+    held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
   return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, destination, itemVersion: item.version, itemId: item.id, shopPoint: profile.shop };

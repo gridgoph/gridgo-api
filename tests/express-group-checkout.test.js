@@ -9,7 +9,7 @@ import { sweepGroups } from '../src/express-groups.js';
 import { assertRefundWorkAllowed } from '../src/refund-policy.js';
 import { canReadOrderArtwork } from '../src/order-file-access.js';
 const AT='2026-09-23T01:00:00.000Z';
-function setup() {
+function setup(database) {
  const {store,client}=fixture({express:true});
  store.settings.expressDeliveryMinimumMinor=0; // Low-value pricing/flow fixtures.
  store.version=3;
@@ -19,7 +19,7 @@ function setup() {
  const art=store.files.find(f=>f.fileId==='file_art');art.detected={pageCount:5};
  store.files.push({...structuredClone(art),fileId:'member_art',ownerId:'member'});
  let n=0;const id=p=>`${p}_${++n}`;
- const call=(user,method,path,body={},at=AT)=>routeExpressGroups({req:{method,headers:{}},url:new URL(`http://test${path}`),store,user,readBody:async()=>body,id,now:()=>at});
+ const call=(user,method,path,body={},at=AT)=>routeExpressGroups({database,req:{method,headers:{}},url:new URL(`http://test${path}`),store,user,readBody:async()=>body,id,now:()=>at});
  return {store,client,member,call,id};
 }
 const print=fileId=>({fileId,copies:2,pageRange:'2-3',colour:'bw',paper:'a4',sides:'two',layout:'fit_to_paper',acceptedWarnings:[]});
@@ -31,7 +31,7 @@ test('group delivery minimum checks combined printing and returns the specific r
  store.settings.expressDeliveryMinimumMinor=2400;
  assert.equal((await call(client,'POST',`/express/groups/${g.id}/prepare`)).status,200);
 });
-async function groupFixture(){const f=setup(),{call,client,member}=f;const created=await call(client,'POST','/express/groups',{fulfillmentMode:'delivery',location:{lat:7.064,lng:125.6085},dropoff:{lat:7.065,lng:125.609,label:'Destination'},timeLimitMinutes:30});const g=created.body.group;await call(member,'POST',`/express/groups/invites/${created.body.inviteToken}/join`);await call(client,'PUT',`/express/groups/${g.id}/files`,{files:[print('file_art')]});await call(member,'PUT',`/express/groups/${g.id}/files`,{files:[print('member_art')]});return {...f,g};}
+async function groupFixture(database){const f=setup(database),{call,client,member}=f;const created=await call(client,'POST','/express/groups',{fulfillmentMode:'delivery',location:{lat:7.064,lng:125.6085},dropoff:{lat:7.065,lng:125.609,label:'Destination'},timeLimitMinutes:30});const g=created.body.group;await call(member,'POST',`/express/groups/invites/${created.body.inviteToken}/join`);await call(client,'PUT',`/express/groups/${g.id}/files`,{files:[print('file_art')]});await call(member,'PUT',`/express/groups/${g.id}/files`,{files:[print('member_art')]});return {...f,g,token:created.body.inviteToken};}
 test('member files are independently owned and normal selected-page totals equal one Express checkout',async()=>{
  const {store,client,member,call,g,id}=await groupFixture();
  await assert.rejects(call(client,'PUT',`/express/groups/${g.id}/files`,{files:[print('member_art')]}),e=>e.code==='file_not_ready');
@@ -143,4 +143,62 @@ test('the host member perk lowers one Express group total, is shared by printing
  for(const key of ['supplierSubtotalMinor','supplierPlatformPayoutMinor','riderPayoutMinor','deliveryFeeMinor'])assert.equal(host.order[key],plain.order[key],key);
  assert.deepEqual(host.order.payoutMilestones.map(m=>m.amountMinor),plain.order.payoutMilestones.map(m=>m.amountMinor));
  assert.equal(host.store.memberPerkUses.length,1);
+});
+
+test('preview group limits reject close, then recover a locked draft without sharing member files or extending payment', async () => {
+  let enabled = true, limit = 8;
+  const database = { async query(sql, values) {
+    if (sql.includes('SELECT s.settings')) {
+      assert.equal(values[0], 'user_client');
+      return { rows: [{ policy: { enabled } }] };
+    }
+    if (sql.includes('FROM preview_big_order_limits')) {
+      return { rows: [{ service_id: 'ap_document_printing', quantity: limit, version: 2 }] };
+    }
+    assert.fail(sql);
+  } };
+  const { store, client, member, call, g, token } = await groupFixture(database);
+  const base = '/express/groups/' + g.id;
+  const host = (action, body, at) => call(client, 'POST', base + '/' + action, body, at);
+  const blocked = canReopen => error => {
+    assert.equal(error.code, 'big_order_request_required');
+    assert.equal(error.details.canReopen, canReopen);
+    assert.equal(error.details.target, 'group');
+    assert.equal(error.details.triggers[0].orderedQuantity, 8);
+    assert.doesNotMatch(JSON.stringify(error.details), /member_art/);
+    return true;
+  };
+  await assert.rejects(host('close'), blocked(false));
+  assert.equal(store.expressGroups[0].state, 'open');
+  enabled = false;
+  const { payBy } = (await host('close')).body.group;
+  const old = (await host('prepare')).body;
+  await assert.rejects(host('reopen'), { status: 404 });
+  enabled = true;
+  await assert.rejects(host('prepare'), blocked(true));
+  await assert.rejects(host('checkout'), blocked(true));
+  await assert.rejects(call(member, 'POST', base + '/reopen'), { code: 'group_host_required' });
+  await assert.rejects(host('reopen', {}, payBy), { code: 'group_locked' });
+  limit = 9;
+  await assert.rejects(host('reopen'), { code: 'group_locked' });
+  limit = 8;
+  const reopened = (await host('reopen')).body.group;
+  assert.equal(reopened.state, 'open');
+  assert.equal(reopened.payBy, payBy);
+  assert.equal(reopened.cartId, null);
+  assert.doesNotMatch(JSON.stringify(reopened), /member_art/);
+  assert.equal(store.carts.find(c => c.id === old.cartId).state, 'discarded');
+  assert.ok(!store.cartLines.some(line => line.cartId === old.cartId));
+  await assert.rejects(call(member, 'GET', '/express/groups/invites/' + token), { code: 'group_closed' });
+  assert.deepEqual((await call(member, 'GET', base)).body.group.me.files, [print('member_art')]);
+  await call(member, 'PUT', base + '/files', { files: [{ ...print('member_art'), copies: 1 }] });
+  assert.equal((await host('close', {}, '2026-09-23T01:01:00.000Z')).body.group.payBy, payBy);
+  const fresh = (await host('prepare')).body;
+  assert.notEqual(fresh.cartId, old.cartId);
+  const pay = expressConfirmation => host('checkout', { looksRight: true, expressConfirmation,
+    payment: { method: 'qr_manual', reference: 'GROUP-NEW', proofFileId: 'file_qr' } });
+  await assert.rejects(pay(old.confirmation), { code: 'express_preview_required' });
+  assert.equal((await pay(fresh.confirmation)).status, 201);
+  assert.equal(store.orders[0].bigOrderDecision.products[0].orderedQuantity, 6);
+  await assert.rejects(host('reopen'), { code: 'group_locked' });
 });

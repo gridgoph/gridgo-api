@@ -14,6 +14,7 @@
  * The shop sees only product, size, colour, quantity, fulfilment, needed ("now"),
  * list price and rounded distance — never client identity, location, or files.
  */
+import { directOrderDecision } from './big-orders.js';
 import { randomUUID } from 'node:crypto';
 import { acceptsExpressKnock } from './push.js';
 import { releaseSwitch } from './release-switches.js';
@@ -395,10 +396,11 @@ export function publicKnock(row, at) {
 export function shopKnock(row, at) {
   const expired = row.status === 'waiting' && Date.parse(row.expires_at) <= Date.parse(at);
   const status = expired ? 'expired' : row.status;
+  const { bigOrderDecision, ...job } = row.facts;
   return {
     id: row.id,
     status,
-    job: row.facts,
+    job,
     needed: 'now',
     listPriceMinor: Number(row.list_price_minor),
     distanceMeters: row.distance_meters,
@@ -495,7 +497,7 @@ export function knockBody(body) {
  * POST /express/knocks, inside the caller's transaction under the domain lock.
  * `loadStore(cartId, supplierId)` returns the scoped graph (loadKnockStore).
  */
-export async function createKnock(database, { client, paperPreview = false, body, at, id, settings, loadStore, onNotifications = null }) {
+export async function createKnock(database, { client, paperPreview = false, body, at, id, settings, loadStore, onNotifications = null, policy = null }) {
   const { cartId, supplierId } = knockBody(body);
   // A knock whose wait ended is closed first, so the one-waiting rule holds.
   await expireKnocks(database, at, { clientId: client.id, limit: 1000, id, onNotifications });
@@ -507,6 +509,7 @@ export async function createKnock(database, { client, paperPreview = false, body
   const { cart, lines } = knockDraft(store, client, cartId);
   if (paperPreview !== (lines[0]?.expressPrint?.paperPreview === true)) fail(409,'express_preview_required');
   const facts = knockFacts(cart, lines);
+  if (policy) facts.bigOrderDecision = directOrderDecision(policy, lines.map(line => ({ line, express: facts.productType })), at);
   const verdict = knockEligibility(store, { client, supplierId, productType: facts.productType, fulfillmentMode: facts.fulfillmentMode, at });
   if (!verdict.eligible) {
     const { code, status } = knockRefusal(verdict.reason);
@@ -809,7 +812,7 @@ export async function acceptShopKnock(database, {
       createId,
       at,
       checkedArtworkRequest((store.cartLines || []).filter(line => line.cartId === knockCart.id)),
-      { knock: { id: row.id, supplierId: row.supplier_id, sourceCartId: origCart.id } },
+      { decision: row.facts.bigOrderDecision, knock: { id: row.id, supplierId: row.supplier_id, sourceCartId: origCart.id } },
     );
     return store.orders.find(o => o.id === result.order.id);
   });

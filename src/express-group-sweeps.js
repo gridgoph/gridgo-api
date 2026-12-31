@@ -1,5 +1,7 @@
 import { activeOrderSql } from './order-removal.js';
 import { loadExpressGroupSweepStore } from './postgres-store.js';
+import { bigOrderPreview } from './big-order-preview.js';
+import { groupLimitTriggers } from './big-orders.js';
 import { sweepGroups } from './express-groups.js';
 
 /** Preserve the old timer's trigger, including pending pushes on terminal groups. */
@@ -28,12 +30,26 @@ export async function expressGroupSweepNeeded(database, at) {
   });
 }
 
+// The read-only probe only needs to know that a deadline is due. Resolve
+// the host's policy under the write lock, on both timer and incidental saves.
+export async function sweepGroupsWithLimits(database, store, ctx) {
+  const oversized = new Set();
+  if (store.settings.designPreview?.enabled) {
+    for (const group of store.expressGroups || []) {
+      if (group.state !== 'open' || group.payBy || Date.parse(ctx.at) < Date.parse(group.closesAt)) continue;
+      const policy = await bigOrderPreview(database, { id: group.hostId, role: 'client' });
+      if (groupLimitTriggers(policy, group).length) oversized.add(group.id);
+    }
+  }
+  return sweepGroups(store, { ...ctx, oversized });
+}
+
 export async function sweepExpressGroups({ database, load, save, id, now }) {
   if (!await expressGroupSweepNeeded(database, now())) return;
   await database.transaction(async () => {
     // Recheck all work after locking: the probe is never persisted. Keep global
     // maintenance, audit, notifications and the outbox in their original save.
     const store = await load();
-    if (sweepGroups(store, { id, at: now() })) await save(store);
+    if (await sweepGroupsWithLimits(database, store, { id, at: now() })) await save(store);
   });
 }
