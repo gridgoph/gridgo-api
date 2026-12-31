@@ -53,6 +53,19 @@ export function lineProductSelection(line) {
   return publicProductSelection(spec.productSelection);
 }
 
+/**
+ * A receipt's item name and pack count do not say how many pieces a pack holds.
+ * Add the size from the frozen selection of a confirmed preview pack line, only
+ * when its count is the quantity printed beside it. Otherwise keep the name.
+ */
+export function receiptItemDescription(line, name, quantity) {
+  if (typeof name !== 'string' || !name.trim()) return name;
+  const selection = lineProductSelection(line);
+  return selection?.mode === 'pack' && selection.quantity === quantity
+    && Number.isSafeInteger(selection.packQty) && Number.isSafeInteger(quantity * selection.packQty)
+    ? `${name} (pack of ${selection.packQty})` : name;
+}
+
 export function maskPreviewText(value, maskContacts) {
   if (!maskContacts || typeof value !== 'string' || !value) return value;
   if (!HAS_VULGAR_FRACTION.test(value)) {

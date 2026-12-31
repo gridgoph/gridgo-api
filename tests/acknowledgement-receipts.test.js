@@ -5,7 +5,8 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acknowledgementSnapshot, acknowledgementPdf, activeAcknowledgementHandover, ACKNOWLEDGEMENT_NOTE } from '../src/acknowledgement-receipts.js';
-import { publicOrderFor } from '../src/operational-model.js';
+import { cargoSummaryFor, pickupCountItemsFor, publicOrderFor } from '../src/operational-model.js';
+import { assignmentTime } from '../src/rider-tracking.js';
 
 function fixture(lines = [5005, 5005]) {
   const principal = lines.reduce((a, b) => a + b, 0);
@@ -354,4 +355,92 @@ test('receipt PDF extracts accented Filipino names and punctuation with safe lit
   assert.ok(text.includes('QR (test)\\ref\\u000a\\u000d\\u0009\\u0000'), text);
   assert.doesNotMatch(text, /\\u00e9|\\u00f1|\\u201[389cd]/);
   if (process.env.RECEIPT_PROOF_DIR) writeFileSync(join(process.env.RECEIPT_PROOF_DIR, 'accented-receipt.pdf'), pdf);
+});
+
+const packLine = (selection = {}, fields = {}) => ({ id: 'line0', orderId: 'order', itemNameSnapshot: 'Stickers', quantity: 4,
+  effectiveUnitPriceMinor: 40000, lineSubtotalMinor: 40000, pricingUnitSnapshot: 'whole_job',
+  structuredSpecSnapshot: { quoteRequestId: 'qreq_1', quoteOption: 'A', productSelection: { productId: 'prod_1', version: 1,
+    name: 'Stickers', mode: 'pack', quantity: 4, packQty: 50, choices: [{ group: 'Shape', name: 'Round' }], ...selection } }, ...fields });
+function packFixture(line = packLine()) {
+  const { store, order } = fixture([40000]);
+  Object.assign(store.orderInvoices[0].snapshot.lines[0], { itemName: 'Stickers', quantity: line.quantity });
+  return { order, store: { ...store, orderLineItems: [line] } };
+}
+
+test('a confirmed preview pack line names its pack size and keeps its quantity and amounts', () => {
+  const { store, order } = packFixture();
+  const before = structuredClone({ store, order });
+  const receipt = acknowledgementSnapshot(store, order, at);
+  assert.deepEqual(receipt.lines, [{ id: 'line0', description: 'Stickers (pack of 50)', quantity: 4, unitPriceMinor: null, subtotalMinor: 44000 }]);
+  assert.deepEqual({ store, order }, before);
+  assert.deepEqual(acknowledgementSnapshot({ ...store, orderInvoices: [] }, order, at).lines, receipt.lines);
+
+  // Everything but the wording matches the same job without a pack size.
+  const plain = acknowledgementSnapshot({ ...store, orderLineItems: [packLine({ mode: 'each' })] }, order, at);
+  assert.equal(plain.lines[0].description, 'Stickers');
+  assert.deepEqual({ ...receipt, lines: [{ ...receipt.lines[0], description: 'Stickers' }] }, plain);
+
+  // The shop and rider count the same 200 pieces from the same stored line.
+  assert.equal(pickupCountItemsFor(store, order)[0].expectedQuantity, 200);
+  assert.deepEqual(cargoSummaryFor(store, order).lines.map(line => [line.quantity, line.packageQty]), [[4, 50]]);
+
+  const pdf = acknowledgementPdf({ ...receipt, arNumber: 'AR-0000000001' }).toString();
+  assert.ok(pdf.includes('Stickers \\(pack of 50\\)'));
+  assert.match(pdf, /Quantity: 4\s+Unit price: not recorded\s+Subtotal: PHP 440\.00/);
+
+  const single = packFixture(packLine({ quantity: 1 }, { quantity: 1 }));
+  assert.deepEqual(acknowledgementSnapshot(single.store, single.order, at).lines,
+    [{ id: 'line0', description: 'Stickers (pack of 50)', quantity: 1, unitPriceMinor: 44000, subtotalMinor: 44000 }]);
+});
+
+test('a line without a trusted pack size keeps its plain name and still gets a receipt', () => {
+  const spec = packLine().structuredSpecSnapshot;
+  const cases = {
+    'no pack size': packLine({ packQty: undefined }),
+    'text pack size': packLine({ packQty: '50' }),
+    'pack of one': packLine({ packQty: 1 }),
+    'fractional pack size': packLine({ packQty: 2.5 }),
+    'piece count too large to be exact': packLine({ packQty: Number.MAX_SAFE_INTEGER }),
+    'selection count differs from the receipt': packLine({ quantity: 5 }),
+    'priced each': packLine({ mode: 'each' }),
+    'Ask for a price': packLine({ mode: 'ask' }),
+    'no product version': packLine({ version: undefined }),
+    'no selection': packLine({}, { structuredSpecSnapshot: { quoteRequestId: 'qreq_1' } }),
+    'no quote request': packLine({}, { structuredSpecSnapshot: { productSelection: spec.productSelection } }),
+    'no spec': packLine({}, { structuredSpecSnapshot: null }),
+    'ordinary pack listing': packLine({}, { pricingUnitSnapshot: 'per_package', packageQtySnapshot: 50, structuredSpecSnapshot: {} }),
+    'another order': packLine({}, { orderId: 'other' }),
+  };
+  for (const [name, line] of Object.entries(cases)) {
+    const { store, order } = packFixture(line);
+    const [printed] = acknowledgementSnapshot(store, order, at).lines;
+    assert.deepEqual([printed.description, printed.quantity, printed.subtotalMinor], ['Stickers', 4, 44000], name);
+  }
+});
+
+test('a receipt issued before pack sizes were named is returned and signed as stored', async () => {
+  const { issueAcknowledgement, recordAcknowledgementSignature } = await import('../src/acknowledgement-receipts.js');
+  const { store, order } = packFixture();
+  const current = acknowledgementSnapshot(store, order, at);
+  const stored = Object.freeze({ ...current, arNumber: 'AR-0000000009',
+    lines: Object.freeze([Object.freeze({ ...current.lines[0], description: 'Stickers' })]) });
+  const text = JSON.stringify(stored);
+  const queries = [];
+  const database = { inWriteTransaction: () => true, query: async sql => { queries.push(sql); return { rows: [{ snapshot: stored }] }; } };
+  const user = { id: 'rider', role: 'rider' };
+  const { receipt, created } = await issueAcknowledgement({ database, store, order, user, now: () => at, id: p => p, audit() {} });
+  assert.equal(created, false);
+  assert.equal(receipt, stored);
+  assert.equal(queries.length, 1);
+  assert.match(queries[0], /^SELECT/);
+
+  Object.assign(order, { riderId: user.id, riderAssignedAt: at });
+  Object.assign(store, { notifications: [], roleMemberships: [], files: [{ fileId: 'sig', ownerId: user.id,
+    purpose: 'acknowledgement_signature', state: 'ready', detectedContentType: 'image/png',
+    references: [{ type: 'order', id: order.id, riderId: user.id, assignedAt: assignmentTime(order) }] }] });
+  recordAcknowledgementSignature({ store, order, user, receipt, at, id: p => p, audit() {},
+    signature: { arNumber: 'AR-0000000009', signerName: 'Client name', fileId: 'sig' } });
+  assert.equal(order.acknowledgementSignature.arNumber, 'AR-0000000009');
+  assert.equal(JSON.stringify(receipt), text);
+  assert.doesNotMatch(acknowledgementPdf(receipt, order.acknowledgementSignature).toString(), /pack of/);
 });

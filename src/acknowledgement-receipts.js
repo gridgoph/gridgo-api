@@ -2,7 +2,7 @@ import { clientInvoice } from './invoice-projection.js';
 import { basketForOrder } from './baskets.js';
 import { riderCanWork, privilegedAdminMemberships, queueOrderInvalidate } from './notifications.js';
 import { paymentSettled } from './operational-model.js';
-import { lineProductSelection } from './preview-product-selection.js';
+import { lineProductSelection, receiptItemDescription } from './preview-product-selection.js';
 import { textDocumentPdf } from './text-document-pdf.js';
 import { assignmentTime } from './rider-tracking.js';
 
@@ -63,8 +63,9 @@ export function acknowledgementSnapshot(store, order, at) {
   const lines = quotedLines ?? projected.lines.map(line => {
     if (!Number.isSafeInteger(line.quantity) || line.quantity <= 0 || !line.itemName) fail('acknowledgement_amount_unavailable');
     // A preview product's stored unit price is the price of the whole job. Read the stored line, never current enrolment.
-    const wholeJobPrice = line.quantity > 1 && lineProductSelection(orderLines.get(line.id)) !== null;
-    return { id: line.id, description: line.itemName, quantity: line.quantity,
+    const stored = orderLines.get(line.id);
+    const wholeJobPrice = line.quantity > 1 && lineProductSelection(stored) !== null;
+    return { id: line.id, description: receiptItemDescription(stored, line.itemName, line.quantity), quantity: line.quantity,
       unitPriceMinor: wholeJobPrice ? null : money(line.clientUnitPriceMinor), subtotalMinor: money(line.clientAmountMinor) };
   });
   const redelivery=order.cashProgress?.redelivery?.paidAt ? order.cashProgress.redelivery : null;
