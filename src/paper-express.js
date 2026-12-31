@@ -1,3 +1,5 @@
+import { sameReviewData } from './review-data.js';
+import { effectiveDocument, marketEnabled, marketListing, frozenTierSupported } from './market-prices.js';
 import { adminAllowsSubcategory, scanCopyEnabled, minimumScanFeeMinorOf } from './scan-copy-settings.js';
 import { tableListingTakesPartInExpress } from './add-products-express.js';
 import { approvedCatalogView } from './catalog-review-state.js';
@@ -10,7 +12,7 @@ import { isQuoteListing } from './quote-listings.js';
 import { documentRequestSupported } from './document-capabilities.js';
 import { supportsCatalogPaper, supportsPlanLayout, supportsPlanLine } from './paper-catalog.js';
 import { expressProductionPrints } from './express-replacement-policy.js';
-import { paperEligibility, paperProduct, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
+import { paperEligibility, paperMarketOptIn, paperProduct, paperRestriction, paperSizes, paperUnavailable } from './paper-eligibility.js';
 
 // Called on eligible, audience-filtered candidates only. Directory reads have
 // no pages, so one supported tier suffices. Exact files use expressDraftLines.
@@ -32,6 +34,12 @@ export function directoryRestriction(store, supplierId, type, paper, at) {
       )
     )
       return null;
+    if (type === 'documents' && store.catalogItems.some(item => {
+      if (item.supplierId !== supplierId || !marketListing(store,item)
+          || catalogItemBlockers(store,item,{publicOnly:true,express:true,at}).length) return false;
+      const offer = effectiveDocument(store,item,{productType:type,paper:size,sides:'one'});
+      return offer && Object.keys(offer.marketSources).length > 0;
+    })) return null;
     reason = 'price_missing';
   }
   return reason;
@@ -66,25 +74,93 @@ export function scanPaperQuote(store, item, request, scanner) {
   return reason ? { reason } : { rateMinor: legacyRateMinor };
 }
 
-function currentOptions(store, item, print) {
+function currentOptions(store, item, print, marketLookup = false) {
   try {
     const tiers = print.pagePricing?.pages?.map((page) => page.tier);
-    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers, paperPreview: true });
+    return expressCatalogOptions(store, item, print, { ownPrice: true, tiers, paperPreview: true, marketLookup });
   } catch (error) {
     if (!error.status) throw error;
     return null;
   }
 }
 
-export function currentPrintSupported(store, item, print, { at } = {}) {
+function previewRequired() {
+  throw Object.assign(new Error('express_preview_required'), { status: 409, code: 'express_preview_required' });
+}
+
+export function currentPrintSupported(store, item, print, {
+  at, candidates, knock, frozen = false, newRecipient = false, agreedUnitMinor,
+} = {}) {
   if (!item?.printLayouts?.includes(print.layout)) return false;
-  const options = currentOptions(store, item, print);
+  const marketPriced = ['market', 'mixed'].includes(print.priceSource);
+  // A saved Express job can include ordinary shop-only files alongside
+  // market files. All document lines have agreed prices at this shop.
+  const assigned = (frozen || knock) && !newRecipient;
+  const shopDocument = print.priceSource === 'shop' && print.productType !== 'plans';
+  // A replacement may split the original shop's single matrix across
+  // compatible listings. Legacy options without a matrix use legacyBwRate.
+  const recipientMatrix = newRecipient && shopDocument && !print.marketResolved && item.expressPricing;
+  if ((assigned && shopDocument) || recipientMatrix || marketPriced || (print.priceSource && print.marketResolved)) {
+    if (!marketListing(store,item) || paperRestriction(store,item.supplierId,print)) return false;
+    if (marketPriced && !paperMarketOptIn(store,item.supplierId,print)) return false;
+    // A price can travel with the order. The previous shop's consent cannot.
+    if (newRecipient && marketPriced && !marketEnabled(store, item.supplierId, print, { newRecipient })) return false;
+    const pages = print.pagePricing?.pages ?? [{tier:print.colour === 'bw' ? 'bw' : 'full',
+      priceMinor:print.rateMinor, priceSource:print.priceSource}];
+    const eligible = candidates ?? [];
+    // Check the saved print controls before combining prices. A replacement
+    // matrix cannot supply a missing size option, and still needs live rates.
+    if (assigned || recipientMatrix) {
+      const needed = new Set(pages.map((page) => page.tier));
+      const supported = needed.size > 0 && [...needed].every(tier => frozenTierSupported(store, item, print, tier, eligible));
+      if (assigned || !supported) return supported;
+    }
+    const live = effectiveDocument(store, item, print, eligible, { newRecipient });
+    if (!live || !currentOptions(store, live, print)) return false;
+    // A recipient needs a live price for every applied tier. Market fallback
+    // cannot make up for a missing shop price on an existing order.
+    if (newRecipient) return pages.length > 0 && pages.every(({ tier, priceSource }) =>
+      live.marketSources[tier] && (priceSource === 'market' || live.marketSources[tier] === 'shop'));
+    if ((agreedUnitMinor != null && print.rateMinor !== agreedUnitMinor) ||
+      pages.some(({ tier, priceSource, priceMinor }) =>
+        priceSource !== live.marketSources[tier] ||
+        priceMinor !== (agreedUnitMinor ?? live.expressPricing[print.paper][tier]))) previewRequired();
+    return true;
+  }
+  const options = currentOptions(store, item, print, shopDocument);
   if (!options || (print.paperStock && !options.paperStock)) return false;
   const mixed = !item.expressPricing && print.colour === 'colour' &&
     print.pagePricing?.pages.some((page) => page.tier === 'bw');
-  return !paperEligibility(store, item, print, {
-    legacyRateMinor: options.rateMinor,
-    legacyBwRateMinor: mixed ? legacyBwRate(store, item, print, options.paperStock, at) : null,
+  const bw = mixed ? legacyBwRate(store, item, print, options.paperStock, at, shopDocument) : null;
+  if (paperEligibility(store, item, print, { legacyRateMinor: options.rateMinor, legacyBwRateMinor: bw })) return false;
+
+  // Check each applied tier. A change to Light can leave the representative
+  // Full rate unchanged. A negotiated unit price applies to every page.
+  if (shopDocument && !newRecipient) {
+    const rates = item.expressPricing?.[print.paper];
+    const legacyRate = tier => mixed && tier === 'bw' ? bw : options.rateMinor;
+    if (print.rateMinor !== (agreedUnitMinor ?? options.rateMinor) ||
+        print.pagePricing?.pages.some(({ tier, priceMinor }) =>
+          priceMinor !== (agreedUnitMinor ?? rates?.[tier] ?? legacyRate(tier)))) previewRequired();
+  }
+  return true;
+}
+
+// Rebuild one Knock file from its own saved rates. Two files on the same
+// paper can have different shop options. Check the original, approved items
+// before projecting prices, so a saved rate cannot create a printable tier.
+export function knockDocumentListings(store, candidates, input, snap, at) {
+  const pages = snap.pagePricing?.pages ?? [{
+    tier: snap.colour === 'bw' ? 'bw' : 'full', priceMinor: snap.rateMinor, priceSource: snap.priceSource,
+  }];
+  const rates = Object.fromEntries(pages.map(page => [page.tier, page.priceMinor]));
+  const sources = Object.fromEntries(pages.map(page => [page.tier, page.priceSource]));
+  const print = { ...input, priceSource: snap.priceSource, pagePricing: snap.pagePricing,
+    rateMinor: snap.rateMinor, marketResolved: snap.marketResolved };
+  return candidates.flatMap(item => {
+    if (!currentPrintSupported(store, item, print, { at, candidates, frozen: true })) return [];
+    return [{ ...item, expressPricing: { [snap.paper]: rates }, marketSources: sources,
+      borrowedTiers: snap.marketResolved?.borrowedTiers }];
   });
 }
 
@@ -167,13 +243,23 @@ export function canPrintPaperOrder(source, order, supplierId, at, options) {
   // Substitute the proposed line without mutating or repricing the order.
   if (options?.replacement) prints[options.replacement.index] = options.replacement.print;
   if (!prints.length) return Boolean(order.catalogPaper);
+  const newRecipient = supplierId !== order.supplierId;
+  if (newRecipient) {
+    const shop = store.users.find((user) => user.id === supplierId);
+    const profile = store.supplierProfiles.find((row) => row.userId === supplierId);
+    if (!shop || !sameReviewData(order, shop) || !profile || profile.expressEnabled === false) return false;
+  }
   const items = store.catalogItems.filter(
     (item) =>
       item.supplierId === supplierId &&
-      listingExpress(item, store.settings) &&
+      (listingExpress(item, store.settings) || marketListing(store,item)) &&
       !catalogItemBlockers(store, item, { publicOnly: true, express: true, at }).length,
   );
-  return prints.every((print) => items.some((item) => currentPrintSupported(store, item, print, { at })));
+  return (
+    prints.every((print) =>
+      items.some((item) => currentPrintSupported(store, item, print, { at, frozen: true, newRecipient, candidates: items })),
+    )
+  );
 }
 
 export function assertPaperAcceptance(store, order, at, options) {

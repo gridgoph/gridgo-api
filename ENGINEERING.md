@@ -157,8 +157,8 @@ Uploads spool to `$PWD/.tmp/uploads`; the image must keep it writable by uid 100
 `src/paper-prices.js` delegates table edits to Add products. Capability
 switches and width live separately from rates. For a new matching path, call
 `paperRestriction` before pricing and `paperEligibility` on each approved
-listing and prepared print. `paperMarketOptIn` is a guard for a future resolver.
-No resolver runs here. `src/paper-express.js` adapts directory, scanner and
+listing and prepared print. Market rates require explicit paperMarketOptIn,
+approved equipment and preview enrollment. See src/market-prices.js. The paper-express module adapts directory, scanner and
 order checks. Only an authenticated preview request can set the in-memory
 symbol. Later order actions derive the decision from stored server terms.
 

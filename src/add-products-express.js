@@ -151,6 +151,10 @@ export function tableExpressOptions(store, item, print, { unpriced = false, tier
   const groupIds = new Set(groups.map((g) => g.id));
   const option = (store.catalogOptions || []).find((o) => groupIds.has(o.optionGroupId) && o.active !== false
     && fits(boxes[optionKeys[o.id] ?? o.specBinding?.value]));
+  // An approved table may have no saved option for a server-resolved
+  // preview tier. No synthetic option or unrelated box is persisted.
+  if (!option && item.marketSources?.[tier] && positive(rateMinor))
+    return { optionIds: [], paperStock: null, rateMinor };
   if (!option) configurationRequired();
   return { optionIds: [option.id], paperStock: null, rateMinor: unpriced ? 0 : rateMinor };
 }

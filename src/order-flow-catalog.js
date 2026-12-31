@@ -1,4 +1,6 @@
-import { PAPER_PREVIEW, paperTrial } from './paper-eligibility.js';
+import { effectiveDocument, marketBoxes, marketListing, marketOptions } from './market-prices.js';
+import { frozenMarketRates } from './market-policy.js';
+import { PAPER_PREVIEW, paperMarketOptIn, paperTrial } from './paper-eligibility.js';
 // Category ordering uses the approved Add products table, including its stable
 // box keys. Never accept a listing ID, price, page count or file type from a job.
 import { sizedServices, previewControls, previewOptionIds, previewFacts, previewDimensions } from './one-order-preview.js';
@@ -286,7 +288,7 @@ function matchListingStructuredSpec(store, item, baseOptionIds, structuredSpec, 
   return matchedOptionIds;
 }
 
-export function catalogue(store, client, at, category, serviceId, one = false) {
+export function catalogue(store, client, at, category, serviceId, one = false, { storedBox = null } = {}) {
   const blockers = supplierMatchBlockersFor(store, at);
   const profiles = new Map(store.supplierProfiles.map(p => [p.userId, p]));
   const result = [];
@@ -322,6 +324,35 @@ export function catalogue(store, client, at, category, serviceId, one = false) {
           options.set(key, option.id);
         }
       }
+      let candidate = item;
+      if (paperTrial(store) && express === 'documents') {
+        const boxes = marketBoxes(store,item);
+        const effective = new Map();
+        for (const [key,box] of Object.entries(boxes)) {
+          if (options.has(key)) continue;
+          const paper = box.papers[0];
+          if (!effective.has(paper)) effective.set(paper,effectiveDocument(store,item,{paper,sides:'one'}));
+          const offer = effective.get(paper);
+          const tier = box.tiers.find(t => offer?.marketSources[t] === 'market');
+          if (!tier) {
+            const print = { productType: 'documents', paper, sides: storedBox?.sides || 'one', layout: storedBox?.layout };
+            if (storedBox?.box === key && storedBox.supplierId === item.supplierId
+                && marketListing(store, item) && paperMarketOptIn(store, item.supplierId, print)
+                && box.tiers.every(t => marketOptions(store, item, print, t))) {
+              options.set(key, null);
+              offered.add(key);
+            }
+            continue;
+          }
+          options.set(key,null);
+          offered.add(key);
+          const price = offer.expressPricing[paper][tier];
+          const amount = price + serviceFeeMoney(price,schedule).grossServiceFeeMinor;
+          const unit = 'per ' + item.unitName;
+          if (!rates.has(unit) || amount < rates.get(unit).amount) rates.set(unit,{price,amount});
+        }
+        candidate = {...item,templateData:{...item.templateData,expressBoxes:{...boxes,...item.templateData.expressBoxes}}};
+      }
       if (!options.size) continue;
       // Express quantity is copies. A page minimum cannot be converted
       // before the files are known. For packs the user enters pieces.
@@ -336,7 +367,7 @@ export function catalogue(store, client, at, category, serviceId, one = false) {
       const acceptedCodes = listing.acceptedFormats.map(f => f.code);
       if (express) acceptedCodes.push(...EXPRESS_LINK_FORMATS.map(f => f.code));
       for (const code of acceptedCodes) codes.add(code);
-      listings.push({ item, listing, profile, options, acceptedCodes: unique(acceptedCodes) });
+      listings.push({ item:candidate, listing, profile, options, acceptedCodes: unique(acceptedCodes) });
     }
     const options = derivedOptions(service.table).filter(o => offered.has(o.key)).map(o => ({
       id: o.key, label: o.label,
@@ -384,11 +415,11 @@ export function ownedArtwork(store, client, fileId, formats) {
   return { file, formatCode };
 }
 
-export function prepareJob(store, client, input, at, one = false, policy = null, includePreviewFacts = one) {
+export function prepareJob(store, client, input, at, one = false, policy = null, includePreviewFacts = one, { storedBox = null } = {}) {
   const { serviceId, quantity, specs, fileIds, artworkLinks = [] } = input;
   if (typeof serviceId !== 'string' || !serviceId || !positive(quantity) || quantity > 2147483647 || !specs || typeof specs !== 'object' || Array.isArray(specs)
       || !Array.isArray(fileIds) || !fileIds.length || unique(fileIds).length !== fileIds.length) fail('invalid_order_job', 400);
-  const entry = catalogue(store, client, at, null, serviceId, one)[0];
+  const entry = catalogue(store, client, at, null, serviceId, one, { storedBox })[0];
   if (!entry || entry.print.status !== 'open') fail('service_unavailable');
   const { print } = entry;
   if (quantity % print.quantityStep || Object.keys(specs).some(k => !print.controls.some(c => c.key === k)) ||
@@ -477,7 +508,7 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
         if (field === 'sides' && expressSides.some((s) => sameSpec(s, value))) continue;
         remaining[field] = value;
       }
-      matchListingStructuredSpec(store, item, [optionId], remaining, job.measurement);
+      matchListingStructuredSpec(store, item, optionId ? [optionId] : [], remaining, job.measurement);
     }
     const body = { [PAPER_PREVIEW]: ctx.paperPreview === true, acceptFirst: true, supplierId: item.supplierId, productType: print.express,
       location: destination.origin, fulfillmentMode, dropoff,
@@ -487,10 +518,10 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
     // Dated files use the same measured page prices. No Express routing,
     // allowance, fee schedule, automatic review or counter settlement.
     if (dated) {
-      if (row.profile.homePrinter || row.profile.supplierType === 'home') fail('shop_ineligible');
+      if (!optionId || row.profile.homePrinter || row.profile.supplierType === 'home') fail('shop_ineligible');
       const cart = regularCart(client, destination, id, at);
       const lines = expressDraftLines(store, client, { supplierId: item.supplierId, catalogItemIds: [item.id] },
-        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, designLinks: 'draft', allowPendingOutput, allowUnseenStage2Failure });
+        body, { cartId: cart.id, id, at, productType: print.express, acceptFirst: true, allowMarket:false, designLinks: 'draft', allowPendingOutput, allowUnseenStage2Failure });
       for (const line of lines) {
         line.expressPrint.dated = true;
         if (job.structuredSpec) line.structuredSpec = { ...(line.structuredSpec || {}), ...job.structuredSpec };
@@ -502,7 +533,7 @@ function draft(store, ctx, row, destination, id, dated, { allowPendingOutput = f
     // A measured document's line uses its dearest printed tier. The Express
     // engine has checked every measured tier on this exact approved listing.
     if (scratch.cartLines.some(line => line.catalogItemId !== item.id ||
-        (!line.expressPrint.pagePricing && !line.optionIds.includes(optionId)))) fail('express_listing_unavailable');
+        (!line.expressPrint.pagePricing && optionId && !line.optionIds.includes(optionId)))) fail('express_listing_unavailable');
     if (job.structuredSpec) {
       for (const line of scratch.cartLines) line.structuredSpec = { ...(line.structuredSpec || {}), ...job.structuredSpec };
     }
@@ -579,6 +610,7 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
     }
   }
   const listed = print.express ? lines[0].expressPrint.rateMinor : selectedCatalogPrice(store, item, lines[0].optionIds).effectiveUnitPriceMinor;
+  const marketRates = print.express ? frozenMarketRates(lines.map(line => line.expressPrint)) : null;
   const privateRates = own ? { catalogItems: store.catalogItems, catalogItemFileFormats: store.catalogItemFileFormats } : {};
   if (unitMinor != null && !own) {
     if (!positive(unitMinor)) fail('invalid_shop_price', 400);
@@ -643,6 +675,8 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
   // pause, listing eligibility and deadline checks still apply.
   const acceptStartsAt = open ? at : selection.dated ? hours.nextOpeningAt : null;
   const card = {
+    ...(quote.priceSource ? { priceSource:quote.priceSource, cheapestEligible:open && quote.priceSource==='shop',
+      canDiscussPrice:false } : {}),
     serviceId: print.serviceId, supplierId, name: home ? (profile.barangay || profile.homePrinter?.barangay || 'Barangay unavailable') : profile.shopName, printerType: home ? 'home' : 'shop',
     address: home ? '' : profile.shop.label || '', location: home ? null : { lat: profile.shop.lat, lng: profile.shop.lng },
     distanceMeters: home ? Math.max(500, Math.ceil(distance / 500) * 500) : distance, distanceApproximate: home,
@@ -667,12 +701,12 @@ export function priceJob(store, ctx, selection, id, { allowPendingOutput = false
   const reduction = clientItemSubtotalMinor - (totalMinor - deliveryFeeMinor);
   if (reduction) items.push({ label: 'Discount', amountMinor: -reduction });
   if (deliveryFeeMinor) items.push({ label: fulfillmentMode === 'pickup' ? 'Pickup' : 'Delivery', amountMinor: deliveryFeeMinor });
-  const payment = { items, clientItemSubtotalMinor, totalMinor, dueMinor: express ? totalMinor : quote.downpaymentMinor,
+  const payment = { ...(quote.priceSource ? {priceSource:quote.priceSource} : {}), items, clientItemSubtotalMinor, totalMinor, dueMinor: express ? totalMinor : quote.downpaymentMinor,
     methods: ctx.limit?.checkedAt && ctx.limit.isBigOrder ? methods.filter(m => m === 'qr') : methods,
     held: false, deliveryAddress: fulfillmentMode === 'delivery' ? dropoff.label : null,
     pickup: fulfillmentMode === 'pickup' ? pickup : null };
   const shopPayMinor = sumMinor(lines.map(line => cartLineSubtotal(pricingStore, line)));
-  return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, destination, shopPoint: profile.shop,
+  return { cart, lines, privateRates, projection, projectAt, quote, card, payment, shopPayMinor, listed, marketRates, destination, shopPoint: profile.shop,
     // The private listing is new on every pricing. Bind the product and version.
     ...(own ? { agreed: own.agreed, itemVersion: ctx.product.version, itemId: ctx.product.id } : { itemVersion: item.version, itemId: item.id }) };
 }

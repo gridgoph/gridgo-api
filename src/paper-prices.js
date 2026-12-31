@@ -1,3 +1,6 @@
+import { loadMarketPolicy, policyForShop } from './market-policy.js';
+import { marketSummary } from './market-prices.js';
+import { refreshPreviewMaps } from './market-admin.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { approvedCatalogView, listingSnapshot, startListingReview } from './catalog-review-state.js';
@@ -95,6 +98,7 @@ export function paperPrices(store, shopId, canEdit) {
       JSON.stringify([
         shopId,
         prefs.version || 0,
+        policyForShop(store, shopId)?.version,
         minimumScanFeeMinor,
         expressRates(store.settings).bwMinor,
         expressRates(store.settings).colourMinor,
@@ -127,6 +131,7 @@ export function paperPrices(store, shopId, canEdit) {
   const declared = lines.filter((line) => line.documentCapabilities);
   return {
     ...result,
+    market: marketSummary(store, shopId),
     twoSided: prefs.twoSided ?? (!declared.length || declared.some((line) => line.documentCapabilities.duplex)),
     trueScale: prefs.trueScale ?? true,
     printerWidthInches: prefs.printerWidthInches ?? null,
@@ -333,6 +338,7 @@ export function updatePaperPrices(store, shopId, canEdit, body, args) {
   const fields = ['expectedVersion', 'services'];
   if (canEdit) fields.push('sizes', 'printerWidthInches', 'twoSided', 'trueScale', 'listings', 'scanners');
   if (ops) fields.push('reason');
+  else if (canEdit) fields.push('marketEnabled');
   if (!canEdit && object(body) && Object.keys(body).some((key) => !fields.includes(key)))
     fail(403, 'shop_owner_required');
   keys(body, fields);
@@ -352,7 +358,7 @@ export function updatePaperPrices(store, shopId, canEdit, body, args) {
     if (![24, 36, 42].includes(body.printerWidthInches)) fail();
     prefs.printerWidthInches = body.printerWidthInches;
   }
-  for (const key of ['twoSided', 'trueScale'])
+  for (const key of ['twoSided', 'trueScale', 'marketEnabled'])
     if (key in body) {
       if (typeof body[key] !== 'boolean') fail();
       prefs[key] = body[key];
@@ -428,20 +434,13 @@ export async function routePaperPrices({ req, url, store, user, identity, databa
   if (!shop || !sameReviewData(identity, shop) || !store.supplierProfiles.some((row) => row.userId === shopId))
     fail(404, 'shop_not_found');
   if (!['GET', 'PATCH'].includes(req.method)) fail(405, 'method_not_allowed');
+  await loadMarketPolicy(database, store);
+  const existing = await database.query('SELECT shop_id FROM preview_market_shops WHERE shop_id=$1 AND existing',[shopId]);
+  store.marketExisting = new Set(existing.rows.map(row => row.shop_id));
   const mutated = req.method === 'PATCH';
   const data = mutated
     ? updatePaperPrices(store, shopId, canEdit, await readBody(req), { ...args, user })
     : paperPrices(store, shopId, canEdit);
-  if (mutated) {
-    // Refresh open maps without sharing shop IDs, pricing or the preview roster.
-    const { rows } = await database.query(
-      `SELECT a.user_id FROM design_preview_accounts a
-      JOIN users u ON u.id=a.user_id AND u.account_status='active'
-      JOIN user_role_memberships m ON m.user_id=a.user_id AND m.role='client'
-      WHERE a.enabled AND u.review_data=$1`,
-      [identity.reviewData === true],
-    );
-    queueInvalidate(store, { resource: 'availability', userIds: rows.map((row) => row.user_id) });
-  }
+  if (mutated) await refreshPreviewMaps(database,store,identity);
   return { status: 200, body: { paperPrices: data }, mutated };
 }

@@ -15,6 +15,8 @@ import { isShopPhotoRoute, prepareShopPhoto, routeShopPhotos } from './shop-phot
 import { isShopSetupRoute, routeShopSetup, setupOwner } from './shop-setup.js';
 import { isShopCodeRoute, routeShopCode, scanLock } from './shop-codes.js';
 import { PAPER_PREVIEW } from './paper-eligibility.js';
+import { routeMarketPrices, marketReminderDue, queueMarketReminders } from './market-admin.js';
+import { loadMarketPolicy } from './market-policy.js';
 import { routePaperPrices } from './paper-prices.js';
 import { assertPaperAcceptance, canPrintPaperOrder } from './paper-express.js';
 import { designPreview, validateDesignPreview, withDesignPreview } from './design-preview.js';
@@ -4017,7 +4019,8 @@ async function handleAuditedRequest(req, res, expectContinue) {
       if (pageStore[STAFF_LIST_PAGE]) store[STAFF_LIST_PAGE] = pageStore[STAFF_LIST_PAGE];
     }
     if (user) setAuditActor(user);
-    const paperResponse = await routePaperPrices({req,url,store,user,identity:auth.user,database,readBody,id,now,audit});
+    const paperHandler = pathname === '/admin/market-prices' ? routeMarketPrices : routePaperPrices;
+    const paperResponse = await paperHandler({req,url,store,user,identity:auth.user,database,readBody,id,now,audit});
     if (paperResponse) {
       res.setHeader('Cache-Control', 'private, no-store');
       if (paperResponse.mutated) await save(store);
@@ -4029,6 +4032,7 @@ async function handleAuditedRequest(req, res, expectContinue) {
         return send(res,404,{error:'not_found'});
       }
       store[PAPER_PREVIEW] = true;
+      await loadMarketPolicy(database, store);
     }
     const homePromotionResponse = await routeHomePromotions({ req, url, store, user, database,
       storage: objectStorage, readBody, now, id, audit });
@@ -10459,6 +10463,13 @@ async function runLifecycleWork() {
   lifecycleBusy = true;
   try {
     await continueAfterStepFailure([
+      async () => {
+        if (!await marketReminderDue(database, now())) return;
+        await enqueueMutation(async () => {
+          const store = await load();
+          if (await queueMarketReminders(database, store, { at: now(), id })) await save(store);
+        });
+      },
       async () => {
         if (!await commissionReminderDue(database, now())) return;
         await enqueueMutation(async () => {

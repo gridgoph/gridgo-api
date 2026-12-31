@@ -27,6 +27,11 @@ account and keep review-data isolation. No switch is enabled by migration.
   `{serviceId, serviceName, subcategoryCode, express, orderedQuantity,
   limitQuantity, limitUnit, version}`. Products with no limit are omitted.
   Triggers are the inclusive subset. This check is advisory.
+- With fixed-price Express enabled, the shop card uses the same preview
+  limits as checkout for `canDiscussPrice`. The saved decision controls
+  the order after sending, including replacement shop cards and the
+  `price_check` offer when a replacement costs more. A saved below-limit
+  decision still applies after preview withdrawal or a change in limits.
 - At or above a limit, keep the job intact when offering to lower quantity.
   Send the [category job](ORDER_FLOW_API.md#client) with `target:"admin"`,
   `need` (job summary), `date` (today or later, YYYY-MM-DD Manila),

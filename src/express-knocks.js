@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { sourceOf, loadMarketPolicy, frozenMarketRates, applyFrozenMarket } from './market-policy.js';
 /**
  * Knock, client and shop sides (api#583, pieces S2–S4; docs/EXPRESS_API.md#knock-a-closed-shop).
  *
@@ -202,7 +204,7 @@ export function knockPricing(store, client, cart, lines, supplierId, at) {
   let sequence = 0;
   try {
     return withClientCatalog(store, client, () => {
-      const row = expressShopList(store, client, { location, fulfillmentMode: cart.fulfillmentMode, includeClosed: true, productType, forMap: true }, at)
+      const row = expressShopList(store, client, { location, fulfillmentMode: cart.fulfillmentMode, includeClosed: true, productType, forMap: true, trial:facts.expressOrder.paperPreview===true }, at)
         .find(shop => shop.supplierId === supplierId);
       if (!row) return null;
       const preview = { ...store, carts: [], cartLines: [], foundingTesters: [] };
@@ -211,6 +213,10 @@ export function knockPricing(store, client, cart, lines, supplierId, at) {
       const listPriceMinor = priced.reduce((sum, line) => sum + expressLinePrice(line).lineSubtotalMinor, 0);
       const pricingSnapshot = priced.map(line => ({
         rateMinor: line.expressPrint.rateMinor,
+        ...(line.expressPrint.priceSource ? {priceSource:line.expressPrint.priceSource,
+          paper:line.expressPrint.paper,colour:line.expressPrint.colour} : {}),
+        ...(line.expressPrint.marketResolved ? { marketResolved: line.expressPrint.marketResolved } : {}),
+        ...(line.expressPrint.priceSource && line.expressPrint.paperStock ? { paperStock: line.expressPrint.paperStock } : {}),
         ...(line.expressPrint.pagePricing ? { pagePricing: structuredClone(line.expressPrint.pagePricing) } : {}),
       }));
       return { listPriceMinor, pricingSnapshot };
@@ -219,6 +225,76 @@ export function knockPricing(store, client, cart, lines, supplierId, at) {
     if (error.status) return null;
     throw error;
   }
+}
+
+// A Knock can target a different shop from the draft. Only the print facts
+// must match that draft. Check the target's amounts and sources against its
+// own snapshot and list price before using any of them to select a listing.
+function checkKnockPricing(row, lines) {
+  const invalid = () => fail(409, 'knock_price_changed');
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  // Use the same label matching as expressCatalogOptions across shops.
+  const stock = label => label?.trim().toLowerCase().replace(/\s+/g, ' ');
+  const saved = row.pricing_snapshot;
+  const total = Number(row.list_price_minor);
+  if (!positive(total) || !Array.isArray(saved) || saved.length !== lines.length) invalid();
+  let sum = 0n;
+  for (const [index, line] of lines.entries()) {
+    const print = line.expressPrint;
+    const snap = saved[index];
+    if (!positive(snap?.rateMinor) || !positive(line.quantity) || !positive(line.documentPages?.printed)) invalid();
+    const tagged = snap.priceSource !== undefined;
+    if (tagged) {
+      if (!print.paperPreview || snap.paper !== print.paper || snap.colour !== print.colour ||
+          !['shop', 'market', 'mixed'].includes(snap.priceSource) ||
+          (print.productType === 'plans' && (snap.priceSource !== 'shop' || snap.marketResolved !== undefined)) ||
+          (snap.paperStock !== undefined && (typeof snap.paperStock !== 'string' || !snap.paperStock.trim())) ||
+          (print.paperStock && stock(print.paperStock) !== stock(snap.paperStock)) ||
+          (row.facts.priceSource && row.facts.items?.[index]?.priceSource !== snap.priceSource)) invalid();
+    } else if (print.priceSource || row.facts.priceSource || snap.paper !== undefined || snap.colour !== undefined ||
+               snap.paperStock !== undefined || snap.marketResolved !== undefined) invalid();
+
+    const tiers = new Map();
+    if (print.pagePricing) {
+      const pages = snap.pagePricing?.pages;
+      if (!Array.isArray(pages) || !pages.length || pages.length !== print.pagePricing.pages.length ||
+          !isDeepStrictEqual(snap.pagePricing, { pages, counts: print.pagePricing.counts,
+            subtotalMinor: snap.pagePricing.subtotalMinor })) invalid();
+      for (const [i, page] of pages.entries()) {
+        if (!positive(page?.priceMinor) || !['bw', 'light', 'full'].includes(page.tier) ||
+            (tagged ? !['market', 'shop'].includes(page.priceSource) : page.priceSource !== undefined)) invalid();
+        const original = print.pagePricing.pages[i];
+        const expected = { ...original, priceMinor: page.priceMinor };
+        if (tagged) expected.priceSource = page.priceSource;
+        if (!isDeepStrictEqual(page, expected)) invalid();
+        const prior = tiers.get(page.tier);
+        if (prior && (prior.priceMinor !== page.priceMinor || prior.priceSource !== page.priceSource)) invalid();
+        tiers.set(page.tier, page);
+      }
+      if (sourceOf(pages) !== snap.priceSource) invalid();
+      const representative = tiers.get('full') ?? tiers.get('light') ?? tiers.get('bw');
+      if (tagged && representative.priceMinor !== snap.rateMinor) invalid();
+    } else {
+      if (snap.pagePricing !== undefined || snap.priceSource === 'mixed') invalid();
+      tiers.set(print.colour === 'bw' ? 'bw' : 'full', snap);
+    }
+    if (snap.marketResolved === true) {
+      if (snap.priceSource !== 'shop') invalid();
+    } else if (snap.marketResolved !== undefined) {
+      const borrowed = snap.marketResolved?.borrowedTiers;
+      if (!Array.isArray(borrowed) || !borrowed.length || new Set(borrowed).size !== borrowed.length ||
+          borrowed.some(tier => tiers.get(tier)?.priceSource !== 'shop') ||
+          !isDeepStrictEqual(snap.marketResolved, { borrowedTiers: borrowed })) invalid();
+    }
+    try {
+      sum += BigInt(expressLinePrice({ ...line, expressPrint: snap }).lineSubtotalMinor);
+    } catch (error) {
+      if (error.status) invalid();
+      throw error;
+    }
+  }
+  if (sum !== BigInt(total) || (row.facts.priceSource && row.facts.priceSource !== sourceOf(saved))) invalid();
+  return total;
 }
 
 /** Active owner and staff members (with job alerts on) who receive `express_knock`. */
@@ -515,6 +591,7 @@ export async function createKnock(database, { client, paperPreview = false, body
     const { code, status } = knockRefusal(verdict.reason);
     fail(status, code, code === 'night_knocks_off' && verdict.nextOpeningAt ? { nextOpeningAt: verdict.nextOpeningAt } : {});
   }
+  if (paperPreview) await loadMarketPolicy(database,store);
   const priced = knockPricing(store, client, cart, lines, supplierId, at);
   if (!priced || !Number.isSafeInteger(priced.listPriceMinor)) fail(409, 'service_not_offered');
   const deliveryMinimum = lines[0]?.expressPrint?.deliveryMinimumMinor ?? expressDeliveryMinimumMinor(store.settings);
@@ -523,6 +600,11 @@ export async function createKnock(database, { client, paperPreview = false, body
   }
   const profile = store.supplierProfiles.find(p => p.userId === supplierId);
   const point = cart.fulfillmentMode === 'delivery' && cart.defaultDropoff ? cart.defaultDropoff : cart.expressLocation;
+  const priceSource = sourceOf(priced.pricingSnapshot);
+  if (priceSource) {
+    facts.priceSource = priceSource;
+    facts.items.forEach((item,index) => { item.priceSource = priced.pricingSnapshot[index].priceSource; });
+  }
   const knock = { id: id('knk'), client_id: client.id, supplier_id: supplierId, cart_id: cart.id, facts,
     list_price_minor: priced.listPriceMinor, pricing_snapshot: priced.pricingSnapshot,
     distance_meters: shopDistance(profile, point), status: 'waiting',
@@ -769,23 +851,30 @@ export async function acceptShopKnock(database, {
     throw error;
   }
 
-  const expectedListPriceMinor = Number(row.list_price_minor);
+  const expectedListPriceMinor = checkKnockPricing(row, origLines);
   const facts = {
     fulfillmentMode: origCart.fulfillmentMode,
     dropoff: origCart.defaultDropoff,
     expressOrder: createExpressSnapshot(origCart, origLines, at),
   };
   const body = draftBody(facts);
+  if (facts.expressOrder.paperPreview) {
+    for (const [index, file] of body.files.entries()) {
+      const stock = row.pricing_snapshot?.[index]?.paperStock;
+      if (stock) file.paperStock = stock;
+    }
+  }
   // The links the client's knock checked (src/server.js) stay on the draft.
   body.files = body.files.map((file, index) => origLines[index]?.artworkLinks?.length
     ? { ...file, artworkLinks: structuredClone(origLines[index].artworkLinks) } : file);
   const productType = body.productType || 'documents';
   const location = origCart.fulfillmentMode === 'delivery' && origCart.defaultDropoff ? origCart.defaultDropoff : origCart.expressLocation;
 
-  const order = withClientCatalog(store, clientActor, () => {
+  const placeOrder = () => withClientCatalog(store, clientActor, () => {
     const shopRow = expressShopList(store, clientActor, {
       location,
       fulfillmentMode: origCart.fulfillmentMode,
+      trial:facts.expressOrder.paperPreview===true,
       includeClosed: true,
       productType,
       acceptFirst: true,
@@ -795,7 +884,7 @@ export async function acceptShopKnock(database, {
     const draft = createExpressDraft(store, clientActor, { ...body, supplierId: row.supplier_id }, createId, at, null, null, {
       allowClosedKnock: true,
       shopRows: [shopRow],
-      knockPricingSnapshot: Array.isArray(row.pricing_snapshot) ? row.pricing_snapshot : null,
+      knockPricingSnapshot: row.pricing_snapshot,
       knockListPriceMinor: expectedListPriceMinor,
       designLinks: 'draft',
     }).body;
@@ -817,6 +906,16 @@ export async function acceptShopKnock(database, {
     return store.orders.find(o => o.id === result.order.id);
   });
 
+  // Keep market-only listings visible for this job alone. The draft uses
+  // each file's checked snapshot, never this shop-wide policy, for prices.
+  const rates = facts.expressOrder.paperPreview && frozenMarketRates(row.pricing_snapshot);
+  let order;
+  if (rates) {
+    const current = store.marketPolicies;
+    applyFrozenMarket(store, row.supplier_id, rates);
+    try { order = placeOrder(); }
+    finally { store.marketPolicies = current; }
+  } else order = placeOrder();
   if (!order || order.supplierSubtotalMinor !== expectedListPriceMinor) fail(409, 'knock_price_changed');
 
   // Close the client's original Express draft while the knock order is live so

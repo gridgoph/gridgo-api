@@ -606,3 +606,7 @@ with a different key until the client has checked the current request.
 | 409 | `shop_ineligible`, `deadline_not_met`, `speed_tier_unavailable`, `order_flow_target_changed`, `order_flow_changed`. Refresh calendar, map or quote |
 | 409 | `request_active`, `request_closed`, `request_version_conflict`, `idempotency_key_conflict`, `offer_not_current`, `counter_not_current`. Resume the list or detail before acting |
 | 409 | `file_review_required`, `express_fixed_price`, `agreement_required`, `express_preview_required`, `payment_method_not_allowed`, `payment_unavailable`. Follow the current deal and payment choices |
+
+## Market prices preview
+
+[Paper and prices](PAPER_PRICES_API.md#gridgo-market-prices-supplier-460) governs trial Express document rates, source tags and map highlights. Regular pricing and stored orders are unchanged.

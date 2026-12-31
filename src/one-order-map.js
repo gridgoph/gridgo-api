@@ -29,7 +29,7 @@ function pickReasons([winner, ...others], ranking, mode) {
     if (card.rating && others.every(c => c.card.rating && c.card.rating.average < card.rating.average)) {
       facts.quality = 'Top rated';
     }
-    if (others.every(c => c.cost > winner.cost)) facts.cost = 'Lowest printing total';
+    if (card.cheapestEligible !== false && others.every(c => c.cost > winner.cost)) facts.cost = 'Lowest printing total';
   }
   return ranking.map(key => facts[key]).filter(Boolean).slice(0, 3);
 }
@@ -101,7 +101,7 @@ export function printerMap(store, job, body, id, excluded = new Set(), { allowPe
       const selectionToken = hash([job.client.id, job.print.serviceId, job.job.specs, job.job.quantity,
         job.job.files.map(f => f.file.fileId), job.job.links, job.job.measurement, job.job.sizeOverrideFileIds,
         job.job.sizeCounts, job.job.specialInstructions, mode, date, supplierId, item.id, item.version,
-        speedTierId, priceMinor]);
+        speedTierId, priceMinor, ...(priced.card.priceSource ? [priced.card.priceSource] : [])]);
       const card = { ...priced.card, readyAt: readyBy, verified, rush, speedTierId, selectionToken,
         price: { totalMinor: priceMinor }, unavailabilityReason: null };
       const candidate = { choice, card, hidden: performanceTopPick(store, supplierId, job.at).hidden,
@@ -112,7 +112,8 @@ export function printerMap(store, job, body, id, excluded = new Set(), { allowPe
   }
   const sorted = [...candidates.values()].sort(compare);
   const [winner, next] = sorted;
-  const factor = next && next.hidden === winner.hidden ? difference(winner, next) ?? null : null;
+  const deciding = next && next.hidden === winner.hidden ? difference(winner, next) ?? null : null;
+  const factor = deciding === 'cost' && winner.card.cheapestEligible === false ? null : deciding;
   const pick = winner ? { supplierId: winner.card.supplierId, factor, reason: reasons[factor] ?? 'Can meet your date',
     reasons: pickReasons(sorted, ranking, mode) } : null;
   const shops = sorted.map(c => c.card).concat([...disabled.values()].filter(c => !candidates.has(c.supplierId)));

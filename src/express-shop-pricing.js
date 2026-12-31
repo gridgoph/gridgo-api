@@ -25,7 +25,7 @@ export function expressPreviewState(store,file,input,productType,{allowPendingOu
  if(analysis.status==='ready'&&!ready)expressFail(409,'express_preview_required');
  return {request,key,analysis,output,ready};
 }
-export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false,allowPendingOutput=false,allowUnseenStage2Failure=false,previewState=null,paperPreview=false}={}) {
+export function expressV2Selection(store,item,input,productType,file,at,{unpriced=false,allowPendingOutput=false,allowUnseenStage2Failure=false,previewState=null,paperPreview=false,marketLookup=false}={}) {
  const {request,key,analysis,output,ready}=previewState ?? expressPreviewState(store,file,input,productType,{allowPendingOutput,allowUnseenStage2Failure});
  const print=request.express;
  const fallbackColour=productType==='plans'?print.ink:print.colourMode==='all_bw'?'bw':'colour';
@@ -42,7 +42,7 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
    ? [...new Set(priceExpressPages(pages,{...print,copies:1},{bw:0,light:0,full:0},print.lightMaxBps).pages.map(p=>p.tier))]
    : [colour==='bw'?'bw':'full'];
  }
- const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers,ownPrice:paperPreview&&productType==='documents'});
+ const standard=expressCatalogOptions(store,item,choice,{unpriced,tiers,marketLookup,ownPrice:paperPreview&&productType==='documents'});
  let prices,rateMinor;
  if(unpriced){
   rateMinor=0;prices={bw:0,light:0,full:0};
@@ -56,7 +56,7 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
    if(expressTableListing(store.settings,item))expressFail(409,'express_listing_configuration_required');
    if(paperPreview) {
     prices={bw:rateMinor,light:rateMinor,full:rateMinor};
-    if(colour==='colour'&&tiers.includes('bw'))prices.bw=legacyBwRate(store,item,choice,standard.paperStock,at);
+    if(colour==='colour'&&tiers.includes('bw'))prices.bw=legacyBwRate(store,item,choice,standard.paperStock,at,marketLookup);
    } else {
     const rate=mode=>legacyOptionRate(store,item,{...choice,colour:mode},standard.paperStock,at,false);
     const full=rate('colour');
@@ -82,11 +82,11 @@ export function expressV2Selection(store,item,input,productType,file,at,{unprice
    message:analysis.error==='accepted_original_fallback'?'This request keeps the accepted original-file colour mode.':'Print preparation failed. The original file uses one colour mode; review it before sending.'}})}};
 }
 
-export function legacyBwRate(store,item,choice,paperStock,at) {
- return legacyOptionRate(store,item,{...choice,paperStock,colour:'bw'},paperStock,at,true);
+export function legacyBwRate(store,item,choice,paperStock,at,marketLookup=false) {
+ return legacyOptionRate(store,item,{...choice,paperStock,colour:'bw'},paperStock,at,true,marketLookup);
 }
 
-function legacyOptionRate(store,item,choice,paperStock,at,previewBw) {
+function legacyOptionRate(store,item,choice,paperStock,at,previewBw,marketLookup=false) {
  const view=previewBw?approvedCatalogView(store):store;
  const siblings=view.catalogItems.filter(row=>row.id!==item.id&&row.supplierId===item.supplierId&&
   row.supplierServiceId===item.supplierServiceId&&row.subcategoryCode==='document_printing'&&
@@ -96,7 +96,7 @@ function legacyOptionRate(store,item,choice,paperStock,at,previewBw) {
   try{
    if(previewBw&&candidate.id!==item.id&&candidate.expressPricing&&!candidate.expressPricing[choice.paper]?.bw)continue;
    if(!publicCatalogItem(view,candidate,{at,express:true}))continue;
-   const options=expressCatalogOptions(view,candidate,choice,previewBw?{ownPrice:true,tiers:['bw']}:{});
+   const options=expressCatalogOptions(view,candidate,choice,previewBw?{ownPrice:true,tiers:['bw'],marketLookup}:{});
    if(options.paperStock!==paperStock)continue;
    // Released orders borrow the catalogue option, even on a sibling with a matrix.
    return previewBw?options.rateMinor:selectedCatalogPrice(view,candidate,options.optionIds).effectiveUnitPriceMinor;
@@ -107,6 +107,7 @@ function legacyOptionRate(store,item,choice,paperStock,at,previewBw) {
 export function publicExpressPrint(print,role='client') {
  if(!print)return null;
  const result=structuredClone(print);
+ delete result.marketResolved;
  if(!['ops_admin','super_admin'].includes(role))delete result.sourceFileId;
  if(role==='client'){
   delete result.rateMinor;

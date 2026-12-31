@@ -13,7 +13,7 @@ export function staffExpressProjection(express) {
     ...(express.shopExtras ? { shopExtras: structuredClone(express.shopExtras) } : {}),
     // Price history is shop money: work-only teammates never receive it.
     ...(express.priceDiscussion ? { priceDiscussion: (({ priceChanges, ...work }) => work)(express.priceDiscussion) } : {}),
-    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'priceMode', 'askPrice', 'fromKnock', 'fileReplacementResend', 'product', 'pickedUpAt', 'pickupHandover', 'onMyWay',
+    ...pick(express, ['acceptFlow', 'acceptWindowSeconds', 'status', 'originalSupplierId', 'currentSupplierId', 'declineCount', 'acceptBy', 'priceMode', 'priceSource', 'askPrice', 'fromKnock', 'fileReplacementResend', 'product', 'pickedUpAt', 'pickupHandover', 'onMyWay',
       'pickupPinIssued', 'pickupPinLocked', 'pickupPinRetryAfter', 'riderPin', 'voucherCashBlocked']),
     // Counter staff take the client's cash at hand-over, so they see that one
     // amount (never shop earnings) and what was recorded.
@@ -21,9 +21,9 @@ export function staffExpressProjection(express) {
     ...(express.counterCollection ? { counterCollection: { amountMinor: express.counterCollection.amountMinor } } : {}),
     ...(express.handedOver ? { handedOver: { ...express.handedOver } } : {}),
     printSettings: (express.printSettings || []).map(print => ({
-      ...pick(print, ['fileId', 'groupMemberId', 'groupMemberName', 'copies', 'colour', 'paper', 'paperStock', 'sides', 'layout', 'note', 'acceptedWarnings', 'orientation', 'colourMode', 'colourPages', 'planType', 'ink', 'paperColour', 'renderStatus', 'outputAlreadyApplied', 'productionPrint']),
+      ...pick(print, ['fileId', 'priceSource', 'groupMemberId', 'groupMemberName', 'copies', 'colour', 'paper', 'paperStock', 'sides', 'layout', 'note', 'acceptedWarnings', 'orientation', 'colourMode', 'colourPages', 'planType', 'ink', 'paperColour', 'renderStatus', 'outputAlreadyApplied', 'productionPrint']),
       ...(print.fallback?{fallback:pick(print.fallback,['reason','colour','originalFile','message'])}:{}),
-      ...((print.pagePricing||print.pageMix)?{pageMix:{counts:(print.pagePricing||print.pageMix).counts,pages:(print.pagePricing||print.pageMix).pages.map(page=>pick(page,['page','outputPage','measuredTier','tier','printColour','youSet','strongColourBps']))}}:{}),
+      ...((print.pagePricing||print.pageMix)?{pageMix:{counts:(print.pagePricing||print.pageMix).counts,pages:(print.pagePricing||print.pageMix).pages.map(page=>pick(page,['page','outputPage','measuredTier','tier','priceSource','printColour','youSet','strongColourBps']))}}:{}),
       pages: pick(print.pages, ['total', 'range', 'printed']),
     })),
   };
