@@ -86,6 +86,8 @@ All paths in this section start with `/me/order-flow`.
   `structuredSpec` field, the server returns `409 quote_required` with
   `unmatchedSpecs` so Operations creates a custom quote instead of dropping the
   agreed specification.
+  An enrolled client sends `product` instead of a service for
+  [a shop's own product](BIG_ORDERS_API.md#a-shops-own-product).
   Admin requests opened from a draft cart may also pass an optional
   `sourceCart: { cartId, lineId, cartVersion }` (single line) or
   `sourceCart: { cartId, lineIds: [...], cartVersion }` (multiple matching

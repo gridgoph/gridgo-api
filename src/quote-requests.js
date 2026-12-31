@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { approvalSnapshotSha256 } from './approval-proof.js';
 /**
  * Request a quote: custom signage and 3D printing (gridgo-api#226).
@@ -10,6 +11,8 @@ import { approvalSnapshotSha256 } from './approval-proof.js';
  * an option opens a cart with that listing, so the order is placed, priced and
  * paid through the ordinary cart checkout and continues as any other order.
  */
+import { bigOrderPreview } from './big-order-preview.js';
+import { productDecision } from './big-orders.js';
 import { paperDestination } from './preview-product-options.js';
 import { previewShopSql } from './design-preview.js';
 import { visibleQuoteIds } from './quote-request-store.js';
@@ -158,6 +161,7 @@ export function clientQuoteRequest(request, at) {
     id: request.id, status, version: request.version,
     productType: request.subcategoryCode, productTypeName: request.productTypeName,
     ...(request.product ? {productSelection: structuredClone(request.product.selection)} : {}),
+    ...(request.bigOrderDecision ? {bigOrderDecision: structuredClone(request.bigOrderDecision)} : {}),
     use: request.use, placement: request.placement, size: request.size, quantity: request.quantity,
     notes: request.notes || '', budgetMinor: request.budgetMinor ?? null, eventDate: request.eventDate ?? null,
     referenceFiles: (request.referenceFiles || []).map(file => ({ fileId: file.fileId, originalFilename: file.originalFilename ?? null })),
@@ -364,6 +368,29 @@ export function assertQuoteCheckout(store, item, { user, cart, at }) {
   return request.product?.selection;
 }
 
+/**
+ * The big order decision saved with an accepted Ask quote, or null when the
+ * current limits must decide. Operations priced and published this exact job
+ * from the chosen shop, so it needs no second request at the limit. Everything
+ * is read from the stored request, never from the call. `entries` have already
+ * passed assertQuoteCheckout: this client's own accepted, unexpired option.
+ */
+export function agreedAskDecision(store, entries, cart) {
+  if (entries.length !== 1) return null;
+  const [{ item, line, productSelection }] = entries;
+  if (productSelection?.mode !== 'ask') return null;
+  const request = store.quoteRequests.find(row => row.id === item.quoteRequestId);
+  const { product, bigOrderDecision: saved } = request;
+  if (!saved || request.cartId !== cart.id || !request.publishedAt || !request.publishedBy) return null;
+  const option = request.options.find(row => row.label === request.acceptedOption);
+  const { quantity } = product.selection;
+  const exact = saved.products.every(row => row.orderedQuantity === quantity)
+    && request.quantity === quantity && line.quantity === quantity && isDeepStrictEqual(line.structuredSpec?.productSelection, product.selection)
+    && item.supplierId === product.supplierId && option.supplierId === product.supplierId && line.supplierId === product.supplierId
+    && item.supplierServiceId === product.supplierServiceId && item.basePriceMinor === option.priceMinor;
+  return exact ? saved : null;
+}
+
 export function markQuoteOrdered(store, item, order, { user, at, createId }) {
   const request = (store.quoteRequests || []).find(row => row.id === item.quoteRequestId);
   if (!request || request.status !== 'accepted') return;
@@ -432,10 +459,16 @@ export async function routeQuoteRequests({ req, url, store, user, readBody, now,
   if (selected?.product && req.method !== 'GET' && (client || ops)[2] !== 'cancel') {
     await assertProductAvailable(database, selected.product, user);
   }
+  let decision = null;
+  // A request sent before decisions were saved gets one when Operations next publishes it.
+  if (ops?.[2] === 'publish' && req.method === 'POST' && selected?.product && !selected.bigOrderDecision) {
+    const policy = await bigOrderPreview(database, user, user.role);
+    if (policy) decision = productDecision(policy, selected.subcategoryCode, selected.product.selection, at);
+  }
   if (client) {
     return routeClient({ req, store, user, readBody, at, id, audit, requestId, visible, action: client[2] });
   }
-  return routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible,
+  return routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible, decision,
     action: ops[2]?.split('/')[0], replyId: ops[3] && decodeURIComponent(ops[3]) });
 }
 
@@ -469,7 +502,7 @@ async function routeClient({ req, store, user, readBody, at, id, audit, requestI
 
 // Only the server can supply product, after checking the approved version,
 // service, artwork formats and selection. Never copy it from the brief.
-function createRequest({ store, user, body, at, id, audit }, product = null, askIntent = null) {
+function createRequest({ store, user, body, at, id, audit }, product = null, { askIntent = null, bigOrderDecision = null } = {}) {
   const subcategoryCode = text(body.productType, 'productType', 120);
   const subcategory = (store.taxonomy?.subcategories || []).find(row => row.code === subcategoryCode && row.active !== false);
   if ((!product && !QUOTE_PRODUCT_TYPES.includes(subcategoryCode)) || !subcategory) {
@@ -495,7 +528,7 @@ function createRequest({ store, user, body, at, id, audit }, product = null, ask
     : validatePreferenceRanking(body.ranking);
   const request = {
     id: id('qreq'), clientId: user.id, status: 'requested', version: 1,
-    ...(askIntent ? {askIntent} : {}),
+    ...(askIntent ? {askIntent} : {}), ...(bigOrderDecision ? {bigOrderDecision} : {}),
     subcategoryCode, productTypeName: product?.selection.name ?? subcategory.name, ...(product ? {product} : {}),
     use: text(body.use, 'use', 500), placement: body.placement, size: text(body.size, 'size', 200), quantity: body.quantity,
     notes: quoteNotes(body.notes),
@@ -584,7 +617,7 @@ function openOptionCart(store, user, request, option, {id, at}) {
 
 /* ---------- Operations ---------- */
 
-async function routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible, action, replyId }) {
+async function routeOps({ req, url, store, user, readBody, at, id, audit, requestId, visible, decision, action, replyId }) {
   if (!requestId) {
     if (req.method !== 'GET') fail(405, 'method_not_allowed', 'Use GET.');
     const status = url.searchParams.get('status');
@@ -607,7 +640,7 @@ async function routeOps({ req, url, store, user, readBody, at, id, audit, reques
   expectVersion(body, request);
   if (action === 'cancel') return cancelRequest({ store, user, request, body, at, id, audit, byClient: false });
   if (action === 'replies') return replyId ? editReply({ store, user, request, replyId, body, at, audit }) : addReply({ store, user, request, body, at, id, audit });
-  if (action === 'publish') return publish({ store, user, request, body, at, id, audit });
+  if (action === 'publish') return publish({ store, user, request, body, at, id, audit, decision });
   return setValidity({ store, user, request, body, at, id, audit });
 }
 
@@ -679,7 +712,7 @@ function editReply({ store, user, request, replyId, body, at, audit }) {
   return { status: 200, body: { quoteRequest: opsQuoteRequest(store, request, at), reply: opsReply(store, request, reply) }, mutated: true };
 }
 
-function publish({ store, user, request, body, at, id, audit }) {
+function publish({ store, user, request, body, at, id, audit, decision }) {
   const status = effectiveStatus(request, at);
   if (!['quoting', 'published', 'expired'].includes(status)) {
     fail(409, status === 'requested' ? 'quote_replies_required' : 'quote_request_closed', 'Record shop replies before publishing.', { status });
@@ -721,7 +754,8 @@ function publish({ store, user, request, body, at, id, audit }) {
   }
   const days = quoteValidityDays(store.settings);
   Object.assign(request, { status: 'published', publishedAt: at, publishedBy: user.id, validUntil: new Date(Date.parse(at) + days * DAY_MS).toISOString(),
-    expiredAt: null, expiredFrom: null, acceptedOption: null, acceptedAt: null, cartId: null });
+    expiredAt: null, expiredFrom: null, acceptedOption: null, acceptedAt: null, cartId: null,
+    ...(decision ? { bigOrderDecision: decision } : {}) });
   bump(request, at);
   audit(store, { actor: user, action: 'quote_request.publish', entityType: 'quote_request', entityId: request.id,
     detail: { validUntil: request.validUntil, validityDays: days, ranking: request.ranking, matchReason: matchReason?.key,
@@ -812,21 +846,22 @@ export async function productAskSubmission({req, url, store, user, database, at}
   return {replay: {status: 200, body: {quoteRequest: clientQuoteRequest(prior, at)}}};
 }
 
-export function productRequest(ctx, row, configured, body, clientAmount, askIntent) {
-  const {store, user, at, id} = ctx;
+/** The server's own record of a chosen product. Never built from a caller's copy. */
+export function productFacts(row, configured) {
   const form = row.approved;
-  const product = {supplierId: row.supplierId, supplierServiceId: form.supplierServiceId, formatCodes: form.formatCodes,
+  return {supplierId: row.supplierId, supplierServiceId: form.supplierServiceId, formatCodes: form.formatCodes,
     printerMaxWidthFeet: form.subcategoryCode === 'tarpaulins_outdoor_banners' ? form.pricing.printerMaxWidthFeet : null,
     selection: {...configured.selection, productId: row.id, version: row.version}};
-  if (configured.priceMinor == null) {
-    return createRequest({...ctx, body: {...body, productType: form.subcategoryCode}}, product, askIntent);
-  }
-  // An instant price skips the manual reply queue. Reuse the accepted-quote
-  // line, approval, expiration, immutable spec and checkout invariants.
+}
+
+// An instant price skips the manual reply queue. Reuse the accepted-quote
+// line, approval, expiration, immutable spec and checkout invariants.
+function pricedProductRequest(store, user, {row, configured, requestFulfillment, clientAmount, fileIds = [], notes = ''}, {id, at}) {
+  const form = row.approved;
   const request = {
-    id: id('qreq'), clientId: user.id, status: 'published', version: 1, product,
-    subcategoryCode: form.subcategoryCode, productTypeName: form.name, quantity: body.quantity,
-    requestFulfillment: quoteRequestFulfillment(store, user, body), referenceFiles: [],
+    id: id('qreq'), clientId: user.id, status: 'published', version: 1, product: productFacts(row, configured),
+    subcategoryCode: form.subcategoryCode, productTypeName: form.name, quantity: configured.selection.quantity,
+    requestFulfillment, referenceFiles: fileIds.map(fileId => ({fileId})), ...(notes ? {notes} : {}),
     createdAt: at, updatedAt: at, publishedAt: at,
     validUntil: new Date(Date.parse(at) + quoteValidityDays(store.settings) * DAY_MS).toISOString(),
   };
@@ -835,6 +870,31 @@ export function productRequest(ctx, row, configured, body, clientAmount, askInte
   const {item, promiseBy} = createQuoteListing(store, request, reply, {id, at});
   request.options = [{...reply, label: 'A', rank: 1, readyBy: promiseBy, catalogItemId: item.id, clientPriceMinor: clientAmount}];
   store.quoteRequests.push(request);
+  return {request, item};
+}
+
+/**
+ * The private cart behind an agreed big order of one shop product. `store` is a
+ * scratch view: nothing here is kept until the client checks the agreement out.
+ */
+export function agreedProductCart(store, user, input, {id, at}) {
+  const {request, item} = pricedProductRequest(store, user, input, {id, at});
+  const [option] = request.options;
+  openOptionCart(store, user, request, option, {id, at});
+  const cart = store.carts.at(-1);
+  Object.assign(request, {status: 'accepted', acceptedOption: option.label, acceptedAt: at, cartId: cart.id});
+  return {request, item, cart, line: store.cartLines.at(-1),
+    formats: store.catalogItemFileFormats.filter(row => row.catalogItemId === item.id)};
+}
+
+export function productRequest(ctx, row, configured, body, clientAmount, saved) {
+  const {store, user, at, id} = ctx;
+  const form = row.approved;
+  if (configured.priceMinor == null) {
+    return createRequest({...ctx, body: {...body, productType: form.subcategoryCode}}, productFacts(row, configured), saved);
+  }
+  const {request} = pricedProductRequest(store, user, {row, configured, clientAmount,
+    requestFulfillment: quoteRequestFulfillment(store, user, body)}, {id, at});
   const accepted = acceptOption({...ctx, request, body: {option: 'A'}});
   return {status: 201, body: {cart: accepted.body.cart}, mutated: true};
 }

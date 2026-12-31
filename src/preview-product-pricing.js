@@ -190,6 +190,15 @@ export function configuredProduct(form, body) {
   return {selection, productionTime, priceMinor};
 }
 
+// A shop's confirmed cost for one job replaces its base rate per listed unit.
+// Chosen extras, the billable minimum and the rush fee still apply on top.
+export function withUnitRate(form, priceMinor) {
+  const p = form.pricing;
+  const rate = p.mode === 'each' ? {tiers: [{minQty: 1, priceMinor}]}
+    : p.mode === 'table' ? {cells: p.cells.map(cell => ({...cell, priceMinor}))} : {priceMinor};
+  return {...form, pricing: {...p, ...rate}};
+}
+
 // Project explicitly. Only client-facing amounts and enabled choices leave the shop.
 export function displayProduct(form, money, {editor = false} = {}) {
   const {name, description, prep, custom, categoryCode, subcategoryCode, productionTime, formatCodes, pricing, rush} = form;

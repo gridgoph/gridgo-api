@@ -14,6 +14,10 @@ import { flowCalendar, datedPromise, datedPayExpiry } from './one-order-calendar
 import { notifyRequest } from './order-flow-notices.js';
 import { ORDER_FLOW_STRUCTURED_SPEC_FIELDS, cartLineSourceOptions, cartLineSpecContradictsOptions, cartLineTableChoice, cartLineUnpreservedOptions, catalogue, counterPrice, fail, lineHasSourceOptions, positive, prepareFlowPreview, prepareJob, priceJob, requestedExpressPrint, sameSpec, shopQuotes, structuredSpecFromCartLine, validateOrderFlowStructuredSpec } from './order-flow-catalog.js';
 import { checkoutBasket, checkedArtworkRequest, expressConfirmation, lockCartFeeSchedules, matchesCartVersion, withClientCatalog } from './order-match-routes.js';
+import { prepareProductJob, productRequestInput, sameProductRequest } from './order-flow-products.js';
+import { orderableProduct } from './preview-products.js';
+import { grantQuoteListings } from './quote-listings.js';
+import { designPreview } from './design-preview.js';
 import { orderFlowStatus as statusOf, activeOrderFlowRequest as active } from './order-flow-status.js';
 import { quoteValidityDays } from './quote-requests.js';
 import { isReviewData, sameReviewData } from './review-data.js';
@@ -304,6 +308,11 @@ function validateSourceCartLines(store, cart, lines, body, job) {
   return baseline.options;
 }
 
+// Which approved product and shop the request names. Never a shop's price.
+export function productSource({ product: { supplierId, supplierServiceId, selection } }) {
+  return { productId: selection.productId, version: selection.version, supplierId, supplierServiceId };
+}
+
 const sorted = values => [...values].sort();
 const sizesOf = counts => (record(counts) ? Object.entries(counts).filter(([, n]) => n !== 0) : []).sort(([a], [b]) => (a < b ? -1 : 1));
 // "Lamination" and "Coating" are different paid choices. A plain "Paper" or
@@ -518,6 +527,7 @@ function deal(row, side, at) {
     id: row.id, version: row.version, supplierId: row.supplierId, status: status === 'ordered' ? 'agreed' : status,
     ...(row.bigOrderDecision && side !== 'supplier' ? { date: row.date, bigOrderDecision: row.bigOrderDecision } : {}),
     ...(row.job.structuredSpec ? { structuredSpec: structuredClone(row.job.structuredSpec) } : {}),
+    ...(row.product ? { productSelection: structuredClone(row.product.selection) } : {}),
     ...(row.oneOrderFlow ? { ...flowSummary(row),
       status: row.cancelled ? 'cancelled' : status,
       ...(!active(row, at) ? { actionBy: null } : {}),
@@ -614,6 +624,13 @@ function expectVersion(row, body, at) {
 }
 
 function recheck(ctx, row) {
+  if (row.product) {
+    // The order keeps its original decision. Only the product is checked again.
+    const job = prepareProductJob(ctx.store, ctx.client, row.input, ctx.product, ctx.at, null);
+    job.limit = row.bigOrderDecision;
+    if (job.units !== row.units || hash(job.facts) !== hash(row.product)) fail('order_flow_changed');
+    return job;
+  }
   const previewCatalogue = ctx.one || row.customListing;
   const job = prepareJob(ctx.store, ctx.client, row.input, ctx.at, previewCatalogue, null,
     previewCatalogue || row.bigOrderDecision?.isBigOrder);
@@ -638,6 +655,36 @@ function previousShops(ctx) {
   const previous = scoped(ctx, ctx.body.previousRequestId);
   if (previous.cancelled || !['expired', 'declined'].includes(statusOf(previous, ctx.at))) fail('request_active');
   return new Set([...previous.excluded, previous.supplierId]);
+}
+
+// A big order of one shop's own product. Only Admin intake takes it, and only
+// at the limit. Below it the client orders the product from its own page.
+function submitProduct(ctx, input) {
+  const { store, client, body, at, id } = ctx;
+  if (!ctx.product) fail('not_found', 404);
+  const job = prepareProductJob(store, client, input, ctx.product, at, ctx.preview);
+  if (!job.limit.isBigOrder) fail('order_flow_target_changed');
+  const proposal = date(body.date, at);
+  if (!body.need || typeof body.need !== 'string') fail('need_required', 400);
+  const row = {
+    id: id('ofr'), clientId: client.id, reviewData: isReviewData(client), supplierId: null,
+    // Display facts for the queue. The binding choice is `product`.
+    input: { serviceId: job.print.serviceId, specs: {}, quantity: job.units, ...input },
+    selection: null, date: proposal, need: message(body.need), category: job.categoryCode, units: job.units, product: job.facts,
+    job: job.job, shop: null, express: null, fixed: false, fileChecked: false, events: [], writes: [],
+    version: 0, status: 'waiting', createdAt: at, expiresAt: plus(at, quoteValidityDays(store.settings) * 86400000),
+    bigOrder: newBigOrder(job.limit.triggers, at), bigOrderDecision: job.limit,
+  };
+  holdArtwork(store, row);
+  store.orderFlowRequests.push(row);
+  changed(ctx, row, 'request');
+  return row;
+}
+
+function holdArtwork(store, row) {
+  for (const file of store.files) if (row.input.fileIds.includes(file.fileId)) {
+    (file.references ||= []).push({ type: 'order_flow_request', id: row.id, field: 'artwork' });
+  }
 }
 
 function submit(ctx) {
@@ -734,9 +781,7 @@ function submit(ctx) {
     supersede(old);
     changed(ctx, old, 'replaced');
   }
-  for (const file of store.files) if (fileIds.includes(file.fileId)) {
-    (file.references ||= []).push({ type: 'order_flow_request', id: row.id, field: 'artwork' });
-  }
+  holdArtwork(store, row);
   store.orderFlowRequests.push(row);
   changed(ctx, row, 'request');
   return row;
@@ -969,7 +1014,7 @@ function checkout(ctx, row) {
   if (resultQuote?.quote.priceChange && body.acceptedTotalMinor !== resultQuote.quote.payment.totalMinor) {
     fail('price_confirmation_required');
   }
-  const { cart, lines, payment, privateRates } = resultQuote ? resultQuote.priced : binding(ctx, row);
+  const { cart, lines, payment, privateRates, agreed } = resultQuote ? resultQuote.priced : binding(ctx, row);
   const method = body.payment?.method;
   if (!payment.methods.includes(method) || (!row.oneOrderFlow && !row.payment.methods.includes(method))) fail('payment_method_not_allowed');
   probedLinks(ctx, row.input.artworkLinks);
@@ -995,6 +1040,12 @@ function checkout(ctx, row) {
   let result;
   try {
     Object.assign(store, privateRates);
+    if (agreed) {
+      agreed.request.options[0].clientPriceMinor = payment.clientItemSubtotalMinor;
+      store.quoteRequests.push(agreed.request);
+      grantQuoteListings(store, client.id);
+      ctx.agreedListing = agreed;
+    }
     result = checkoutBasket(store, client, cart, input, id, at, checked, { agreement: row, approvalByEditCount: true });
   } finally {
     Object.assign(store, original);
@@ -1040,13 +1091,21 @@ function write(ctx, row, action) {
   if (action === 'request') {
     // Serialized by the domain lock. A second device may have a different
     // idempotency key. Bind that key to the original deal as well.
-    if (ctx.preview && body.target === 'admin' && body.replaces == null
+    if (body.product !== undefined) {
+      const input = productRequestInput(body);
+      input.artworkLinks = probedLinks(ctx, input.artworkLinks);
+      const notes = specialInstructions(body.specialInstructions);
+      if (notes) input.specialInstructions = notes;
+      row = store.orderFlowRequests.find(r => r.clientId === user.id && r.product && r.bigOrderDecision?.isBigOrder
+        && sameReviewData(r, ctx.client) && active(r, at) && sameProductRequest(r.input, input) && sameNeed(r, body))
+        || submitProduct(ctx, input);
+    } else if (ctx.preview && body.target === 'admin' && body.replaces == null
         && Array.isArray(body.fileIds) && body.fileIds.every(fileId => typeof fileId === 'string')) {
       const parsedSource = parseSourceCartInput(body.sourceCart);
       if (parsedSource && !(store.carts || []).some(c => c.id === parsedSource.cartId && c.clientId === user.id)) {
         fail('source_cart_not_found', 404);
       }
-      const open = store.orderFlowRequests.filter(r => r.clientId === user.id && r.bigOrderDecision?.isBigOrder
+      const open = store.orderFlowRequests.filter(r => r.clientId === user.id && !r.product && r.bigOrderDecision?.isBigOrder
         && sameReviewData(r, ctx.client) && active(r, at));
       row = earlierRequest(ctx, open, parsedSource);
     }
@@ -1119,6 +1178,7 @@ export async function routeOrderFlow(args) {
         body.request = {
           job,
           ...(row.bigOrderDecision ? { date: row.date, need: row.need } : {}),
+          ...(row.product ? { product: productSource(row) } : {}),
           ...(row.sourceCart ? { sourceCart: projectSourceCart(row.sourceCart) } : {}),
           selection: row.supplierId ? { shop: row.shop, proposal: { date: row.date, addressId: row.selection.addressId } } : null,
         };
@@ -1126,6 +1186,7 @@ export async function routeOrderFlow(args) {
         body.request = { job, date: row.date, need: row.need, fulfillmentMode: row.selection ? row.selection.addressId ? 'delivery' : 'pickup' : null };
         if (side === 'ops') {
           body.request.selection = row.selection;
+          if (row.product) body.request.product = productSource(row);
           // Only the assigned operator choosing a destination needs the
           // client's saved labels. Never list private pins or street addresses.
           if (row.bigOrder.assignedAdminId === user.id && editable(statusOf(row, at))) {
@@ -1145,6 +1206,13 @@ export async function routeOrderFlow(args) {
   ctx.body = read ? null : await readBody(req);
   if (preview && !read && (row?.bigOrderDecision?.isBigOrder || ctx.body?.target === 'admin')) {
     ctx.audience = await previewStaff(args.database);
+  }
+  // Load the approved product inside this transaction, as the client sees it now.
+  const chosen = !requestId && route === 'requests' && !read ? ctx.body?.product : undefined;
+  if (chosen !== undefined && (one || !preview || ctx.body.target !== 'admin')) fail('not_found', 404);
+  const productId = chosen !== undefined ? chosen?.productId : row?.product?.selection.productId;
+  if (typeof productId === 'string' && await designPreview(args.database, ctx.client, 'client')) {
+    ctx.product = await orderableProduct(ctx, ctx.client, productId);
   }
   const result = withClientCatalog(store, ctx.client, () => {
     if (route === 'services' && read && !requestId) {
@@ -1191,6 +1259,11 @@ export async function routeOrderFlow(args) {
     }
     return write(ctx, row, action || 'request');
   });
+  // The order's own private listing. The catalogue view above was temporary.
+  if (result.order && ctx.agreedListing) {
+    store.catalogItems.push(ctx.agreedListing.item);
+    store.catalogItemFileFormats.push(...ctx.agreedListing.formats);
+  }
   if (result.order) result.client = ctx.client;
   if (result.order?.expressOrder && ctx.body.payment.method === 'cash') {
     await routeAcceptFirst({ req, url: new URL('/orders/' + result.order.id + '/express/pay', url), store, user: ctx.client,

@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import { bigOrderPreview } from './big-order-preview.js';
+import { productDecision } from './big-orders.js';
 import { designPreview, previewShopEligible, previewShopSql } from './design-preview.js';
 import { identityHasMembership } from './authorization-context.js';
 import { productForm, productError, label, object, configuredProduct, displayProduct, priceStep, priceSummary } from './preview-product-pricing.js';
@@ -181,21 +183,31 @@ function clientQuote(configured, money) {
     ...(ask ? {clientExtrasMinor: money(configured.extrasMinor)} : {})};
 }
 
-async function clientProducts(ctx, productId, action) {
-  const {database, store, user, url, req, readBody, at} = ctx;
-  const supplierId = productId ? null : label(url.searchParams.get('supplierId'), 'supplierId', 120);
+// Every approved product this client can order now, by product or by shop.
+async function orderable({database, store, at}, user, {productId = null, supplierId = null}) {
   const {rows} = await database.query(`SELECT id, supplier_id AS "supplierId", approved, approved_version AS version
     FROM preview_products WHERE approved IS NOT NULL AND NOT paused
     AND ${previewShopSql('preview_products.supplier_id', '$2')}
     AND ${productId ? 'id' : 'supplier_id'}=$1 ORDER BY updated_at DESC, id`, [productId ?? supplierId, user.reviewData === true]);
   const blockers = supplierMatchBlockersFor(store, at);
-  const visible = rows.filter(row => {
+  return rows.filter(row => {
     const profile = store.supplierProfiles.find(p => p.userId === row.supplierId);
     if (!profile || profile.homePrinter
         || !shopVisibleTo(profile, user) || blockers(row.supplierId, profile).length) return false;
     try { publishable(store, row.supplierId, row.approved, true); return true; }
     catch (error) { if (error.status === 400 || error.status === 409) return false; throw error; }
   });
+}
+
+/** One approved product as this client sees it on the board, or null. */
+export async function orderableProduct(ctx, user, productId) {
+  return (await orderable(ctx, user, {productId}))[0] ?? null;
+}
+
+async function clientProducts(ctx, productId, action) {
+  const {store, user, url, req, readBody, at} = ctx;
+  const supplierId = productId ? null : label(url.searchParams.get('supplierId'), 'supplierId', 120);
+  const visible = await orderable(ctx, user, {productId, supplierId});
   if (productId && !visible.length) missing();
   const money = clientAmounts(store, at);
   if (req.method === 'GET' && !action) {
@@ -216,7 +228,10 @@ async function clientProducts(ctx, productId, action) {
   const {clientItemSubtotalMinor} = quote;
   if (ask !== (action === 'request')) productError('mode');
   if (!ask && body.expectedClientItemSubtotalMinor !== clientItemSubtotalMinor) productError('expectedClientItemSubtotalMinor','checkout_total_changed',409);
-  return productRequest(ctx, row, configured, body, clientItemSubtotalMinor, askIntent);
+  // The limit that counts for an Ask job is the one on the day it was sent.
+  const policy = ask ? await bigOrderPreview(ctx.database, user) : null;
+  const bigOrderDecision = policy ? productDecision(policy, row.approved.subcategoryCode, configured.selection, at) : null;
+  return productRequest(ctx, row, configured, body, clientItemSubtotalMinor, {askIntent, bigOrderDecision});
 }
 
 export async function routePreviewProducts(ctx) {

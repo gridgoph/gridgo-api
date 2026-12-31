@@ -176,6 +176,11 @@ export function previewDecision(policy, entries, checkedAt) {
   return checkedAt ? { ...result, checkedAt } : result;
 }
 
+/** One shop product's whole count against its own type's limit. Packs count in pieces. */
+export function productDecision(policy, subcategoryCode, selection, at) {
+  return previewDecision(policy, [{ item: { subcategoryCode }, quantity: selection.quantity, productSelection: selection }], at);
+}
+
 // Group amounts are computed from active members' selected pages and copies.
 // These totals are also available to the timer without loading private files.
 export function groupLimitTriggers(policy, group) {
@@ -296,7 +301,7 @@ function queueEntries(store, at, preview) {
   const entries = (store.orders || []).filter(o => o.bigOrder && (o.bigOrderDecision ? preview : live));
   return entries.concat((store.orderFlowRequests || []).filter(r => r.bigOrder && !r.orderId && !r.replacedBy
     && (r.bigOrderDecision ? preview : liveRequests))
-    .map(r => ({ id: r.id, request: r, bigOrderDecision: r.bigOrderDecision, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId,
+    .map(r => ({ id: r.id, request: r, bigOrderDecision: r.bigOrderDecision, state: orderFlowStatus(r, at), clientId: r.clientId, supplierId: r.selection?.supplierId ?? r.product?.supplierId,
       fulfillmentMode: r.selection ? (r.selection.addressId ? "delivery" : "pickup") : null,
       createdAt: r.createdAt, bigOrder: r.bigOrder, orderType: r.express ? "express" : "regular" })));
 }
@@ -375,7 +380,8 @@ function queueDetail(store, order, viewer, preview) {
     },
     lines,
     order: order.request ? null : publicOrderFor(order, viewer, store, { previewStaff: !!preview }),
-    ...(order.request ? { request: { ...order.request.input, date: order.request.date, need: order.request.need } } : {}),
+    ...(order.request ? { request: { ...order.request.input, date: order.request.date, need: order.request.need,
+      ...(order.request.product ? { productSelection: structuredClone(order.request.product.selection), supplierId: order.request.product.supplierId } : {}) } } : {}),
   };
 }
 

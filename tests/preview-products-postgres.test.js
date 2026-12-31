@@ -1453,3 +1453,63 @@ test('partial saves after needs_revision keep reviewer reason until resubmission
   check(await api('supplier','POST',path+'/submit',{expectedVersion:beforeImmediate}),409);
   check(await api('supplier','POST',path+'/submit',version(item)),409);
 });
+
+test('a big order of a shop product keeps its packs and choices from request to order after reload', integration, async t => {
+  const {api, db} = await setup(t, store => { store.settings.hubPickupEnabled = true; });
+  const item = await approved(api, {mode: 'pack', packQty: 50, priceMinor: 16000});
+  const requests = '/me/order-flow/requests';
+  const product = {productId: item.id, expectedVersion: item.approvedVersion, quantity: 20, optionIds: ['blue']};
+  // This server runs on the real clock.
+  const readyAt = new Date(Date.now() + 14 * 86400000).toISOString();
+  const body = {target: 'admin', product, fileIds: ['art'], need: 'Event stickers', date: readyAt.slice(0, 10)};
+  const post = (actor, path, input, key) => api(actor, 'POST', path, input, {key});
+  check(await post('client', requests, {...body, product: {...product, quantity: 19}}), 409);
+  check(await post('client', requests, {...body, product: {...product, priceMinor: 1}}), 400);
+  check(await post('other', requests, body), 404);
+  assert.deepEqual((await loadStore(db)).orderFlowRequests, []);
+
+  const sent = await Promise.all(['one', 'two'].map(key => post('client', requests, body, key)));
+  const [{deal}] = sent.map(response => check(response, 201));
+  assert.equal(sent[1].body.deal.id, deal.id);
+  let saved = await loadStore(db);
+  assert.equal(saved.orderFlowRequests.length, 1);
+  assert.equal(saved.orderFlowRequests[0].supplierId, null);
+  assert.ok(saved.files.find(f => f.fileId === 'art').references.some(r => r.type === 'order_flow_request' && r.id === deal.id));
+  const queue = '/ops/big-orders/' + deal.id;
+  const {request} = check(await api('ops', 'GET', queue)).bigOrder;
+  assert.deepEqual([request.quantity, request.productSelection.quantity, request.productSelection.packQty], [1000, 20, 50]);
+  check(await api('admin', 'GET', queue), 404);
+  check(await api('supplier', 'GET', '/supplier/order-flow/requests/' + deal.id), 404);
+
+  check(await post('ops', queue + '/assign', {expectedVersion: 1}));
+  const offer = check(await post('ops', '/ops/order-flow/requests/' + deal.id + '/reply', {expectedVersion: 1, action: 'offer',
+    readyAt, supplierId: 'supplier', addressId: null, fileChecked: true, shopConfirmed: true}));
+  assert.equal((await loadStore(db)).catalogItems.some(row => row.quoteRequestId), false);
+  const path = requests + '/' + deal.id;
+  const agree = {expectedVersion: 2, action: 'accept', offerId: offer.deal.events[0].id};
+  const visibility = async paused => {
+    const current = check(await api('supplier', 'GET', board + '/' + item.id)).item;
+    check(await api('supplier', 'POST', board + '/' + item.id + '/visibility', {...version(current), paused}));
+  };
+  await visibility(true);
+  assert.equal(check(await post('client', path + '/reply', agree), 409).error, 'product_stale');
+  await visibility(false);
+  check(await post('client', path + '/reply', agree));
+  const pay = method => post('client', path + '/checkout', {expectedVersion: 3, payment: {method}}, 'pay-' + method);
+  assert.equal(check(await pay('cash'), 409).error, 'payment_method_not_allowed');
+  const {orderId} = check(await pay('qr'));
+  assert.equal(check(await pay('qr')).orderId, orderId);
+
+  saved = await loadStore(db);
+  assert.equal(saved.orders.length, 2); // One is the fixture's own order.
+  const order = saved.orders.find(row => row.id === orderId);
+  assert.equal(order.supplierSubtotalMinor, 20 * (16000 + 25));
+  assert.equal(order.bigOrder.requestId, deal.id);
+  const line = saved.orderLineItems.find(row => row.orderId === orderId);
+  assert.deepEqual(line.structuredSpecSnapshot.productSelection, request.productSelection);
+  const listing = saved.catalogItems.find(row => row.id === line.sourceCatalogItemId);
+  assert.equal(listing.quoteClientId, 'client');
+  const shown = check(await api('client', 'GET', '/orders/' + orderId)).order.productionItems[0].productSelection;
+  assert.deepEqual([shown.quantity, shown.packQty, shown.choices.map(c => c.name)], [20, 50, ['Blue']]);
+  assert.deepEqual(check(await api('client', 'GET', '/me/quote-requests')).quoteRequests, []);
+});
